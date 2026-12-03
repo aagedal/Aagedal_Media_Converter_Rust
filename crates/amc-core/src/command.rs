@@ -186,8 +186,10 @@ impl FfmpegCommandBuilder {
         // Apply custom audio track routing if configured
         if let Some(routing) = audio_routing
             && routing.is_custom()
-            && preset != ExportPreset::VideoLoop
-            && preset != ExportPreset::AnimatedStill
+            && !matches!(
+                preset,
+                ExportPreset::VideoLoop | ExportPreset::AnimatedStill | ExportPreset::WaveformVideo
+            )
         {
             Self::apply_audio_routing(&mut args, preset, routing);
         }
@@ -197,7 +199,10 @@ impl FfmpegCommandBuilder {
             && loud.is_enabled()
             && !matches!(
                 preset,
-                ExportPreset::StreamCopy | ExportPreset::VideoLoop | ExportPreset::AnimatedStill
+                ExportPreset::StreamCopy
+                    | ExportPreset::VideoLoop
+                    | ExportPreset::AnimatedStill
+                    | ExportPreset::WaveformVideo
             )
             && !args.iter().any(|a| a == "-an")
         {
@@ -983,6 +988,39 @@ impl FfmpegCommandBuilder {
                     ]);
                 }
             },
+            ExportPreset::WaveformVideo => {
+                let (w, h) = options.waveform_resolution.dimensions();
+                let mode = options.waveform_style.ffmpeg_mode();
+                let color = options.waveform_color.ffmpeg_hex();
+                let wave_h = ((h as f64) * 0.45).round() as u32;
+                let graph = format!(
+                    "color=c=0x111216:s={w}x{h}:r=30[bg];\
+                     [0:a]showwaves=s={w}x{wave_h}:mode={mode}:rate=30:colors={color}[wave];\
+                     [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[vout]"
+                );
+                args.extend([
+                    "-filter_complex".into(),
+                    graph,
+                    "-map".into(),
+                    "[vout]".into(),
+                    "-map".into(),
+                    "0:a:0".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-crf".into(),
+                    "20".into(),
+                    "-preset".into(),
+                    options.speed.x26x_preset().into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    options.audio_bitrate.ffmpeg_value().into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                ]);
+            }
             ExportPreset::Custom1
             | ExportPreset::Custom2
             | ExportPreset::Custom3

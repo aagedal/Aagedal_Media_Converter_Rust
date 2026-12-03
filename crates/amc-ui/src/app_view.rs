@@ -1,5 +1,6 @@
 use crate::analytics_view::{AnalyticsEvent, AnalyticsItemOption, AnalyticsView};
 use crate::download_view::{DownloadEvent, DownloadView};
+use crate::fullscreen_player::FullscreenPlayerView;
 use crate::merge_view::{MergeEvent, MergeView};
 use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
@@ -12,7 +13,8 @@ use amc_core::{
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel,
     LoudnessConfig, LoudnessTarget, MergeClip, ProResProfile, ProxyCodec, QueueItem, QueueItemId,
-    QueueState, StreamCopyContainer, TrimPlan, format_bytes, format_duration,
+    QueueState, StreamCopyContainer, TrimPlan, WaveformColor, WaveformResolution, WaveformStyle,
+    format_bytes, format_duration,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
@@ -119,6 +121,9 @@ impl ConverterAppView {
                         item.crop = crop.clone();
                         cx.notify();
                     }
+                }
+                MpvPreviewEvent::OpenFullscreen { item_id } => {
+                    this.open_fullscreen_player(*item_id, cx);
                 }
             }
         });
@@ -668,6 +673,93 @@ impl ConverterAppView {
             });
         }
         cx.notify();
+    }
+
+    fn open_fullscreen_player(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(item) = self.items.iter().find(|i| i.id == item_id) else {
+            return;
+        };
+        let path = item.source_path.clone();
+        let fps = item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.frame_rate.as_ref())
+            .map(|r| r.as_f64());
+        let duration = item.metadata.as_ref().and_then(|m| m.duration);
+        let trim = item.trim.clone();
+        let title = format!("Timecode Player — {}", item.file_name());
+        let ffmpeg = self.binaries.ffmpeg.clone();
+
+        let (tx, rx) = mpsc::channel::<(QueueItemId, TrimPlan)>();
+        let sync_cb: Arc<dyn Fn(QueueItemId, TrimPlan) + Send + Sync> =
+            Arc::new(move |id, next_trim| {
+                let _ = tx.send((id, next_trim));
+            });
+
+        // Poll trim edits emitted by the fullscreen player window
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut latest = None;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(msg) => latest = Some(msg),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some((id, next_trim)) = latest {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(it) = view.items.iter_mut().find(|i| i.id == id) {
+                            it.trim = next_trim.clone();
+                            let crop = it.crop.clone();
+                            view.mpv_preview.update(cx, |pv, cx| {
+                                pv.sync_item_edits(id, next_trim, crop, cx);
+                            });
+                            cx.notify();
+                        }
+                    });
+                }
+                if disconnected {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(800.0), px(520.0))),
+            ..Default::default()
+        };
+
+        let _ = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                FullscreenPlayerView::new(
+                    item_id,
+                    path,
+                    fps,
+                    duration,
+                    trim,
+                    ffmpeg,
+                    Some(sync_cb),
+                    window,
+                    cx,
+                )
+            })
+        });
     }
 
     fn sync_merge_clips_from_queue(&mut self, cx: &mut Context<Self>) {
@@ -1374,6 +1466,74 @@ impl ConverterAppView {
                             btn.on_click(cx.listener(move |this, _, _, cx| {
                                 this.update_options(
                                     |s| s.preset_options.animated_still_format = f,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::WaveformVideo => {
+                groups.push(self.option_group(
+                    "Style:",
+                    WaveformStyle::ALL
+                        .iter()
+                        .copied()
+                        .map(|st| {
+                            let active = opts.waveform_style == st;
+                            let btn = Button::new(SharedString::from(format!("wfst-{st:?}")))
+                                .xsmall()
+                                .label(st.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.waveform_style = st,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Color:",
+                    WaveformColor::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.waveform_color == c;
+                            let btn = Button::new(SharedString::from(format!("wfc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.waveform_color = c,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Resolution:",
+                    WaveformResolution::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.waveform_resolution == r;
+                            let btn = Button::new(SharedString::from(format!("wfr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.waveform_resolution = r,
                                     cx,
                                 );
                             }))

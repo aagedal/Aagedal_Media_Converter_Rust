@@ -34,8 +34,8 @@ pub use preset::{
     AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,
     CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile,
     EncodingSpeed, ExportPreset, HardwareAccel, PresetOptions, ProResProfile, ProxyCodec,
-    ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit,
-    parse_shell_args,
+    ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit, WaveformColor,
+    WaveformResolution, WaveformStyle, parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser};
 pub use queue::{ConversionStatus, QueueItem, QueueItemId, QueueState};

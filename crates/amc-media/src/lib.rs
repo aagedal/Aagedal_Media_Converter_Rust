@@ -7,6 +7,7 @@ pub mod mpv;
 pub mod probe;
 pub mod thumbnail;
 pub mod watch_folder;
+pub mod waveform;
 pub mod ytdlp;
 
 pub use analytics::{
@@ -20,4 +21,5 @@ pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use probe::{ProbeError, detect_c2pa_presence, probe_file};
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use watch_folder::{WatchFolderScanner, is_supported_media_file};
+pub use waveform::{WaveformError, extract_waveform_png};
 pub use ytdlp::{YtDlpError, YtDlpProgress, build_ytdlp_args, parse_ytdlp_progress_line, run_download};

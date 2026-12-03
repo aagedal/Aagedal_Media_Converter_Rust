@@ -21,6 +21,7 @@ pub enum ExportPreset {
     StreamCopy,
     AudioOnly,
     AnimatedStill,
+    WaveformVideo,
     Custom1,
     Custom2,
     Custom3,
@@ -47,6 +48,7 @@ impl ExportPreset {
         Self::StreamCopy,
         Self::AudioOnly,
         Self::AnimatedStill,
+        Self::WaveformVideo,
         Self::Custom1,
         Self::Custom2,
         Self::Custom3,
@@ -94,6 +96,7 @@ impl ExportPreset {
             Self::StreamCopy => "Stream Copy",
             Self::AudioOnly => "Audio Only",
             Self::AnimatedStill => "Animated Still",
+            Self::WaveformVideo => "Waveform Video",
             Self::Custom1 => "Custom 1",
             Self::Custom2 => "Custom 2",
             Self::Custom3 => "Custom 3",
@@ -104,7 +107,10 @@ impl ExportPreset {
 
     pub fn category(self) -> &'static str {
         match self {
-            Self::VideoLoop | Self::VideoLoopWithSound | Self::AnimatedStill => "Web & Loops",
+            Self::VideoLoop
+            | Self::VideoLoopWithSound
+            | Self::AnimatedStill
+            | Self::WaveformVideo => "Web & Loops",
             Self::H264 | Self::H265 | Self::Av1 | Self::Vp9 => "Delivery",
             Self::ProRes | Self::DnxHr | Self::CineForm | Self::LosslessFfv1 | Self::Proxy => {
                 "Editing & Mastering"
@@ -142,6 +148,9 @@ impl ExportPreset {
             Self::StreamCopy => "Rewrap without re-encoding video or audio streams.",
             Self::AudioOnly => "Extract or transcode audio tracks only (WAV, FLAC, AAC, MP3, Opus).",
             Self::AnimatedStill => "Convert clip to looping AVIF, GIF, APNG, or WebP.",
+            Self::WaveformVideo => {
+                "Render an audio track into an animated waveform visualization MP4 video."
+            }
             Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
                 "User-defined FFmpeg argument slot (editable in Settings → Custom Presets)."
             }
@@ -175,6 +184,7 @@ impl ExportPreset {
             Self::StreamCopy => "_copy".to_string(),
             Self::AudioOnly => "_audio".to_string(),
             Self::AnimatedStill => format!("_{}", options.animated_still_format.extension()),
+            Self::WaveformVideo => "_waveform".to_string(),
             Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
                 "_custom".to_string()
             }
@@ -212,6 +222,7 @@ impl ExportPreset {
                 .unwrap_or_else(|| "mp4".to_string()),
             Self::AudioOnly => options.audio_only_format.extension().to_string(),
             Self::AnimatedStill => options.animated_still_format.extension().to_string(),
+            Self::WaveformVideo => "mp4".to_string(),
             Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
                 "mp4".to_string()
             }
@@ -219,7 +230,10 @@ impl ExportPreset {
     }
 
     pub fn supports_video_filters(self) -> bool {
-        !matches!(self, Self::StreamCopy | Self::AudioOnly)
+        !matches!(
+            self,
+            Self::StreamCopy | Self::AudioOnly | Self::WaveformVideo
+        )
     }
 }
 
@@ -762,6 +776,104 @@ impl AnimatedStillFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveformStyle {
+    #[default]
+    Cline,
+    Line,
+    P2p,
+    Point,
+}
+
+impl WaveformStyle {
+    pub const ALL: &'static [Self] = &[Self::Cline, Self::Line, Self::P2p, Self::Point];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cline => "Centered",
+            Self::Line => "Line",
+            Self::P2p => "Peak-to-Peak",
+            Self::Point => "Dots",
+        }
+    }
+
+    pub fn ffmpeg_mode(self) -> &'static str {
+        match self {
+            Self::Cline => "cline",
+            Self::Line => "line",
+            Self::P2p => "p2p",
+            Self::Point => "point",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveformColor {
+    #[default]
+    Cyan,
+    Amber,
+    Emerald,
+    White,
+}
+
+impl WaveformColor {
+    pub const ALL: &'static [Self] = &[Self::Cyan, Self::Amber, Self::Emerald, Self::White];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cyan => "Cyan",
+            Self::Amber => "Amber",
+            Self::Emerald => "Emerald",
+            Self::White => "White",
+        }
+    }
+
+    pub fn ffmpeg_hex(self) -> &'static str {
+        match self {
+            Self::Cyan => "0x38bdf8",
+            Self::Amber => "0xf59e0b",
+            Self::Emerald => "0x34d399",
+            Self::White => "0xf8fafc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WaveformResolution {
+    #[default]
+    Fhd1080p,
+    Hd720p,
+    Square1080,
+    Vertical1080,
+}
+
+impl WaveformResolution {
+    pub const ALL: &'static [Self] = &[
+        Self::Fhd1080p,
+        Self::Hd720p,
+        Self::Square1080,
+        Self::Vertical1080,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fhd1080p => "1920×1080",
+            Self::Hd720p => "1280×720",
+            Self::Square1080 => "1080×1080",
+            Self::Vertical1080 => "1080×1920",
+        }
+    }
+
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Fhd1080p => (1920, 1080),
+            Self::Hd720p => (1280, 720),
+            Self::Square1080 => (1080, 1080),
+            Self::Vertical1080 => (1080, 1920),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomPresetSlot {
     pub name: String,
@@ -871,6 +983,12 @@ pub struct PresetOptions {
     pub custom_slots: Vec<CustomPresetSlot>,
     #[serde(default)]
     pub loudness: LoudnessConfig,
+    #[serde(default)]
+    pub waveform_style: WaveformStyle,
+    #[serde(default)]
+    pub waveform_color: WaveformColor,
+    #[serde(default)]
+    pub waveform_resolution: WaveformResolution,
 }
 
 impl Default for PresetOptions {
@@ -896,6 +1014,9 @@ impl Default for PresetOptions {
             preserve_metadata: true,
             custom_slots: CustomPresetSlot::defaults(),
             loudness: LoudnessConfig::default(),
+            waveform_style: WaveformStyle::default(),
+            waveform_color: WaveformColor::default(),
+            waveform_resolution: WaveformResolution::default(),
         }
     }
 }

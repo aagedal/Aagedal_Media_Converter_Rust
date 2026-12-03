@@ -1,7 +1,7 @@
 use amc_core::{
     CropAspectPreset, CropRect, QueueItemId, TrimPlan, format_duration, format_timecode,
 };
-use amc_media::{MpvFrame, MpvPlayer, MpvState, extract_filmstrip_png};
+use amc_media::{MpvFrame, MpvPlayer, MpvState, extract_filmstrip_png, extract_waveform_png};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,6 +14,31 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimelineLayer {
+    Both,
+    Filmstrip,
+    Waveform,
+}
+
+impl TimelineLayer {
+    fn next(self) -> Self {
+        match self {
+            Self::Both => Self::Waveform,
+            Self::Waveform => Self::Filmstrip,
+            Self::Filmstrip => Self::Both,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Strip+Wave",
+            Self::Waveform => "Wave",
+            Self::Filmstrip => "Strip",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum MpvPreviewEvent {
     TrimChanged {
@@ -23,6 +48,9 @@ pub enum MpvPreviewEvent {
     CropChanged {
         item_id: QueueItemId,
         crop: Option<CropRect>,
+    },
+    OpenFullscreen {
+        item_id: QueueItemId,
     },
 }
 
@@ -50,6 +78,8 @@ pub struct MpvPreviewView {
     init_error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
     filmstrip: Option<Arc<RenderImage>>,
+    waveform: Option<Arc<RenderImage>>,
+    timeline_layer: TimelineLayer,
     state: MpvState,
     active_item_id: Option<QueueItemId>,
     loaded_file: Option<PathBuf>,
@@ -77,6 +107,8 @@ impl MpvPreviewView {
             init_error,
             current_frame: None,
             filmstrip: None,
+            waveform: None,
+            timeline_layer: TimelineLayer::Both,
             state: MpvState::default(),
             active_item_id: None,
             loaded_file: None,
@@ -119,6 +151,7 @@ impl MpvPreviewView {
         self.trim = trim.clone();
         self.crop = crop;
         self.filmstrip = None;
+        self.waveform = None;
 
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
@@ -135,14 +168,15 @@ impl MpvPreviewView {
             }
         }
 
-        // Generate filmstrip asynchronously on background thread
+        // Generate filmstrip & audio waveform asynchronously on background threads
         if let Some(ffmpeg) = ffmpeg_path {
             let clip_path = path.to_path_buf();
+            let ff_strip = ffmpeg.clone();
             cx.spawn(async move |this, cx| {
                 let strip = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_filmstrip_png(&ffmpeg, &clip_path, duration, 8, 96, 54)
+                        extract_filmstrip_png(&ff_strip, &clip_path, duration, 8, 96, 54)
                             .ok()
                             .and_then(|png| png_bytes_to_render_image(&png))
                     })
@@ -152,6 +186,28 @@ impl MpvPreviewView {
                     let _ = this.update(cx, |view, cx| {
                         if view.active_item_id == Some(item_id) {
                             view.filmstrip = Some(img);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            let clip_wave = path.to_path_buf();
+            cx.spawn(async move |this, cx| {
+                let wave = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_waveform_png(&ffmpeg, &clip_wave, 760, 48)
+                            .ok()
+                            .and_then(|png| png_bytes_to_render_image(&png))
+                    })
+                    .await;
+
+                if let Some(img) = wave {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_item_id == Some(item_id) {
+                            view.waveform = Some(img);
                             cx.notify();
                         }
                     });
@@ -633,9 +689,40 @@ impl Render for MpvPreviewView {
                         }),
                     )
                     // Background filmstrip image
-                    .when_some(self.filmstrip.clone(), |el, strip| {
-                        el.child(img(strip).size_full().object_fit(ObjectFit::Fill))
-                    })
+                    .when(
+                        matches!(
+                            self.timeline_layer,
+                            TimelineLayer::Both | TimelineLayer::Filmstrip
+                        ),
+                        |el| {
+                            el.when_some(self.filmstrip.clone(), |el, strip| {
+                                el.child(img(strip).size_full().object_fit(ObjectFit::Fill))
+                            })
+                        },
+                    )
+                    // Audio waveform overlay
+                    .when(
+                        matches!(
+                            self.timeline_layer,
+                            TimelineLayer::Both | TimelineLayer::Waveform
+                        ),
+                        |el| {
+                            el.when_some(self.waveform.clone(), |el, wave| {
+                                let alpha = if self.timeline_layer == TimelineLayer::Both {
+                                    0.65
+                                } else {
+                                    0.95
+                                };
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .opacity(alpha)
+                                        .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
+                                )
+                            })
+                        },
+                    )
                     // Bounds recorder canvas (transparent)
                     .child(
                         canvas(
@@ -755,10 +842,37 @@ impl Render for MpvPreviewView {
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{pos_str} / {dur_str}")),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{pos_str} / {dur_str}")),
+                            )
+                            .child(
+                                Button::new("mpv-timeline-layer")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(self.timeline_layer.label())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.timeline_layer = this.timeline_layer.next();
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(self.active_item_id, |el, id| {
+                                el.child(
+                                    Button::new("mpv-fullscreen")
+                                        .outline()
+                                        .xsmall()
+                                        .label("⛶")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(MpvPreviewEvent::OpenFullscreen { item_id: id });
+                                        })),
+                                )
+                            }),
                     ),
             )
             // Trim In / Out row

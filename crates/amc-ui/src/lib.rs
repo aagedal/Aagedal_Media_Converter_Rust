@@ -1,6 +1,7 @@
 pub mod analytics_view;
 pub mod app_view;
 pub mod download_view;
+pub mod fullscreen_player;
 pub mod merge_view;
 pub mod metadata_view;
 pub mod mpv_preview;
