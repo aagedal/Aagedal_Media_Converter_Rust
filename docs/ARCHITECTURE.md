@@ -16,11 +16,11 @@ This repository is the pure-Rust, cross-platform (Linux + macOS first) rewrite o
 
 ## Porting Roadmap (M0 → M5)
 
-- **M0 — Foundation & Spike** *(in progress)*: Cargo workspace, native Wayland/Vulkan + Metal GPUI shell, dynamic `libmpv` frame rendering spike inside GPUI.
-- **M1 — Core Converter MVP** *(in progress)*: Queue management, native file picker + drag-and-drop, `ffprobe` metadata inspection, thumbnails, core built-in FFmpeg presets (VideoLoop, H.264, H.265, AV1, VP9, ProRes, DNxHR, CineForm, FFV1, TV HEVC, AVC-Intra, XDCAM HD422, Proxy, Stream Copy, Audio Only, Animated Still), batch conversion with live progress/speed/ETA/cancel, output folder & suffix/template naming.
-- **M2 — Preview, Trim, Crop & Fullscreen Player**: Embedded `libmpv` JKL scrubbing, in/out trim timeline with filmstrip & waveform, interactive crop overlay, audio track routing, fullscreen timecode player (with zero-copy GPU surface / DMA-BUF / IOSurface upgrade path).
-- **M3 — Pro Workflows**: Metadata viewer/editor/comparison + C2PA, merge & stitching timeline, watch folders, EBU R128 loudness normalization, analytics (LUFS/peaks/silence/VMAF/SSIMULACRA2), custom FFmpeg slots.
-- **M4 — Ecosystem & Extended Tooling**: `yt-dlp` downloader, Whisper/NeMo transcription, `rclone` upload, DCP/IMF/AV2/image sequences, local MCP server.
+- **M0 — Foundation & Spike** *(done)*: Cargo workspace, native Wayland/Vulkan + Metal GPUI shell, dynamic `libmpv` frame rendering spike inside GPUI.
+- **M1 — Core Converter MVP** *(done)*: Queue management, native file picker + drag-and-drop, `ffprobe` metadata inspection, thumbnails, core built-in FFmpeg presets (VideoLoop, H.264, H.265, AV1, VP9, ProRes, DNxHR, CineForm, FFV1, TV HEVC, AVC-Intra, XDCAM HD422, Proxy, Stream Copy, Audio Only, Animated Still), batch conversion with live progress/speed/ETA/cancel, output folder & suffix/template naming.
+- **M2 — Preview, Trim, Crop & Fullscreen Player** *(mostly done)*: Embedded `libmpv` JKL scrubbing, in/out trim timeline with filmstrip, interactive crop overlay, audio track routing, fullscreen timecode player (with zero-copy GPU surface / DMA-BUF / IOSurface upgrade path).
+- **M3 — Pro Workflows** *(done)*: Metadata viewer/comparison + C2PA, merge & stitching timeline (stream copy + normalized re-encode with crossfades), watch folders, EBU R128 loudness normalization (single & 2-pass), analytics (LUFS/True Peak/LRA, silence detection + auto-trim, PSNR/SSIM/VMAF), custom FFmpeg slots, tabbed Settings view.
+- **M4 — Ecosystem & Extended Tooling** *(in progress)*: `yt-dlp` downloader *(done)*, Whisper/NeMo transcription, `rclone` upload, DCP/IMF/AV2/image sequences, local MCP server.
 - **M5 — Multi-Platform Static FFmpeg & Packaging**: Fork/extend `aagedal/ffmpeg-apple-silicon` with Linux `x86_64`/`arm64` static builds (VA-API, NVENC, QSV, Vulkan Video), AUR / AppImage / Flatpak + macOS `.app` bundle.
 
 ## Hardware Acceleration Mapping

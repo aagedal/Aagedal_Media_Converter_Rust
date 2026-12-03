@@ -1,6 +1,7 @@
 use crate::audio_routing::AudioRoutingConfig;
 use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_template};
 use crate::crop::CropRect;
+use crate::loudness::LoudnessConfig;
 use crate::metadata::MediaMetadata;
 use crate::preset::{ExportPreset, PresetOptions};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ pub struct QueueItem {
     pub trim: TrimPlan,
     pub crop: Option<CropRect>,
     pub audio_routing: Option<AudioRoutingConfig>,
+    pub loudness_override: Option<LoudnessConfig>,
     pub metadata: Option<MediaMetadata>,
     pub output_metadata: Option<MediaMetadata>,
     pub metadata_loaded: bool,
@@ -65,6 +67,7 @@ impl QueueItem {
             trim: TrimPlan::default(),
             crop: None,
             audio_routing: None,
+            loudness_override: None,
             metadata: None,
             output_metadata: None,
             metadata_loaded: false,
@@ -86,6 +89,10 @@ impl QueueItem {
 
     pub fn effective_preset(&self, global_preset: ExportPreset) -> ExportPreset {
         self.preset_override.unwrap_or(global_preset)
+    }
+
+    pub fn effective_loudness<'a>(&'a self, global: &'a LoudnessConfig) -> &'a LoudnessConfig {
+        self.loudness_override.as_ref().unwrap_or(global)
     }
 
     pub fn expected_output_path(

@@ -137,6 +137,9 @@ pub fn render_queue_card(
         .audio_routing
         .as_ref()
         .and_then(|r| r.short_badge());
+    let loudness_badge = item
+        .effective_loudness(&options.loudness)
+        .short_badge();
 
     let progress_pct = match item.status {
         ConversionStatus::Done => 100.0,
@@ -286,6 +289,18 @@ pub fn render_queue_card(
                                             .bg(rgba(0x10b98133))
                                             .text_xs()
                                             .text_color(rgb(0x6ee7b7))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(loudness_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0xec489933))
+                                            .text_xs()
+                                            .text_color(rgb(0xf9a8d4))
                                             .child(label),
                                     )
                                 })

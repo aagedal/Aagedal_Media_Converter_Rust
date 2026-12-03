@@ -1,4 +1,6 @@
+use crate::analytics_view::{AnalyticsEvent, AnalyticsItemOption, AnalyticsView};
 use crate::download_view::{DownloadEvent, DownloadView};
+use crate::merge_view::{MergeEvent, MergeView};
 use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
 };
@@ -9,12 +11,12 @@ use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel,
-    ProResProfile, ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
-    format_bytes, format_duration,
+    LoudnessConfig, LoudnessTarget, MergeClip, ProResProfile, ProxyCodec, QueueItem, QueueItemId,
+    QueueState, StreamCopyContainer, TrimPlan, format_bytes, format_duration,
 };
 use amc_media::{
-    CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, extract_thumbnail_png,
-    probe_file, run_conversion,
+    CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
+    extract_thumbnail_png, probe_file, run_conversion,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -32,6 +34,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Queue,
+    Merge,
+    Analytics,
     Metadata,
     Downloads,
     Settings,
@@ -51,6 +55,8 @@ pub struct ConverterAppView {
     show_preset_drawer: bool,
     show_watch_drawer: bool,
     metadata_view: MetadataViewState,
+    analytics_view: Entity<AnalyticsView>,
+    merge_view: Entity<MergeView>,
     settings_view: Entity<SettingsView>,
     download_view: Entity<DownloadView>,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
@@ -76,6 +82,16 @@ impl ConverterAppView {
         let libmpv_ok = mpv_preview.read(cx).is_available();
         let settings_view = cx.new(|cx| {
             SettingsView::new(settings.clone(), binaries.clone(), libmpv_ok, window, cx)
+        });
+        let analytics_view = cx.new(|cx| AnalyticsView::new(binaries.clone(), cx));
+        let merge_view = cx.new(|cx| {
+            MergeView::new(
+                binaries.clone(),
+                settings.output_dir.clone(),
+                settings.preset_options.clone(),
+                window,
+                cx,
+            )
         });
         let download_view = cx.new(|cx| {
             DownloadView::new(
@@ -121,10 +137,15 @@ impl ConverterAppView {
                     }
                     let bins = this.binaries.clone();
                     let dl_dir = this.settings.download_dir.clone();
+                    let out_dir = this.settings.output_dir.clone();
+                    let preset_opts = this.settings.preset_options.clone();
                     let q = this.settings.ytdlp_quality;
                     let auto = this.settings.ytdlp_auto_enqueue;
                     this.download_view.update(cx, |dv, cx| {
-                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                        dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
+                    });
+                    this.merge_view.update(cx, |mv, cx| {
+                        mv.sync_config(bins, out_dir, preset_opts, cx);
                     });
                     cx.notify();
                 }
@@ -136,10 +157,15 @@ impl ConverterAppView {
                     );
                     let bins = this.binaries.clone();
                     let dl_dir = this.settings.download_dir.clone();
+                    let out_dir = this.settings.output_dir.clone();
+                    let preset_opts = this.settings.preset_options.clone();
                     let q = this.settings.ytdlp_quality;
                     let auto = this.settings.ytdlp_auto_enqueue;
                     this.download_view.update(cx, |dv, cx| {
-                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                        dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
+                    });
+                    this.merge_view.update(cx, |mv, cx| {
+                        mv.sync_config(bins, out_dir, preset_opts, cx);
                     });
                     cx.notify();
                 }
@@ -147,6 +173,58 @@ impl ConverterAppView {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
                 }
+            }
+        });
+
+        let analytics_sub = cx.subscribe(&analytics_view, |this, _, event: &AnalyticsEvent, cx| {
+            match event {
+                AnalyticsEvent::ApplyTrim {
+                    item_id,
+                    start,
+                    end,
+                } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.trim = TrimPlan {
+                            start: *start,
+                            end: *end,
+                        };
+                        cx.notify();
+                    }
+                }
+                AnalyticsEvent::ApplyLoudnessTarget { item_id, config } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.loudness_override = Some(config.clone());
+                        cx.notify();
+                    }
+                }
+                AnalyticsEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            }
+        });
+
+        let merge_sub = cx.subscribe(&merge_view, |this, _, event: &MergeEvent, cx| match event {
+            MergeEvent::RequestSyncFromQueue => {
+                this.sync_merge_clips_from_queue(cx);
+            }
+            MergeEvent::Completed(path) => {
+                this.status_notice = Some(format!(
+                    "Merged clip saved: {}",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("merged output")
+                ));
+                cx.notify();
+            }
+            MergeEvent::EnqueueOutput(path) => {
+                this.enqueue_paths(vec![path.clone()], cx);
+                this.active_page = ActivePage::Queue;
+                cx.notify();
+            }
+            MergeEvent::Close => {
+                this.active_page = ActivePage::Queue;
+                cx.notify();
             }
         });
 
@@ -223,6 +301,8 @@ impl ConverterAppView {
             show_preset_drawer: false,
             show_watch_drawer: false,
             metadata_view: MetadataViewState::default(),
+            analytics_view,
+            merge_view,
             settings_view,
             download_view,
             watch_scanner: Arc::new(Mutex::new(scanner)),
@@ -232,7 +312,14 @@ impl ConverterAppView {
             mpv_preview,
             output_name_input,
             syncing_output_input: false,
-            _subscriptions: vec![mpv_sub, settings_sub, download_sub, input_sub],
+            _subscriptions: vec![
+                mpv_sub,
+                settings_sub,
+                analytics_sub,
+                merge_sub,
+                download_sub,
+                input_sub,
+            ],
         };
 
         view.start_watch_folder_loop(cx);
@@ -583,6 +670,67 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    fn sync_merge_clips_from_queue(&mut self, cx: &mut Context<Self>) {
+        let clips: Vec<MergeClip> = self
+            .items
+            .iter()
+            .map(|item| {
+                let dims = item
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.primary_video())
+                    .and_then(|v| v.oriented_dimensions());
+                MergeClip {
+                    id: item.id,
+                    path: item.source_path.clone(),
+                    trim: item.trim.clone(),
+                    source_duration: item.metadata.as_ref().and_then(|m| m.duration),
+                    has_video: item
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.has_video())
+                        .unwrap_or(true),
+                    has_audio: item
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.has_audio())
+                        .unwrap_or(true),
+                    dimensions: dims,
+                }
+            })
+            .collect();
+        let bins = self.binaries.clone();
+        let out_dir = self.settings.output_dir.clone();
+        let opts = self.settings.preset_options.clone();
+        self.merge_view.update(cx, |mv, cx| {
+            mv.sync_config(bins, out_dir, opts, cx);
+            mv.set_clips(clips, cx);
+        });
+    }
+
+    fn open_analytics_for_item(&mut self, focus_id: Option<QueueItemId>, cx: &mut Context<Self>) {
+        let options: Vec<AnalyticsItemOption> = self
+            .items
+            .iter()
+            .map(|item| AnalyticsItemOption {
+                id: item.id,
+                label: item.file_name(),
+                source_path: item.source_path.clone(),
+                output_path: item.output_path.clone(),
+                duration: item.metadata.as_ref().and_then(|m| m.duration),
+            })
+            .collect();
+        let bins = self.binaries.clone();
+        let target_id = focus_id
+            .or(self.selected_item_id)
+            .or_else(|| self.items.first().map(|i| i.id));
+        self.analytics_view.update(cx, |av, cx| {
+            av.sync_from_app(bins, options, target_id, cx);
+        });
+        self.active_page = ActivePage::Analytics;
+        cx.notify();
+    }
+
     fn start_conversion(&mut self, cx: &mut Context<Self>) {
         if self.is_converting {
             return;
@@ -625,6 +773,9 @@ impl ConverterAppView {
                         let trim = view.items[idx].trim.clone();
                         let crop = view.items[idx].crop.clone();
                         let audio_routing = view.items[idx].audio_routing.clone();
+                        let loudness = view.items[idx]
+                            .effective_loudness(&view.settings.preset_options.loudness)
+                            .clone();
                         let dims = view.items[idx]
                             .metadata
                             .as_ref()
@@ -651,6 +802,7 @@ impl ConverterAppView {
                             trim,
                             crop,
                             audio_routing,
+                            loudness,
                             dims,
                             duration,
                         ))
@@ -667,6 +819,7 @@ impl ConverterAppView {
                     trim,
                     crop,
                     audio_routing,
+                    loudness,
                     dims,
                     duration,
                 )) = next_job
@@ -674,7 +827,63 @@ impl ConverterAppView {
                     break;
                 };
 
-                let cmd = match FfmpegCommandBuilder::build_full(
+                // Optional Pass 1 loudness measurement when 2-pass normalization is enabled
+                let needs_two_pass = loudness.is_enabled()
+                    && loudness.two_pass
+                    && !matches!(
+                        preset,
+                        ExportPreset::StreamCopy
+                            | ExportPreset::VideoLoop
+                            | ExportPreset::AnimatedStill
+                    )
+                    && !audio_routing.as_ref().is_some_and(|r| r.mute_all);
+
+                let measured_loudness = if needs_two_pass {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                            item.speed_label = Some("Pass 1: Measuring LUFS…".to_string());
+                            item.eta_label = None;
+                        }
+                        cx.notify();
+                    });
+                    let ff_pass1 = ffmpeg_path.clone();
+                    let src_pass1 = source_path.clone();
+                    let loud_pass1 = loudness.clone();
+                    let trim_pass1 = trim.clone();
+                    let cancel_pass1 = cancel_flag.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            analyze_loudness(
+                                &ff_pass1,
+                                &src_pass1,
+                                &loud_pass1,
+                                Some(&trim_pass1),
+                                cancel_pass1,
+                            )
+                        })
+                        .await;
+                    match res {
+                        Ok(m) => Some(m),
+                        Err(amc_media::AnalyticsError::Cancelled) => {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
+                                {
+                                    item.status = ConversionStatus::Cancelled;
+                                    item.speed_label = None;
+                                }
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        // Fallback gracefully to single-pass if file has no audio or measurement fails
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+
+                let cmd = match FfmpegCommandBuilder::build_with_loudness(
                     &source_path,
                     &output_path,
                     preset,
@@ -682,6 +891,8 @@ impl ConverterAppView {
                     &trim,
                     crop.as_ref(),
                     audio_routing.as_ref(),
+                    Some(&loudness),
+                    measured_loudness.as_ref(),
                     dims,
                     duration,
                 ) {
@@ -1175,7 +1386,59 @@ impl ConverterAppView {
             _ => {}
         }
 
-        // Universal options: Metadata & Overwrite
+        // Universal options: Loudness Normalization, Metadata & Overwrite
+        let loud_target = opts.loudness.target;
+        let loud_two_pass = opts.loudness.two_pass;
+        let mut loud_buttons: Vec<AnyElement> = [
+            LoudnessTarget::Off,
+            LoudnessTarget::EbuR128,
+            LoudnessTarget::AtscA85,
+            LoudnessTarget::Streaming,
+            LoudnessTarget::Podcast,
+        ]
+        .into_iter()
+        .map(|t| {
+            let active = loud_target == t;
+            let btn = Button::new(SharedString::from(format!("loud-{t:?}")))
+                .xsmall()
+                .label(t.short_label());
+            let btn = if active { btn.primary() } else { btn.ghost() };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.update_options(
+                    |s| {
+                        let two_pass = s.preset_options.loudness.two_pass;
+                        let mut cfg = LoudnessConfig::for_target(t);
+                        cfg.two_pass = two_pass;
+                        s.preset_options.loudness = cfg;
+                    },
+                    cx,
+                );
+            }))
+            .into_any_element()
+        })
+        .collect();
+        if opts.loudness.is_enabled() {
+            let btn = Button::new("loud-2pass").xsmall().label("2-Pass");
+            let btn = if loud_two_pass {
+                btn.primary()
+            } else {
+                btn.ghost()
+            };
+            loud_buttons.push(
+                btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.update_options(
+                        |s| {
+                            s.preset_options.loudness.two_pass =
+                                !s.preset_options.loudness.two_pass;
+                        },
+                        cx,
+                    );
+                }))
+                .into_any_element(),
+            );
+        }
+        groups.push(self.option_group("Loudness:", loud_buttons, cx));
+
         let preserve = opts.preserve_metadata;
         let overwrite = self.settings.overwrite_existing;
         groups.push(self.option_group(
@@ -1732,7 +1995,7 @@ impl ConverterAppView {
                 .as_ref()
                 .and_then(|m| m.primary_video())
                 .and_then(|v| v.oriented_dimensions());
-            FfmpegCommandBuilder::build_full(
+            FfmpegCommandBuilder::build_with_loudness(
                 &item.source_path,
                 &out,
                 item.effective_preset(self.selected_preset),
@@ -1740,6 +2003,8 @@ impl ConverterAppView {
                 &item.trim,
                 item.crop.as_ref(),
                 item.audio_routing.as_ref(),
+                Some(item.effective_loudness(&self.settings.preset_options.loudness)),
+                None,
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
             )
@@ -1918,6 +2183,88 @@ impl ConverterAppView {
                     .when_some(audio_routing_ui, |el, section| {
                         el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                             .child(section)
+                    })
+                    // Per-item Loudness Override + Analytics shortcut
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child({
+                        let current_loud = item.loudness_override.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Per-Item Loudness Normalization"),
+                                    )
+                                    .child(
+                                        Button::new("insp-open-analytics")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Analyze LUFS / Silence →")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_analytics_for_item(Some(item_id), cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child({
+                                        let active = current_loud.is_none();
+                                        let btn = Button::new("lovr-global")
+                                            .xsmall()
+                                            .label("Global");
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) =
+                                                this.items.iter_mut().find(|i| i.id == item_id)
+                                            {
+                                                it.loudness_override = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .children(
+                                        [
+                                            LoudnessTarget::Off,
+                                            LoudnessTarget::EbuR128,
+                                            LoudnessTarget::AtscA85,
+                                            LoudnessTarget::Streaming,
+                                            LoudnessTarget::Podcast,
+                                        ]
+                                        .into_iter()
+                                        .map(|t| {
+                                            let active = current_loud
+                                                .as_ref()
+                                                .is_some_and(|c| c.target == t);
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "lovr-{t:?}"
+                                            )))
+                                            .xsmall()
+                                            .label(t.short_label());
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(it) =
+                                                    this.items.iter_mut().find(|i| i.id == item_id)
+                                                {
+                                                    it.loudness_override =
+                                                        Some(LoudnessConfig::for_target(t));
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
+                            )
                     })
                     .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                     // Metadata rows
@@ -2230,6 +2577,49 @@ impl Render for ConverterAppView {
                                 }))
                             })
                             .child({
+                                let btn = Button::new("merge-toggle").small().label("Merge");
+                                let btn = if active_page == ActivePage::Merge {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Merge {
+                                        this.active_page = ActivePage::Queue;
+                                    } else {
+                                        let bins = this.binaries.clone();
+                                        let out_dir = this.settings.output_dir.clone();
+                                        let opts = this.settings.preset_options.clone();
+                                        let has_clips = this.merge_view.read(cx).has_clips();
+                                        this.merge_view.update(cx, |mv, cx| {
+                                            mv.sync_config(bins, out_dir, opts, cx);
+                                        });
+                                        if !has_clips && !this.items.is_empty() {
+                                            this.sync_merge_clips_from_queue(cx);
+                                        }
+                                        this.active_page = ActivePage::Merge;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn =
+                                    Button::new("analytics-toggle").small().label("Analytics");
+                                let btn = if active_page == ActivePage::Analytics {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Analytics {
+                                        this.active_page = ActivePage::Queue;
+                                        cx.notify();
+                                    } else {
+                                        this.open_analytics_for_item(None, cx);
+                                    }
+                                }))
+                            })
+                            .child({
                                 let btn = Button::new("metadata-toggle").small().label("Metadata");
                                 let btn = if active_page == ActivePage::Metadata {
                                     btn.primary()
@@ -2365,6 +2755,12 @@ impl Render for ConverterAppView {
                     .w_full()
                     .flex()
                     .when_some(metadata_panel, |el, panel| el.child(panel))
+                    .when(active_page == ActivePage::Merge, |el| {
+                        el.child(self.merge_view.clone())
+                    })
+                    .when(active_page == ActivePage::Analytics, |el| {
+                        el.child(self.analytics_view.clone())
+                    })
                     .when(active_page == ActivePage::Downloads, |el| {
                         el.child(self.download_view.clone())
                     })

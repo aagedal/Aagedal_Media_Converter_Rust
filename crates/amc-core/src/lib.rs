@@ -2,6 +2,8 @@ pub mod audio_routing;
 pub mod command;
 pub mod crop;
 pub mod filename;
+pub mod loudness;
+pub mod merge;
 pub mod metadata;
 pub mod preset;
 pub mod progress;
@@ -15,6 +17,14 @@ pub use command::{
 };
 pub use crop::{CropAspectPreset, CropRect};
 pub use filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
+pub use loudness::{
+    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport, SilenceInterval,
+    VideoQualityMetrics, parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr,
+    parse_ssim_stderr, parse_vmaf_stderr, suggest_non_silent_trim,
+};
+pub use merge::{
+    MergeClip, MergeMode, MergePlan, MergePlanError, MergeResolution, MergeTransition,
+};
 pub use metadata::{
     AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo, MediaMetadata,
     MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate, format_bytes,

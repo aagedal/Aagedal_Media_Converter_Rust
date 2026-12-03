@@ -1,5 +1,7 @@
+pub mod analytics_view;
 pub mod app_view;
 pub mod download_view;
+pub mod merge_view;
 pub mod metadata_view;
 pub mod mpv_preview;
 pub mod queue_card;

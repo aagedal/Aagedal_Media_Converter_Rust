@@ -1,6 +1,7 @@
 use crate::audio_routing::AudioRoutingConfig;
 use crate::crop::CropRect;
 use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
+use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
     ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode, parse_shell_args,
@@ -114,6 +115,35 @@ impl FfmpegCommandBuilder {
         source_dimensions: Option<(u32, u32)>,
         source_duration: Option<f64>,
     ) -> Result<FfmpegCommand, CommandBuildError> {
+        Self::build_with_loudness(
+            input,
+            output,
+            preset,
+            options,
+            trim,
+            crop,
+            audio_routing,
+            Some(&options.loudness),
+            None,
+            source_dimensions,
+            source_duration,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_loudness(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        crop: Option<&CropRect>,
+        audio_routing: Option<&AudioRoutingConfig>,
+        loudness: Option<&LoudnessConfig>,
+        loudness_measurement: Option<&LoudnessMeasurement>,
+        source_dimensions: Option<(u32, u32)>,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
         let effective_duration = trim.effective_duration(source_duration);
 
@@ -160,6 +190,22 @@ impl FfmpegCommandBuilder {
             && preset != ExportPreset::AnimatedStill
         {
             Self::apply_audio_routing(&mut args, preset, routing);
+        }
+
+        // Apply EBU R128 / LUFS loudness normalization when enabled and audio is present
+        if let Some(loud) = loudness
+            && loud.is_enabled()
+            && !matches!(
+                preset,
+                ExportPreset::StreamCopy | ExportPreset::VideoLoop | ExportPreset::AnimatedStill
+            )
+            && !args.iter().any(|a| a == "-an")
+        {
+            let filter_str = match loudness_measurement {
+                Some(m) if loud.two_pass => loud.to_two_pass_filter(m),
+                _ => loud.to_single_pass_filter(),
+            };
+            Self::inject_audio_filter(&mut args, &filter_str, options);
         }
 
         // Metadata handling
@@ -258,6 +304,37 @@ impl FfmpegCommandBuilder {
                     format!("title={}", title.trim()),
                 ]);
             }
+        }
+    }
+
+    fn inject_audio_filter(args: &mut Vec<String>, audio_filter: &str, options: &PresetOptions) {
+        // Cannot apply audio filters when audio codec is stream-copied; promote to AAC.
+        if let Some(ca_idx) = args.iter().position(|a| a == "-c:a")
+            && ca_idx + 1 < args.len()
+            && args[ca_idx + 1] == "copy"
+        {
+            args[ca_idx + 1] = "aac".into();
+            args.insert(ca_idx + 2, "-b:a".into());
+            args.insert(ca_idx + 3, options.audio_bitrate.ffmpeg_value().into());
+        }
+
+        // If audio routing created a `-filter_complex` targeting `[amc_aout]`, chain inside it
+        if let Some(fc_idx) = args.iter().position(|a| a == "-filter_complex")
+            && fc_idx + 1 < args.len()
+            && args[fc_idx + 1].ends_with("[amc_aout]")
+        {
+            let prefix = args[fc_idx + 1].trim_end_matches("[amc_aout]").to_string();
+            args[fc_idx + 1] = format!("{prefix},{audio_filter}[amc_aout]");
+            return;
+        }
+
+        if let Some(af_idx) = args.iter().position(|a| a == "-af")
+            && af_idx + 1 < args.len()
+        {
+            args[af_idx + 1] = format!("{},{audio_filter}", args[af_idx + 1]);
+        } else {
+            args.push("-af".into());
+            args.push(audio_filter.to_string());
         }
     }
 
@@ -1091,5 +1168,33 @@ mod tests {
             true,
         );
         assert_eq!(out, PathBuf::from("/nonexistent/test_copy.mkv"));
+    }
+
+    #[test]
+    fn injects_loudnorm_and_promotes_audio_copy() {
+        let opts = PresetOptions {
+            audio_format: CodecAudioFormat::Copy,
+            ..Default::default()
+        };
+        let loud = LoudnessConfig::for_target(crate::loudness::LoudnessTarget::EbuR128);
+        let cmd = FfmpegCommandBuilder::build_with_loudness(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &TrimPlan::default(),
+            None,
+            None,
+            Some(&loud),
+            None,
+            None,
+            Some(10.0),
+        )
+        .unwrap();
+
+        let af_idx = cmd.args.iter().position(|a| a == "-af").unwrap();
+        assert!(cmd.args[af_idx + 1].contains("loudnorm=I=-23.0"));
+        let ca_idx = cmd.args.iter().position(|a| a == "-c:a").unwrap();
+        assert_eq!(cmd.args[ca_idx + 1], "aac");
     }
 }

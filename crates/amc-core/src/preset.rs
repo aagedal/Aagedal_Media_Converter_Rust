@@ -1,3 +1,4 @@
+use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -846,7 +847,7 @@ pub fn parse_shell_args(raw: &str) -> Vec<String> {
     args
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresetOptions {
     pub hardware_accel: HardwareAccel,
     pub container: CodecContainer,
@@ -868,6 +869,8 @@ pub struct PresetOptions {
     pub preserve_metadata: bool,
     #[serde(default = "CustomPresetSlot::defaults")]
     pub custom_slots: Vec<CustomPresetSlot>,
+    #[serde(default)]
+    pub loudness: LoudnessConfig,
 }
 
 impl Default for PresetOptions {
@@ -892,6 +895,7 @@ impl Default for PresetOptions {
             animated_still_format: AnimatedStillFormat::Gif,
             preserve_metadata: true,
             custom_slots: CustomPresetSlot::defaults(),
+            loudness: LoudnessConfig::default(),
         }
     }
 }
