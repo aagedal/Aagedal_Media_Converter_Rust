@@ -1,3 +1,4 @@
+use crate::crop::CropRect;
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
     ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode,
@@ -72,6 +73,20 @@ impl FfmpegCommandBuilder {
         trim: &TrimPlan,
         source_duration: Option<f64>,
     ) -> Result<FfmpegCommand, CommandBuildError> {
+        Self::build_with_crop(input, output, preset, options, trim, None, None, source_duration)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_crop(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        crop: Option<&CropRect>,
+        source_dimensions: Option<(u32, u32)>,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
         let effective_duration = trim.effective_duration(source_duration);
 
@@ -103,6 +118,14 @@ impl FfmpegCommandBuilder {
 
         Self::append_preset_args(&mut args, preset, options);
 
+        // Inject crop clause into the video filter graph when applicable
+        if preset.supports_video_filters()
+            && let Some(crop_rect) = crop
+            && let Some(crop_filter) = crop_rect.to_ffmpeg_filter(source_dimensions)
+        {
+            Self::inject_crop_filter(&mut args, &crop_filter);
+        }
+
         // Metadata handling
         if options.preserve_metadata {
             args.push("-map_metadata".into());
@@ -119,6 +142,24 @@ impl FfmpegCommandBuilder {
             output_path: output.to_path_buf(),
             effective_duration,
         })
+    }
+
+    fn inject_crop_filter(args: &mut Vec<String>, crop_filter: &str) {
+        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+            && vf_idx + 1 < args.len()
+        {
+            let existing = &args[vf_idx + 1];
+            // Place crop right after the initial SAR desqueeze step so aspect ratios match oriented square pixels
+            let base_desqueeze = "scale='trunc(ih*dar/2)*2:trunc(ih/2)*2',setsar=1/1";
+            if let Some(rest) = existing.strip_prefix(base_desqueeze) {
+                args[vf_idx + 1] = format!("{base_desqueeze},{crop_filter}{rest}");
+            } else {
+                args[vf_idx + 1] = format!("{crop_filter},{existing}");
+            }
+        } else {
+            args.push("-vf".into());
+            args.push(crop_filter.to_string());
+        }
     }
 
     fn append_audio_args(

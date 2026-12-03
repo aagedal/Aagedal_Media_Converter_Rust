@@ -215,5 +215,33 @@ mod tests {
 
         assert!(dst.exists());
         assert!(progress_events >= 1);
+
+        // 4. Verify filmstrip extraction + trimmed & cropped conversion
+        let strip = crate::filmstrip::extract_filmstrip_png(&ffmpeg, &src, meta.duration, 6, 80, 45)
+            .unwrap();
+        assert!(strip.starts_with(b"\x89PNG"));
+
+        let dst_cropped = dir.path().join("sample_cropped.mp4");
+        let crop = amc_core::CropRect::centered_for_aspect(640, 360, amc_core::CropAspectPreset::Ratio1x1)
+            .unwrap();
+        let trim = TrimPlan {
+            start: Some(0.5),
+            end: Some(1.5),
+        };
+        let cmd_crop = FfmpegCommandBuilder::build_with_crop(
+            &src,
+            &dst_cropped,
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &trim,
+            Some(&crop),
+            Some((640, 360)),
+            meta.duration,
+        )
+        .unwrap();
+        run_conversion(&ffmpeg, &cmd_crop, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let out_meta = probe_file(&ffprobe, &dst_cropped).unwrap();
+        assert_eq!(out_meta.primary_video().unwrap().oriented_dimensions(), Some((360, 360)));
+        assert!(out_meta.duration.unwrap() <= 1.25);
     }
 }

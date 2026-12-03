@@ -1,4 +1,5 @@
 pub mod command;
+pub mod crop;
 pub mod metadata;
 pub mod preset;
 pub mod progress;
@@ -6,6 +7,7 @@ pub mod queue;
 pub mod settings;
 
 pub use command::{FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path};
+pub use crop::{CropAspectPreset, CropRect};
 pub use metadata::{
     AudioStream, FrameRate, HdrInfo, MediaMetadata, Ratio, SubtitleStream, VideoStream,
     format_bytes, format_duration, format_timecode,

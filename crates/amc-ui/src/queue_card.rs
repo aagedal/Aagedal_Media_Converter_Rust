@@ -107,6 +107,27 @@ pub fn render_queue_card(
         rgba(0xffffff1a).into()
     };
 
+    let trim_badge = if item.trim.start.is_some() || item.trim.end.is_some() {
+        let s = item.trim.start.unwrap_or(0.0);
+        let e_label = item
+            .trim
+            .end
+            .or_else(|| item.metadata.as_ref().and_then(|m| m.duration))
+            .map(format_duration)
+            .unwrap_or_else(|| "End".to_string());
+        Some(format!("Trim {}–{e_label}", format_duration(s)))
+    } else {
+        None
+    };
+    let crop_badge = item
+        .crop
+        .as_ref()
+        .filter(|c| !c.is_full_frame())
+        .map(|c| format!("Crop {}", c.short_label()));
+    let preset_override_badge = item
+        .preset_override
+        .map(|p| format!("Override: {}", p.display_name()));
+
     let progress_pct = match item.status {
         ConversionStatus::Done => 100.0,
         ConversionStatus::Converting => (item.progress * 100.0) as f32,
@@ -206,14 +227,56 @@ pub fn render_queue_card(
                         )
                         .child(
                             div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(999.0))
-                                .bg(badge_bg)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(badge_fg)
-                                .child(item.status.label()),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(preset_override_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x06b6d433))
+                                            .text_xs()
+                                            .text_color(rgb(0x67e8f9))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(trim_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0xf59e0b33))
+                                            .text_xs()
+                                            .text_color(rgb(0xfcd34d))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(crop_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0xa855f733))
+                                            .text_xs()
+                                            .text_color(rgb(0xd8b4fe))
+                                            .child(label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(badge_bg)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(badge_fg)
+                                        .child(item.status.label()),
+                                ),
                         ),
                 )
                 .child(

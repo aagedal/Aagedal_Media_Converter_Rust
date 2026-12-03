@@ -31,6 +31,7 @@ struct MpvRenderParam {
     data: *mut c_void,
 }
 
+const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
@@ -55,12 +56,27 @@ pub enum MpvError {
     InvalidCString,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MpvState {
     pub position: f64,
     pub duration: f64,
     pub paused: bool,
+    pub speed: f64,
+    pub reverse: bool,
     pub loaded_path: Option<String>,
+}
+
+impl Default for MpvState {
+    fn default() -> Self {
+        Self {
+            position: 0.0,
+            duration: 0.0,
+            paused: true,
+            speed: 1.0,
+            reverse: false,
+            loaded_path: None,
+        }
+    }
 }
 
 /// Decoded RGBA8 video frame ready for upload into GPUI (`image::RgbaImage` / `RenderImage`).
@@ -84,6 +100,8 @@ struct MpvVtable {
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
     mpv_set_property:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
+    mpv_set_property_string:
+        unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
     mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     mpv_render_context_create: unsafe extern "C" fn(
         *mut *mut MpvRenderContext,
@@ -157,6 +175,10 @@ impl MpvVtable {
                 mpv_set_property,
                 unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
             ),
+            mpv_set_property_string: sym!(
+                mpv_set_property_string,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
+            ),
             mpv_error_string: sym!(
                 mpv_error_string,
                 unsafe extern "C" fn(c_int) -> *const c_char
@@ -202,6 +224,7 @@ pub struct MpvPlayer {
     handle: *mut MpvHandle,
     render_ctx: *mut MpvRenderContext,
     loaded_path: Option<String>,
+    reverse: bool,
 }
 
 // `MpvPlayer` owns its private mpv core and is synchronized externally via `Mutex` when shared.
@@ -220,6 +243,7 @@ impl MpvPlayer {
             handle,
             render_ctx: ptr::null_mut(),
             loaded_path: None,
+            reverse: false,
         };
 
         // Configure headless libmpv VO so all video frames route through mpv_render_context.
@@ -307,9 +331,101 @@ impl MpvPlayer {
 
     pub fn load_file(&mut self, path: &Path) -> Result<(), MpvError> {
         let s = path.to_string_lossy().into_owned();
+        let _ = self.set_ab_loop(None, None);
+        let _ = self.set_speed(1.0);
+        let _ = self.set_reverse(false);
         self.command(&["loadfile", &s, "replace"])?;
         self.loaded_path = Some(s);
         self.set_paused(false)?;
+        Ok(())
+    }
+
+    pub fn set_property_str(&self, name: &str, val: &str) -> Result<(), MpvError> {
+        let c_name = CString::new(name).map_err(|_| MpvError::InvalidCString)?;
+        let c_val = CString::new(val).map_err(|_| MpvError::InvalidCString)?;
+        let rc = unsafe {
+            (self.vt.mpv_set_property_string)(self.handle, c_name.as_ptr(), c_val.as_ptr())
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("set_property({name}={val}): {}", self.vt.err_str(rc)),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn set_speed(&self, speed: f64) -> Result<(), MpvError> {
+        let c_name = CString::new("speed").unwrap();
+        let mut val: c_double = speed.clamp(0.1, 16.0);
+        let rc = unsafe {
+            (self.vt.mpv_set_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut val as *mut c_double as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: self.vt.err_str(rc),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn set_reverse(&mut self, reverse: bool) -> Result<(), MpvError> {
+        let dir = if reverse { "backward" } else { "forward" };
+        self.set_property_str("play-direction", dir)?;
+        self.reverse = reverse;
+        Ok(())
+    }
+
+    /// JKL shuttle control:
+    /// - `L` (+1): start forward 1x, or double speed up to 8x (or slow down if reversing)
+    /// - `K` (0): pause and reset speed to 1x forward
+    /// - `J` (-1): start reverse 1x, or double reverse speed up to 8x (or slow down if forward)
+    pub fn shuttle_jkl(&mut self, dir: i8) -> Result<(), MpvError> {
+        let _ = MPV_FORMAT_STRING;
+        if dir == 0 {
+            self.set_paused(true)?;
+            let _ = self.set_speed(1.0);
+            let _ = self.set_reverse(false);
+            return Ok(());
+        }
+        let current_speed = self.get_double_prop("speed").unwrap_or(1.0);
+        let paused = self.is_paused();
+        let want_reverse = dir < 0;
+
+        if paused || self.reverse != want_reverse {
+            let _ = self.set_reverse(want_reverse);
+            self.set_speed(1.0)?;
+            self.set_paused(false)?;
+        } else {
+            let next_speed = (current_speed * 2.0).min(8.0);
+            self.set_speed(next_speed)?;
+        }
+        Ok(())
+    }
+
+    pub fn frame_step(&self) -> Result<(), MpvError> {
+        self.command(&["frame-step"])
+    }
+
+    pub fn frame_back_step(&self) -> Result<(), MpvError> {
+        self.command(&["frame-back-step"])
+    }
+
+    pub fn set_ab_loop(&self, start: Option<f64>, end: Option<f64>) -> Result<(), MpvError> {
+        match start {
+            Some(s) => self.set_property_str("ab-loop-a", &format!("{s:.3}"))?,
+            None => self.set_property_str("ab-loop-a", "no")?,
+        }
+        match end {
+            Some(e) => self.set_property_str("ab-loop-b", &format!("{e:.3}"))?,
+            None => self.set_property_str("ab-loop-b", "no")?,
+        }
         Ok(())
     }
 
@@ -386,6 +502,8 @@ impl MpvPlayer {
             position: self.get_double_prop("time-pos").unwrap_or(0.0),
             duration: self.get_double_prop("duration").unwrap_or(0.0),
             paused: self.is_paused(),
+            speed: self.get_double_prop("speed").unwrap_or(1.0),
+            reverse: self.reverse,
             loaded_path: self.loaded_path.clone(),
         }
     }

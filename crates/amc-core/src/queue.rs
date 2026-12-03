@@ -1,4 +1,5 @@
 use crate::command::{TrimPlan, resolve_output_path};
+use crate::crop::CropRect;
 use crate::metadata::MediaMetadata;
 use crate::preset::{ExportPreset, PresetOptions};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ pub struct QueueItem {
     pub custom_output_stem: Option<String>,
     pub preset_override: Option<ExportPreset>,
     pub trim: TrimPlan,
+    pub crop: Option<CropRect>,
     pub metadata: Option<MediaMetadata>,
     pub metadata_loaded: bool,
     pub status: ConversionStatus,
@@ -58,6 +60,7 @@ impl QueueItem {
             custom_output_stem: None,
             preset_override: None,
             trim: TrimPlan::default(),
+            crop: None,
             metadata: None,
             metadata_loaded: false,
             status: ConversionStatus::Waiting,

@@ -170,6 +170,29 @@ pub enum HardwareAccel {
 }
 
 
+impl HardwareAccel {
+    pub fn all() -> &'static [HardwareAccel] {
+        #[cfg(target_os = "macos")]
+        {
+            &[Self::Software, Self::VideoToolbox]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &[Self::Software, Self::Nvenc, Self::Vaapi]
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Software => "Software (CPU)",
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox => "VideoToolbox",
+            Self::Vaapi => "VA-API",
+            Self::Nvenc => "NVENC",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecContainer {
     Mp4,
@@ -178,6 +201,16 @@ pub enum CodecContainer {
 }
 
 impl CodecContainer {
+    pub const ALL: &'static [Self] = &[Self::Mp4, Self::Mov, Self::Mkv];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Mov => "MOV",
+            Self::Mkv => "MKV",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mp4 => "mp4",
@@ -197,6 +230,24 @@ pub enum CodecResolutionLimit {
 }
 
 impl CodecResolutionLimit {
+    pub const ALL: &'static [Self] = &[
+        Self::Unlimited,
+        Self::R2160,
+        Self::R1440,
+        Self::R1080,
+        Self::R720,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unlimited => "Source",
+            Self::R2160 => "4K",
+            Self::R1440 => "1440p",
+            Self::R1080 => "1080p",
+            Self::R720 => "720p",
+        }
+    }
+
     pub fn max_short_edge(self) -> Option<u32> {
         match self {
             Self::Unlimited => None,
@@ -217,6 +268,17 @@ pub enum CodecQualityLevel {
 }
 
 impl CodecQualityLevel {
+    pub const ALL: &'static [Self] = &[Self::High, Self::Good, Self::Balanced, Self::Compact];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "High",
+            Self::Good => "Good",
+            Self::Balanced => "Balanced",
+            Self::Compact => "Compact",
+        }
+    }
+
     pub fn h264_crf(self) -> u8 {
         match self {
             Self::High => 18,
@@ -253,6 +315,16 @@ pub enum EncodingSpeed {
 }
 
 impl EncodingSpeed {
+    pub const ALL: &'static [Self] = &[Self::Fast, Self::Medium, Self::Slow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Medium => "Medium",
+            Self::Slow => "Slow",
+        }
+    }
+
     pub fn x26x_preset(self) -> &'static str {
         match self {
             Self::Fast => "fast",
@@ -278,6 +350,19 @@ pub enum CodecAudioFormat {
     Copy,
 }
 
+impl CodecAudioFormat {
+    pub const ALL: &'static [Self] = &[Self::Aac, Self::Opus, Self::Pcm24, Self::Copy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aac => "AAC",
+            Self::Opus => "Opus",
+            Self::Pcm24 => "PCM 24-bit",
+            Self::Copy => "Copy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioBitrate {
     K128,
@@ -287,6 +372,17 @@ pub enum AudioBitrate {
 }
 
 impl AudioBitrate {
+    pub const ALL: &'static [Self] = &[Self::K128, Self::K192, Self::K256, Self::K320];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::K128 => "128k",
+            Self::K192 => "192k",
+            Self::K256 => "256k",
+            Self::K320 => "320k",
+        }
+    }
+
     pub fn ffmpeg_value(self) -> &'static str {
         match self {
             Self::K128 => "128k",
@@ -308,6 +404,26 @@ pub enum ProResProfile {
 }
 
 impl ProResProfile {
+    pub const ALL: &'static [Self] = &[
+        Self::Proxy,
+        Self::Lt,
+        Self::Standard,
+        Self::Hq,
+        Self::FourFourFourFour,
+        Self::FourFourFourFourXq,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proxy => "Proxy",
+            Self::Lt => "LT",
+            Self::Standard => "422",
+            Self::Hq => "HQ",
+            Self::FourFourFourFour => "4444",
+            Self::FourFourFourFourXq => "4444 XQ",
+        }
+    }
+
     /// Numeric profile ID for `prores_ks` (`0`=proxy, `1`=lt, `2`=standard, `3`=hq, `4`=4444, `5`=4444xq)
     pub fn ks_profile_index(self) -> &'static str {
         match self {
@@ -349,6 +465,18 @@ pub enum DnxHrProfile {
 }
 
 impl DnxHrProfile {
+    pub const ALL: &'static [Self] = &[Self::Lb, Self::Sq, Self::Hq, Self::Hqx, Self::Dnx444];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lb => "LB",
+            Self::Sq => "SQ",
+            Self::Hq => "HQ",
+            Self::Hqx => "HQX (10-bit)",
+            Self::Dnx444 => "444 (10-bit)",
+        }
+    }
+
     pub fn ffmpeg_profile(self) -> &'static str {
         match self {
             Self::Lb => "dnxhr_lb",
@@ -375,6 +503,15 @@ pub enum DnxHrContainer {
 }
 
 impl DnxHrContainer {
+    pub const ALL: &'static [Self] = &[Self::Mov, Self::Mxf];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mov => "MOV",
+            Self::Mxf => "MXF",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mov => "mov",
@@ -430,6 +567,16 @@ pub enum ProxyCodec {
 }
 
 impl ProxyCodec {
+    pub const ALL: &'static [Self] = &[Self::Hevc, Self::ProRes, Self::Dnxhd];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hevc => "HEVC",
+            Self::ProRes => "ProRes",
+            Self::Dnxhd => "DNxHR LB",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Hevc | Self::ProRes => "mov",
@@ -466,6 +613,17 @@ pub enum StreamCopyContainer {
 }
 
 impl StreamCopyContainer {
+    pub const ALL: &'static [Self] = &[Self::KeepCurrent, Self::Mp4, Self::Mov, Self::Mkv];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::KeepCurrent => "Keep Current",
+            Self::Mov => "MOV",
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+        }
+    }
+
     pub fn extension(self) -> Option<&'static str> {
         match self {
             Self::KeepCurrent => None,
@@ -486,6 +644,18 @@ pub enum AudioOnlyFormat {
 }
 
 impl AudioOnlyFormat {
+    pub const ALL: &'static [Self] = &[Self::Wav, Self::Flac, Self::Aac, Self::Mp3, Self::Opus];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wav => "WAV (24-bit)",
+            Self::Flac => "FLAC",
+            Self::Aac => "AAC (.m4a)",
+            Self::Mp3 => "MP3",
+            Self::Opus => "Opus",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Wav => "wav",
@@ -506,6 +676,17 @@ pub enum AnimatedStillFormat {
 }
 
 impl AnimatedStillFormat {
+    pub const ALL: &'static [Self] = &[Self::Avif, Self::Gif, Self::Apng, Self::Webp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Avif => "AVIF",
+            Self::Gif => "GIF",
+            Self::Apng => "APNG",
+            Self::Webp => "WebP",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Avif => "avif",

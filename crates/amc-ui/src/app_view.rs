@@ -1,13 +1,17 @@
-use crate::mpv_preview::{MpvPreviewView, png_bytes_to_render_image};
+use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
 use crate::queue_card::{QueueCardCallbacks, render_queue_card};
 use amc_core::{
-    AppSettings, ConversionStatus, ExportPreset, FfmpegCommandBuilder, QueueItem, QueueItemId,
-    QueueState, TrimPlan, format_bytes, format_duration,
+    AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
+    CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus, DnxHrContainer,
+    DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel, ProResProfile,
+    ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer, format_bytes,
+    format_duration,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, extract_thumbnail_png, probe_file, run_conversion,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,14 +36,51 @@ pub struct ConverterAppView {
     show_preset_drawer: bool,
     status_notice: Option<String>,
     mpv_preview: Entity<MpvPreviewView>,
+    output_name_input: Entity<InputState>,
+    syncing_output_input: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ConverterAppView {
-    pub fn new(initial_files: Vec<PathBuf>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let binaries = MediaBinaries::discover();
         let settings = AppSettings::load();
         let selected_preset = settings.default_preset;
         let mpv_preview = cx.new(MpvPreviewView::new);
+        let output_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
+
+        let mpv_sub = cx.subscribe(&mpv_preview, |this, _, event: &MpvPreviewEvent, cx| {
+            match event {
+                MpvPreviewEvent::TrimChanged { item_id, trim } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.trim = trim.clone();
+                        cx.notify();
+                    }
+                }
+                MpvPreviewEvent::CropChanged { item_id, crop } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.crop = crop.clone();
+                        cx.notify();
+                    }
+                }
+            }
+        });
+
+        let input_sub =
+            cx.subscribe_in(&output_name_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input {
+                    return;
+                }
+                if matches!(event, InputEvent::Change)
+                    && let Some(sel_id) = this.selected_item_id
+                    && let Some(item) = this.items.iter_mut().find(|i| i.id == sel_id)
+                {
+                    let raw = state.read(cx).value().trim().to_string();
+                    item.custom_output_stem = if raw.is_empty() { None } else { Some(raw) };
+                    cx.notify();
+                }
+            });
 
         let mut view = Self {
             binaries,
@@ -54,6 +95,9 @@ impl ConverterAppView {
             show_preset_drawer: false,
             status_notice: None,
             mpv_preview,
+            output_name_input,
+            syncing_output_input: false,
+            _subscriptions: vec![mpv_sub, input_sub],
         };
 
         if !initial_files.is_empty() {
@@ -61,6 +105,22 @@ impl ConverterAppView {
         }
 
         view
+    }
+
+    fn select_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_item_id = Some(id);
+        let stem = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.custom_output_stem.clone())
+            .unwrap_or_default();
+        self.syncing_output_input = true;
+        self.output_name_input.update(cx, |input, cx| {
+            input.set_value(stem, window, cx);
+        });
+        self.syncing_output_input = false;
+        cx.notify();
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -189,13 +249,18 @@ impl ConverterAppView {
     fn select_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
         self.selected_preset = preset;
         self.settings.default_preset = preset;
-        self.show_preset_drawer = false;
         let _ = self.settings.save();
         cx.notify();
     }
 
-    fn preview_item(&mut self, id: QueueItemId, cx: &mut Context<Self>) {
-        self.selected_item_id = Some(id);
+    fn update_options(&mut self, f: impl FnOnce(&mut AppSettings), cx: &mut Context<Self>) {
+        f(&mut self.settings);
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn preview_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_item(id, window, cx);
         self.show_inspector = true;
         if let Some(item) = self.items.iter().find(|i| i.id == id) {
             let path = item.source_path.clone();
@@ -205,8 +270,18 @@ impl ConverterAppView {
                 .and_then(|m| m.primary_video())
                 .and_then(|v| v.frame_rate.as_ref())
                 .map(|fr| fr.as_f64());
+            let dims = item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.oriented_dimensions());
+            let dur = item.metadata.as_ref().and_then(|m| m.duration);
+            let trim = item.trim.clone();
+            let crop = item.crop.clone();
+            let ffmpeg = self.binaries.ffmpeg.clone();
+
             self.mpv_preview.update(cx, |preview, cx| {
-                preview.load_file(&path, fps, cx);
+                preview.load_item(id, &path, fps, dims, dur, trim, crop, ffmpeg, cx);
             });
         }
         cx.notify();
@@ -238,7 +313,6 @@ impl ConverterAppView {
                     break;
                 }
 
-                // Pull next waiting item from UI state
                 let next_job = this
                     .update(cx, |view, cx| {
                         let next_id = QueueState::next_waiting_id(&view.items)?;
@@ -252,6 +326,12 @@ impl ConverterAppView {
                         );
                         let source_path = view.items[idx].source_path.clone();
                         let trim = view.items[idx].trim.clone();
+                        let crop = view.items[idx].crop.clone();
+                        let dims = view.items[idx]
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.primary_video())
+                            .and_then(|v| v.oriented_dimensions());
                         let duration = view.items[idx]
                             .metadata
                             .as_ref()
@@ -264,23 +344,44 @@ impl ConverterAppView {
                         view.items[idx].output_path = Some(output_path.clone());
                         cx.notify();
 
-                        Some((next_id, source_path, output_path, preset, options, trim, duration))
+                        Some((
+                            next_id,
+                            source_path,
+                            output_path,
+                            preset,
+                            options,
+                            trim,
+                            crop,
+                            dims,
+                            duration,
+                        ))
                     })
                     .ok()
                     .flatten();
 
-                let Some((item_id, source_path, output_path, preset, options, trim, duration)) =
-                    next_job
+                let Some((
+                    item_id,
+                    source_path,
+                    output_path,
+                    preset,
+                    options,
+                    trim,
+                    crop,
+                    dims,
+                    duration,
+                )) = next_job
                 else {
                     break;
                 };
 
-                let cmd = match FfmpegCommandBuilder::build(
+                let cmd = match FfmpegCommandBuilder::build_with_crop(
                     &source_path,
                     &output_path,
                     preset,
                     &options,
                     &trim,
+                    crop.as_ref(),
+                    dims,
                     duration,
                 ) {
                     Ok(c) => c,
@@ -306,7 +407,6 @@ impl ConverterAppView {
                     })
                 });
 
-                // Poll progress messages smoothly until conversion finishes
                 let poll_this = this.clone();
                 let poll_task = cx.spawn(async move |cx| {
                     loop {
@@ -399,8 +499,441 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    fn option_group(&self, label: &'static str, buttons: Vec<AnyElement>, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(muted).mr_1().child(label))
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn render_preset_options_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let opts = &self.settings.preset_options;
+        let mut groups: Vec<AnyElement> = Vec::new();
+
+        match self.selected_preset {
+            ExportPreset::H264 | ExportPreset::H265 => {
+                groups.push(self.option_group(
+                    "Encoder:",
+                    HardwareAccel::all()
+                        .iter()
+                        .copied()
+                        .map(|hw| {
+                            let active = opts.hardware_accel == hw;
+                            let btn = Button::new(SharedString::from(format!("hw-{hw:?}")))
+                                .xsmall()
+                                .label(hw.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.hardware_accel = hw, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Container:",
+                    CodecContainer::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.container == c;
+                            let btn = Button::new(SharedString::from(format!("cont-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.container = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Quality:",
+                    CodecQualityLevel::ALL
+                        .iter()
+                        .copied()
+                        .map(|q| {
+                            let active = opts.quality == q;
+                            let btn = Button::new(SharedString::from(format!("qual-{q:?}")))
+                                .xsmall()
+                                .label(q.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.quality = q, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Speed:",
+                    EncodingSpeed::ALL
+                        .iter()
+                        .copied()
+                        .map(|sp| {
+                            let active = opts.speed == sp;
+                            let btn = Button::new(SharedString::from(format!("spd-{sp:?}")))
+                                .xsmall()
+                                .label(sp.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.speed = sp, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Max Res:",
+                    CodecResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.resolution_limit == r;
+                            let btn = Button::new(SharedString::from(format!("res-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.resolution_limit = r,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Audio:",
+                    CodecAudioFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|af| {
+                            let active = opts.audio_format == af;
+                            let btn = Button::new(SharedString::from(format!("aud-{af:?}")))
+                                .xsmall()
+                                .label(af.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.audio_format = af, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Av1 | ExportPreset::Vp9 => {
+                groups.push(self.option_group(
+                    "Quality:",
+                    CodecQualityLevel::ALL
+                        .iter()
+                        .copied()
+                        .map(|q| {
+                            let active = opts.quality == q;
+                            let btn = Button::new(SharedString::from(format!("avq-{q:?}")))
+                                .xsmall()
+                                .label(q.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.quality = q, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Speed:",
+                    EncodingSpeed::ALL
+                        .iter()
+                        .copied()
+                        .map(|sp| {
+                            let active = opts.speed == sp;
+                            let btn = Button::new(SharedString::from(format!("avsp-{sp:?}")))
+                                .xsmall()
+                                .label(sp.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.speed = sp, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Max Res:",
+                    CodecResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.resolution_limit == r;
+                            let btn = Button::new(SharedString::from(format!("avr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.resolution_limit = r,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::ProRes => {
+                groups.push(self.option_group(
+                    "ProRes Profile:",
+                    ProResProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|p| {
+                            let active = opts.prores_profile == p;
+                            let btn = Button::new(SharedString::from(format!("pr-{p:?}")))
+                                .xsmall()
+                                .label(p.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.prores_profile = p, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::DnxHr => {
+                groups.push(self.option_group(
+                    "DNxHR Profile:",
+                    DnxHrProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|p| {
+                            let active = opts.dnxhr_profile == p;
+                            let btn = Button::new(SharedString::from(format!("dnx-{p:?}")))
+                                .xsmall()
+                                .label(p.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.dnxhr_profile = p, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Container:",
+                    DnxHrContainer::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.dnxhr_container == c;
+                            let btn = Button::new(SharedString::from(format!("dnxc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.dnxhr_container = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Proxy => {
+                groups.push(self.option_group(
+                    "Proxy Codec:",
+                    ProxyCodec::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.proxy_codec == c;
+                            let btn = Button::new(SharedString::from(format!("pxc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.proxy_codec = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::StreamCopy => {
+                groups.push(self.option_group(
+                    "Container:",
+                    StreamCopyContainer::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.stream_copy_container == c;
+                            let btn = Button::new(SharedString::from(format!("scc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.stream_copy_container = c,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::AudioOnly => {
+                groups.push(self.option_group(
+                    "Format:",
+                    AudioOnlyFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let active = opts.audio_only_format == f;
+                            let btn = Button::new(SharedString::from(format!("aof-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.audio_only_format = f, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Bitrate:",
+                    AudioBitrate::ALL
+                        .iter()
+                        .copied()
+                        .map(|b| {
+                            let active = opts.audio_bitrate == b;
+                            let btn = Button::new(SharedString::from(format!("abr-{b:?}")))
+                                .xsmall()
+                                .label(b.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.audio_bitrate = b, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::AnimatedStill => {
+                groups.push(self.option_group(
+                    "Format:",
+                    AnimatedStillFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let active = opts.animated_still_format == f;
+                            let btn = Button::new(SharedString::from(format!("asf-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.animated_still_format = f,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            _ => {}
+        }
+
+        // Universal options: Metadata & Overwrite
+        let preserve = opts.preserve_metadata;
+        let overwrite = self.settings.overwrite_existing;
+        groups.push(self.option_group(
+            "Metadata:",
+            vec![
+                {
+                    let btn = Button::new("meta-keep").xsmall().label("Keep");
+                    let btn = if preserve { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.preset_options.preserve_metadata = true, cx);
+                    }))
+                    .into_any_element()
+                },
+                {
+                    let btn = Button::new("meta-strip").xsmall().label("Strip");
+                    let btn = if !preserve { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.preset_options.preserve_metadata = false, cx);
+                    }))
+                    .into_any_element()
+                },
+            ],
+            cx,
+        ));
+        groups.push(self.option_group(
+            "Collisions:",
+            vec![
+                {
+                    let btn = Button::new("ov-num").xsmall().label("Auto-Number");
+                    let btn = if !overwrite { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.overwrite_existing = false, cx);
+                    }))
+                    .into_any_element()
+                },
+                {
+                    let btn = Button::new("ov-yes").xsmall().label("Overwrite");
+                    let btn = if overwrite { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.overwrite_existing = true, cx);
+                    }))
+                    .into_any_element()
+                },
+            ],
+            cx,
+        ));
+
+        div()
+            .w_full()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgba(0xffffff14))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .children(groups)
+            .into_any_element()
+    }
+
     fn render_preset_selector_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let options_bar = self.render_preset_options_bar(cx);
         let categories = [
             "Web & Loops",
             "Delivery",
@@ -414,7 +947,7 @@ impl ConverterAppView {
             .p_3()
             .bg(rgb(0x16181e))
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(border)
             .flex()
             .flex_col()
             .gap_3()
@@ -427,14 +960,30 @@ impl ConverterAppView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("EXPORT PRESETS — SELECT TARGET FORMAT"),
+                            .text_color(muted)
+                            .child("EXPORT PRESETS & OPTIONS"),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(self.selected_preset.description()),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(self.selected_preset.description()),
+                            )
+                            .child(
+                                Button::new("close-preset-drawer")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Done")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_preset_drawer = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -456,7 +1005,7 @@ impl ConverterAppView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(muted)
                                     .child(cat),
                             )
                             .child(
@@ -482,10 +1031,16 @@ impl ConverterAppView {
                             )
                     })),
             )
+            .child(options_bar)
     }
 
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let mpv_ok = self.mpv_preview.read(cx).is_available();
+
         let selected = self
             .selected_item_id
             .and_then(|id| self.items.iter().find(|i| i.id == id));
@@ -497,30 +1052,47 @@ impl ConverterAppView {
                 &self.settings.preset_options,
                 self.settings.overwrite_existing,
             );
-            FfmpegCommandBuilder::build(
+            let dims = item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.oriented_dimensions());
+            FfmpegCommandBuilder::build_with_crop(
                 &item.source_path,
                 &out,
                 item.effective_preset(self.selected_preset),
                 &self.settings.preset_options,
-                &TrimPlan::default(),
+                &item.trim,
+                item.crop.as_ref(),
+                dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
             )
             .ok()
             .map(|c| format!("ffmpeg {}", c.args.join(" ")))
         });
 
+        let quick_overrides: &[ExportPreset] = &[
+            ExportPreset::H264,
+            ExportPreset::H265,
+            ExportPreset::ProRes,
+            ExportPreset::StreamCopy,
+            ExportPreset::AudioOnly,
+            ExportPreset::VideoLoop,
+        ];
+
         div()
-            .w(px(400.0))
+            .id("inspector-scroll-pane")
+            .w(px(404.0))
             .flex_shrink_0()
             .h_full()
             .bg(rgb(0x14161b))
             .border_l_1()
-            .border_color(theme.border)
+            .border_color(border)
             .p_3()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
-            .overflow_hidden()
             .child(
                 div()
                     .flex()
@@ -530,18 +1102,14 @@ impl ConverterAppView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("EMBEDDED LIBMPV PREVIEW"),
+                            .text_color(muted)
+                            .child("EMBEDDED LIBMPV PREVIEW & TRIM"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(if self.mpv_preview.read(cx).is_available() {
-                                rgb(0x86efac)
-                            } else {
-                                rgb(0xfca5a5)
-                            })
-                            .child(if self.mpv_preview.read(cx).is_available() {
+                            .text_color(if mpv_ok { rgb(0x86efac) } else { rgb(0xfca5a5) })
+                            .child(if mpv_ok {
                                 "libmpv active"
                             } else {
                                 "libmpv missing"
@@ -549,29 +1117,18 @@ impl ConverterAppView {
                     ),
             )
             .child(self.mpv_preview.clone())
-            .child(
-                div()
-                    .h(px(1.0))
-                    .w_full()
-                    .bg(theme.border),
-            )
+            .child(div().h(px(1.0)).w_full().bg(border))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child("CLIP INSPECTOR"),
+                    .text_color(muted)
+                    .child("CLIP OVERRIDES & INSPECTOR"),
             )
             .child(if let Some(item) = selected {
-                let mut rows: Vec<(&'static str, String)> = vec![
-                    ("File", item.file_name()),
-                    (
-                        "Preset",
-                        item.effective_preset(self.selected_preset)
-                            .display_name()
-                            .to_string(),
-                    ),
-                ];
+                let item_id = item.id;
+                let current_override = item.preset_override;
+                let mut rows: Vec<(&'static str, String)> = vec![("File", item.file_name())];
                 if let Some(meta) = &item.metadata {
                     if let Some(fmt) = &meta.format_long_name {
                         rows.push(("Container", fmt.clone()));
@@ -613,11 +1170,75 @@ impl ConverterAppView {
                 }
 
                 div()
-                    .flex_1()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .overflow_hidden()
+                    // Custom output filename input
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Output Filename (stem)"),
+                            )
+                            .child(Input::new(&self.output_name_input).xsmall()),
+                    )
+                    // Per-item preset override strip
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Per-Item Preset Override"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child({
+                                        let active = current_override.is_none();
+                                        let btn = Button::new("ovr-global")
+                                            .xsmall()
+                                            .label("Global");
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) =
+                                                this.items.iter_mut().find(|i| i.id == item_id)
+                                            {
+                                                it.preset_override = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .children(quick_overrides.iter().copied().map(|p| {
+                                        let active = current_override == Some(p);
+                                        let btn =
+                                            Button::new(SharedString::from(format!("ovr-{p:?}")))
+                                                .xsmall()
+                                                .label(p.display_name());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) =
+                                                this.items.iter_mut().find(|i| i.id == item_id)
+                                            {
+                                                it.preset_override = Some(p);
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    // Metadata rows
                     .child(div().flex().flex_col().gap_1().children(rows.into_iter().map(
                         |(k, v)| {
                             div()
@@ -626,30 +1247,29 @@ impl ConverterAppView {
                                 .justify_between()
                                 .gap_2()
                                 .text_xs()
-                                .child(div().text_color(theme.muted_foreground).child(k))
+                                .child(div().text_color(muted).child(k))
                                 .child(
                                     div()
-                                        .text_color(theme.foreground)
+                                        .text_color(fg)
                                         .max_w(px(250.0))
                                         .truncate()
                                         .child(v),
                                 )
                         },
                     )))
+                    // Generated FFmpeg command preview
                     .when_some(cmd_preview, |el, cmd| {
                         el.child(
                             div()
-                                .mt_2()
+                                .mt_1()
                                 .p_2()
                                 .rounded(px(6.0))
                                 .bg(rgb(0x0d0e11))
                                 .border_1()
-                                .border_color(theme.border)
+                                .border_color(border)
                                 .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground)
-                                .max_h(px(110.0))
-                                .overflow_hidden()
+                                .font_family(mono_font)
+                                .text_color(muted)
                                 .child(cmd),
                         )
                     })
@@ -657,8 +1277,8 @@ impl ConverterAppView {
             } else {
                 div()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Select any file in the queue to inspect its ffprobe streams and FFmpeg command.")
+                    .text_color(muted)
+                    .child("Select any file in the queue to customize its filename, preset override, trim/crop, and inspect its ffprobe streams.")
                     .into_any_element()
             })
     }
@@ -707,15 +1327,14 @@ impl Render for ConverterAppView {
                 let e_remove = entity.clone();
 
                 let callbacks = QueueCardCallbacks {
-                    on_select: Box::new(move |id, _, cx| {
+                    on_select: Box::new(move |id, window, cx| {
                         e_select.update(cx, |this, cx| {
-                            this.selected_item_id = Some(id);
-                            cx.notify();
+                            this.select_item(id, window, cx);
                         });
                     }),
-                    on_preview: Box::new(move |id, _, cx| {
+                    on_preview: Box::new(move |id, window, cx| {
                         e_preview.update(cx, |this, cx| {
-                            this.preview_item(id, cx);
+                            this.preview_item(id, window, cx);
                         });
                     }),
                     on_reset: Box::new(move |id, _, cx| {
@@ -880,7 +1499,7 @@ impl Render for ConverterAppView {
                             }),
                     ),
             )
-            // Collapsible Preset Drawer
+            // Collapsible Preset & Options Drawer
             .when_some(preset_drawer, |el, drawer| el.child(drawer))
             // Notice banner (if any)
             .when_some(self.status_notice.clone(), |el, msg| {
@@ -905,7 +1524,6 @@ impl Render for ConverterAppView {
                     .w_full()
                     .flex()
                     .child(
-                        // Queue pane
                         div()
                             .id("queue-scroll-pane")
                             .flex_1()
