@@ -28,6 +28,7 @@ pub fn render_queue_card(
     output_dir: &Path,
     global_preset: ExportPreset,
     options: &PresetOptions,
+    filename_template: &str,
     overwrite: bool,
     callbacks: QueueCardCallbacks,
     cx: &App,
@@ -35,10 +36,15 @@ pub fn render_queue_card(
     let theme = cx.theme();
     let id = item.id;
     let source_name = item.file_name();
-    let expected_out = item
-        .output_path
-        .clone()
-        .unwrap_or_else(|| item.expected_output_path(output_dir, global_preset, options, overwrite));
+    let expected_out = item.output_path.clone().unwrap_or_else(|| {
+        item.expected_output_path_with_template(
+            output_dir,
+            global_preset,
+            options,
+            filename_template,
+            overwrite,
+        )
+    });
     let out_name = expected_out
         .file_name()
         .and_then(|n| n.to_str())
@@ -93,8 +99,7 @@ pub fn render_queue_card(
         "Completed".to_string()
     } else {
         item.effective_preset(global_preset)
-            .display_name()
-            .to_string()
+            .resolved_display_name(options)
     };
 
     let card_bg = if is_selected {

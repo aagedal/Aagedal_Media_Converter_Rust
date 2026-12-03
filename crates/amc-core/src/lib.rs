@@ -1,6 +1,7 @@
 pub mod audio_routing;
 pub mod command;
 pub mod crop;
+pub mod filename;
 pub mod metadata;
 pub mod preset;
 pub mod progress;
@@ -8,8 +9,12 @@ pub mod queue;
 pub mod settings;
 
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
-pub use command::{FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path};
+pub use command::{
+    FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
+    resolve_output_path_with_template,
+};
 pub use crop::{CropAspectPreset, CropRect};
+pub use filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
 pub use metadata::{
     AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo, MediaMetadata,
     MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate, format_bytes,
@@ -17,10 +22,11 @@ pub use metadata::{
 };
 pub use preset::{
     AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,
-    CodecQualityLevel, CodecResolutionLimit, DnxHrContainer, DnxHrProfile, EncodingSpeed,
-    ExportPreset, HardwareAccel, PresetOptions, ProResProfile, ProxyCodec, ProxyResolutionLimit,
-    StreamCopyContainer, TvFramerateMode, TvResolutionLimit,
+    CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile,
+    EncodingSpeed, ExportPreset, HardwareAccel, PresetOptions, ProResProfile, ProxyCodec,
+    ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit,
+    parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser};
 pub use queue::{ConversionStatus, QueueItem, QueueItemId, QueueState};
-pub use settings::AppSettings;
+pub use settings::{AppSettings, YtDlpQuality};

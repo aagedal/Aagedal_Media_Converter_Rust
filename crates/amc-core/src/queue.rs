@@ -1,5 +1,5 @@
 use crate::audio_routing::AudioRoutingConfig;
-use crate::command::{TrimPlan, resolve_output_path};
+use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_template};
 use crate::crop::CropRect;
 use crate::metadata::MediaMetadata;
 use crate::preset::{ExportPreset, PresetOptions};
@@ -100,6 +100,25 @@ impl QueueItem {
             output_dir,
             self.effective_preset(global_preset),
             options,
+            self.custom_output_stem.as_deref(),
+            overwrite,
+        )
+    }
+
+    pub fn expected_output_path_with_template(
+        &self,
+        output_dir: &Path,
+        global_preset: ExportPreset,
+        options: &PresetOptions,
+        filename_template: &str,
+        overwrite: bool,
+    ) -> PathBuf {
+        resolve_output_path_with_template(
+            &self.source_path,
+            output_dir,
+            self.effective_preset(global_preset),
+            options,
+            filename_template,
             self.custom_output_stem.as_deref(),
             overwrite,
         )

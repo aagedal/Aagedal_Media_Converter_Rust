@@ -1,8 +1,10 @@
+use crate::download_view::{DownloadEvent, DownloadView};
 use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
 };
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
 use crate::queue_card::{QueueCardCallbacks, render_queue_card};
+use crate::settings_view::{SettingsEvent, SettingsView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus,
@@ -27,6 +29,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePage {
+    Queue,
+    Metadata,
+    Downloads,
+    Settings,
+}
+
 pub struct ConverterAppView {
     binaries: MediaBinaries,
     settings: AppSettings,
@@ -36,10 +46,13 @@ pub struct ConverterAppView {
     selected_item_id: Option<QueueItemId>,
     is_converting: bool,
     cancel_flag: Option<CancelFlag>,
+    active_page: ActivePage,
     show_inspector: bool,
     show_preset_drawer: bool,
     show_watch_drawer: bool,
     metadata_view: MetadataViewState,
+    settings_view: Entity<SettingsView>,
+    download_view: Entity<DownloadView>,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
     watch_ingested_count: usize,
     _watch_task: Option<Task<()>>,
@@ -52,10 +65,28 @@ pub struct ConverterAppView {
 
 impl ConverterAppView {
     pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let binaries = MediaBinaries::discover();
         let settings = AppSettings::load();
+        let binaries = MediaBinaries::discover_with_overrides(
+            settings.ffmpeg_path_override.as_deref(),
+            settings.ffprobe_path_override.as_deref(),
+            settings.ytdlp_path_override.as_deref(),
+        );
         let selected_preset = settings.default_preset;
         let mpv_preview = cx.new(MpvPreviewView::new);
+        let libmpv_ok = mpv_preview.read(cx).is_available();
+        let settings_view = cx.new(|cx| {
+            SettingsView::new(settings.clone(), binaries.clone(), libmpv_ok, window, cx)
+        });
+        let download_view = cx.new(|cx| {
+            DownloadView::new(
+                binaries.clone(),
+                settings.download_dir.clone(),
+                settings.ytdlp_quality,
+                settings.ytdlp_auto_enqueue,
+                window,
+                cx,
+            )
+        });
         let output_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
 
@@ -72,6 +103,86 @@ impl ConverterAppView {
                         item.crop = crop.clone();
                         cx.notify();
                     }
+                }
+            }
+        });
+
+        let settings_sub = cx.subscribe(&settings_view, |this, _, event: &SettingsEvent, cx| {
+            match event {
+                SettingsEvent::Updated(new_settings) => {
+                    let watch_dir_changed =
+                        this.settings.watch_folder_path != new_settings.watch_folder_path;
+                    this.settings = (**new_settings).clone();
+                    if watch_dir_changed
+                        && let Some(dir) = this.settings.watch_folder_path.as_deref()
+                        && let Ok(mut guard) = this.watch_scanner.lock()
+                    {
+                        guard.seed_existing(dir);
+                    }
+                    let bins = this.binaries.clone();
+                    let dl_dir = this.settings.download_dir.clone();
+                    let q = this.settings.ytdlp_quality;
+                    let auto = this.settings.ytdlp_auto_enqueue;
+                    this.download_view.update(cx, |dv, cx| {
+                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                    });
+                    cx.notify();
+                }
+                SettingsEvent::RedetectBinaries => {
+                    this.binaries = MediaBinaries::discover_with_overrides(
+                        this.settings.ffmpeg_path_override.as_deref(),
+                        this.settings.ffprobe_path_override.as_deref(),
+                        this.settings.ytdlp_path_override.as_deref(),
+                    );
+                    let bins = this.binaries.clone();
+                    let dl_dir = this.settings.download_dir.clone();
+                    let q = this.settings.ytdlp_quality;
+                    let auto = this.settings.ytdlp_auto_enqueue;
+                    this.download_view.update(cx, |dv, cx| {
+                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                    });
+                    cx.notify();
+                }
+                SettingsEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            }
+        });
+
+        let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
+            match event {
+                DownloadEvent::Completed { path, auto_enqueue } => {
+                    if *auto_enqueue {
+                        this.enqueue_paths(vec![path.clone()], cx);
+                        this.status_notice = Some(format!(
+                            "Downloaded and queued: {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("media file")
+                        ));
+                        cx.notify();
+                    }
+                }
+                DownloadEvent::EnqueueFile(path) => {
+                    this.enqueue_paths(vec![path.clone()], cx);
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                DownloadEvent::SettingsChanged {
+                    quality,
+                    auto_enqueue,
+                    download_dir,
+                } => {
+                    this.settings.ytdlp_quality = *quality;
+                    this.settings.ytdlp_auto_enqueue = *auto_enqueue;
+                    this.settings.download_dir = download_dir.clone();
+                    let _ = this.settings.save();
+                    cx.notify();
+                }
+                DownloadEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
                 }
             }
         });
@@ -107,10 +218,13 @@ impl ConverterAppView {
             selected_item_id: None,
             is_converting: false,
             cancel_flag: None,
+            active_page: ActivePage::Queue,
             show_inspector: true,
             show_preset_drawer: false,
             show_watch_drawer: false,
             metadata_view: MetadataViewState::default(),
+            settings_view,
+            download_view,
             watch_scanner: Arc::new(Mutex::new(scanner)),
             watch_ingested_count: 0,
             _watch_task: None,
@@ -118,7 +232,7 @@ impl ConverterAppView {
             mpv_preview,
             output_name_input,
             syncing_output_input: false,
-            _subscriptions: vec![mpv_sub, input_sub],
+            _subscriptions: vec![mpv_sub, settings_sub, download_sub, input_sub],
         };
 
         view.start_watch_folder_loop(cx);
@@ -500,10 +614,11 @@ impl ConverterAppView {
                         let next_id = QueueState::next_waiting_id(&view.items)?;
                         let idx = view.items.iter().position(|i| i.id == next_id)?;
                         let preset = view.items[idx].effective_preset(view.selected_preset);
-                        let output_path = view.items[idx].expected_output_path(
+                        let output_path = view.items[idx].expected_output_path_with_template(
                             &view.settings.output_dir,
                             view.selected_preset,
                             &view.settings.preset_options,
+                            &view.settings.filename_template,
                             view.settings.overwrite_existing,
                         );
                         let source_path = view.items[idx].source_path.clone();
@@ -1131,6 +1246,7 @@ impl ConverterAppView {
             "Editing & Mastering",
             "Broadcast",
             "Utility",
+            "Custom",
         ];
 
         div()
@@ -1203,12 +1319,14 @@ impl ConverterAppView {
                                 div().flex().flex_wrap().gap_1().children(
                                     presets.into_iter().map(|preset| {
                                         let active = preset == self.selected_preset;
+                                        let label = preset
+                                            .resolved_display_name(&self.settings.preset_options);
                                         let btn = Button::new(SharedString::from(format!(
                                             "preset-{:?}",
                                             preset
                                         )))
                                         .xsmall()
-                                        .label(preset.display_name());
+                                        .label(label);
                                         let btn = if active {
                                             btn.primary()
                                         } else {
@@ -1602,10 +1720,11 @@ impl ConverterAppView {
             .and_then(|id| self.items.iter().find(|i| i.id == id));
 
         let cmd_preview = selected.and_then(|item| {
-            let out = item.expected_output_path(
+            let out = item.expected_output_path_with_template(
                 &self.settings.output_dir,
                 self.selected_preset,
                 &self.settings.preset_options,
+                &self.settings.filename_template,
                 self.settings.overwrite_existing,
             );
             let dims = item
@@ -1904,6 +2023,7 @@ impl Render for ConverterAppView {
                     on_metadata: Box::new(move |id, _, cx| {
                         e_metadata.update(cx, |this, cx| {
                             this.metadata_view.open_for_item(id, &this.items);
+                            this.active_page = ActivePage::Metadata;
                             cx.notify();
                         });
                     }),
@@ -1934,6 +2054,7 @@ impl Render for ConverterAppView {
                     &self.settings.output_dir,
                     self.selected_preset,
                     &self.settings.preset_options,
+                    &self.settings.filename_template,
                     self.settings.overwrite_existing,
                     callbacks,
                     cx,
@@ -1948,9 +2069,9 @@ impl Render for ConverterAppView {
         let watch_drawer = self
             .show_watch_drawer
             .then(|| self.render_watch_folder_drawer(cx).into_any_element());
-        let inspector_panel = (!self.metadata_view.open && self.show_inspector)
+        let inspector_panel = (self.active_page == ActivePage::Queue && self.show_inspector)
             .then(|| self.render_inspector_panel(cx).into_any_element());
-        let metadata_panel = self.metadata_view.open.then(|| {
+        let metadata_panel = (self.active_page == ActivePage::Metadata).then(|| {
             let e_close = entity.clone();
             let e_mode = entity.clone();
             let e_left = entity.clone();
@@ -1964,6 +2085,7 @@ impl Render for ConverterAppView {
                     on_close: Box::new(move |_, cx| {
                         e_close.update(cx, |this, cx| {
                             this.metadata_view.open = false;
+                            this.active_page = ActivePage::Queue;
                             cx.notify();
                         });
                     }),
@@ -2005,7 +2127,12 @@ impl Render for ConverterAppView {
             .into_any_element()
         });
         let watch_active = self.settings.watch_folder_enabled;
-        let meta_open = self.metadata_view.open;
+        let active_page = self.active_page;
+        let active_downloads = self.download_view.read(cx).active_count();
+        let ytdlp_ok = self.binaries.yt_dlp.is_some();
+        let preset_label = self
+            .selected_preset
+            .resolved_display_name(&self.settings.preset_options);
 
         div()
             .size_full()
@@ -2047,10 +2174,7 @@ impl Render for ConverterAppView {
                                 Button::new("preset-toggle")
                                     .outline()
                                     .small()
-                                    .label(format!(
-                                        "Preset: {} ▾",
-                                        self.selected_preset.display_name()
-                                    ))
+                                    .label(format!("Preset: {preset_label} ▾"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_preset_drawer = !this.show_preset_drawer;
                                         cx.notify();
@@ -2084,24 +2208,70 @@ impl Render for ConverterAppView {
                                 }))
                             })
                             .child({
-                                let btn = Button::new("metadata-toggle").small().label(
-                                    if meta_open {
-                                        "Queue View"
-                                    } else {
-                                        "Metadata"
-                                    },
-                                );
-                                let btn = if meta_open { btn.primary() } else { btn.ghost() };
+                                let dl_label = if active_downloads > 0 {
+                                    format!("Download ({active_downloads})")
+                                } else {
+                                    "Download URL".to_string()
+                                };
+                                let btn = Button::new("downloads-toggle").small().label(dl_label);
+                                let btn = if active_page == ActivePage::Downloads {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
-                                    if this.metadata_view.open {
-                                        this.metadata_view.open = false;
-                                    } else if let Some(sel) = this
-                                        .selected_item_id
-                                        .or_else(|| this.items.first().map(|i| i.id))
+                                    this.active_page = if this.active_page == ActivePage::Downloads
                                     {
-                                        this.metadata_view.open_for_item(sel, &this.items);
+                                        ActivePage::Queue
                                     } else {
-                                        this.metadata_view.open = true;
+                                        ActivePage::Downloads
+                                    };
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn = Button::new("metadata-toggle").small().label("Metadata");
+                                let btn = if active_page == ActivePage::Metadata {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Metadata {
+                                        this.active_page = ActivePage::Queue;
+                                        this.metadata_view.open = false;
+                                    } else {
+                                        if let Some(sel) = this
+                                            .selected_item_id
+                                            .or_else(|| this.items.first().map(|i| i.id))
+                                        {
+                                            this.metadata_view.open_for_item(sel, &this.items);
+                                        } else {
+                                            this.metadata_view.open = true;
+                                        }
+                                        this.active_page = ActivePage::Metadata;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn = Button::new("settings-toggle").small().label("Settings");
+                                let btn = if active_page == ActivePage::Settings {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, window, cx| {
+                                    if this.active_page == ActivePage::Settings {
+                                        this.active_page = ActivePage::Queue;
+                                    } else {
+                                        let s = this.settings.clone();
+                                        let b = this.binaries.clone();
+                                        let mpv = this.mpv_preview.read(cx).is_available();
+                                        this.settings_view.update(cx, |sv, cx| {
+                                            sv.sync_from_app(s, b, mpv, window, cx);
+                                        });
+                                        this.active_page = ActivePage::Settings;
                                     }
                                     cx.notify();
                                 }))
@@ -2187,7 +2357,7 @@ impl Render for ConverterAppView {
                         .child(msg),
                 )
             })
-            // Main Split Area (Metadata Viewer OR Queue + Inspector/MPV)
+            // Main Split Area (Queue + Inspector | Metadata | Downloads | Settings)
             .child(
                 div()
                     .flex_1()
@@ -2195,7 +2365,13 @@ impl Render for ConverterAppView {
                     .w_full()
                     .flex()
                     .when_some(metadata_panel, |el, panel| el.child(panel))
-                    .when(!meta_open, |el| {
+                    .when(active_page == ActivePage::Downloads, |el| {
+                        el.child(self.download_view.clone())
+                    })
+                    .when(active_page == ActivePage::Settings, |el| {
+                        el.child(self.settings_view.clone())
+                    })
+                    .when(active_page == ActivePage::Queue, |el| {
                         el.child(
                             div()
                                 .id("queue-scroll-pane")
@@ -2234,7 +2410,7 @@ impl Render for ConverterAppView {
                                                     .text_color(theme_muted)
                                                     .child(format!(
                                                         "Target preset: {} — {}",
-                                                        self.selected_preset.display_name(),
+                                                        preset_label,
                                                         self.selected_preset.category()
                                                     )),
                                             )
@@ -2294,9 +2470,10 @@ impl Render for ConverterAppView {
                             .text_xs()
                             .text_color(theme_muted)
                             .child(format!(
-                                "ffmpeg: {}  ·  ffprobe: {}  ·  libmpv: {}",
+                                "ffmpeg: {}  ·  ffprobe: {}  ·  yt-dlp: {}  ·  libmpv: {}",
                                 if ffmpeg_ok { "ok" } else { "missing" },
                                 if ffprobe_ok { "ok" } else { "missing" },
+                                if ytdlp_ok { "ok" } else { "missing" },
                                 if mpv_ok { "ok" } else { "missing" }
                             )),
                     ),

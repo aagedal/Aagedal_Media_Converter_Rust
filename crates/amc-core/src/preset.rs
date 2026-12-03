@@ -20,6 +20,11 @@ pub enum ExportPreset {
     StreamCopy,
     AudioOnly,
     AnimatedStill,
+    Custom1,
+    Custom2,
+    Custom3,
+    Custom4,
+    Custom5,
 }
 
 impl ExportPreset {
@@ -41,7 +46,33 @@ impl ExportPreset {
         Self::StreamCopy,
         Self::AudioOnly,
         Self::AnimatedStill,
+        Self::Custom1,
+        Self::Custom2,
+        Self::Custom3,
+        Self::Custom4,
+        Self::Custom5,
     ];
+
+    pub fn custom_slot_index(self) -> Option<usize> {
+        match self {
+            Self::Custom1 => Some(0),
+            Self::Custom2 => Some(1),
+            Self::Custom3 => Some(2),
+            Self::Custom4 => Some(3),
+            Self::Custom5 => Some(4),
+            _ => None,
+        }
+    }
+
+    pub fn resolved_display_name(self, options: &PresetOptions) -> String {
+        if let Some(idx) = self.custom_slot_index()
+            && let Some(slot) = options.custom_slots.get(idx)
+            && !slot.name.trim().is_empty()
+        {
+            return slot.name.trim().to_string();
+        }
+        self.display_name().to_string()
+    }
 
     pub fn display_name(self) -> &'static str {
         match self {
@@ -62,6 +93,11 @@ impl ExportPreset {
             Self::StreamCopy => "Stream Copy",
             Self::AudioOnly => "Audio Only",
             Self::AnimatedStill => "Animated Still",
+            Self::Custom1 => "Custom 1",
+            Self::Custom2 => "Custom 2",
+            Self::Custom3 => "Custom 3",
+            Self::Custom4 => "Custom 4",
+            Self::Custom5 => "Custom 5",
         }
     }
 
@@ -74,6 +110,9 @@ impl ExportPreset {
             }
             Self::TvHevc | Self::TvAvcIntra | Self::XdcamHd422 => "Broadcast",
             Self::StreamCopy | Self::AudioOnly => "Utility",
+            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
+                "Custom"
+            }
         }
     }
 
@@ -102,10 +141,21 @@ impl ExportPreset {
             Self::StreamCopy => "Rewrap without re-encoding video or audio streams.",
             Self::AudioOnly => "Extract or transcode audio tracks only (WAV, FLAC, AAC, MP3, Opus).",
             Self::AnimatedStill => "Convert clip to looping AVIF, GIF, APNG, or WebP.",
+            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
+                "User-defined FFmpeg argument slot (editable in Settings → Custom Presets)."
+            }
         }
     }
 
     pub fn file_suffix(self, options: &PresetOptions) -> String {
+        if let Some(idx) = self.custom_slot_index() {
+            return options
+                .custom_slots
+                .get(idx)
+                .map(|s| s.suffix.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("_custom{}", idx + 1));
+        }
         match self {
             Self::VideoLoop => "_loop".to_string(),
             Self::VideoLoopWithSound => "_loop_audio".to_string(),
@@ -124,10 +174,21 @@ impl ExportPreset {
             Self::StreamCopy => "_copy".to_string(),
             Self::AudioOnly => "_audio".to_string(),
             Self::AnimatedStill => format!("_{}", options.animated_still_format.extension()),
+            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
+                "_custom".to_string()
+            }
         }
     }
 
     pub fn output_extension(self, options: &PresetOptions, source_path: Option<&Path>) -> String {
+        if let Some(idx) = self.custom_slot_index() {
+            return options
+                .custom_slots
+                .get(idx)
+                .map(|s| s.extension.trim().trim_start_matches('.').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "mp4".to_string());
+        }
         match self {
             Self::VideoLoop | Self::VideoLoopWithSound => "mp4".to_string(),
             Self::H264 | Self::H265 | Self::Av1 => options.container.extension().to_string(),
@@ -150,6 +211,9 @@ impl ExportPreset {
                 .unwrap_or_else(|| "mp4".to_string()),
             Self::AudioOnly => options.audio_only_format.extension().to_string(),
             Self::AnimatedStill => options.animated_still_format.extension().to_string(),
+            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
+                "mp4".to_string()
+            }
         }
     }
 
@@ -698,6 +762,91 @@ impl AnimatedStillFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomPresetSlot {
+    pub name: String,
+    pub suffix: String,
+    pub extension: String,
+    pub ffmpeg_args: String,
+}
+
+impl CustomPresetSlot {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self {
+                name: "Custom 1 (H.264 HQ)".to_string(),
+                suffix: "_custom1".to_string(),
+                extension: "mp4".to_string(),
+                ffmpeg_args: "-c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p -c:a aac -b:a 256k -movflags +faststart".to_string(),
+            },
+            Self {
+                name: "Custom 2".to_string(),
+                suffix: "_custom2".to_string(),
+                extension: "mp4".to_string(),
+                ffmpeg_args: "-c:v libx265 -crf 24 -pix_fmt yuv420p10le -c:a aac -b:a 192k".to_string(),
+            },
+            Self {
+                name: "Custom 3".to_string(),
+                suffix: "_custom3".to_string(),
+                extension: "mkv".to_string(),
+                ffmpeg_args: "-c:v copy -c:a flac".to_string(),
+            },
+            Self {
+                name: "Custom 4".to_string(),
+                suffix: "_custom4".to_string(),
+                extension: "mov".to_string(),
+                ffmpeg_args: "-c:v prores_ks -profile:v 2 -pix_fmt yuv422p10le -c:a pcm_s24le".to_string(),
+            },
+            Self {
+                name: "Custom 5".to_string(),
+                suffix: "_custom5".to_string(),
+                extension: "mp4".to_string(),
+                ffmpeg_args: "-c:v libx264 -crf 23 -c:a aac -b:a 160k".to_string(),
+            },
+        ]
+    }
+}
+
+/// Splits a shell-style FFmpeg argument string supporting single and double quotes.
+pub fn parse_shell_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+
+    for ch in raw.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escape = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresetOptions {
     pub hardware_accel: HardwareAccel,
     pub container: CodecContainer,
@@ -717,6 +866,8 @@ pub struct PresetOptions {
     pub audio_only_format: AudioOnlyFormat,
     pub animated_still_format: AnimatedStillFormat,
     pub preserve_metadata: bool,
+    #[serde(default = "CustomPresetSlot::defaults")]
+    pub custom_slots: Vec<CustomPresetSlot>,
 }
 
 impl Default for PresetOptions {
@@ -740,6 +891,7 @@ impl Default for PresetOptions {
             audio_only_format: AudioOnlyFormat::Wav,
             animated_still_format: AnimatedStillFormat::Gif,
             preserve_metadata: true,
+            custom_slots: CustomPresetSlot::defaults(),
         }
     }
 }

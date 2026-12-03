@@ -1,8 +1,9 @@
 use crate::audio_routing::AudioRoutingConfig;
 use crate::crop::CropRect;
+use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
-    ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode,
+    ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode, parse_shell_args,
 };
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -905,6 +906,17 @@ impl FfmpegCommandBuilder {
                     ]);
                 }
             },
+            ExportPreset::Custom1
+            | ExportPreset::Custom2
+            | ExportPreset::Custom3
+            | ExportPreset::Custom4
+            | ExportPreset::Custom5 => {
+                if let Some(idx) = preset.custom_slot_index()
+                    && let Some(slot) = options.custom_slots.get(idx)
+                {
+                    args.extend(parse_shell_args(&slot.ffmpeg_args));
+                }
+            }
         }
     }
 
@@ -949,13 +961,33 @@ impl FfmpegCommandBuilder {
     }
 }
 
-/// Computes the target output path for `source` in `output_dir` using the preset's
-/// suffix and extension, avoiding overwriting existing files unless `overwrite` is true.
+/// Computes the target output path for `source` in `output_dir` using the default template.
 pub fn resolve_output_path(
     source: &Path,
     output_dir: &Path,
     preset: ExportPreset,
     options: &PresetOptions,
+    custom_stem: Option<&str>,
+    overwrite: bool,
+) -> PathBuf {
+    resolve_output_path_with_template(
+        source,
+        output_dir,
+        preset,
+        options,
+        DEFAULT_FILENAME_TEMPLATE,
+        custom_stem,
+        overwrite,
+    )
+}
+
+/// Computes the target output path using a configurable filename template (`{name}{suffix}`).
+pub fn resolve_output_path_with_template(
+    source: &Path,
+    output_dir: &Path,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    filename_template: &str,
     custom_stem: Option<&str>,
     overwrite: bool,
 ) -> PathBuf {
@@ -968,7 +1000,19 @@ pub fn resolve_output_path(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("output");
-            format!("{base}{}", preset.file_suffix(options))
+            let suffix = preset.file_suffix(options);
+            let preset_tag = suffix.trim_start_matches('_');
+            let res_label = options
+                .resolution_limit
+                .max_short_edge()
+                .map(|h| format!("{h}p"));
+            render_filename_stem(
+                filename_template,
+                base,
+                &suffix,
+                preset_tag,
+                res_label.as_deref(),
+            )
         });
 
     let ext = preset.output_extension(options, Some(source));
