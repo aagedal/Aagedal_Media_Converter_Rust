@@ -3,7 +3,9 @@ use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_tem
 use crate::crop::CropRect;
 use crate::loudness::LoudnessConfig;
 use crate::metadata::MediaMetadata;
+use crate::metadata_edit::MetadataEdits;
 use crate::preset::{ExportPreset, PresetOptions};
+use crate::subtitles::SubtitleAttachment;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -46,6 +48,8 @@ pub struct QueueItem {
     pub crop: Option<CropRect>,
     pub audio_routing: Option<AudioRoutingConfig>,
     pub loudness_override: Option<LoudnessConfig>,
+    pub metadata_edits: Option<MetadataEdits>,
+    pub subtitle: Option<SubtitleAttachment>,
     pub metadata: Option<MediaMetadata>,
     pub output_metadata: Option<MediaMetadata>,
     pub metadata_loaded: bool,
@@ -68,6 +72,8 @@ impl QueueItem {
             crop: None,
             audio_routing: None,
             loudness_override: None,
+            metadata_edits: None,
+            subtitle: None,
             metadata: None,
             output_metadata: None,
             metadata_loaded: false,

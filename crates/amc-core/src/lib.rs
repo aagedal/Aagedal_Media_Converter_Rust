@@ -5,14 +5,16 @@ pub mod filename;
 pub mod loudness;
 pub mod merge;
 pub mod metadata;
+pub mod metadata_edit;
 pub mod preset;
 pub mod progress;
 pub mod queue;
 pub mod settings;
+pub mod subtitles;
 
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
 pub use command::{
-    FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
+    CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
     resolve_output_path_with_template,
 };
 pub use crop::{CropAspectPreset, CropRect};
@@ -30,6 +32,8 @@ pub use metadata::{
     MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate, format_bytes,
     format_duration, format_timecode,
 };
+pub use metadata_edit::{MetadataEdits, validate_timecode};
+pub use subtitles::{SubtitleAttachment, SubtitleBurnStyle, SubtitleMode};
 pub use preset::{
     AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,
     CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile,

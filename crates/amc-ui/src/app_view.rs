@@ -10,11 +10,12 @@ use crate::queue_card::{QueueCardCallbacks, render_queue_card};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
-    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus,
-    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel,
-    LoudnessConfig, LoudnessTarget, MergeClip, ProResProfile, ProxyCodec, QueueItem, QueueItemId,
-    QueueState, StreamCopyContainer, TrimPlan, WaveformColor, WaveformResolution, WaveformStyle,
-    format_bytes, format_duration,
+    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
+    ConversionStatus, DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset,
+    FfmpegCommandBuilder, HardwareAccel, LoudnessConfig, LoudnessTarget, MergeClip, MetadataEdits,
+    ProResProfile, ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
+    SubtitleAttachment, SubtitleMode, TrimPlan, WaveformColor, WaveformResolution, WaveformStyle,
+    format_bytes, format_duration, validate_timecode,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
@@ -67,6 +68,10 @@ pub struct ConverterAppView {
     status_notice: Option<String>,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
+    meta_title_input: Entity<InputState>,
+    meta_artist_input: Entity<InputState>,
+    meta_comment_input: Entity<InputState>,
+    meta_timecode_input: Entity<InputState>,
     syncing_output_input: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -107,6 +112,13 @@ impl ConverterAppView {
         });
         let output_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
+        let meta_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title tag…"));
+        let meta_artist_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Artist / Author…"));
+        let meta_comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Comment / Description…"));
+        let meta_timecode_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("01:00:00:00"));
 
         let mpv_sub = cx.subscribe(&mpv_preview, |this, _, event: &MpvPreviewEvent, cx| {
             match event {
@@ -285,6 +297,51 @@ impl ConverterAppView {
                 }
             });
 
+        let meta_title_sub =
+            cx.subscribe_in(&meta_title_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.title = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+        let meta_artist_sub =
+            cx.subscribe_in(&meta_artist_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.artist = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+        let meta_comment_sub =
+            cx.subscribe_in(&meta_comment_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.comment = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+        let meta_tc_sub =
+            cx.subscribe_in(&meta_timecode_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.timecode_override = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+
         let mut scanner = WatchFolderScanner::new();
         if settings.watch_folder_enabled
             && let Some(dir) = settings.watch_folder_path.as_deref()
@@ -316,6 +373,10 @@ impl ConverterAppView {
             status_notice: None,
             mpv_preview,
             output_name_input,
+            meta_title_input,
+            meta_artist_input,
+            meta_comment_input,
+            meta_timecode_input,
             syncing_output_input: false,
             _subscriptions: vec![
                 mpv_sub,
@@ -324,6 +385,10 @@ impl ConverterAppView {
                 merge_sub,
                 download_sub,
                 input_sub,
+                meta_title_sub,
+                meta_artist_sub,
+                meta_comment_sub,
+                meta_tc_sub,
             ],
         };
 
@@ -489,18 +554,139 @@ impl ConverterAppView {
         .detach();
     }
 
+    fn update_selected_metadata_edits(
+        &mut self,
+        f: impl FnOnce(&mut MetadataEdits),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sel_id) = self.selected_item_id else {
+            return;
+        };
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == sel_id) {
+            let mut edits = item.metadata_edits.clone().unwrap_or_default();
+            f(&mut edits);
+            item.metadata_edits = if edits.is_empty() { None } else { Some(edits) };
+            cx.notify();
+        }
+    }
+
+    fn pick_subtitle_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Attach Subtitle File")
+                        .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                        let mode = item
+                            .subtitle
+                            .as_ref()
+                            .map(|s| s.mode)
+                            .unwrap_or(SubtitleMode::SoftMux);
+                        let mut sub = SubtitleAttachment::new(path);
+                        sub.mode = mode;
+                        item.subtitle = Some(sub);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_fast_metadata_remux(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.status_notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(item) = self.items.iter().find(|i| i.id == item_id) else {
+            return;
+        };
+        let Some(edits) = item.metadata_edits.clone() else {
+            self.status_notice = Some("Enter at least one metadata tag or timecode first.".into());
+            cx.notify();
+            return;
+        };
+        let src = item.source_path.clone();
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let dst = self.settings.output_dir.join(format!("{stem}_tagged.{ext}"));
+        let dur = item.metadata.as_ref().and_then(|m| m.duration);
+        let cmd = FfmpegCommandBuilder::build_metadata_remux(&src, &dst, &edits, dur);
+
+        self.status_notice = Some("Remuxing metadata tags…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    run_conversion(&ffmpeg, &cmd, Arc::new(AtomicBool::new(false)), |_| {})
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(()) => {
+                        view.status_notice = Some(format!(
+                            "Metadata remux complete → {}",
+                            dst.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("tagged file")
+                        ));
+                    }
+                    Err(err) => {
+                        view.status_notice = Some(format!("Metadata remux failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn select_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_item_id = Some(id);
-        let stem = self
+        let (stem, title, artist, comment, tc) = self
             .items
             .iter()
             .find(|i| i.id == id)
-            .and_then(|i| i.custom_output_stem.clone())
+            .map(|i| {
+                let e = i.metadata_edits.as_ref();
+                (
+                    i.custom_output_stem.clone().unwrap_or_default(),
+                    e.and_then(|m| m.title.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.artist.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.comment.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.timecode_override.clone())
+                        .unwrap_or_default(),
+                )
+            })
             .unwrap_or_default();
         self.syncing_output_input = true;
-        self.output_name_input.update(cx, |input, cx| {
-            input.set_value(stem, window, cx);
-        });
+        self.output_name_input
+            .update(cx, |input, cx| input.set_value(stem, window, cx));
+        self.meta_title_input
+            .update(cx, |input, cx| input.set_value(title, window, cx));
+        self.meta_artist_input
+            .update(cx, |input, cx| input.set_value(artist, window, cx));
+        self.meta_comment_input
+            .update(cx, |input, cx| input.set_value(comment, window, cx));
+        self.meta_timecode_input
+            .update(cx, |input, cx| input.set_value(tc, window, cx));
         self.syncing_output_input = false;
         cx.notify();
     }
@@ -868,6 +1054,8 @@ impl ConverterAppView {
                         let loudness = view.items[idx]
                             .effective_loudness(&view.settings.preset_options.loudness)
                             .clone();
+                        let metadata_edits = view.items[idx].metadata_edits.clone();
+                        let subtitle = view.items[idx].subtitle.clone();
                         let dims = view.items[idx]
                             .metadata
                             .as_ref()
@@ -895,6 +1083,8 @@ impl ConverterAppView {
                             crop,
                             audio_routing,
                             loudness,
+                            metadata_edits,
+                            subtitle,
                             dims,
                             duration,
                         ))
@@ -912,6 +1102,8 @@ impl ConverterAppView {
                     crop,
                     audio_routing,
                     loudness,
+                    metadata_edits,
+                    subtitle,
                     dims,
                     duration,
                 )) = next_job
@@ -975,16 +1167,20 @@ impl ConverterAppView {
                     None
                 };
 
-                let cmd = match FfmpegCommandBuilder::build_with_loudness(
+                let cmd = match FfmpegCommandBuilder::build_with_extras(
                     &source_path,
                     &output_path,
                     preset,
                     &options,
                     &trim,
-                    crop.as_ref(),
-                    audio_routing.as_ref(),
-                    Some(&loudness),
-                    measured_loudness.as_ref(),
+                    &CommandExtras {
+                        crop: crop.as_ref(),
+                        audio_routing: audio_routing.as_ref(),
+                        loudness: Some(&loudness),
+                        loudness_measurement: measured_loudness.as_ref(),
+                        metadata_edits: metadata_edits.as_ref(),
+                        subtitle: subtitle.as_ref(),
+                    },
                     dims,
                     duration,
                 ) {
@@ -2155,16 +2351,20 @@ impl ConverterAppView {
                 .as_ref()
                 .and_then(|m| m.primary_video())
                 .and_then(|v| v.oriented_dimensions());
-            FfmpegCommandBuilder::build_with_loudness(
+            FfmpegCommandBuilder::build_with_extras(
                 &item.source_path,
                 &out,
                 item.effective_preset(self.selected_preset),
                 &self.settings.preset_options,
                 &item.trim,
-                item.crop.as_ref(),
-                item.audio_routing.as_ref(),
-                Some(item.effective_loudness(&self.settings.preset_options.loudness)),
-                None,
+                &CommandExtras {
+                    crop: item.crop.as_ref(),
+                    audio_routing: item.audio_routing.as_ref(),
+                    loudness: Some(item.effective_loudness(&self.settings.preset_options.loudness)),
+                    loudness_measurement: None,
+                    metadata_edits: item.metadata_edits.as_ref(),
+                    subtitle: item.subtitle.as_ref(),
+                },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
             )
@@ -2425,6 +2625,189 @@ impl ConverterAppView {
                                         }),
                                     ),
                             )
+                    })
+                    // Subtitles attachment & mode
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child({
+                        let current_sub = item.subtitle.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Subtitles (.srt / .vtt / .ass)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("insp-attach-sub")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(if current_sub.is_some() {
+                                                        "Change…"
+                                                    } else {
+                                                        "+ Attach…"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pick_subtitle_for_item(item_id, cx);
+                                                    })),
+                                            )
+                                            .when(current_sub.is_some(), |el| {
+                                                el.child(
+                                                    Button::new("insp-clear-sub")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("×")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(it) = this
+                                                                    .items
+                                                                    .iter_mut()
+                                                                    .find(|i| i.id == item_id)
+                                                                {
+                                                                    it.subtitle = None;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when_some(current_sub, |el, sub| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .truncate()
+                                                .child(sub.file_name()),
+                                        )
+                                        .child(
+                                            div().flex().items_center().gap_1().children(
+                                                SubtitleMode::ALL.iter().copied().map(|m| {
+                                                    let active = sub.mode == m;
+                                                    let btn = Button::new(SharedString::from(
+                                                        format!("subm-{m:?}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .label(m.short_label());
+                                                    let btn = if active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some(it) = this
+                                                                .items
+                                                                .iter_mut()
+                                                                .find(|i| i.id == item_id)
+                                                                && let Some(s) =
+                                                                    it.subtitle.as_mut()
+                                                            {
+                                                                s.mode = m;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                    })
+                    // Metadata Editor & Timecode Override
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child({
+                        let tc_val = item
+                            .metadata_edits
+                            .as_ref()
+                            .and_then(|e| e.timecode_override.as_deref())
+                            .unwrap_or("");
+                        let tc_invalid = !tc_val.is_empty() && !validate_timecode(tc_val);
+                        let has_edits = item.metadata_edits.is_some();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Metadata Tags & Timecode"),
+                                    )
+                                    .when(has_edits, |el| {
+                                        el.child(
+                                            Button::new("insp-remux-meta")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Fast Remux Tags")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.apply_fast_metadata_remux(item_id, cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_title_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_artist_input).xsmall()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_comment_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(116.0))
+                                            .child(Input::new(&self.meta_timecode_input).xsmall()),
+                                    ),
+                            )
+                            .when(tc_invalid, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xfca5a5))
+                                        .child("Timecode format: HH:MM:SS:FF (e.g. 01:00:00:00)"),
+                                )
+                            })
                     })
                     .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                     // Metadata rows
