@@ -1,20 +1,29 @@
+use crate::analytics_view::{AnalyticsEvent, AnalyticsItemOption, AnalyticsView};
 use crate::download_view::{DownloadEvent, DownloadView};
+use crate::fullscreen_player::FullscreenPlayerView;
+use crate::merge_view::{MergeEvent, MergeView};
 use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
 };
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
 use crate::queue_card::{QueueCardCallbacks, render_queue_card};
 use crate::settings_view::{SettingsEvent, SettingsView};
+use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
+use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
-    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus,
-    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel,
-    ProResProfile, ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
-    format_bytes, format_duration,
+    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
+    ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodingSpeed,
+    ExportPreset, FfmpegCommandBuilder, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
+    LoudnessConfig, LoudnessTarget, MergeClip, MetadataEdits, ProResProfile, ProxyCodec,
+    QueueItem, QueueItemId, QueueState, StreamCopyContainer, SubtitleAttachment, SubtitleMode,
+    TrimPlan, WaveformColor, WaveformResolution, WaveformStyle, detect_image_sequence,
+    format_bytes, format_duration, validate_timecode,
 };
 use amc_media::{
-    CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, extract_thumbnail_png,
-    probe_file, run_conversion,
+    CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
+    extract_thumbnail_png, probe_file, run_conversion, run_dcp_package, run_image_sequence_export,
+    run_imf_package,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -32,6 +41,10 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Queue,
+    Merge,
+    Analytics,
+    Transcribe,
+    Upload,
     Metadata,
     Downloads,
     Settings,
@@ -51,6 +64,10 @@ pub struct ConverterAppView {
     show_preset_drawer: bool,
     show_watch_drawer: bool,
     metadata_view: MetadataViewState,
+    analytics_view: Entity<AnalyticsView>,
+    merge_view: Entity<MergeView>,
+    transcription_view: Entity<TranscriptionView>,
+    upload_view: Entity<UploadView>,
     settings_view: Entity<SettingsView>,
     download_view: Entity<DownloadView>,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
@@ -59,6 +76,10 @@ pub struct ConverterAppView {
     status_notice: Option<String>,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
+    meta_title_input: Entity<InputState>,
+    meta_artist_input: Entity<InputState>,
+    meta_comment_input: Entity<InputState>,
+    meta_timecode_input: Entity<InputState>,
     syncing_output_input: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -66,16 +87,33 @@ pub struct ConverterAppView {
 impl ConverterAppView {
     pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
-        let binaries = MediaBinaries::discover_with_overrides(
-            settings.ffmpeg_path_override.as_deref(),
-            settings.ffprobe_path_override.as_deref(),
-            settings.ytdlp_path_override.as_deref(),
-        );
+        let binaries = MediaBinaries::discover_from_settings(&settings);
         let selected_preset = settings.default_preset;
         let mpv_preview = cx.new(MpvPreviewView::new);
         let libmpv_ok = mpv_preview.read(cx).is_available();
         let settings_view = cx.new(|cx| {
             SettingsView::new(settings.clone(), binaries.clone(), libmpv_ok, window, cx)
+        });
+        let analytics_view = cx.new(|cx| AnalyticsView::new(binaries.clone(), cx));
+        let merge_view = cx.new(|cx| {
+            MergeView::new(
+                binaries.clone(),
+                settings.output_dir.clone(),
+                settings.preset_options.clone(),
+                window,
+                cx,
+            )
+        });
+        let transcription_view = cx.new(|cx| {
+            TranscriptionView::new(
+                binaries.clone(),
+                settings.output_dir.clone(),
+                settings.whisper_model_path.clone(),
+                cx,
+            )
+        });
+        let upload_view = cx.new(|cx| {
+            UploadView::new(binaries.clone(), settings.rclone.clone(), window, cx)
         });
         let download_view = cx.new(|cx| {
             DownloadView::new(
@@ -89,6 +127,13 @@ impl ConverterAppView {
         });
         let output_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
+        let meta_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title tag…"));
+        let meta_artist_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Artist / Author…"));
+        let meta_comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Comment / Description…"));
+        let meta_timecode_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("01:00:00:00"));
 
         let mpv_sub = cx.subscribe(&mpv_preview, |this, _, event: &MpvPreviewEvent, cx| {
             match event {
@@ -103,6 +148,9 @@ impl ConverterAppView {
                         item.crop = crop.clone();
                         cx.notify();
                     }
+                }
+                MpvPreviewEvent::OpenFullscreen { item_id } => {
+                    this.open_fullscreen_player(*item_id, cx);
                 }
             }
         });
@@ -121,25 +169,34 @@ impl ConverterAppView {
                     }
                     let bins = this.binaries.clone();
                     let dl_dir = this.settings.download_dir.clone();
+                    let out_dir = this.settings.output_dir.clone();
+                    let preset_opts = this.settings.preset_options.clone();
                     let q = this.settings.ytdlp_quality;
                     let auto = this.settings.ytdlp_auto_enqueue;
                     this.download_view.update(cx, |dv, cx| {
-                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                        dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
+                    });
+                    this.merge_view.update(cx, |mv, cx| {
+                        mv.sync_config(bins, out_dir, preset_opts, cx);
                     });
                     cx.notify();
                 }
                 SettingsEvent::RedetectBinaries => {
-                    this.binaries = MediaBinaries::discover_with_overrides(
-                        this.settings.ffmpeg_path_override.as_deref(),
-                        this.settings.ffprobe_path_override.as_deref(),
-                        this.settings.ytdlp_path_override.as_deref(),
-                    );
+                    this.binaries = MediaBinaries::discover_from_settings(&this.settings);
                     let bins = this.binaries.clone();
                     let dl_dir = this.settings.download_dir.clone();
+                    let out_dir = this.settings.output_dir.clone();
+                    let preset_opts = this.settings.preset_options.clone();
                     let q = this.settings.ytdlp_quality;
                     let auto = this.settings.ytdlp_auto_enqueue;
                     this.download_view.update(cx, |dv, cx| {
-                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                        dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
+                    });
+                    this.merge_view.update(cx, |mv, cx| {
+                        mv.sync_config(bins.clone(), out_dir, preset_opts, cx);
+                    });
+                    this.upload_view.update(cx, |uv, cx| {
+                        uv.sync_binaries(bins, cx);
                     });
                     cx.notify();
                 }
@@ -147,6 +204,109 @@ impl ConverterAppView {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
                 }
+            }
+        });
+
+        let analytics_sub = cx.subscribe(&analytics_view, |this, _, event: &AnalyticsEvent, cx| {
+            match event {
+                AnalyticsEvent::ApplyTrim {
+                    item_id,
+                    start,
+                    end,
+                } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.trim = TrimPlan {
+                            start: *start,
+                            end: *end,
+                        };
+                        cx.notify();
+                    }
+                }
+                AnalyticsEvent::ApplyLoudnessTarget { item_id, config } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.loudness_override = Some(config.clone());
+                        cx.notify();
+                    }
+                }
+                AnalyticsEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            }
+        });
+
+        let merge_sub = cx.subscribe(&merge_view, |this, _, event: &MergeEvent, cx| match event {
+            MergeEvent::RequestSyncFromQueue => {
+                this.sync_merge_clips_from_queue(cx);
+            }
+            MergeEvent::Completed(path) => {
+                this.status_notice = Some(format!(
+                    "Merged clip saved: {}",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("merged output")
+                ));
+                cx.notify();
+            }
+            MergeEvent::EnqueueOutput(path) => {
+                this.enqueue_paths(vec![path.clone()], cx);
+                this.active_page = ActivePage::Queue;
+                cx.notify();
+            }
+            MergeEvent::Close => {
+                this.active_page = ActivePage::Queue;
+                cx.notify();
+            }
+        });
+
+        let transcription_sub = cx.subscribe(
+            &transcription_view,
+            |this, _, event: &TranscriptionEvent, cx| match event {
+                TranscriptionEvent::AttachSubtitle { item_id, srt_path } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.subtitle = Some(SubtitleAttachment::new(srt_path.clone()));
+                        this.status_notice = Some("Attached Whisper SRT subtitles to clip.".into());
+                        cx.notify();
+                    }
+                }
+                TranscriptionEvent::ModelPathChanged(path) => {
+                    this.settings.whisper_model_path = path.clone();
+                    let _ = this.settings.save();
+                }
+                TranscriptionEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            },
+        );
+
+        let upload_sub = cx.subscribe(&upload_view, |this, _, event: &UploadEvent, cx| match event {
+            UploadEvent::ConfigChanged(cfg) => {
+                this.settings.rclone = cfg.clone();
+                let _ = this.settings.save();
+            }
+            UploadEvent::RequestUploadCompletedQueue => {
+                let completed: Vec<PathBuf> = this
+                    .items
+                    .iter()
+                    .filter(|i| i.status == ConversionStatus::Done)
+                    .filter_map(|i| i.output_path.clone())
+                    .filter(|p| p.is_file())
+                    .collect();
+                if completed.is_empty() {
+                    this.status_notice = Some("No completed converted files in the queue yet.".into());
+                } else {
+                    this.upload_view.update(cx, |uv, cx| {
+                        for p in completed {
+                            uv.enqueue_upload(p, cx);
+                        }
+                    });
+                }
+                cx.notify();
+            }
+            UploadEvent::Close => {
+                this.active_page = ActivePage::Queue;
+                cx.notify();
             }
         });
 
@@ -202,6 +362,51 @@ impl ConverterAppView {
                 }
             });
 
+        let meta_title_sub =
+            cx.subscribe_in(&meta_title_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.title = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+        let meta_artist_sub =
+            cx.subscribe_in(&meta_artist_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.artist = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+        let meta_comment_sub =
+            cx.subscribe_in(&meta_comment_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.comment = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+        let meta_tc_sub =
+            cx.subscribe_in(&meta_timecode_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.timecode_override = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+
         let mut scanner = WatchFolderScanner::new();
         if settings.watch_folder_enabled
             && let Some(dir) = settings.watch_folder_path.as_deref()
@@ -223,6 +428,10 @@ impl ConverterAppView {
             show_preset_drawer: false,
             show_watch_drawer: false,
             metadata_view: MetadataViewState::default(),
+            analytics_view,
+            merge_view,
+            transcription_view,
+            upload_view,
             settings_view,
             download_view,
             watch_scanner: Arc::new(Mutex::new(scanner)),
@@ -231,8 +440,25 @@ impl ConverterAppView {
             status_notice: None,
             mpv_preview,
             output_name_input,
+            meta_title_input,
+            meta_artist_input,
+            meta_comment_input,
+            meta_timecode_input,
             syncing_output_input: false,
-            _subscriptions: vec![mpv_sub, settings_sub, download_sub, input_sub],
+            _subscriptions: vec![
+                mpv_sub,
+                settings_sub,
+                analytics_sub,
+                merge_sub,
+                transcription_sub,
+                upload_sub,
+                download_sub,
+                input_sub,
+                meta_title_sub,
+                meta_artist_sub,
+                meta_comment_sub,
+                meta_tc_sub,
+            ],
         };
 
         view.start_watch_folder_loop(cx);
@@ -397,18 +623,139 @@ impl ConverterAppView {
         .detach();
     }
 
+    fn update_selected_metadata_edits(
+        &mut self,
+        f: impl FnOnce(&mut MetadataEdits),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sel_id) = self.selected_item_id else {
+            return;
+        };
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == sel_id) {
+            let mut edits = item.metadata_edits.clone().unwrap_or_default();
+            f(&mut edits);
+            item.metadata_edits = if edits.is_empty() { None } else { Some(edits) };
+            cx.notify();
+        }
+    }
+
+    fn pick_subtitle_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Attach Subtitle File")
+                        .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                        let mode = item
+                            .subtitle
+                            .as_ref()
+                            .map(|s| s.mode)
+                            .unwrap_or(SubtitleMode::SoftMux);
+                        let mut sub = SubtitleAttachment::new(path);
+                        sub.mode = mode;
+                        item.subtitle = Some(sub);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_fast_metadata_remux(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.status_notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(item) = self.items.iter().find(|i| i.id == item_id) else {
+            return;
+        };
+        let Some(edits) = item.metadata_edits.clone() else {
+            self.status_notice = Some("Enter at least one metadata tag or timecode first.".into());
+            cx.notify();
+            return;
+        };
+        let src = item.source_path.clone();
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let dst = self.settings.output_dir.join(format!("{stem}_tagged.{ext}"));
+        let dur = item.metadata.as_ref().and_then(|m| m.duration);
+        let cmd = FfmpegCommandBuilder::build_metadata_remux(&src, &dst, &edits, dur);
+
+        self.status_notice = Some("Remuxing metadata tags…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    run_conversion(&ffmpeg, &cmd, Arc::new(AtomicBool::new(false)), |_| {})
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(()) => {
+                        view.status_notice = Some(format!(
+                            "Metadata remux complete → {}",
+                            dst.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("tagged file")
+                        ));
+                    }
+                    Err(err) => {
+                        view.status_notice = Some(format!("Metadata remux failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn select_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_item_id = Some(id);
-        let stem = self
+        let (stem, title, artist, comment, tc) = self
             .items
             .iter()
             .find(|i| i.id == id)
-            .and_then(|i| i.custom_output_stem.clone())
+            .map(|i| {
+                let e = i.metadata_edits.as_ref();
+                (
+                    i.custom_output_stem.clone().unwrap_or_default(),
+                    e.and_then(|m| m.title.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.artist.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.comment.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.timecode_override.clone())
+                        .unwrap_or_default(),
+                )
+            })
             .unwrap_or_default();
         self.syncing_output_input = true;
-        self.output_name_input.update(cx, |input, cx| {
-            input.set_value(stem, window, cx);
-        });
+        self.output_name_input
+            .update(cx, |input, cx| input.set_value(stem, window, cx));
+        self.meta_title_input
+            .update(cx, |input, cx| input.set_value(title, window, cx));
+        self.meta_artist_input
+            .update(cx, |input, cx| input.set_value(artist, window, cx));
+        self.meta_comment_input
+            .update(cx, |input, cx| input.set_value(comment, window, cx));
+        self.meta_timecode_input
+            .update(cx, |input, cx| input.set_value(tc, window, cx));
         self.syncing_output_input = false;
         cx.notify();
     }
@@ -485,6 +832,48 @@ impl ConverterAppView {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn open_add_image_sequence_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Select First Frame of Numbered Image Sequence")
+                        .add_filter(
+                            "Image Sequence Frames",
+                            &["png", "jpg", "jpeg", "tif", "tiff", "webp", "exr", "dpx"],
+                        )
+                        .pick_file()
+                })
+                .await;
+
+            if let Some(frame_path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    let Some(seq) = detect_image_sequence(&frame_path) else {
+                        view.status_notice = Some(
+                            "Could not detect a numbered image sequence from that filename (expected e.g. frame_0001.png)."
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    };
+                    let mut item = QueueItem::new(frame_path);
+                    let count = seq.frame_count;
+                    item.image_sequence = Some(seq);
+                    let id = item.id;
+                    view.items.push(item);
+                    if view.selected_item_id.is_none() {
+                        view.selected_item_id = Some(id);
+                    }
+                    view.spawn_probe_and_thumbnail(id, cx);
+                    view.status_notice = Some(format!("Imported image sequence ({count} frames @ 24 fps)."));
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -583,6 +972,176 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    fn open_fullscreen_player(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(item) = self.items.iter().find(|i| i.id == item_id) else {
+            return;
+        };
+        let path = item.source_path.clone();
+        let fps = item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.frame_rate.as_ref())
+            .map(|r| r.as_f64());
+        let duration = item.metadata.as_ref().and_then(|m| m.duration);
+        let trim = item.trim.clone();
+        let title = format!("Timecode Player — {}", item.file_name());
+        let ffmpeg = self.binaries.ffmpeg.clone();
+
+        let (tx, rx) = mpsc::channel::<(QueueItemId, TrimPlan)>();
+        let sync_cb: Arc<dyn Fn(QueueItemId, TrimPlan) + Send + Sync> =
+            Arc::new(move |id, next_trim| {
+                let _ = tx.send((id, next_trim));
+            });
+
+        // Poll trim edits emitted by the fullscreen player window
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let mut latest = None;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(msg) => latest = Some(msg),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some((id, next_trim)) = latest {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(it) = view.items.iter_mut().find(|i| i.id == id) {
+                            it.trim = next_trim.clone();
+                            let crop = it.crop.clone();
+                            view.mpv_preview.update(cx, |pv, cx| {
+                                pv.sync_item_edits(id, next_trim, crop, cx);
+                            });
+                            cx.notify();
+                        }
+                    });
+                }
+                if disconnected {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(800.0), px(520.0))),
+            ..Default::default()
+        };
+
+        let _ = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                FullscreenPlayerView::new(
+                    item_id,
+                    path,
+                    fps,
+                    duration,
+                    trim,
+                    ffmpeg,
+                    Some(sync_cb),
+                    window,
+                    cx,
+                )
+            })
+        });
+    }
+
+    fn sync_merge_clips_from_queue(&mut self, cx: &mut Context<Self>) {
+        let clips: Vec<MergeClip> = self
+            .items
+            .iter()
+            .map(|item| {
+                let dims = item
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.primary_video())
+                    .and_then(|v| v.oriented_dimensions());
+                MergeClip {
+                    id: item.id,
+                    path: item.source_path.clone(),
+                    trim: item.trim.clone(),
+                    source_duration: item.metadata.as_ref().and_then(|m| m.duration),
+                    has_video: item
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.has_video())
+                        .unwrap_or(true),
+                    has_audio: item
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.has_audio())
+                        .unwrap_or(true),
+                    dimensions: dims,
+                }
+            })
+            .collect();
+        let bins = self.binaries.clone();
+        let out_dir = self.settings.output_dir.clone();
+        let opts = self.settings.preset_options.clone();
+        self.merge_view.update(cx, |mv, cx| {
+            mv.sync_config(bins, out_dir, opts, cx);
+            mv.set_clips(clips, cx);
+        });
+    }
+
+    fn open_transcription_for_item(&mut self, focus_id: Option<QueueItemId>, cx: &mut Context<Self>) {
+        let options: Vec<TranscribeItemOption> = self
+            .items
+            .iter()
+            .map(|item| TranscribeItemOption {
+                id: item.id,
+                label: item.file_name(),
+                path: item.source_path.clone(),
+            })
+            .collect();
+        let bins = self.binaries.clone();
+        let out_dir = self.settings.output_dir.clone();
+        let target_id = focus_id
+            .or(self.selected_item_id)
+            .or_else(|| self.items.first().map(|i| i.id));
+        self.transcription_view.update(cx, |tv, cx| {
+            tv.sync_from_app(bins, out_dir, options, target_id, cx);
+        });
+        self.active_page = ActivePage::Transcribe;
+        cx.notify();
+    }
+
+    fn open_analytics_for_item(&mut self, focus_id: Option<QueueItemId>, cx: &mut Context<Self>) {
+        let options: Vec<AnalyticsItemOption> = self
+            .items
+            .iter()
+            .map(|item| AnalyticsItemOption {
+                id: item.id,
+                label: item.file_name(),
+                source_path: item.source_path.clone(),
+                output_path: item.output_path.clone(),
+                duration: item.metadata.as_ref().and_then(|m| m.duration),
+            })
+            .collect();
+        let bins = self.binaries.clone();
+        let target_id = focus_id
+            .or(self.selected_item_id)
+            .or_else(|| self.items.first().map(|i| i.id));
+        self.analytics_view.update(cx, |av, cx| {
+            av.sync_from_app(bins, options, target_id, cx);
+        });
+        self.active_page = ActivePage::Analytics;
+        cx.notify();
+    }
+
     fn start_conversion(&mut self, cx: &mut Context<Self>) {
         if self.is_converting {
             return;
@@ -625,6 +1184,17 @@ impl ConverterAppView {
                         let trim = view.items[idx].trim.clone();
                         let crop = view.items[idx].crop.clone();
                         let audio_routing = view.items[idx].audio_routing.clone();
+                        let loudness = view.items[idx]
+                            .effective_loudness(&view.settings.preset_options.loudness)
+                            .clone();
+                        let metadata_edits = view.items[idx].metadata_edits.clone();
+                        let subtitle = view.items[idx].subtitle.clone();
+                        let image_sequence = view.items[idx].image_sequence.clone();
+                        let has_audio = view.items[idx]
+                            .metadata
+                            .as_ref()
+                            .map(|m| m.has_audio())
+                            .unwrap_or(false);
                         let dims = view.items[idx]
                             .metadata
                             .as_ref()
@@ -633,7 +1203,12 @@ impl ConverterAppView {
                         let duration = view.items[idx]
                             .metadata
                             .as_ref()
-                            .and_then(|m| m.duration);
+                            .and_then(|m| m.duration)
+                            .or_else(|| {
+                                image_sequence
+                                    .as_ref()
+                                    .map(|s| s.estimated_duration())
+                            });
                         let options = view.settings.preset_options.clone();
 
                         view.items[idx].status = ConversionStatus::Converting;
@@ -651,6 +1226,11 @@ impl ConverterAppView {
                             trim,
                             crop,
                             audio_routing,
+                            loudness,
+                            metadata_edits,
+                            subtitle,
+                            image_sequence,
+                            has_audio,
                             dims,
                             duration,
                         ))
@@ -667,6 +1247,11 @@ impl ConverterAppView {
                     trim,
                     crop,
                     audio_routing,
+                    loudness,
+                    metadata_edits,
+                    subtitle,
+                    image_sequence,
+                    has_audio,
                     dims,
                     duration,
                 )) = next_job
@@ -674,39 +1259,173 @@ impl ConverterAppView {
                     break;
                 };
 
-                let cmd = match FfmpegCommandBuilder::build_full(
-                    &source_path,
-                    &output_path,
-                    preset,
-                    &options,
-                    &trim,
-                    crop.as_ref(),
-                    audio_routing.as_ref(),
-                    dims,
-                    duration,
-                ) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        let _ = this.update(cx, |view, cx| {
-                            if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
-                                item.status = ConversionStatus::Failed;
-                                item.error_message = Some(err.to_string());
-                            }
-                            cx.notify();
-                        });
-                        continue;
+                // Optional Pass 1 loudness measurement when 2-pass normalization is enabled
+                let needs_two_pass = loudness.is_enabled()
+                    && loudness.two_pass
+                    && !matches!(
+                        preset,
+                        ExportPreset::StreamCopy
+                            | ExportPreset::VideoLoop
+                            | ExportPreset::AnimatedStill
+                            | ExportPreset::WaveformVideo
+                            | ExportPreset::ImageSequence
+                            | ExportPreset::Dcp
+                            | ExportPreset::Imf
+                    )
+                    && !audio_routing.as_ref().is_some_and(|r| r.mute_all);
+
+                let measured_loudness = if needs_two_pass {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                            item.speed_label = Some("Pass 1: Measuring LUFS…".to_string());
+                            item.eta_label = None;
+                        }
+                        cx.notify();
+                    });
+                    let ff_pass1 = ffmpeg_path.clone();
+                    let src_pass1 = source_path.clone();
+                    let loud_pass1 = loudness.clone();
+                    let trim_pass1 = trim.clone();
+                    let cancel_pass1 = cancel_flag.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            analyze_loudness(
+                                &ff_pass1,
+                                &src_pass1,
+                                &loud_pass1,
+                                Some(&trim_pass1),
+                                cancel_pass1,
+                            )
+                        })
+                        .await;
+                    match res {
+                        Ok(m) => Some(m),
+                        Err(amc_media::AnalyticsError::Cancelled) => {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
+                                {
+                                    item.status = ConversionStatus::Cancelled;
+                                    item.speed_label = None;
+                                }
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        // Fallback gracefully to single-pass if file has no audio or measurement fails
+                        Err(_) => None,
                     }
+                } else {
+                    None
                 };
 
                 let (tx, rx) = mpsc::channel();
                 let ffmpeg_for_worker = ffmpeg_path.clone();
                 let cancel_for_worker = cancel_flag.clone();
 
-                let worker = cx.background_executor().spawn(async move {
-                    run_conversion(&ffmpeg_for_worker, &cmd, cancel_for_worker, |prog| {
-                        let _ = tx.send(prog);
+                let worker = if matches!(
+                    preset,
+                    ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
+                ) {
+                    let pkg_dir = output_path.with_extension("");
+                    let title = pkg_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Aagedal_Package")
+                        .to_string();
+                    let src_clone = source_path.clone();
+                    let trim_clone = trim.clone();
+                    let opts_clone = options.clone();
+                    cx.background_executor().spawn(async move {
+                        match preset {
+                            ExportPreset::Dcp => run_dcp_package(
+                                &ffmpeg_for_worker,
+                                &src_clone,
+                                &pkg_dir,
+                                &DcpConfig {
+                                    resolution: opts_clone.dcp_resolution,
+                                    content_title: title,
+                                    ..Default::default()
+                                },
+                                &trim_clone,
+                                has_audio,
+                                duration,
+                                cancel_for_worker,
+                                |prog| {
+                                    let _ = tx.send(prog);
+                                },
+                            )
+                            .map(|_| ()),
+                            ExportPreset::Imf => run_imf_package(
+                                &ffmpeg_for_worker,
+                                &src_clone,
+                                &pkg_dir,
+                                &ImfConfig {
+                                    profile: opts_clone.imf_profile,
+                                    content_title: title,
+                                },
+                                &trim_clone,
+                                has_audio,
+                                duration,
+                                cancel_for_worker,
+                                |prog| {
+                                    let _ = tx.send(prog);
+                                },
+                            )
+                            .map(|_| ()),
+                            _ => run_image_sequence_export(
+                                &ffmpeg_for_worker,
+                                &src_clone,
+                                &pkg_dir,
+                                opts_clone.image_sequence_format,
+                                &trim_clone,
+                                duration,
+                                cancel_for_worker,
+                                |prog| {
+                                    let _ = tx.send(prog);
+                                },
+                            )
+                            .map(|_| ()),
+                        }
                     })
-                });
+                } else {
+                    let cmd = match FfmpegCommandBuilder::build_with_extras(
+                        &source_path,
+                        &output_path,
+                        preset,
+                        &options,
+                        &trim,
+                        &CommandExtras {
+                            crop: crop.as_ref(),
+                            audio_routing: audio_routing.as_ref(),
+                            loudness: Some(&loudness),
+                            loudness_measurement: measured_loudness.as_ref(),
+                            metadata_edits: metadata_edits.as_ref(),
+                            subtitle: subtitle.as_ref(),
+                            image_sequence: image_sequence.as_ref(),
+                        },
+                        dims,
+                        duration,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
+                                {
+                                    item.status = ConversionStatus::Failed;
+                                    item.error_message = Some(err.to_string());
+                                }
+                                cx.notify();
+                            });
+                            continue;
+                        }
+                    };
+                    cx.background_executor().spawn(async move {
+                        run_conversion(&ffmpeg_for_worker, &cmd, cancel_for_worker, |prog| {
+                            let _ = tx.send(prog);
+                        })
+                    })
+                };
 
                 let poll_this = this.clone();
                 let poll_task = cx.spawn(async move |cx| {
@@ -762,6 +1481,15 @@ impl ConverterAppView {
                         }
                     }
                     if let Some(out_path) = probed_output {
+                        if view.settings.rclone.auto_upload_converted
+                            && view.settings.rclone.destination_spec().is_some()
+                            && view.binaries.rclone.is_some()
+                        {
+                            let up_path = out_path.clone();
+                            view.upload_view.update(cx, |uv, cx| {
+                                uv.enqueue_upload(up_path, cx);
+                            });
+                        }
                         view.spawn_probe_output(item_id, out_path, cx);
                     }
                     cx.notify();
@@ -1172,10 +1900,196 @@ impl ConverterAppView {
                     cx,
                 ));
             }
+            ExportPreset::WaveformVideo => {
+                groups.push(self.option_group(
+                    "Style:",
+                    WaveformStyle::ALL
+                        .iter()
+                        .copied()
+                        .map(|st| {
+                            let active = opts.waveform_style == st;
+                            let btn = Button::new(SharedString::from(format!("wfst-{st:?}")))
+                                .xsmall()
+                                .label(st.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.waveform_style = st,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Color:",
+                    WaveformColor::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.waveform_color == c;
+                            let btn = Button::new(SharedString::from(format!("wfc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.waveform_color = c,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Resolution:",
+                    WaveformResolution::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.waveform_resolution == r;
+                            let btn = Button::new(SharedString::from(format!("wfr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.waveform_resolution = r,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::ImageSequence => {
+                groups.push(self.option_group(
+                    "Frame Format:",
+                    ImageSequenceFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|fmt| {
+                            let active = opts.image_sequence_format == fmt;
+                            let btn = Button::new(SharedString::from(format!("imgseq-{fmt:?}")))
+                                .xsmall()
+                                .label(fmt.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.image_sequence_format = fmt,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Dcp => {
+                groups.push(self.option_group(
+                    "DCP Container:",
+                    DcpResolution::ALL
+                        .iter()
+                        .copied()
+                        .map(|res| {
+                            let active = opts.dcp_resolution == res;
+                            let btn = Button::new(SharedString::from(format!("dcp-{res:?}")))
+                                .xsmall()
+                                .label(res.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.dcp_resolution = res, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Imf => {
+                groups.push(self.option_group(
+                    "IMF Profile:",
+                    ImfProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|prof| {
+                            let active = opts.imf_profile == prof;
+                            let btn = Button::new(SharedString::from(format!("imf-{prof:?}")))
+                                .xsmall()
+                                .label(prof.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.imf_profile = prof, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
             _ => {}
         }
 
-        // Universal options: Metadata & Overwrite
+        // Universal options: Loudness Normalization, Metadata & Overwrite
+        let loud_target = opts.loudness.target;
+        let loud_two_pass = opts.loudness.two_pass;
+        let mut loud_buttons: Vec<AnyElement> = [
+            LoudnessTarget::Off,
+            LoudnessTarget::EbuR128,
+            LoudnessTarget::AtscA85,
+            LoudnessTarget::Streaming,
+            LoudnessTarget::Podcast,
+        ]
+        .into_iter()
+        .map(|t| {
+            let active = loud_target == t;
+            let btn = Button::new(SharedString::from(format!("loud-{t:?}")))
+                .xsmall()
+                .label(t.short_label());
+            let btn = if active { btn.primary() } else { btn.ghost() };
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.update_options(
+                    |s| {
+                        let two_pass = s.preset_options.loudness.two_pass;
+                        let mut cfg = LoudnessConfig::for_target(t);
+                        cfg.two_pass = two_pass;
+                        s.preset_options.loudness = cfg;
+                    },
+                    cx,
+                );
+            }))
+            .into_any_element()
+        })
+        .collect();
+        if opts.loudness.is_enabled() {
+            let btn = Button::new("loud-2pass").xsmall().label("2-Pass");
+            let btn = if loud_two_pass {
+                btn.primary()
+            } else {
+                btn.ghost()
+            };
+            loud_buttons.push(
+                btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.update_options(
+                        |s| {
+                            s.preset_options.loudness.two_pass =
+                                !s.preset_options.loudness.two_pass;
+                        },
+                        cx,
+                    );
+                }))
+                .into_any_element(),
+            );
+        }
+        groups.push(self.option_group("Loudness:", loud_buttons, cx));
+
         let preserve = opts.preserve_metadata;
         let overwrite = self.settings.overwrite_existing;
         groups.push(self.option_group(
@@ -1245,6 +2159,7 @@ impl ConverterAppView {
             "Delivery",
             "Editing & Mastering",
             "Broadcast",
+            "Cinema & Mastering",
             "Utility",
             "Custom",
         ];
@@ -1732,14 +2647,21 @@ impl ConverterAppView {
                 .as_ref()
                 .and_then(|m| m.primary_video())
                 .and_then(|v| v.oriented_dimensions());
-            FfmpegCommandBuilder::build_full(
+            FfmpegCommandBuilder::build_with_extras(
                 &item.source_path,
                 &out,
                 item.effective_preset(self.selected_preset),
                 &self.settings.preset_options,
                 &item.trim,
-                item.crop.as_ref(),
-                item.audio_routing.as_ref(),
+                &CommandExtras {
+                    crop: item.crop.as_ref(),
+                    audio_routing: item.audio_routing.as_ref(),
+                    loudness: Some(item.effective_loudness(&self.settings.preset_options.loudness)),
+                    loudness_measurement: None,
+                    metadata_edits: item.metadata_edits.as_ref(),
+                    subtitle: item.subtitle.as_ref(),
+                    image_sequence: item.image_sequence.as_ref(),
+                },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
             )
@@ -1918,6 +2840,271 @@ impl ConverterAppView {
                     .when_some(audio_routing_ui, |el, section| {
                         el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                             .child(section)
+                    })
+                    // Per-item Loudness Override + Analytics shortcut
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child({
+                        let current_loud = item.loudness_override.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Per-Item Loudness Normalization"),
+                                    )
+                                    .child(
+                                        Button::new("insp-open-analytics")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Analyze LUFS / Silence →")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_analytics_for_item(Some(item_id), cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child({
+                                        let active = current_loud.is_none();
+                                        let btn = Button::new("lovr-global")
+                                            .xsmall()
+                                            .label("Global");
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) =
+                                                this.items.iter_mut().find(|i| i.id == item_id)
+                                            {
+                                                it.loudness_override = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .children(
+                                        [
+                                            LoudnessTarget::Off,
+                                            LoudnessTarget::EbuR128,
+                                            LoudnessTarget::AtscA85,
+                                            LoudnessTarget::Streaming,
+                                            LoudnessTarget::Podcast,
+                                        ]
+                                        .into_iter()
+                                        .map(|t| {
+                                            let active = current_loud
+                                                .as_ref()
+                                                .is_some_and(|c| c.target == t);
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "lovr-{t:?}"
+                                            )))
+                                            .xsmall()
+                                            .label(t.short_label());
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(it) =
+                                                    this.items.iter_mut().find(|i| i.id == item_id)
+                                                {
+                                                    it.loudness_override =
+                                                        Some(LoudnessConfig::for_target(t));
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
+                            )
+                    })
+                    // Subtitles attachment & mode
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child({
+                        let current_sub = item.subtitle.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Subtitles (.srt / .vtt / .ass)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("insp-attach-sub")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(if current_sub.is_some() {
+                                                        "Change…"
+                                                    } else {
+                                                        "+ Attach…"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pick_subtitle_for_item(item_id, cx);
+                                                    })),
+                                            )
+                                            .when(current_sub.is_some(), |el| {
+                                                el.child(
+                                                    Button::new("insp-clear-sub")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("×")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(it) = this
+                                                                    .items
+                                                                    .iter_mut()
+                                                                    .find(|i| i.id == item_id)
+                                                                {
+                                                                    it.subtitle = None;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when_some(current_sub, |el, sub| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .truncate()
+                                                .child(sub.file_name()),
+                                        )
+                                        .child(
+                                            div().flex().items_center().gap_1().children(
+                                                SubtitleMode::ALL.iter().copied().map(|m| {
+                                                    let active = sub.mode == m;
+                                                    let btn = Button::new(SharedString::from(
+                                                        format!("subm-{m:?}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .label(m.short_label());
+                                                    let btn = if active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some(it) = this
+                                                                .items
+                                                                .iter_mut()
+                                                                .find(|i| i.id == item_id)
+                                                                && let Some(s) =
+                                                                    it.subtitle.as_mut()
+                                                            {
+                                                                s.mode = m;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                    })
+                    // Metadata Editor & Timecode Override
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child({
+                        let tc_val = item
+                            .metadata_edits
+                            .as_ref()
+                            .and_then(|e| e.timecode_override.as_deref())
+                            .unwrap_or("");
+                        let tc_invalid = !tc_val.is_empty() && !validate_timecode(tc_val);
+                        let has_edits = item.metadata_edits.is_some();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Metadata Tags & Timecode"),
+                                    )
+                                    .when(has_edits, |el| {
+                                        el.child(
+                                            Button::new("insp-remux-meta")
+                                                .outline()
+                                                .xsmall()
+                                                .label("Fast Remux Tags")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.apply_fast_metadata_remux(item_id, cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_title_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_artist_input).xsmall()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_comment_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(116.0))
+                                            .child(Input::new(&self.meta_timecode_input).xsmall()),
+                                    ),
+                            )
+                            .when(tc_invalid, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xfca5a5))
+                                        .child("Timecode format: HH:MM:SS:FF (e.g. 01:00:00:00)"),
+                                )
+                            })
                     })
                     .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                     // Metadata rows
@@ -2129,6 +3316,7 @@ impl Render for ConverterAppView {
         let watch_active = self.settings.watch_folder_enabled;
         let active_page = self.active_page;
         let active_downloads = self.download_view.read(cx).active_count();
+        let active_uploads = self.upload_view.read(cx).active_count();
         let ytdlp_ok = self.binaries.yt_dlp.is_some();
         let preset_label = self
             .selected_preset
@@ -2168,6 +3356,15 @@ impl Render for ConverterAppView {
                                     .label("+ Add Files")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_add_files_dialog(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-img-seq")
+                                    .ghost()
+                                    .small()
+                                    .label("+ Seq")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_add_image_sequence_dialog(cx);
                                     })),
                             )
                             .child(
@@ -2225,6 +3422,87 @@ impl Render for ConverterAppView {
                                         ActivePage::Queue
                                     } else {
                                         ActivePage::Downloads
+                                    };
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn = Button::new("merge-toggle").small().label("Merge");
+                                let btn = if active_page == ActivePage::Merge {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Merge {
+                                        this.active_page = ActivePage::Queue;
+                                    } else {
+                                        let bins = this.binaries.clone();
+                                        let out_dir = this.settings.output_dir.clone();
+                                        let opts = this.settings.preset_options.clone();
+                                        let has_clips = this.merge_view.read(cx).has_clips();
+                                        this.merge_view.update(cx, |mv, cx| {
+                                            mv.sync_config(bins, out_dir, opts, cx);
+                                        });
+                                        if !has_clips && !this.items.is_empty() {
+                                            this.sync_merge_clips_from_queue(cx);
+                                        }
+                                        this.active_page = ActivePage::Merge;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn =
+                                    Button::new("analytics-toggle").small().label("Analytics");
+                                let btn = if active_page == ActivePage::Analytics {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Analytics {
+                                        this.active_page = ActivePage::Queue;
+                                        cx.notify();
+                                    } else {
+                                        this.open_analytics_for_item(None, cx);
+                                    }
+                                }))
+                            })
+                            .child({
+                                let btn =
+                                    Button::new("transcribe-toggle").small().label("Transcribe");
+                                let btn = if active_page == ActivePage::Transcribe {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Transcribe {
+                                        this.active_page = ActivePage::Queue;
+                                        cx.notify();
+                                    } else {
+                                        this.open_transcription_for_item(None, cx);
+                                    }
+                                }))
+                            })
+                            .child({
+                                let up_label = if active_uploads > 0 {
+                                    format!("Upload ({active_uploads})")
+                                } else {
+                                    "Upload".to_string()
+                                };
+                                let btn = Button::new("upload-toggle").small().label(up_label);
+                                let btn = if active_page == ActivePage::Upload {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_page = if this.active_page == ActivePage::Upload {
+                                        ActivePage::Queue
+                                    } else {
+                                        ActivePage::Upload
                                     };
                                     cx.notify();
                                 }))
@@ -2365,6 +3643,18 @@ impl Render for ConverterAppView {
                     .w_full()
                     .flex()
                     .when_some(metadata_panel, |el, panel| el.child(panel))
+                    .when(active_page == ActivePage::Merge, |el| {
+                        el.child(self.merge_view.clone())
+                    })
+                    .when(active_page == ActivePage::Analytics, |el| {
+                        el.child(self.analytics_view.clone())
+                    })
+                    .when(active_page == ActivePage::Transcribe, |el| {
+                        el.child(self.transcription_view.clone())
+                    })
+                    .when(active_page == ActivePage::Upload, |el| {
+                        el.child(self.upload_view.clone())
+                    })
                     .when(active_page == ActivePage::Downloads, |el| {
                         el.child(self.download_view.clone())
                     })

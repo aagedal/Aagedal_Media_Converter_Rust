@@ -1,10 +1,14 @@
 use crate::audio_routing::AudioRoutingConfig;
+use crate::cinema::ImageSequenceImport;
 use crate::crop::CropRect;
 use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
+use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
+use crate::metadata_edit::MetadataEdits;
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
     ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode, parse_shell_args,
 };
+use crate::subtitles::{SubtitleAttachment, SubtitleMode};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -46,6 +50,17 @@ pub struct FfmpegCommand {
     pub args: Vec<String>,
     pub output_path: PathBuf,
     pub effective_duration: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CommandExtras<'a> {
+    pub crop: Option<&'a CropRect>,
+    pub audio_routing: Option<&'a AudioRoutingConfig>,
+    pub loudness: Option<&'a LoudnessConfig>,
+    pub loudness_measurement: Option<&'a LoudnessMeasurement>,
+    pub metadata_edits: Option<&'a MetadataEdits>,
+    pub subtitle: Option<&'a SubtitleAttachment>,
+    pub image_sequence: Option<&'a ImageSequenceImport>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -114,8 +129,122 @@ impl FfmpegCommandBuilder {
         source_dimensions: Option<(u32, u32)>,
         source_duration: Option<f64>,
     ) -> Result<FfmpegCommand, CommandBuildError> {
+        Self::build_with_loudness(
+            input,
+            output,
+            preset,
+            options,
+            trim,
+            crop,
+            audio_routing,
+            Some(&options.loudness),
+            None,
+            source_dimensions,
+            source_duration,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_loudness(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        crop: Option<&CropRect>,
+        audio_routing: Option<&AudioRoutingConfig>,
+        loudness: Option<&LoudnessConfig>,
+        loudness_measurement: Option<&LoudnessMeasurement>,
+        source_dimensions: Option<(u32, u32)>,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
+        Self::build_with_extras(
+            input,
+            output,
+            preset,
+            options,
+            trim,
+            &CommandExtras {
+                crop,
+                audio_routing,
+                loudness,
+                loudness_measurement,
+                metadata_edits: None,
+                subtitle: None,
+                image_sequence: None,
+            },
+            source_dimensions,
+            source_duration,
+        )
+    }
+
+    /// Standalone fast lossless remux that rewrites container metadata tags & start timecode.
+    pub fn build_metadata_remux(
+        input: &Path,
+        output: &Path,
+        edits: &MetadataEdits,
+        source_duration: Option<f64>,
+    ) -> FfmpegCommand {
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-stats_period".into(),
+            "0.25".into(),
+            "-i".into(),
+            input.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0".into(),
+            "-c".into(),
+            "copy".into(),
+        ];
+        if edits.strip_existing_metadata {
+            args.extend(["-map_metadata".into(), "-1".into()]);
+        } else {
+            args.extend(["-map_metadata".into(), "0".into()]);
+        }
+        edits.append_ffmpeg_args(&mut args);
+        args.push(output.to_string_lossy().into_owned());
+
+        FfmpegCommand {
+            args,
+            output_path: output.to_path_buf(),
+            effective_duration: source_duration,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_extras(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        extras: &CommandExtras<'_>,
+        source_dimensions: Option<(u32, u32)>,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
         let effective_duration = trim.effective_duration(source_duration);
+        let crop = extras.crop;
+        let audio_routing = extras.audio_routing;
+        let loudness = extras.loudness;
+        let loudness_measurement = extras.loudness_measurement;
+        let metadata_edits = extras.metadata_edits;
+        let subtitle = extras.subtitle;
+
+        let soft_mux_sub = subtitle.filter(|s| {
+            s.mode == SubtitleMode::SoftMux
+                && !matches!(
+                    preset,
+                    ExportPreset::AudioOnly
+                        | ExportPreset::AnimatedStill
+                        | ExportPreset::VideoLoop
+                        | ExportPreset::WaveformVideo
+                )
+        });
 
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
@@ -133,8 +262,30 @@ impl FfmpegCommandBuilder {
             args.push(format!("{start:.3}"));
         }
 
-        args.push("-i".into());
-        args.push(input.to_string_lossy().into_owned());
+        // Image sequence input flags when source is a numbered image sequence
+        if let Some(seq) = extras.image_sequence {
+            args.extend([
+                "-framerate".into(),
+                seq.fps.max(1).to_string(),
+                "-start_number".into(),
+                seq.start_number.to_string(),
+                "-i".into(),
+                seq.pattern_path.to_string_lossy().into_owned(),
+            ]);
+        } else {
+            args.push("-i".into());
+            args.push(input.to_string_lossy().into_owned());
+        }
+
+        // Optional external subtitle input for SoftMux
+        if let Some(sub) = soft_mux_sub {
+            if let Some(start) = trim.start {
+                args.push("-ss".into());
+                args.push(format!("{start:.3}"));
+            }
+            args.push("-i".into());
+            args.push(sub.path.to_string_lossy().into_owned());
+        }
 
         // Duration limit when end trim is set
         if let Some(end) = trim.end {
@@ -153,22 +304,72 @@ impl FfmpegCommandBuilder {
             Self::inject_crop_filter(&mut args, &crop_filter);
         }
 
+        // Inject hard subtitle burn-in filter at the end of `-vf`
+        if preset.supports_video_filters()
+            && let Some(sub) = subtitle.filter(|s| s.mode == SubtitleMode::BurnIn)
+        {
+            Self::append_video_filter(&mut args, &sub.ffmpeg_burn_filter());
+        }
+
+        // Map soft-mux subtitle stream if attached
+        if let Some(sub) = soft_mux_sub {
+            let ext = output
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4");
+            let sub_codec = SubtitleAttachment::soft_codec_for_extension(ext);
+            args.extend([
+                "-map".into(),
+                "1:0".into(),
+                "-c:s".into(),
+                sub_codec.into(),
+                "-metadata:s:s:0".into(),
+                format!("language={}", sub.language),
+            ]);
+        }
+
         // Apply custom audio track routing if configured
         if let Some(routing) = audio_routing
             && routing.is_custom()
-            && preset != ExportPreset::VideoLoop
-            && preset != ExportPreset::AnimatedStill
+            && !matches!(
+                preset,
+                ExportPreset::VideoLoop | ExportPreset::AnimatedStill | ExportPreset::WaveformVideo
+            )
         {
             Self::apply_audio_routing(&mut args, preset, routing);
         }
 
-        // Metadata handling
-        if options.preserve_metadata {
-            args.push("-map_metadata".into());
-            args.push("0".into());
-        } else {
+        // Apply EBU R128 / LUFS loudness normalization when enabled and audio is present
+        if let Some(loud) = loudness
+            && loud.is_enabled()
+            && !matches!(
+                preset,
+                ExportPreset::StreamCopy
+                    | ExportPreset::VideoLoop
+                    | ExportPreset::AnimatedStill
+                    | ExportPreset::WaveformVideo
+            )
+            && !args.iter().any(|a| a == "-an")
+        {
+            let filter_str = match loudness_measurement {
+                Some(m) if loud.two_pass => loud.to_two_pass_filter(m),
+                _ => loud.to_single_pass_filter(),
+            };
+            Self::inject_audio_filter(&mut args, &filter_str, options);
+        }
+
+        // Metadata handling + custom tags / timecode override
+        let strip_meta = !options.preserve_metadata
+            || metadata_edits.is_some_and(|e| e.strip_existing_metadata);
+        if strip_meta {
             args.push("-map_metadata".into());
             args.push("-1".into());
+        } else {
+            args.push("-map_metadata".into());
+            args.push("0".into());
+        }
+        if let Some(edits) = metadata_edits {
+            edits.append_ffmpeg_args(&mut args);
         }
 
         args.push(output.to_string_lossy().into_owned());
@@ -258,6 +459,48 @@ impl FfmpegCommandBuilder {
                     format!("title={}", title.trim()),
                 ]);
             }
+        }
+    }
+
+    fn inject_audio_filter(args: &mut Vec<String>, audio_filter: &str, options: &PresetOptions) {
+        // Cannot apply audio filters when audio codec is stream-copied; promote to AAC.
+        if let Some(ca_idx) = args.iter().position(|a| a == "-c:a")
+            && ca_idx + 1 < args.len()
+            && args[ca_idx + 1] == "copy"
+        {
+            args[ca_idx + 1] = "aac".into();
+            args.insert(ca_idx + 2, "-b:a".into());
+            args.insert(ca_idx + 3, options.audio_bitrate.ffmpeg_value().into());
+        }
+
+        // If audio routing created a `-filter_complex` targeting `[amc_aout]`, chain inside it
+        if let Some(fc_idx) = args.iter().position(|a| a == "-filter_complex")
+            && fc_idx + 1 < args.len()
+            && args[fc_idx + 1].ends_with("[amc_aout]")
+        {
+            let prefix = args[fc_idx + 1].trim_end_matches("[amc_aout]").to_string();
+            args[fc_idx + 1] = format!("{prefix},{audio_filter}[amc_aout]");
+            return;
+        }
+
+        if let Some(af_idx) = args.iter().position(|a| a == "-af")
+            && af_idx + 1 < args.len()
+        {
+            args[af_idx + 1] = format!("{},{audio_filter}", args[af_idx + 1]);
+        } else {
+            args.push("-af".into());
+            args.push(audio_filter.to_string());
+        }
+    }
+
+    fn append_video_filter(args: &mut Vec<String>, vf_clause: &str) {
+        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+            && vf_idx + 1 < args.len()
+        {
+            args[vf_idx + 1] = format!("{},{vf_clause}", args[vf_idx + 1]);
+        } else {
+            args.push("-vf".into());
+            args.push(vf_clause.to_string());
         }
     }
 
@@ -906,6 +1149,47 @@ impl FfmpegCommandBuilder {
                     ]);
                 }
             },
+            ExportPreset::WaveformVideo => {
+                let (w, h) = options.waveform_resolution.dimensions();
+                let mode = options.waveform_style.ffmpeg_mode();
+                let color = options.waveform_color.ffmpeg_hex();
+                let wave_h = ((h as f64) * 0.45).round() as u32;
+                let graph = format!(
+                    "color=c=0x111216:s={w}x{h}:r=30[bg];\
+                     [0:a]showwaves=s={w}x{wave_h}:mode={mode}:rate=30:colors={color}[wave];\
+                     [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[vout]"
+                );
+                args.extend([
+                    "-filter_complex".into(),
+                    graph,
+                    "-map".into(),
+                    "[vout]".into(),
+                    "-map".into(),
+                    "0:a:0".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-crf".into(),
+                    "20".into(),
+                    "-preset".into(),
+                    options.speed.x26x_preset().into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    options.audio_bitrate.ffmpeg_value().into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                ]);
+            }
+            ExportPreset::ImageSequence => {
+                args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
+                args.extend(options.image_sequence_format.ffmpeg_codec_args());
+            }
+            ExportPreset::Dcp | ExportPreset::Imf => {
+                // Full multi-asset SMPTE packages are built by `amc_media::cinema`
+                args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "libopenjpeg".into()]);
+            }
             ExportPreset::Custom1
             | ExportPreset::Custom2
             | ExportPreset::Custom3
@@ -1091,5 +1375,33 @@ mod tests {
             true,
         );
         assert_eq!(out, PathBuf::from("/nonexistent/test_copy.mkv"));
+    }
+
+    #[test]
+    fn injects_loudnorm_and_promotes_audio_copy() {
+        let opts = PresetOptions {
+            audio_format: CodecAudioFormat::Copy,
+            ..Default::default()
+        };
+        let loud = LoudnessConfig::for_target(crate::loudness::LoudnessTarget::EbuR128);
+        let cmd = FfmpegCommandBuilder::build_with_loudness(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &TrimPlan::default(),
+            None,
+            None,
+            Some(&loud),
+            None,
+            None,
+            Some(10.0),
+        )
+        .unwrap();
+
+        let af_idx = cmd.args.iter().position(|a| a == "-af").unwrap();
+        assert!(cmd.args[af_idx + 1].contains("loudnorm=I=-23.0"));
+        let ca_idx = cmd.args.iter().position(|a| a == "-c:a").unwrap();
+        assert_eq!(cmd.args[ca_idx + 1], "aac");
     }
 }

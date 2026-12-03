@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Aagedal Media Converter
+GenericName=Media Converter
+Comment=Cross-platform studio media converter powered by Rust, GPUI, FFmpeg, and libmpv
+Exec=aagedal-media-converter %F
+Icon=aagedal-media-converter
+Terminal=false
+Categories=AudioVideo;AudioVideoEditing;Video;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;audio/mpeg;audio/flac;audio/wav;audio/aac;audio/ogg;
+StartupWMClass=aagedal-media-converter

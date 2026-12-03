@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.aagedal.MediaConverter</id>
+  <name>Aagedal Media Converter</name>
+  <summary>Fast cross-platform studio media converter powered by Rust, GPUI, FFmpeg, and libmpv</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>
+      Aagedal Media Converter 5.0 is a native Rust + GPUI media conversion workbench featuring
+      broadcast &amp; cinema presets, embedded libmpv JKL preview with filmstrip &amp; waveform
+      trimming, interactive cropping, audio track routing, EBU R128 2-pass loudness normalization,
+      LUFS/silence/PSNR/SSIM/VMAF analytics, clip merging &amp; crossfades, metadata editing &amp;
+      C2PA inspection, yt-dlp downloading, Whisper transcription, rclone uploads, DCP/IMF packaging,
+      and a local MCP server.
+    </p>
+  </description>
+  <launchable type="desktop-id">aagedal-media-converter.desktop</launchable>
+  <url type="homepage">https://github.com/aagedal/Aagedal-Media-Converter</url>
+</component>

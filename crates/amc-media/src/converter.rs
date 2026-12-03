@@ -324,5 +324,45 @@ mod tests {
         let mixed_meta = probe_file(&ffprobe, &mixed_out).unwrap();
         assert_eq!(mixed_meta.audio_streams.len(), 1);
         assert_eq!(mixed_meta.audio_streams[0].channels, Some(2));
+
+        // 6. Verify Metadata Edits + Timecode Override + Soft-Mux SRT Subtitles
+        let srt_path = dir.path().join("sample.srt");
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:00,000 --> 00:00:01,500\nHello from Aagedal Media Converter 5.0\n",
+        )
+        .unwrap();
+        let meta_edits = amc_core::MetadataEdits {
+            title: Some("Studio Master".to_string()),
+            artist: Some("Truls".to_string()),
+            comment: Some("Verified".to_string()),
+            timecode_override: Some("01:00:00:00".to_string()),
+            ..Default::default()
+        };
+        let sub = amc_core::SubtitleAttachment::new(srt_path);
+        let sub_out = dir.path().join("with_meta_and_sub.mp4");
+        let cmd_meta = FfmpegCommandBuilder::build_with_extras(
+            &src,
+            &sub_out,
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &amc_core::CommandExtras {
+                metadata_edits: Some(&meta_edits),
+                subtitle: Some(&sub),
+                ..Default::default()
+            },
+            Some((640, 360)),
+            meta.duration,
+        )
+        .unwrap();
+        run_conversion(&ffmpeg, &cmd_meta, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let out_sub_meta = probe_file(&ffprobe, &sub_out).unwrap();
+        assert_eq!(out_sub_meta.subtitle_streams.len(), 1);
+        assert_eq!(
+            out_sub_meta.tags.get("title").map(String::as_str),
+            Some("Studio Master")
+        );
+        assert_eq!(out_sub_meta.timecode.as_deref(), Some("01:00:00:00"));
     }
 }

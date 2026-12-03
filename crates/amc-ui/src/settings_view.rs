@@ -1084,6 +1084,22 @@ impl SettingsView {
                 self.versions.mpv.clone(),
             ),
             (
+                "whisper (transcription)",
+                self.binaries
+                    .whisper
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                None,
+            ),
+            (
+                "rclone (cloud upload)",
+                self.binaries
+                    .rclone
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                None,
+            ),
+            (
                 "libmpv (embedded)",
                 if self.libmpv_ok {
                     Some("Loaded via runtime FFI (MPV_RENDER_API_TYPE_SW)".to_string())

@@ -5,6 +5,7 @@ members = [
     "crates/amc-media",
     "crates/amc-ui",
     "crates/amc-app",
+    "crates/amc-mcp",
 ]
 
 [workspace.package]

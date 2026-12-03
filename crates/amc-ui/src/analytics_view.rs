@@ -1,0 +1,1243 @@
+use amc_core::{
+    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QueueItemId, SilenceInterval,
+    VideoQualityMetrics, format_duration, suggest_non_silent_trim,
+};
+use amc_media::{
+    AnalyticsError, CancelFlag, MediaBinaries, analyze_loudness, detect_silence,
+    ffmpeg_supports_filter, measure_video_quality,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone)]
+pub struct AnalyticsItemOption {
+    pub id: QueueItemId,
+    pub label: String,
+    pub source_path: PathBuf,
+    pub output_path: Option<PathBuf>,
+    pub duration: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AnalyticsEvent {
+    ApplyTrim {
+        item_id: QueueItemId,
+        start: Option<f64>,
+        end: Option<f64>,
+    },
+    ApplyLoudnessTarget {
+        item_id: QueueItemId,
+        config: LoudnessConfig,
+    },
+    Close,
+}
+
+pub struct AnalyticsView {
+    binaries: MediaBinaries,
+    vmaf_available: bool,
+    items: Vec<AnalyticsItemOption>,
+    selected_item_id: Option<QueueItemId>,
+    custom_file_path: Option<PathBuf>,
+
+    // Loudness state
+    target_preset: LoudnessTarget,
+    loudness_result: Option<LoudnessMeasurement>,
+
+    // Silence detection state
+    silence_noise_db: f64,
+    silence_min_duration: f64,
+    silence_results: Option<Vec<SilenceInterval>>,
+
+    // Quality comparison state
+    quality_ref_override: Option<PathBuf>,
+    quality_dist_override: Option<PathBuf>,
+    include_vmaf: bool,
+    quality_result: Option<VideoQualityMetrics>,
+
+    // Execution state
+    is_running: bool,
+    running_label: String,
+    cancel_flag: Option<CancelFlag>,
+    notice: Option<String>,
+}
+
+impl EventEmitter<AnalyticsEvent> for AnalyticsView {}
+
+impl AnalyticsView {
+    pub fn new(binaries: MediaBinaries, _cx: &mut Context<Self>) -> Self {
+        let vmaf_available = binaries
+            .ffmpeg
+            .as_deref()
+            .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
+        Self {
+            binaries,
+            vmaf_available,
+            items: Vec::new(),
+            selected_item_id: None,
+            custom_file_path: None,
+            target_preset: LoudnessTarget::EbuR128,
+            loudness_result: None,
+            silence_noise_db: -40.0,
+            silence_min_duration: 0.5,
+            silence_results: None,
+            quality_ref_override: None,
+            quality_dist_override: None,
+            include_vmaf: false,
+            quality_result: None,
+            is_running: false,
+            running_label: String::new(),
+            cancel_flag: None,
+            notice: None,
+        }
+    }
+
+    pub fn sync_from_app(
+        &mut self,
+        binaries: MediaBinaries,
+        items: Vec<AnalyticsItemOption>,
+        focus_item_id: Option<QueueItemId>,
+        cx: &mut Context<Self>,
+    ) {
+        let ff_changed = self.binaries.ffmpeg != binaries.ffmpeg;
+        self.binaries = binaries;
+        if ff_changed {
+            self.vmaf_available = self
+                .binaries
+                .ffmpeg
+                .as_deref()
+                .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
+        }
+        self.items = items;
+
+        if let Some(target_id) = focus_item_id
+            && self.items.iter().any(|i| i.id == target_id)
+        {
+            if self.selected_item_id != Some(target_id) {
+                self.selected_item_id = Some(target_id);
+                self.custom_file_path = None;
+                self.clear_results();
+            }
+        } else if self
+            .selected_item_id
+            .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
+        {
+            self.selected_item_id = self.items.first().map(|i| i.id);
+        }
+        cx.notify();
+    }
+
+    fn clear_results(&mut self) {
+        self.loudness_result = None;
+        self.silence_results = None;
+        self.quality_result = None;
+        self.notice = None;
+    }
+
+    fn selected_item(&self) -> Option<&AnalyticsItemOption> {
+        let id = self.selected_item_id?;
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    fn active_file_path(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.custom_file_path {
+            return Some(p.clone());
+        }
+        self.selected_item().map(|i| i.source_path.clone())
+    }
+
+    fn effective_quality_pair(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let ref_path = self
+            .quality_ref_override
+            .clone()
+            .or_else(|| self.selected_item().map(|i| i.source_path.clone()));
+        let dist_path = self
+            .quality_dist_override
+            .clone()
+            .or_else(|| self.selected_item().and_then(|i| i.output_path.clone()));
+        (ref_path, dist_path)
+    }
+
+    fn cancel_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.running_label = "Cancelling…".to_string();
+        cx.notify();
+    }
+
+    fn run_loudness_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found. Configure it in Settings → Binaries.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_file_path() else {
+            self.notice = Some("Select a queued clip or choose a file to analyze.".into());
+            cx.notify();
+            return;
+        };
+
+        let cfg = LoudnessConfig::for_target(self.target_preset);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.is_running = true;
+        self.running_label = "Measuring EBU R128 loudness & True Peak…".to_string();
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { analyze_loudness(&ffmpeg, &path, &cfg, None, cancel) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                match result {
+                    Ok(m) => {
+                        view.loudness_result = Some(m);
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Loudness measurement cancelled.".into());
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_silence_scan(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_file_path() else {
+            self.notice = Some("Select a queued clip or choose a file to scan.".into());
+            cx.notify();
+            return;
+        };
+
+        let noise_db = self.silence_noise_db;
+        let min_dur = self.silence_min_duration;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.is_running = true;
+        self.running_label = format!("Scanning silence below {noise_db:.0} dB…");
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { detect_silence(&ffmpeg, &path, noise_db, min_dur, cancel) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                match result {
+                    Ok(intervals) => {
+                        view.silence_results = Some(intervals);
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Silence scan cancelled.".into());
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_quality_check(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let (Some(ref_path), Some(dist_path)) = self.effective_quality_pair() else {
+            self.notice = Some(
+                "Convert the clip first or pick both a Reference and an Encoded file to compare."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let include_vmaf = self.include_vmaf && self.vmaf_available;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.is_running = true;
+        self.running_label = if include_vmaf {
+            "Computing PSNR, SSIM, and VMAF…".to_string()
+        } else {
+            "Computing PSNR & SSIM…".to_string()
+        };
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    measure_video_quality(&ffmpeg, &ref_path, &dist_path, include_vmaf, cancel)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                match result {
+                    Ok(metrics) => {
+                        view.quality_result = Some(metrics);
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Video quality check cancelled.".into());
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_custom_file(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_file() })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.custom_file_path = Some(path);
+                    view.clear_results();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pick_quality_file(&mut self, is_reference: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_file() })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if is_reference {
+                        view.quality_ref_override = Some(path);
+                    } else {
+                        view.quality_dist_override = Some(path);
+                    }
+                    view.quality_result = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn metric_tile(
+        &self,
+        label: &'static str,
+        value: String,
+        sub: String,
+        accent: Option<Rgba>,
+        cx: &App,
+    ) -> AnyElement {
+        let fg = accent.map(Hsla::from).unwrap_or(cx.theme().foreground);
+        let muted = cx.theme().muted_foreground;
+        div()
+            .flex_1()
+            .min_w(px(130.0))
+            .p_3()
+            .rounded(px(8.0))
+            .bg(rgb(0x16181e))
+            .border_1()
+            .border_color(rgba(0xffffff14))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(muted).child(label))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child(value),
+            )
+            .child(div().text_xs().text_color(muted).child(sub))
+            .into_any_element()
+    }
+}
+
+impl Render for AnalyticsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_fg = cx.theme().foreground;
+        let theme_muted = cx.theme().muted_foreground;
+        let theme_border = cx.theme().border;
+
+        let active_path = self.active_file_path();
+        let active_name = active_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("No file selected")
+            .to_string();
+
+        let target_cfg = LoudnessConfig::for_target(self.target_preset);
+        let (target_i, target_lra, target_tp) = target_cfg.effective_targets();
+        let (ref_path, dist_path) = self.effective_quality_pair();
+
+        let suggested_trim = self.selected_item().and_then(|item| {
+            let dur = item.duration?;
+            let intervals = self.silence_results.as_deref()?;
+            suggest_non_silent_trim(dur, intervals).map(|(s, e)| (item.id, s, e))
+        });
+
+        let selected_id = self.selected_item_id;
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x111216))
+            .text_color(theme_fg)
+            // Top bar
+            .child(
+                div()
+                    .w_full()
+                    .px_5()
+                    .py_3()
+                    .bg(rgb(0x181a20))
+                    .border_b_1()
+                    .border_color(theme_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Audio & Video Analytics"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme_muted)
+                                    .child(format!(
+                                        "Active clip: {active_name}  ·  EBU R128 LUFS, True Peak, Silence Detection, PSNR / SSIM / VMAF"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(self.is_running, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x93c5fd))
+                                        .child(self.running_label.clone()),
+                                )
+                                .child(
+                                    Button::new("analytics-cancel")
+                                        .danger()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_active(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("analytics-pick-file")
+                                    .outline()
+                                    .small()
+                                    .disabled(self.is_running)
+                                    .label("Inspect Other File…")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_custom_file(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("analytics-close")
+                                    .ghost()
+                                    .small()
+                                    .label("Back to Queue")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(AnalyticsEvent::Close);
+                                    })),
+                            ),
+                    ),
+            )
+            // Clip selector strip
+            .when(!self.items.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .bg(rgb(0x15171d))
+                        .border_b_1()
+                        .border_color(theme_border)
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme_muted)
+                                .mr_2()
+                                .child("Queue Clip:"),
+                        )
+                        .children(self.items.iter().map(|item| {
+                            let id = item.id;
+                            let active =
+                                self.custom_file_path.is_none() && selected_id == Some(id);
+                            let btn = Button::new(SharedString::from(format!("an-clip-{id}")))
+                                .xsmall()
+                                .label(item.label.clone());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_item_id = Some(id);
+                                this.custom_file_path = None;
+                                this.quality_ref_override = None;
+                                this.quality_dist_override = None;
+                                this.clear_results();
+                                cx.notify();
+                            }))
+                        })),
+                )
+            })
+            // Notice banner
+            .when_some(self.notice.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .bg(rgba(0xca8a0428))
+                        .border_b_1()
+                        .border_color(rgba(0xca8a0455))
+                        .text_xs()
+                        .text_color(rgb(0xfde047))
+                        .child(msg),
+                )
+            })
+            // Scrollable main content
+            .child(
+                div()
+                    .id("analytics-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    // ── CARD 1: EBU R128 LOUDNESS & TRUE PEAK ────────────────────────
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(12.0))
+                            .bg(rgb(0x1a1c23))
+                            .border_1()
+                            .border_color(rgba(0xffffff16))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("1. EBU R128 Loudness & True Peak"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child(self.target_preset.description()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when_some(selected_id, |el, id| {
+                                                let cfg = target_cfg.clone();
+                                                el.child(
+                                                    Button::new("an-apply-loudness")
+                                                        .outline()
+                                                        .small()
+                                                        .label(format!(
+                                                            "Apply {} to Clip",
+                                                            cfg.target.short_label()
+                                                        ))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.emit(
+                                                                AnalyticsEvent::ApplyLoudnessTarget {
+                                                                    item_id: id,
+                                                                    config: cfg.clone(),
+                                                                },
+                                                            );
+                                                            this.notice = Some(format!(
+                                                                "Set per-clip 2-pass loudness target to {}.",
+                                                                cfg.target.label()
+                                                            ));
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("an-run-loudness")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(
+                                                        self.is_running || active_path.is_none(),
+                                                    )
+                                                    .label("Measure Loudness")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_loudness_analysis(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            // Target standard pills
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .mr_2()
+                                            .child("Target Standard:"),
+                                    )
+                                    .children(LoudnessTarget::PRESETS.iter().copied().map(|t| {
+                                        let active = self.target_preset == t;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "an-lt-{t:?}"
+                                        )))
+                                        .xsmall()
+                                        .label(t.label());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.target_preset = t;
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            // Visual LUFS meter + metrics when available
+                            .when_some(self.loudness_result.clone(), |el, m| {
+                                let meets = m.meets_target(&target_cfg, 1.0);
+                                let peak_clip = m.input_tp > target_tp + 0.1;
+                                // Normalize [-48, 0] LUFS to [0.0, 1.0]
+                                let bar_frac =
+                                    ((m.input_i + 48.0) / 48.0).clamp(0.0, 1.0) as f32;
+                                let target_frac =
+                                    ((target_i + 48.0) / 48.0).clamp(0.0, 1.0) as f32;
+
+                                let i_accent = if meets {
+                                    Some(rgb(0x4ade80))
+                                } else {
+                                    Some(rgb(0xfbbf24))
+                                };
+                                let tp_accent = if peak_clip {
+                                    Some(rgb(0xf87171))
+                                } else {
+                                    Some(rgb(0x4ade80))
+                                };
+
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        // Gauge bar
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(20.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(0x111216))
+                                                .border_1()
+                                                .border_color(rgba(0xffffff18))
+                                                .relative()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(bar_frac))
+                                                        .bg(if peak_clip {
+                                                            rgba(0xef444499)
+                                                        } else if meets {
+                                                            rgba(0x22c55e99)
+                                                        } else {
+                                                            rgba(0x3b82f699)
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .left(relative(target_frac))
+                                                        .w(px(2.0))
+                                                        .bg(rgb(0xfacc15)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("-48 LUFS")
+                                                .child(format!(
+                                                    "Target Marker: {target_i:.1} LUFS  ·  Status: {}",
+                                                    if meets {
+                                                        "Compliant ✓"
+                                                    } else if peak_clip {
+                                                        "True Peak Exceeds Ceiling"
+                                                    } else {
+                                                        "Outside ±1.0 LU Target"
+                                                    }
+                                                ))
+                                                .child("0 dBFS"),
+                                        )
+                                        // Metric tiles
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(self.metric_tile(
+                                                    "Integrated Loudness",
+                                                    format!("{:.2} LUFS", m.input_i),
+                                                    format!("Target: {target_i:.1} LUFS"),
+                                                    i_accent,
+                                                    cx,
+                                                ))
+                                                .child(self.metric_tile(
+                                                    "True Peak",
+                                                    format!("{:.2} dBTP", m.input_tp),
+                                                    format!("Ceiling: {target_tp:.1} dBTP"),
+                                                    tp_accent,
+                                                    cx,
+                                                ))
+                                                .child(self.metric_tile(
+                                                    "Loudness Range (LRA)",
+                                                    format!("{:.2} LU", m.input_lra),
+                                                    format!("Target LRA: {target_lra:.1} LU"),
+                                                    None,
+                                                    cx,
+                                                ))
+                                                .child(self.metric_tile(
+                                                    "Gain Offset",
+                                                    format!("{:+.2} dB", m.target_offset),
+                                                    format!("Thresh: {:.1} LUFS", m.input_thresh),
+                                                    None,
+                                                    cx,
+                                                )),
+                                        ),
+                                )
+                            }),
+                    )
+                    // ── CARD 2: SILENCE DETECTION ────────────────────────────────────
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(12.0))
+                            .bg(rgb(0x1a1c23))
+                            .border_1()
+                            .border_color(rgba(0xffffff16))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("2. Silence Detection"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Locate silent gaps or leading/trailing dead air using FFmpeg silencedetect."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when_some(suggested_trim, |el, (item_id, start, end)| {
+                                                el.child(
+                                                    Button::new("an-trim-silence")
+                                                        .outline()
+                                                        .small()
+                                                        .label("Trim Leading/Trailing Silence")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.emit(AnalyticsEvent::ApplyTrim {
+                                                                    item_id,
+                                                                    start,
+                                                                    end,
+                                                                });
+                                                                this.notice = Some(
+                                                                    "Applied non-silent trim range to queue clip.".into(),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("an-run-silence")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(
+                                                        self.is_running || active_path.is_none(),
+                                                    )
+                                                    .label("Scan Silence")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_silence_scan(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            // Threshold + min duration pills
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .mr_1()
+                                                    .child("Threshold:"),
+                                            )
+                                            .children([-30.0_f64, -40.0, -50.0, -60.0].into_iter().map(|db| {
+                                                let active = (self.silence_noise_db - db).abs() < 0.5;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "sil-db-{}",
+                                                    db as i32
+                                                )))
+                                                .xsmall()
+                                                .label(format!("{db:.0} dB"));
+                                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.silence_noise_db = db;
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .mr_1()
+                                                    .child("Min Duration:"),
+                                            )
+                                            .children([0.3_f64, 0.5, 1.0, 2.0].into_iter().map(|dur| {
+                                                let active = (self.silence_min_duration - dur).abs() < 0.05;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "sil-dur-{}",
+                                                    (dur * 10.0) as i32
+                                                )))
+                                                .xsmall()
+                                                .label(format!("{dur:.1}s"));
+                                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.silence_min_duration = dur;
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .when_some(self.silence_results.clone(), |el, intervals| {
+                                if intervals.is_empty() {
+                                    el.child(
+                                        div()
+                                            .p_3()
+                                            .rounded(px(8.0))
+                                            .bg(rgb(0x16181e))
+                                            .text_xs()
+                                            .text_color(rgb(0x86efac))
+                                            .child("No silence intervals detected above the configured minimum duration."),
+                                    )
+                                } else {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child(format!(
+                                                        "Found {} silent interval(s):",
+                                                        intervals.len()
+                                                    )),
+                                            )
+                                            .children(intervals.iter().enumerate().take(16).map(
+                                                |(idx, seg)| {
+                                                    let end_lbl = seg
+                                                        .end
+                                                        .map(format_duration)
+                                                        .unwrap_or_else(|| "EOF".to_string());
+                                                    let dur_lbl = seg
+                                                        .effective_duration()
+                                                        .map(|d| format!("{d:.2}s"))
+                                                        .unwrap_or_else(|| "to end".to_string());
+                                                    div()
+                                                        .px_3()
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(0x16181e))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_xs()
+                                                        .child(format!(
+                                                            "#{}  {} → {}",
+                                                            idx + 1,
+                                                            format_duration(seg.start),
+                                                            end_lbl
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_color(rgb(0xfbbf24))
+                                                                .child(format!("Duration: {dur_lbl}")),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                }
+                            }),
+                    )
+                    // ── CARD 3: VIDEO QUALITY METRICS (PSNR / SSIM / VMAF) ───────────
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(12.0))
+                            .bg(rgb(0x1a1c23))
+                            .border_1()
+                            .border_color(rgba(0xffffff16))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("3. Video Quality Comparison (PSNR / SSIM / VMAF)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Compare encoded output against original source (auto-scales mismatched resolutions via scale2ref)."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child({
+                                                let lbl = if !self.vmaf_available {
+                                                    "VMAF (unavailable)"
+                                                } else if self.include_vmaf {
+                                                    "VMAF: On"
+                                                } else {
+                                                    "VMAF: Off"
+                                                };
+                                                let btn = Button::new("an-vmaf-toggle")
+                                                    .xsmall()
+                                                    .disabled(!self.vmaf_available)
+                                                    .label(lbl);
+                                                let btn = if self.include_vmaf && self.vmaf_available
+                                                {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.include_vmaf = !this.include_vmaf;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child(
+                                                Button::new("an-run-quality")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(
+                                                        self.is_running
+                                                            || ref_path.is_none()
+                                                            || dist_path.is_none(),
+                                                    )
+                                                    .label("Measure Quality")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_quality_check(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            // Reference & Distorted selectors
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(240.0))
+                                            .p_3()
+                                            .rounded(px(8.0))
+                                            .bg(rgb(0x16181e))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Reference (Original)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(
+                                                                ref_path
+                                                                    .as_ref()
+                                                                    .and_then(|p| p.file_name())
+                                                                    .and_then(|n| n.to_str())
+                                                                    .unwrap_or("Not selected")
+                                                                    .to_string(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("an-pick-ref")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Choose…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_quality_file(true, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(240.0))
+                                            .p_3()
+                                            .rounded(px(8.0))
+                                            .bg(rgb(0x16181e))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Encoded / Distorted"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(
+                                                                dist_path
+                                                                    .as_ref()
+                                                                    .and_then(|p| p.file_name())
+                                                                    .and_then(|n| n.to_str())
+                                                                    .unwrap_or("Convert clip or choose file")
+                                                                    .to_string(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("an-pick-dist")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Choose…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_quality_file(false, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            // Results tiles
+                            .when_some(self.quality_result.clone(), |el, q| {
+                                let psnr_str = match q.psnr_avg {
+                                    Some(v) if v.is_infinite() => "∞ dB".to_string(),
+                                    Some(v) => format!("{v:.2} dB"),
+                                    None => "—".to_string(),
+                                };
+                                let ssim_str = match q.ssim_all {
+                                    Some(v) => format!("{v:.4} ({:.1}%)", v * 100.0),
+                                    None => "—".to_string(),
+                                };
+                                let vmaf_str = match q.vmaf {
+                                    Some(v) => format!("{v:.2} / 100"),
+                                    None => {
+                                        if self.include_vmaf {
+                                            "—".to_string()
+                                        } else {
+                                            "Skipped".to_string()
+                                        }
+                                    }
+                                };
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(self.metric_tile(
+                                            "PSNR (Average)",
+                                            psnr_str,
+                                            "> 40 dB is very high".into(),
+                                            Some(rgb(0x93c5fd)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "SSIM (All Planes)",
+                                            ssim_str,
+                                            "> 0.98 is near-transparent".into(),
+                                            Some(rgb(0x86efac)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "VMAF (Perceptual)",
+                                            vmaf_str,
+                                            "> 93 is visually transparent".into(),
+                                            q.vmaf.map(|_| rgb(0xc084fc)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "Overall Verdict",
+                                            q.quality_verdict().to_string(),
+                                            "Based on measured metrics".into(),
+                                            Some(rgb(0xfde047)),
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+    }
+}

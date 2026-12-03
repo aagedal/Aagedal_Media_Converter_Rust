@@ -1,0 +1,198 @@
+use crate::converter::CancelFlag;
+use amc_core::RcloneConfig;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use thiserror::Error;
+
+#[derive(Debug, Clone)]
+pub struct RcloneProgress {
+    pub fraction: f64,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub stage: String,
+}
+
+#[derive(Debug, Error)]
+pub enum UploadError {
+    #[error("Failed to start rclone: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("Remote name is empty. Configure an rclone remote first.")]
+    MissingRemote,
+    #[error("Upload cancelled")]
+    Cancelled,
+    #[error("rclone exited with code {code:?}: {stderr}")]
+    RcloneFailed { code: Option<i32>, stderr: String },
+}
+
+/// Lists configured `rclone` remotes (`rclone listremotes`), stripping the trailing colon.
+pub fn list_rclone_remotes(rclone_path: &Path) -> Result<Vec<String>, UploadError> {
+    let out = Command::new(rclone_path)
+        .arg("listremotes")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+
+    if !out.status.success() {
+        return Err(UploadError::RcloneFailed {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+
+    let remotes = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().trim_end_matches(':').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(remotes)
+}
+
+/// Parses an `rclone --stats-one-line` line such as:
+/// `2026/12/03 23:00:01 NOTICE: 12.34 MiB / 50.00 MiB, 25%, 4.20 MiB/s, ETA 9s`
+pub fn parse_rclone_stats_line(line: &str) -> Option<RcloneProgress> {
+    let pct_pos = line.find('%')?;
+    let before_pct = &line[..pct_pos];
+    let pct_token = before_pct
+        .rsplit(|c: char| c == ',' || c.is_whitespace())
+        .next()?
+        .trim();
+    let pct = pct_token.parse::<f64>().ok()?;
+
+    let after_pct = &line[pct_pos + 1..];
+    let mut speed = None;
+    let mut eta = None;
+    for part in after_pct.split(',') {
+        let p = part.trim();
+        if p.contains("/s") {
+            speed = Some(p.to_string());
+        } else if let Some(rest) = p.strip_prefix("ETA") {
+            let e = rest.trim();
+            if !e.is_empty() && e != "-" {
+                eta = Some(format!("ETA {e}"));
+            }
+        }
+    }
+
+    Some(RcloneProgress {
+        fraction: (pct / 100.0).clamp(0.0, 1.0),
+        speed,
+        eta,
+        stage: format!("Uploading ({pct:.0}%)"),
+    })
+}
+
+/// Runs `rclone copy` for a local file to the configured remote destination with live progress & cancellation.
+pub fn run_rclone_upload<F>(
+    rclone_path: &Path,
+    local_file: &Path,
+    config: &RcloneConfig,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<String, UploadError>
+where
+    F: FnMut(RcloneProgress),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadError::Cancelled);
+    }
+
+    let dest = config.destination_spec().ok_or(UploadError::MissingRemote)?;
+    let args = config
+        .build_copy_args(local_file)
+        .ok_or(UploadError::MissingRemote)?;
+
+    let mut child = Command::new(rclone_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let child_id = child.id();
+    let cancel_watch = Arc::clone(&cancel);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_watch = Arc::clone(&finished);
+
+    let watchdog = thread::spawn(move || {
+        while !finished_watch.load(Ordering::Relaxed) {
+            if cancel_watch.load(Ordering::Relaxed) {
+                terminate_pid(child_id);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(60));
+        }
+    });
+
+    let mut stderr_tail = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            if let Some(prog) = parse_rclone_stats_line(&line) {
+                on_progress(prog);
+            }
+            if stderr_tail.len() >= 10 {
+                stderr_tail.remove(0);
+            }
+            stderr_tail.push(line);
+        }
+    }
+
+    let status = child.wait()?;
+    finished.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadError::Cancelled);
+    }
+
+    if !status.success() {
+        return Err(UploadError::RcloneFailed {
+            code: status.code(),
+            stderr: stderr_tail.join("\n"),
+        });
+    }
+
+    let file_name = local_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let final_remote = if dest.ends_with(':') || dest.ends_with('/') {
+        format!("{dest}{file_name}")
+    } else {
+        format!("{dest}/{file_name}")
+    };
+
+    Ok(final_remote)
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    unsafe {
+        let _ = kill(pid as i32, SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_pid(_pid: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rclone_one_line_stats() {
+        let line = "2026/12/03 23:00:01 NOTICE: 12.34 MiB / 50.00 MiB, 25%, 4.20 MiB/s, ETA 9s";
+        let p = parse_rclone_stats_line(line).unwrap();
+        assert!((p.fraction - 0.25).abs() < 1e-6);
+        assert_eq!(p.speed.as_deref(), Some("4.20 MiB/s"));
+        assert_eq!(p.eta.as_deref(), Some("ETA 9s"));
+    }
+}
