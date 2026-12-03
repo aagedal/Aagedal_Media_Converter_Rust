@@ -1,0 +1,400 @@
+use amc_core::{
+    ConversionStatus, ExportPreset, PresetOptions, QueueItem, QueueItemId, format_bytes,
+    format_duration,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::path::Path;
+use std::sync::Arc;
+
+pub type QueueCardAction = Box<dyn Fn(QueueItemId, &mut Window, &mut App)>;
+
+pub struct QueueCardCallbacks {
+    pub on_select: QueueCardAction,
+    pub on_preview: QueueCardAction,
+    pub on_metadata: QueueCardAction,
+    pub on_reset: QueueCardAction,
+    pub on_remove: QueueCardAction,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_queue_card(
+    item: &QueueItem,
+    thumbnail: Option<Arc<RenderImage>>,
+    is_selected: bool,
+    output_dir: &Path,
+    global_preset: ExportPreset,
+    options: &PresetOptions,
+    filename_template: &str,
+    overwrite: bool,
+    callbacks: QueueCardCallbacks,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let id = item.id;
+    let source_name = item.file_name();
+    let expected_out = item.output_path.clone().unwrap_or_else(|| {
+        item.expected_output_path_with_template(
+            output_dir,
+            global_preset,
+            options,
+            filename_template,
+            overwrite,
+        )
+    });
+    let out_name = expected_out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output")
+        .to_string();
+
+    let (badge_bg, badge_fg) = match item.status {
+        ConversionStatus::Waiting => (rgba(0x3f3f46aa), rgb(0xd4d4d8)),
+        ConversionStatus::Converting => (rgba(0x2563eb44), rgb(0x93c5fd)),
+        ConversionStatus::Done => (rgba(0x16a34a44), rgb(0x86efac)),
+        ConversionStatus::Failed => (rgba(0xdc262644), rgb(0xfca5a5)),
+        ConversionStatus::Cancelled => (rgba(0xca8a0444), rgb(0xfde047)),
+    };
+
+    let mut info_parts = Vec::new();
+    if let Some(meta) = &item.metadata {
+        if let Some(dur) = meta.duration {
+            info_parts.push(format_duration(dur));
+        }
+        if let Some(size) = meta.size_bytes {
+            info_parts.push(format_bytes(size));
+        }
+        if let Some(v) = meta.video_format_summary() {
+            info_parts.push(v);
+        }
+        if let Some(a) = meta.audio_summary() {
+            info_parts.push(a);
+        }
+    } else if !item.metadata_loaded {
+        info_parts.push("Probing with ffprobe...".to_string());
+    } else {
+        info_parts.push("Metadata unavailable".to_string());
+    }
+    let info_line = info_parts.join("  •  ");
+
+    let mut progress_meta = Vec::new();
+    if let Some(speed) = &item.speed_label {
+        progress_meta.push(speed.clone());
+    }
+    if let Some(eta) = &item.eta_label {
+        progress_meta.push(eta.clone());
+    }
+    let progress_caption = if let Some(err) = &item.error_message {
+        err.clone()
+    } else if !progress_meta.is_empty() {
+        format!(
+            "{:.0}%  •  {}",
+            item.progress * 100.0,
+            progress_meta.join(" · ")
+        )
+    } else if item.status == ConversionStatus::Done {
+        "Completed".to_string()
+    } else {
+        item.effective_preset(global_preset)
+            .resolved_display_name(options)
+    };
+
+    let card_bg = if is_selected {
+        rgb(0x262933)
+    } else {
+        rgb(0x1e2026)
+    };
+    let card_border: Hsla = if is_selected {
+        theme.primary
+    } else {
+        rgba(0xffffff1a).into()
+    };
+
+    let trim_badge = if item.trim.start.is_some() || item.trim.end.is_some() {
+        let s = item.trim.start.unwrap_or(0.0);
+        let e_label = item
+            .trim
+            .end
+            .or_else(|| item.metadata.as_ref().and_then(|m| m.duration))
+            .map(format_duration)
+            .unwrap_or_else(|| "End".to_string());
+        Some(format!("Trim {}–{e_label}", format_duration(s)))
+    } else {
+        None
+    };
+    let crop_badge = item
+        .crop
+        .as_ref()
+        .filter(|c| !c.is_full_frame())
+        .map(|c| format!("Crop {}", c.short_label()));
+    let preset_override_badge = item
+        .preset_override
+        .map(|p| format!("Override: {}", p.display_name()));
+    let audio_badge = item
+        .audio_routing
+        .as_ref()
+        .and_then(|r| r.short_badge());
+
+    let progress_pct = match item.status {
+        ConversionStatus::Done => 100.0,
+        ConversionStatus::Converting => (item.progress * 100.0) as f32,
+        _ => 0.0,
+    };
+
+    let on_select = callbacks.on_select;
+    let on_preview = callbacks.on_preview;
+    let on_metadata = callbacks.on_metadata;
+    let on_reset = callbacks.on_reset;
+    let on_remove = callbacks.on_remove;
+
+    div()
+        .id(SharedString::from(format!("queue-card-{id}")))
+        .w_full()
+        .p_3()
+        .rounded(px(10.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .cursor_pointer()
+        .on_click(move |_, window, cx| {
+            on_select(id, window, cx);
+        })
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            // Thumbnail box (16:9 studio proportion)
+            div()
+                .w(px(120.0))
+                .h(px(68.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .bg(rgb(0x111216))
+                .border_1()
+                .border_color(rgba(0xffffff14))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(thumbnail, |el, thumb| {
+                    el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
+                })
+                .when(!item.metadata_loaded, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("..."),
+                    )
+                }),
+        )
+        .child(
+            // Right content stack (matches Swift VideoFileCellView 3-row layout)
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    // Row 1: source -> output + status pill
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(source_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("→"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0x93c5fd))
+                                        .truncate()
+                                        .child(out_name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(preset_override_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x06b6d433))
+                                            .text_xs()
+                                            .text_color(rgb(0x67e8f9))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(trim_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0xf59e0b33))
+                                            .text_xs()
+                                            .text_color(rgb(0xfcd34d))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(crop_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0xa855f733))
+                                            .text_xs()
+                                            .text_color(rgb(0xd8b4fe))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(audio_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x10b98133))
+                                            .text_xs()
+                                            .text_color(rgb(0x6ee7b7))
+                                            .child(label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(badge_bg)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(badge_fg)
+                                        .child(item.status.label()),
+                                ),
+                        ),
+                )
+                .child(
+                    // Row 2: progress bar + speed/ETA caption
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(
+                                    Progress::new(SharedString::from(format!("prog-{id}")))
+                                        .value(progress_pct),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if item.status == ConversionStatus::Failed {
+                                    Hsla::from(rgb(0xfca5a5))
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .max_w(px(240.0))
+                                .truncate()
+                                .child(progress_caption),
+                        ),
+                )
+                .child(
+                    // Row 3: media info + row actions
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(info_line),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new(SharedString::from(format!("preview-{id}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Preview")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_preview(id, window, cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("info-{id}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Info")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_metadata(id, window, cx);
+                                        }),
+                                )
+                                .when(item.status.is_terminal(), |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!("reset-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_reset(id, window, cx);
+                                            }),
+                                    )
+                                })
+                                .when(item.status != ConversionStatus::Converting, |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!("remove-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Remove")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_remove(id, window, cx);
+                                            }),
+                                    )
+                                }),
+                        ),
+                ),
+        )
+}

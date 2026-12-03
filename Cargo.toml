@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/amc-core",
+    "crates/amc-media",
+    "crates/amc-ui",
+    "crates/amc-app",
+]
+
+[workspace.package]
+version = "5.0.0-alpha.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Truls Aagedal"]
+
+[workspace.dependencies]
+amc-core = { path = "crates/amc-core" }
+amc-media = { path = "crates/amc-media" }
+amc-ui = { path = "crates/amc-ui" }
+
+gpui-kit = "0.12.0"
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+directories = "6.0"
+which = "7.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libloading = "0.8"
+rfd = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3.19"
+smallvec = "1.15"

@@ -1,0 +1,1095 @@
+use crate::audio_routing::AudioRoutingConfig;
+use crate::crop::CropRect;
+use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
+use crate::preset::{
+    AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
+    ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode, parse_shell_args,
+};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CommandBuildError {
+    #[error("End trim ({end:.3}s) must be greater than start trim ({start:.3}s)")]
+    InvalidTrimRange { start: f64, end: f64 },
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TrimPlan {
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+}
+
+impl TrimPlan {
+    pub fn normalized(start: Option<f64>, end: Option<f64>) -> Result<Self, CommandBuildError> {
+        let start = start.filter(|v| v.is_finite() && *v > 0.0005);
+        let end = end.filter(|v| v.is_finite() && *v > 0.0005);
+        if let (Some(s), Some(e)) = (start, end)
+            && e <= s {
+                return Err(CommandBuildError::InvalidTrimRange { start: s, end: e });
+            }
+        Ok(Self { start, end })
+    }
+
+    pub fn effective_duration(&self, source_duration: Option<f64>) -> Option<f64> {
+        let start = self.start.unwrap_or(0.0);
+        match (self.end, source_duration) {
+            (Some(e), _) => Some((e - start).max(0.0)),
+            (None, Some(dur)) => Some((dur - start).max(0.0)),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FfmpegCommand {
+    pub args: Vec<String>,
+    pub output_path: PathBuf,
+    pub effective_duration: Option<f64>,
+}
+
+pub struct FfmpegCommandBuilder;
+
+impl FfmpegCommandBuilder {
+    pub fn desqueeze_filter(max_short_edge: Option<u32>) -> String {
+        let base = "scale='trunc(ih*dar/2)*2:trunc(ih/2)*2',setsar=1/1";
+        match max_short_edge {
+            Some(max) => format!(
+                "{base},scale=w='if(lte(iw,ih),min({max},iw),-2)':h='if(lte(iw,ih),-2,min({max},ih))'"
+            ),
+            None => base.to_string(),
+        }
+    }
+
+    pub fn desqueeze_forced_16x9(width: u32, height: u32) -> String {
+        format!(
+            "scale='trunc(ih*dar/2)*2:trunc(ih/2)*2',setsar=1/1,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:-1:-1:color=black"
+        )
+    }
+
+    pub fn build(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
+        Self::build_with_crop(input, output, preset, options, trim, None, None, source_duration)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_crop(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        crop: Option<&CropRect>,
+        source_dimensions: Option<(u32, u32)>,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
+        Self::build_full(
+            input,
+            output,
+            preset,
+            options,
+            trim,
+            crop,
+            None,
+            source_dimensions,
+            source_duration,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        crop: Option<&CropRect>,
+        audio_routing: Option<&AudioRoutingConfig>,
+        source_dimensions: Option<(u32, u32)>,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
+        let trim = TrimPlan::normalized(trim.start, trim.end)?;
+        let effective_duration = trim.effective_duration(source_duration);
+
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-stats_period".into(),
+            "0.25".into(),
+        ];
+
+        // Input-side seek when trimming
+        if let Some(start) = trim.start {
+            args.push("-ss".into());
+            args.push(format!("{start:.3}"));
+        }
+
+        args.push("-i".into());
+        args.push(input.to_string_lossy().into_owned());
+
+        // Duration limit when end trim is set
+        if let Some(end) = trim.end {
+            let dur = end - trim.start.unwrap_or(0.0);
+            args.push("-t".into());
+            args.push(format!("{dur:.3}"));
+        }
+
+        Self::append_preset_args(&mut args, preset, options);
+
+        // Inject crop clause into the video filter graph when applicable
+        if preset.supports_video_filters()
+            && let Some(crop_rect) = crop
+            && let Some(crop_filter) = crop_rect.to_ffmpeg_filter(source_dimensions)
+        {
+            Self::inject_crop_filter(&mut args, &crop_filter);
+        }
+
+        // Apply custom audio track routing if configured
+        if let Some(routing) = audio_routing
+            && routing.is_custom()
+            && preset != ExportPreset::VideoLoop
+            && preset != ExportPreset::AnimatedStill
+        {
+            Self::apply_audio_routing(&mut args, preset, routing);
+        }
+
+        // Metadata handling
+        if options.preserve_metadata {
+            args.push("-map_metadata".into());
+            args.push("0".into());
+        } else {
+            args.push("-map_metadata".into());
+            args.push("-1".into());
+        }
+
+        args.push(output.to_string_lossy().into_owned());
+
+        Ok(FfmpegCommand {
+            args,
+            output_path: output.to_path_buf(),
+            effective_duration,
+        })
+    }
+
+    fn apply_audio_routing(
+        args: &mut Vec<String>,
+        preset: ExportPreset,
+        routing: &AudioRoutingConfig,
+    ) {
+        let enabled = routing.enabled_tracks();
+
+        // Remove default `-map 0:a?` / `-map 0:a` (and `-map 0` for stream copy -> re-map video explicitly)
+        let mut i = 0;
+        let mut removed_whole_map = false;
+        while i < args.len() {
+            if args[i] == "-map" && i + 1 < args.len() {
+                let target = args[i + 1].as_str();
+                if target == "0:a?" || target == "0:a" {
+                    args.drain(i..=i + 1);
+                    continue;
+                }
+                if target == "0" && preset == ExportPreset::StreamCopy {
+                    args.drain(i..=i + 1);
+                    removed_whole_map = true;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if removed_whole_map {
+            args.extend(["-map".into(), "0:v?".into()]);
+        }
+
+        if routing.mute_all || enabled.is_empty() {
+            // Strip existing audio codec/bitrate flags so FFmpeg doesn't warn on `-an`
+            let mut j = 0;
+            while j < args.len() {
+                if matches!(
+                    args[j].as_str(),
+                    "-c:a" | "-b:a" | "-ar" | "-ac"
+                ) && j + 1 < args.len()
+                {
+                    args.drain(j..=j + 1);
+                    continue;
+                }
+                j += 1;
+            }
+            if !args.iter().any(|a| a == "-an") {
+                args.push("-an".into());
+            }
+            return;
+        }
+
+        if routing.mixdown_to_stereo && enabled.len() >= 2 && preset != ExportPreset::StreamCopy {
+            let inputs: String = enabled
+                .iter()
+                .map(|t| format!("[0:a:{}]", t.source_audio_index))
+                .collect();
+            let graph = format!(
+                "{inputs}amix=inputs={}:duration=longest:normalize=0,aformat=channel_layouts=stereo[amc_aout]",
+                enabled.len()
+            );
+            args.extend(["-filter_complex".into(), graph, "-map".into(), "[amc_aout]".into()]);
+            return;
+        }
+
+        for (out_idx, track) in enabled.iter().enumerate() {
+            args.extend([
+                "-map".into(),
+                format!("0:a:{}", track.source_audio_index),
+            ]);
+            if preset != ExportPreset::StreamCopy
+                && let Some(ch) = track.downmix.channel_count()
+            {
+                args.extend([format!("-ac:a:{out_idx}"), ch.to_string()]);
+            }
+            if let Some(title) = track.custom_title.as_deref().filter(|t| !t.trim().is_empty()) {
+                args.extend([
+                    format!("-metadata:s:a:{out_idx}"),
+                    format!("title={}", title.trim()),
+                ]);
+            }
+        }
+    }
+
+    fn inject_crop_filter(args: &mut Vec<String>, crop_filter: &str) {
+        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+            && vf_idx + 1 < args.len()
+        {
+            let existing = &args[vf_idx + 1];
+            // Place crop right after the initial SAR desqueeze step so aspect ratios match oriented square pixels
+            let base_desqueeze = "scale='trunc(ih*dar/2)*2:trunc(ih/2)*2',setsar=1/1";
+            if let Some(rest) = existing.strip_prefix(base_desqueeze) {
+                args[vf_idx + 1] = format!("{base_desqueeze},{crop_filter}{rest}");
+            } else {
+                args[vf_idx + 1] = format!("{crop_filter},{existing}");
+            }
+        } else {
+            args.push("-vf".into());
+            args.push(crop_filter.to_string());
+        }
+    }
+
+    fn append_audio_args(
+        args: &mut Vec<String>,
+        format: CodecAudioFormat,
+        container: CodecContainer,
+        options: &PresetOptions,
+    ) {
+        let resolved = if format == CodecAudioFormat::Opus && container != CodecContainer::Mkv {
+            CodecAudioFormat::Aac
+        } else {
+            format
+        };
+        match resolved {
+            CodecAudioFormat::Aac => {
+                args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    options.audio_bitrate.ffmpeg_value().into(),
+                ]);
+            }
+            CodecAudioFormat::Opus => {
+                args.extend([
+                    "-c:a".into(),
+                    "libopus".into(),
+                    "-b:a".into(),
+                    options.audio_bitrate.ffmpeg_value().into(),
+                ]);
+            }
+            CodecAudioFormat::Pcm24 => {
+                args.extend(["-c:a".into(), "pcm_s24le".into()]);
+            }
+            CodecAudioFormat::Copy => {
+                args.extend(["-c:a".into(), "copy".into()]);
+            }
+        }
+    }
+
+    fn append_preset_args(args: &mut Vec<String>, preset: ExportPreset, options: &PresetOptions) {
+        match preset {
+            ExportPreset::VideoLoop => {
+                args.extend([
+                    "-bitexact".into(),
+                    "-bsf:v".into(),
+                    "filter_units=remove_types=6".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                    "-preset".into(),
+                    "slow".into(),
+                    "-crf".into(),
+                    "23".into(),
+                    "-minrate".into(),
+                    "3000k".into(),
+                    "-maxrate".into(),
+                    "9000k".into(),
+                    "-bufsize".into(),
+                    "18000k".into(),
+                    "-profile:v".into(),
+                    "main".into(),
+                    "-level:v".into(),
+                    "4.0".into(),
+                    "-an".into(),
+                    "-vf".into(),
+                    Self::desqueeze_filter(Some(1080)),
+                ]);
+            }
+            ExportPreset::VideoLoopWithSound => {
+                args.extend([
+                    "-bitexact".into(),
+                    "-bsf:v".into(),
+                    "filter_units=remove_types=6".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                    "-preset".into(),
+                    "slow".into(),
+                    "-crf".into(),
+                    "23".into(),
+                    "-minrate".into(),
+                    "3000k".into(),
+                    "-maxrate".into(),
+                    "9000k".into(),
+                    "-bufsize".into(),
+                    "18000k".into(),
+                    "-profile:v".into(),
+                    "main".into(),
+                    "-level:v".into(),
+                    "4.0".into(),
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "128k".into(),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                    "-vf".into(),
+                    Self::desqueeze_filter(Some(1080)),
+                ]);
+            }
+            ExportPreset::H264 => {
+                match options.hardware_accel {
+                    #[cfg(target_os = "macos")]
+                    HardwareAccel::VideoToolbox => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_videotoolbox".into(),
+                            "-b:v".into(),
+                            "10M".into(),
+                            "-profile:v".into(),
+                            "high".into(),
+                            "-pix_fmt".into(),
+                            "yuv420p".into(),
+                        ]);
+                    }
+                    HardwareAccel::Nvenc => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_nvenc".into(),
+                            "-cq".into(),
+                            options.quality.h264_crf().to_string(),
+                            "-preset".into(),
+                            "p5".into(),
+                            "-pix_fmt".into(),
+                            "yuv420p".into(),
+                        ]);
+                    }
+                    HardwareAccel::Vaapi => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_vaapi".into(),
+                            "-qp".into(),
+                            options.quality.h264_crf().to_string(),
+                        ]);
+                    }
+                    HardwareAccel::Software => {
+                        args.extend([
+                            "-c:v".into(),
+                            "libx264".into(),
+                            "-crf".into(),
+                            options.quality.h264_crf().to_string(),
+                            "-preset".into(),
+                            options.speed.x26x_preset().into(),
+                            "-profile:v".into(),
+                            "high".into(),
+                            "-pix_fmt".into(),
+                            "yuv420p".into(),
+                        ]);
+                    }
+                }
+                if options.container != CodecContainer::Mkv {
+                    args.extend(["-movflags".into(), "+faststart".into()]);
+                }
+                args.extend([
+                    "-vf".into(),
+                    Self::desqueeze_filter(options.resolution_limit.max_short_edge()),
+                    "-map".into(),
+                    "0:v:0".into(),
+                ]);
+                Self::append_audio_args(args, options.audio_format, options.container, options);
+                args.extend(["-map".into(), "0:a?".into()]);
+            }
+            ExportPreset::H265 => {
+                match options.hardware_accel {
+                    #[cfg(target_os = "macos")]
+                    HardwareAccel::VideoToolbox => {
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_videotoolbox".into(),
+                            "-b:v".into(),
+                            "10M".into(),
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                            "-pix_fmt".into(),
+                            "p010le".into(),
+                        ]);
+                    }
+                    HardwareAccel::Nvenc => {
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_nvenc".into(),
+                            "-cq".into(),
+                            options.quality.h265_crf().to_string(),
+                            "-preset".into(),
+                            "p5".into(),
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                            "-pix_fmt".into(),
+                            "p010le".into(),
+                        ]);
+                    }
+                    HardwareAccel::Vaapi => {
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_vaapi".into(),
+                            "-qp".into(),
+                            options.quality.h265_crf().to_string(),
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                        ]);
+                    }
+                    HardwareAccel::Software => {
+                        args.extend([
+                            "-c:v".into(),
+                            "libx265".into(),
+                            "-crf".into(),
+                            options.quality.h265_crf().to_string(),
+                            "-preset".into(),
+                            options.speed.x26x_preset().into(),
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                            "-pix_fmt".into(),
+                            "yuv420p10le".into(),
+                        ]);
+                    }
+                }
+                if options.container != CodecContainer::Mkv {
+                    args.extend(["-movflags".into(), "+faststart".into()]);
+                }
+                args.extend([
+                    "-vf".into(),
+                    Self::desqueeze_filter(options.resolution_limit.max_short_edge()),
+                    "-map".into(),
+                    "0:v:0".into(),
+                ]);
+                Self::append_audio_args(args, options.audio_format, options.container, options);
+                args.extend(["-map".into(), "0:a?".into()]);
+            }
+            ExportPreset::Av1 => {
+                args.extend([
+                    "-c:v".into(),
+                    "libsvtav1".into(),
+                    "-crf".into(),
+                    options.quality.av1_crf().to_string(),
+                    "-preset".into(),
+                    options.speed.svtav1_preset().to_string(),
+                    "-pix_fmt".into(),
+                    "yuv420p10le".into(),
+                    "-vf".into(),
+                    Self::desqueeze_filter(options.resolution_limit.max_short_edge()),
+                    "-map".into(),
+                    "0:v:0".into(),
+                ]);
+                Self::append_audio_args(args, options.audio_format, options.container, options);
+                args.extend(["-map".into(), "0:a?".into()]);
+                if options.container != CodecContainer::Mkv {
+                    args.extend(["-movflags".into(), "+faststart".into()]);
+                }
+            }
+            ExportPreset::Vp9 => {
+                args.extend([
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-c:v".into(),
+                    "libvpx-vp9".into(),
+                    "-crf".into(),
+                    options.quality.av1_crf().to_string(),
+                    "-b:v".into(),
+                    "0".into(),
+                    "-row-mt".into(),
+                    "1".into(),
+                    "-cpu-used".into(),
+                    "2".into(),
+                    "-vf".into(),
+                    Self::desqueeze_filter(options.resolution_limit.max_short_edge()),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-c:a".into(),
+                    "libopus".into(),
+                    "-b:a".into(),
+                    options.audio_bitrate.ffmpeg_value().into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                ]);
+            }
+            ExportPreset::ProRes => {
+                #[cfg(target_os = "macos")]
+                if options.hardware_accel == HardwareAccel::VideoToolbox {
+                    args.extend([
+                        "-pix_fmt".into(),
+                        options.prores_profile.pixel_format().into(),
+                        "-c:v".into(),
+                        "prores_videotoolbox".into(),
+                        "-profile:v".into(),
+                        options.prores_profile.videotoolbox_name().into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-pix_fmt".into(),
+                        options.prores_profile.pixel_format().into(),
+                        "-c:v".into(),
+                        "prores_ks".into(),
+                        "-profile:v".into(),
+                        options.prores_profile.ks_profile_index().into(),
+                    ]);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    args.extend([
+                        "-pix_fmt".into(),
+                        options.prores_profile.pixel_format().into(),
+                        "-c:v".into(),
+                        "prores_ks".into(),
+                        "-profile:v".into(),
+                        options.prores_profile.ks_profile_index().into(),
+                    ]);
+                }
+                args.extend([
+                    "-vf".into(),
+                    Self::desqueeze_filter(None),
+                    "-c:a".into(),
+                    "pcm_s24le".into(),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                ]);
+            }
+            ExportPreset::DnxHr => {
+                args.extend([
+                    "-pix_fmt".into(),
+                    options.dnxhr_profile.pixel_format().into(),
+                    "-c:v".into(),
+                    "dnxhd".into(),
+                    "-profile:v".into(),
+                    options.dnxhr_profile.ffmpeg_profile().into(),
+                    "-vf".into(),
+                    Self::desqueeze_filter(None),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-c:a".into(),
+                    "pcm_s24le".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                ]);
+                if options.dnxhr_container == DnxHrContainer::Mxf {
+                    args.extend(["-ar".into(), "48000".into()]);
+                }
+            }
+            ExportPreset::CineForm => {
+                args.extend([
+                    "-pix_fmt".into(),
+                    "yuv422p10le".into(),
+                    "-c:v".into(),
+                    "cfhd".into(),
+                    "-quality".into(),
+                    "film1".into(),
+                    "-vf".into(),
+                    format!(
+                        "{},pad=w=ceil(iw/16)*16:h=ih:x=(ow-iw)/2",
+                        Self::desqueeze_filter(None)
+                    ),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-c:a".into(),
+                    "pcm_s24le".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                ]);
+            }
+            ExportPreset::LosslessFfv1 => {
+                args.extend([
+                    "-c:v".into(),
+                    "ffv1".into(),
+                    "-level".into(),
+                    "3".into(),
+                    "-coder".into(),
+                    "1".into(),
+                    "-context".into(),
+                    "1".into(),
+                    "-slicecrc".into(),
+                    "1".into(),
+                    "-c:a".into(),
+                    "pcm_f64le".into(),
+                    "-map".into(),
+                    "0:v:0?".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                ]);
+            }
+            ExportPreset::TvHevc => {
+                let vf = match options.tv_resolution.dimensions() {
+                    Some((w, h)) => Self::desqueeze_forced_16x9(w, h),
+                    None => Self::desqueeze_filter(None),
+                };
+                args.extend([
+                    "-pix_fmt".into(),
+                    "yuv422p10le".into(),
+                    "-c:v".into(),
+                    "libx265".into(),
+                    "-b:v".into(),
+                    options.tv_resolution.bitrate().into(),
+                    "-tag:v".into(),
+                    "hvc1".into(),
+                    "-c:a".into(),
+                    "pcm_s24le".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                ]);
+                Self::append_tv_vf_and_fps(args, vf, options.tv_framerate);
+            }
+            ExportPreset::TvAvcIntra => {
+                let (w, h) = options.tv_resolution.dimensions().unwrap_or((1920, 1080));
+                let vf = Self::desqueeze_forced_16x9(w, h);
+                args.extend([
+                    "-pix_fmt".into(),
+                    "yuv422p10le".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-b:v".into(),
+                    "100M".into(),
+                    "-g".into(),
+                    "1".into(),
+                    "-bf".into(),
+                    "0".into(),
+                    "-profile:v".into(),
+                    "high422".into(),
+                    "-level:v".into(),
+                    "4.1".into(),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                    "-c:a".into(),
+                    "pcm_s24le".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                ]);
+                Self::append_tv_vf_and_fps(args, vf, options.tv_framerate);
+            }
+            ExportPreset::XdcamHd422 => {
+                let vf = Self::desqueeze_forced_16x9(1920, 1080);
+                args.extend([
+                    "-pix_fmt".into(),
+                    "yuv422p".into(),
+                    "-c:v".into(),
+                    "mpeg2video".into(),
+                    "-profile:v".into(),
+                    "0".into(),
+                    "-level:v".into(),
+                    "2".into(),
+                    "-b:v".into(),
+                    "50M".into(),
+                    "-minrate".into(),
+                    "50M".into(),
+                    "-maxrate".into(),
+                    "50M".into(),
+                    "-bufsize".into(),
+                    "17825792".into(),
+                    "-g".into(),
+                    "12".into(),
+                    "-bf".into(),
+                    "2".into(),
+                    "-flags".into(),
+                    "+cgop".into(),
+                    "-vf".into(),
+                    vf,
+                    "-r".into(),
+                    "25".into(),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                    "-c:a".into(),
+                    "pcm_s24le".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-f".into(),
+                    "mxf".into(),
+                ]);
+            }
+            ExportPreset::Proxy => {
+                match options.proxy_codec {
+                    ProxyCodec::Hevc => {
+                        args.extend([
+                            "-pix_fmt".into(),
+                            "yuv420p10le".into(),
+                            "-c:v".into(),
+                            "libx265".into(),
+                            "-crf".into(),
+                            "26".into(),
+                            "-preset".into(),
+                            "fast".into(),
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                        ]);
+                    }
+                    ProxyCodec::ProRes => {
+                        args.extend([
+                            "-pix_fmt".into(),
+                            "yuv422p10le".into(),
+                            "-c:v".into(),
+                            "prores_ks".into(),
+                            "-profile:v".into(),
+                            "0".into(),
+                        ]);
+                    }
+                    ProxyCodec::Dnxhd => {
+                        args.extend([
+                            "-pix_fmt".into(),
+                            "yuv422p".into(),
+                            "-c:v".into(),
+                            "dnxhd".into(),
+                            "-profile:v".into(),
+                            "dnxhr_lb".into(),
+                        ]);
+                    }
+                }
+                args.extend([
+                    "-vf".into(),
+                    Self::desqueeze_filter(options.proxy_resolution.max_short_edge()),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-c:a".into(),
+                    "pcm_s24le".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-map".into(),
+                    "0:a?".into(),
+                ]);
+            }
+            ExportPreset::StreamCopy => {
+                args.extend([
+                    "-map".into(),
+                    "0".into(),
+                    "-c".into(),
+                    "copy".into(),
+                    "-map".into(),
+                    "-0:s?".into(),
+                    "-copy_unknown".into(),
+                ]);
+            }
+            ExportPreset::AudioOnly => {
+                args.push("-vn".into());
+                match options.audio_only_format {
+                    AudioOnlyFormat::Wav => {
+                        args.extend(["-c:a".into(), "pcm_s24le".into()]);
+                    }
+                    AudioOnlyFormat::Flac => {
+                        args.extend(["-c:a".into(), "flac".into()]);
+                    }
+                    AudioOnlyFormat::Aac => {
+                        args.extend([
+                            "-c:a".into(),
+                            "aac".into(),
+                            "-b:a".into(),
+                            options.audio_bitrate.ffmpeg_value().into(),
+                        ]);
+                    }
+                    AudioOnlyFormat::Mp3 => {
+                        args.extend([
+                            "-c:a".into(),
+                            "libmp3lame".into(),
+                            "-b:a".into(),
+                            options.audio_bitrate.ffmpeg_value().into(),
+                        ]);
+                    }
+                    AudioOnlyFormat::Opus => {
+                        args.extend([
+                            "-c:a".into(),
+                            "libopus".into(),
+                            "-b:a".into(),
+                            options.audio_bitrate.ffmpeg_value().into(),
+                        ]);
+                    }
+                }
+            }
+            ExportPreset::AnimatedStill => match options.animated_still_format {
+                AnimatedStillFormat::Avif => {
+                    args.extend([
+                        "-pix_fmt".into(),
+                        "yuv420p10le".into(),
+                        "-c:v".into(),
+                        "libsvtav1".into(),
+                        "-preset".into(),
+                        "6".into(),
+                        "-crf".into(),
+                        "28".into(),
+                        "-an".into(),
+                        "-vf".into(),
+                        Self::desqueeze_filter(Some(900)),
+                    ]);
+                }
+                AnimatedStillFormat::Gif => {
+                    args.extend([
+                        "-vf".into(),
+                        "fps=15,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle".into(),
+                        "-loop".into(),
+                        "0".into(),
+                        "-an".into(),
+                    ]);
+                }
+                AnimatedStillFormat::Apng => {
+                    args.extend([
+                        "-plays".into(),
+                        "0".into(),
+                        "-vf".into(),
+                        Self::desqueeze_filter(Some(900)),
+                        "-an".into(),
+                    ]);
+                }
+                AnimatedStillFormat::Webp => {
+                    args.extend([
+                        "-c:v".into(),
+                        "libwebp".into(),
+                        "-lossless".into(),
+                        "0".into(),
+                        "-q:v".into(),
+                        "75".into(),
+                        "-loop".into(),
+                        "0".into(),
+                        "-vf".into(),
+                        Self::desqueeze_filter(Some(900)),
+                        "-an".into(),
+                    ]);
+                }
+            },
+            ExportPreset::Custom1
+            | ExportPreset::Custom2
+            | ExportPreset::Custom3
+            | ExportPreset::Custom4
+            | ExportPreset::Custom5 => {
+                if let Some(idx) = preset.custom_slot_index()
+                    && let Some(slot) = options.custom_slots.get(idx)
+                {
+                    args.extend(parse_shell_args(&slot.ffmpeg_args));
+                }
+            }
+        }
+    }
+
+    fn append_tv_vf_and_fps(args: &mut Vec<String>, base_vf: String, mode: TvFramerateMode) {
+        match mode {
+            TvFramerateMode::Source => {
+                args.extend(["-vf".into(), base_vf]);
+            }
+            TvFramerateMode::P25 => {
+                args.extend(["-vf".into(), base_vf, "-r".into(), "25".into()]);
+            }
+            TvFramerateMode::P50 => {
+                args.extend(["-vf".into(), base_vf, "-r".into(), "50".into()]);
+            }
+            TvFramerateMode::I50 => {
+                args.extend([
+                    "-flags".into(),
+                    "+ilme+ildct".into(),
+                    "-r".into(),
+                    "25".into(),
+                    "-vf".into(),
+                    format!("{base_vf},fps=50,tinterlace=interleave_top,fieldorder=tff"),
+                ]);
+            }
+            TvFramerateMode::P2997 => {
+                args.extend(["-vf".into(), base_vf, "-r".into(), "30000/1001".into()]);
+            }
+            TvFramerateMode::P5994 => {
+                args.extend(["-vf".into(), base_vf, "-r".into(), "60000/1001".into()]);
+            }
+            TvFramerateMode::I5994 => {
+                args.extend([
+                    "-flags".into(),
+                    "+ilme+ildct".into(),
+                    "-r".into(),
+                    "30000/1001".into(),
+                    "-vf".into(),
+                    format!("{base_vf},fps=60000/1001,tinterlace=interleave_top,fieldorder=tff"),
+                ]);
+            }
+        }
+    }
+}
+
+/// Computes the target output path for `source` in `output_dir` using the default template.
+pub fn resolve_output_path(
+    source: &Path,
+    output_dir: &Path,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    custom_stem: Option<&str>,
+    overwrite: bool,
+) -> PathBuf {
+    resolve_output_path_with_template(
+        source,
+        output_dir,
+        preset,
+        options,
+        DEFAULT_FILENAME_TEMPLATE,
+        custom_stem,
+        overwrite,
+    )
+}
+
+/// Computes the target output path using a configurable filename template (`{name}{suffix}`).
+pub fn resolve_output_path_with_template(
+    source: &Path,
+    output_dir: &Path,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    filename_template: &str,
+    custom_stem: Option<&str>,
+    overwrite: bool,
+) -> PathBuf {
+    let stem = custom_stem
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let base = source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("output");
+            let suffix = preset.file_suffix(options);
+            let preset_tag = suffix.trim_start_matches('_');
+            let res_label = options
+                .resolution_limit
+                .max_short_edge()
+                .map(|h| format!("{h}p"));
+            render_filename_stem(
+                filename_template,
+                base,
+                &suffix,
+                preset_tag,
+                res_label.as_deref(),
+            )
+        });
+
+    let ext = preset.output_extension(options, Some(source));
+    let candidate = output_dir.join(format!("{stem}.{ext}"));
+
+    if overwrite || (!candidate.exists() && candidate != source) {
+        return candidate;
+    }
+
+    for n in 1..10_000u32 {
+        let numbered = output_dir.join(format!("{stem}_{n}.{ext}"));
+        if !numbered.exists() && numbered != source {
+            return numbered;
+        }
+    }
+    candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_h264_command_with_trim() {
+        let opts = PresetOptions::default();
+        let trim = TrimPlan {
+            start: Some(2.5),
+            end: Some(10.0),
+        };
+        let cmd = FfmpegCommandBuilder::build(
+            Path::new("/tmp/clip.mov"),
+            Path::new("/tmp/clip_h264.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &trim,
+            Some(30.0),
+        )
+        .unwrap();
+
+        assert!(cmd.args.contains(&"-ss".to_string()));
+        assert!(cmd.args.contains(&"2.500".to_string()));
+        assert!(cmd.args.contains(&"-t".to_string()));
+        assert!(cmd.args.contains(&"7.500".to_string()));
+        assert!(cmd.args.contains(&"libx264".to_string()));
+        assert_eq!(cmd.effective_duration, Some(7.5));
+    }
+
+    #[test]
+    fn rejects_inverted_trim_range() {
+        let opts = PresetOptions::default();
+        let trim = TrimPlan {
+            start: Some(12.0),
+            end: Some(5.0),
+        };
+        let err = FfmpegCommandBuilder::build(
+            Path::new("/tmp/clip.mov"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &trim,
+            Some(30.0),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CommandBuildError::InvalidTrimRange { .. }));
+    }
+
+    #[test]
+    fn stream_copy_keeps_source_extension() {
+        let opts = PresetOptions::default();
+        let out = resolve_output_path(
+            Path::new("/nonexistent/test.mkv"),
+            Path::new("/nonexistent"),
+            ExportPreset::StreamCopy,
+            &opts,
+            None,
+            true,
+        );
+        assert_eq!(out, PathBuf::from("/nonexistent/test_copy.mkv"));
+    }
+}

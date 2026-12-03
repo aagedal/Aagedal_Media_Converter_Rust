@@ -1,0 +1,844 @@
+use amc_core::{
+    CropAspectPreset, CropRect, QueueItemId, TrimPlan, format_duration, format_timecode,
+};
+use amc_media::{MpvFrame, MpvPlayer, MpvState, extract_filmstrip_png};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use image::{Frame, RgbaImage};
+use smallvec::smallvec;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub enum MpvPreviewEvent {
+    TrimChanged {
+        item_id: QueueItemId,
+        trim: TrimPlan,
+    },
+    CropChanged {
+        item_id: QueueItemId,
+        crop: Option<CropRect>,
+    },
+}
+
+/// Converts an RGBA8 `MpvFrame` into a GPUI `RenderImage` ready to paint via `img(...)`.
+pub fn mpv_frame_to_render_image(mut frame: MpvFrame) -> Option<Arc<RenderImage>> {
+    for px in frame.rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2); // RGBA -> BGRA for GPUI RenderImage
+    }
+    let buf = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(buf)])))
+}
+
+/// Converts PNG bytes into a GPUI `RenderImage`.
+pub fn png_bytes_to_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut rgba = image::load_from_memory(png).ok()?.into_rgba8();
+    for px in rgba.as_flat_samples_mut().samples.as_chunks_mut::<4>().0 {
+        px.swap(0, 2); // RGBA -> BGRA for GPUI RenderImage
+    }
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba)])))
+}
+
+pub struct MpvPreviewView {
+    focus_handle: FocusHandle,
+    player: Option<Arc<Mutex<MpvPlayer>>>,
+    init_error: Option<String>,
+    current_frame: Option<Arc<RenderImage>>,
+    filmstrip: Option<Arc<RenderImage>>,
+    state: MpvState,
+    active_item_id: Option<QueueItemId>,
+    loaded_file: Option<PathBuf>,
+    source_fps: f64,
+    source_dimensions: Option<(u32, u32)>,
+    trim: TrimPlan,
+    crop: Option<CropRect>,
+    /// Tracks the latest painted bounds of the filmstrip timeline for accurate click-to-seek.
+    timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    _poll_task: Option<Task<()>>,
+}
+
+impl EventEmitter<MpvPreviewEvent> for MpvPreviewView {}
+
+impl MpvPreviewView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let (player, init_error) = match MpvPlayer::new() {
+            Ok(p) => (Some(Arc::new(Mutex::new(p))), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+
+        let mut view = Self {
+            focus_handle: cx.focus_handle(),
+            player,
+            init_error,
+            current_frame: None,
+            filmstrip: None,
+            state: MpvState::default(),
+            active_item_id: None,
+            loaded_file: None,
+            source_fps: 25.0,
+            source_dimensions: None,
+            trim: TrimPlan::default(),
+            crop: None,
+            timeline_bounds: Rc::new(Cell::new(Bounds::default())),
+            _poll_task: None,
+        };
+
+        if view.player.is_some() {
+            view.start_render_loop(cx);
+        }
+
+        view
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.player.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_item(
+        &mut self,
+        item_id: QueueItemId,
+        path: &Path,
+        fps: Option<f64>,
+        dimensions: Option<(u32, u32)>,
+        duration: Option<f64>,
+        trim: TrimPlan,
+        crop: Option<CropRect>,
+        ffmpeg_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_item_id = Some(item_id);
+        self.loaded_file = Some(path.to_path_buf());
+        self.source_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(25.0);
+        self.source_dimensions = dimensions;
+        self.trim = trim.clone();
+        self.crop = crop;
+        self.filmstrip = None;
+
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            if let Err(err) = guard.load_file(path) {
+                tracing::warn!("libmpv load_file failed: {err}");
+                self.init_error = Some(err.to_string());
+            } else {
+                self.init_error = None;
+                let _ = guard.set_ab_loop(trim.start, trim.end);
+                if let Some(s) = trim.start {
+                    let _ = guard.seek_absolute(s);
+                }
+            }
+        }
+
+        // Generate filmstrip asynchronously on background thread
+        if let Some(ffmpeg) = ffmpeg_path {
+            let clip_path = path.to_path_buf();
+            cx.spawn(async move |this, cx| {
+                let strip = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_filmstrip_png(&ffmpeg, &clip_path, duration, 8, 96, 54)
+                            .ok()
+                            .and_then(|png| png_bytes_to_render_image(&png))
+                    })
+                    .await;
+
+                if let Some(img) = strip {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_item_id == Some(item_id) {
+                            view.filmstrip = Some(img);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
+        cx.notify();
+    }
+
+    /// Synchronizes trim/crop when changed externally (e.g. reset or another item selected).
+    pub fn sync_item_edits(&mut self, item_id: QueueItemId, trim: TrimPlan, crop: Option<CropRect>, cx: &mut Context<Self>) {
+        if self.active_item_id != Some(item_id) {
+            return;
+        }
+        self.trim = trim.clone();
+        self.crop = crop;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_ab_loop(trim.start, trim.end);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.toggle_pause();
+            self.state = guard.state();
+        }
+        cx.notify();
+    }
+
+    pub fn shuttle_jkl(&mut self, dir: i8, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            let _ = guard.shuttle_jkl(dir);
+            self.state = guard.state();
+        }
+        cx.notify();
+    }
+
+    pub fn step_frame(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = if forward {
+                guard.frame_step()
+            } else {
+                guard.frame_back_step()
+            };
+            self.state = guard.state();
+        }
+        cx.notify();
+    }
+
+    pub fn seek_absolute(&mut self, secs: f64, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.seek_absolute(secs);
+            self.state = guard.state();
+        }
+        cx.notify();
+    }
+
+    fn set_trim_in(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        let pos = self.state.position.max(0.0);
+        let mut next = self.trim.clone();
+        next.start = if pos <= 0.02 { None } else { Some(pos) };
+        if let (Some(s), Some(e)) = (next.start, next.end)
+            && e <= s + 0.05
+        {
+            next.end = None;
+        }
+        self.apply_trim(item_id, next, cx);
+    }
+
+    fn set_trim_out(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        let pos = self.state.position.max(0.0);
+        if pos <= 0.05 {
+            return;
+        }
+        let mut next = self.trim.clone();
+        next.end = Some(pos);
+        if let (Some(s), Some(e)) = (next.start, next.end)
+            && s >= e - 0.05
+        {
+            next.start = None;
+        }
+        self.apply_trim(item_id, next, cx);
+    }
+
+    fn clear_trim(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        self.apply_trim(item_id, TrimPlan::default(), cx);
+    }
+
+    fn apply_trim(&mut self, item_id: QueueItemId, trim: TrimPlan, cx: &mut Context<Self>) {
+        self.trim = trim.clone();
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_ab_loop(trim.start, trim.end);
+        }
+        cx.emit(MpvPreviewEvent::TrimChanged { item_id, trim });
+        cx.notify();
+    }
+
+    fn select_crop_aspect(&mut self, aspect: CropAspectPreset, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        let (src_w, src_h) = self.source_dimensions.unwrap_or((1920, 1080));
+        let next = if aspect == CropAspectPreset::Original {
+            None
+        } else {
+            CropRect::centered_for_aspect(src_w, src_h, aspect)
+        };
+        self.crop = next.clone();
+        cx.emit(MpvPreviewEvent::CropChanged {
+            item_id,
+            crop: next,
+        });
+        cx.notify();
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.platform
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "space" => self.toggle_pause(cx),
+            "j" => self.shuttle_jkl(-1, cx),
+            "k" => self.shuttle_jkl(0, cx),
+            "l" => self.shuttle_jkl(1, cx),
+            "i" => self.set_trim_in(cx),
+            "o" => self.set_trim_out(cx),
+            "left" => self.step_frame(false, cx),
+            "right" => self.step_frame(true, cx),
+            "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
+            "end" => {
+                let target = self.trim.end.unwrap_or(self.state.duration);
+                self.seek_absolute(target, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn start_render_loop(&mut self, cx: &mut Context<Self>) {
+        let Some(player) = self.player.clone() else {
+            return;
+        };
+
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+
+                let player_bg = player.clone();
+                let tick = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Ok(guard) = player_bg.lock() else {
+                            return None;
+                        };
+                        let state = guard.state();
+                        let frame = if guard.has_frame_update() {
+                            guard
+                                .render_rgba(640, 360)
+                                .ok()
+                                .and_then(mpv_frame_to_render_image)
+                        } else {
+                            None
+                        };
+                        Some((state, frame))
+                    })
+                    .await;
+
+                let Some((state, maybe_frame)) = tick else {
+                    continue;
+                };
+
+                let updated = this.update(cx, |view, cx| {
+                    let changed = maybe_frame.is_some()
+                        || (view.state.position - state.position).abs() > 0.02
+                        || view.state.paused != state.paused
+                        || (view.state.speed - state.speed).abs() > 0.01
+                        || view.state.reverse != state.reverse
+                        || (view.state.duration - state.duration).abs() > 0.05;
+                    view.state = state;
+                    if let Some(img) = maybe_frame {
+                        view.current_frame = Some(img);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+
+        self._poll_task = Some(task);
+    }
+
+    /// Renders the visual crop overlay box positioned accurately inside the letterboxed viewport.
+    fn render_crop_overlay(&self, viewport_w: f32, viewport_h: f32) -> Option<AnyElement> {
+        let crop = self.crop.as_ref()?;
+        if crop.is_full_frame() {
+            return None;
+        }
+        let (src_w, src_h) = self.source_dimensions.unwrap_or((1920, 1080));
+        let src_aspect = (src_w.max(1) as f32) / (src_h.max(1) as f32);
+        let vp_aspect = viewport_w / viewport_h;
+
+        let (pic_w, pic_h) = if src_aspect > vp_aspect {
+            (viewport_w, viewport_w / src_aspect)
+        } else {
+            (viewport_h * src_aspect, viewport_h)
+        };
+        let pic_x = (viewport_w - pic_w) * 0.5;
+        let pic_y = (viewport_h - pic_h) * 0.5;
+
+        let cx0 = pic_x + (crop.x as f32) * pic_w;
+        let cy0 = pic_y + (crop.y as f32) * pic_h;
+        let cw = (crop.width as f32) * pic_w;
+        let ch = (crop.height as f32) * pic_h;
+
+        let dim = rgba(0x00000099);
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                // Top mask
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(pic_x))
+                        .top(px(pic_y))
+                        .w(px(pic_w))
+                        .h(px((cy0 - pic_y).max(0.0)))
+                        .bg(dim),
+                )
+                // Bottom mask
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(pic_x))
+                        .top(px(cy0 + ch))
+                        .w(px(pic_w))
+                        .h(px(((pic_y + pic_h) - (cy0 + ch)).max(0.0)))
+                        .bg(dim),
+                )
+                // Left mask
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(pic_x))
+                        .top(px(cy0))
+                        .w(px((cx0 - pic_x).max(0.0)))
+                        .h(px(ch))
+                        .bg(dim),
+                )
+                // Right mask
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(cx0 + cw))
+                        .top(px(cy0))
+                        .w(px(((pic_x + pic_w) - (cx0 + cw)).max(0.0)))
+                        .h(px(ch))
+                        .bg(dim),
+                )
+                // Crisp crop frame border
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(cx0))
+                        .top(px(cy0))
+                        .w(px(cw))
+                        .h(px(ch))
+                        .border_2()
+                        .border_color(rgb(0xf59e0b)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for MpvPreviewView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_focused = self.focus_handle.is_focused(window);
+        let dur = self.state.duration.max(0.0);
+        let pos_frac = if dur > 0.0 {
+            (self.state.position / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let in_frac = if dur > 0.0 {
+            (self.trim.start.unwrap_or(0.0) / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let out_frac = if dur > 0.0 {
+            (self.trim.end.unwrap_or(dur) / dur).clamp(in_frac as f64, 1.0) as f32
+        } else {
+            1.0
+        };
+        let has_trim = self.trim.start.is_some() || self.trim.end.is_some();
+
+        let tc = format_timecode(self.state.position, self.source_fps);
+        let dur_str = format_duration(dur);
+        let pos_str = format_duration(self.state.position);
+        let play_label = if self.state.paused { "Play" } else { "Pause" };
+
+        let speed_badge = if !self.state.paused && (self.state.reverse || (self.state.speed - 1.0).abs() > 0.05) {
+            Some(if self.state.reverse {
+                format!("◀ {:.1}x", self.state.speed)
+            } else {
+                format!("{:.1}x ▶", self.state.speed)
+            })
+        } else {
+            None
+        };
+
+        let active_crop_preset = self
+            .crop
+            .as_ref()
+            .and_then(|c| c.preset)
+            .unwrap_or(CropAspectPreset::Original);
+
+        let viewport_w = 376.0_f32;
+        let viewport_h = 212.0_f32;
+        let crop_overlay = self.render_crop_overlay(viewport_w, viewport_h);
+
+        let timeline_bounds_paint = self.timeline_bounds.clone();
+        let timeline_bounds_click = self.timeline_bounds.clone();
+
+        let trim_summary = if has_trim {
+            let s = self.trim.start.unwrap_or(0.0);
+            let e = self.trim.end.unwrap_or(dur);
+            let eff = (e - s).max(0.0);
+            format!(
+                "In {} → Out {} ({})",
+                format_duration(s),
+                format_duration(e),
+                format_duration(eff)
+            )
+        } else {
+            "Keys: Space · J/K/L · I/O · ←/→".to_string()
+        };
+
+        div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                // Video viewport container with crop overlay, speed indicator, and timecode HUD
+                div()
+                    .relative()
+                    .w(px(viewport_w))
+                    .h(px(viewport_h))
+                    .rounded(px(8.0))
+                    .overflow_hidden()
+                    .bg(rgb(0x0d0e11))
+                    .border_1()
+                    .border_color(if is_focused {
+                        theme.primary
+                    } else {
+                        theme.border
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(self.current_frame.clone(), |el, frame| {
+                        el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    .when(self.current_frame.is_none(), |el| {
+                        let msg = if let Some(err) = &self.init_error {
+                            format!("libmpv unavailable: {err}")
+                        } else if self.loaded_file.is_some() {
+                            "Decoding preview frame...".to_string()
+                        } else {
+                            "Click Preview on any queued clip to load libmpv".to_string()
+                        };
+                        el.child(
+                            div()
+                                .px_4()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(msg),
+                        )
+                    })
+                    .when_some(crop_overlay, |el, overlay| el.child(overlay))
+                    .when_some(speed_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0xf59e0bcc))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x111216))
+                                .child(badge),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_2()
+                            .right_2()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0x000000aa))
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(rgb(0xf5f5f5))
+                            .child(tc),
+                    ),
+            )
+            // Interactive Filmstrip Trim Timeline (click anywhere to seek)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(40.0))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .bg(rgb(0x0d0e11))
+                    .border_1()
+                    .border_color(theme.border)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            let bounds = timeline_bounds_click.get();
+                            let w = f32::from(bounds.size.width).max(1.0);
+                            let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
+                                .clamp(0.0, w);
+                            let frac = (rel_x / w) as f64;
+                            let target = frac * this.state.duration.max(0.0);
+                            this.seek_absolute(target, cx);
+                        }),
+                    )
+                    // Background filmstrip image
+                    .when_some(self.filmstrip.clone(), |el, strip| {
+                        el.child(img(strip).size_full().object_fit(ObjectFit::Fill))
+                    })
+                    // Bounds recorder canvas (transparent)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                timeline_bounds_paint.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    // Left trimmed-out dim region
+                    .when(in_frac > 0.002, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(relative(in_frac))
+                                .bg(rgba(0x000000aa)),
+                        )
+                    })
+                    // Right trimmed-out dim region
+                    .when(out_frac < 0.998, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(relative(out_frac))
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .bg(rgba(0x000000aa)),
+                        )
+                    })
+                    // Active trim selection border
+                    .when(has_trim, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(relative(in_frac))
+                                .top_0()
+                                .bottom_0()
+                                .w(relative((out_frac - in_frac).max(0.005)))
+                                .border_2()
+                                .border_color(rgb(0xf59e0b)),
+                        )
+                    })
+                    // Playhead needle
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(pos_frac))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.0))
+                            .bg(rgb(0xffffff)),
+                    ),
+            )
+            // Transport controls row (JKL + frame stepping + duration)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("mpv-j")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("J ◀◀")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shuttle_jkl(-1, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-back-1f")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("-1f")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_frame(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-play-pause")
+                                    .primary()
+                                    .xsmall()
+                                    .label(play_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_pause(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-fwd-1f")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("+1f")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_frame(true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-l")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("▶▶ L")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shuttle_jkl(1, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{pos_str} / {dur_str}")),
+                    ),
+            )
+            // Trim In / Out row
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("trim-set-in")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Set In [I]")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_trim_in(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("trim-set-out")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Set Out [O]")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_trim_out(cx);
+                                    })),
+                            )
+                            .when(has_trim, |el| {
+                                el.child(
+                                    Button::new("trim-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_trim(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if has_trim {
+                                Hsla::from(rgb(0xfbbf24))
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .truncate()
+                            .child(trim_summary),
+                    ),
+            )
+            // Quick Crop Aspect Ratio strip
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .mr_1()
+                            .child("Crop:"),
+                    )
+                    .children(CropAspectPreset::ALL.iter().copied().map(|aspect| {
+                        let active = aspect == active_crop_preset;
+                        let btn = Button::new(SharedString::from(format!("crop-{:?}", aspect)))
+                            .xsmall()
+                            .label(aspect.label());
+                        let btn = if active { btn.primary() } else { btn.ghost() };
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_crop_aspect(aspect, cx);
+                        }))
+                    })),
+            )
+    }
+}

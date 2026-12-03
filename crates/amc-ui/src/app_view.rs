@@ -1,0 +1,2482 @@
+use crate::download_view::{DownloadEvent, DownloadView};
+use crate::metadata_view::{
+    MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
+};
+use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
+use crate::queue_card::{QueueCardCallbacks, render_queue_card};
+use crate::settings_view::{SettingsEvent, SettingsView};
+use amc_core::{
+    AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
+    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus,
+    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel,
+    ProResProfile, ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
+    format_bytes, format_duration,
+};
+use amc_media::{
+    CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, extract_thumbnail_png,
+    probe_file, run_conversion,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePage {
+    Queue,
+    Metadata,
+    Downloads,
+    Settings,
+}
+
+pub struct ConverterAppView {
+    binaries: MediaBinaries,
+    settings: AppSettings,
+    selected_preset: ExportPreset,
+    items: Vec<QueueItem>,
+    thumbnails: HashMap<QueueItemId, Arc<RenderImage>>,
+    selected_item_id: Option<QueueItemId>,
+    is_converting: bool,
+    cancel_flag: Option<CancelFlag>,
+    active_page: ActivePage,
+    show_inspector: bool,
+    show_preset_drawer: bool,
+    show_watch_drawer: bool,
+    metadata_view: MetadataViewState,
+    settings_view: Entity<SettingsView>,
+    download_view: Entity<DownloadView>,
+    watch_scanner: Arc<Mutex<WatchFolderScanner>>,
+    watch_ingested_count: usize,
+    _watch_task: Option<Task<()>>,
+    status_notice: Option<String>,
+    mpv_preview: Entity<MpvPreviewView>,
+    output_name_input: Entity<InputState>,
+    syncing_output_input: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ConverterAppView {
+    pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = AppSettings::load();
+        let binaries = MediaBinaries::discover_with_overrides(
+            settings.ffmpeg_path_override.as_deref(),
+            settings.ffprobe_path_override.as_deref(),
+            settings.ytdlp_path_override.as_deref(),
+        );
+        let selected_preset = settings.default_preset;
+        let mpv_preview = cx.new(MpvPreviewView::new);
+        let libmpv_ok = mpv_preview.read(cx).is_available();
+        let settings_view = cx.new(|cx| {
+            SettingsView::new(settings.clone(), binaries.clone(), libmpv_ok, window, cx)
+        });
+        let download_view = cx.new(|cx| {
+            DownloadView::new(
+                binaries.clone(),
+                settings.download_dir.clone(),
+                settings.ytdlp_quality,
+                settings.ytdlp_auto_enqueue,
+                window,
+                cx,
+            )
+        });
+        let output_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
+
+        let mpv_sub = cx.subscribe(&mpv_preview, |this, _, event: &MpvPreviewEvent, cx| {
+            match event {
+                MpvPreviewEvent::TrimChanged { item_id, trim } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.trim = trim.clone();
+                        cx.notify();
+                    }
+                }
+                MpvPreviewEvent::CropChanged { item_id, crop } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.crop = crop.clone();
+                        cx.notify();
+                    }
+                }
+            }
+        });
+
+        let settings_sub = cx.subscribe(&settings_view, |this, _, event: &SettingsEvent, cx| {
+            match event {
+                SettingsEvent::Updated(new_settings) => {
+                    let watch_dir_changed =
+                        this.settings.watch_folder_path != new_settings.watch_folder_path;
+                    this.settings = (**new_settings).clone();
+                    if watch_dir_changed
+                        && let Some(dir) = this.settings.watch_folder_path.as_deref()
+                        && let Ok(mut guard) = this.watch_scanner.lock()
+                    {
+                        guard.seed_existing(dir);
+                    }
+                    let bins = this.binaries.clone();
+                    let dl_dir = this.settings.download_dir.clone();
+                    let q = this.settings.ytdlp_quality;
+                    let auto = this.settings.ytdlp_auto_enqueue;
+                    this.download_view.update(cx, |dv, cx| {
+                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                    });
+                    cx.notify();
+                }
+                SettingsEvent::RedetectBinaries => {
+                    this.binaries = MediaBinaries::discover_with_overrides(
+                        this.settings.ffmpeg_path_override.as_deref(),
+                        this.settings.ffprobe_path_override.as_deref(),
+                        this.settings.ytdlp_path_override.as_deref(),
+                    );
+                    let bins = this.binaries.clone();
+                    let dl_dir = this.settings.download_dir.clone();
+                    let q = this.settings.ytdlp_quality;
+                    let auto = this.settings.ytdlp_auto_enqueue;
+                    this.download_view.update(cx, |dv, cx| {
+                        dv.sync_config(bins, dl_dir, q, auto, cx);
+                    });
+                    cx.notify();
+                }
+                SettingsEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            }
+        });
+
+        let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
+            match event {
+                DownloadEvent::Completed { path, auto_enqueue } => {
+                    if *auto_enqueue {
+                        this.enqueue_paths(vec![path.clone()], cx);
+                        this.status_notice = Some(format!(
+                            "Downloaded and queued: {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("media file")
+                        ));
+                        cx.notify();
+                    }
+                }
+                DownloadEvent::EnqueueFile(path) => {
+                    this.enqueue_paths(vec![path.clone()], cx);
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                DownloadEvent::SettingsChanged {
+                    quality,
+                    auto_enqueue,
+                    download_dir,
+                } => {
+                    this.settings.ytdlp_quality = *quality;
+                    this.settings.ytdlp_auto_enqueue = *auto_enqueue;
+                    this.settings.download_dir = download_dir.clone();
+                    let _ = this.settings.save();
+                    cx.notify();
+                }
+                DownloadEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            }
+        });
+
+        let input_sub =
+            cx.subscribe_in(&output_name_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input {
+                    return;
+                }
+                if matches!(event, InputEvent::Change)
+                    && let Some(sel_id) = this.selected_item_id
+                    && let Some(item) = this.items.iter_mut().find(|i| i.id == sel_id)
+                {
+                    let raw = state.read(cx).value().trim().to_string();
+                    item.custom_output_stem = if raw.is_empty() { None } else { Some(raw) };
+                    cx.notify();
+                }
+            });
+
+        let mut scanner = WatchFolderScanner::new();
+        if settings.watch_folder_enabled
+            && let Some(dir) = settings.watch_folder_path.as_deref()
+        {
+            scanner.seed_existing(dir);
+        }
+
+        let mut view = Self {
+            binaries,
+            settings,
+            selected_preset,
+            items: Vec::new(),
+            thumbnails: HashMap::new(),
+            selected_item_id: None,
+            is_converting: false,
+            cancel_flag: None,
+            active_page: ActivePage::Queue,
+            show_inspector: true,
+            show_preset_drawer: false,
+            show_watch_drawer: false,
+            metadata_view: MetadataViewState::default(),
+            settings_view,
+            download_view,
+            watch_scanner: Arc::new(Mutex::new(scanner)),
+            watch_ingested_count: 0,
+            _watch_task: None,
+            status_notice: None,
+            mpv_preview,
+            output_name_input,
+            syncing_output_input: false,
+            _subscriptions: vec![mpv_sub, settings_sub, download_sub, input_sub],
+        };
+
+        view.start_watch_folder_loop(cx);
+
+        if !initial_files.is_empty() {
+            view.enqueue_paths(initial_files, cx);
+        }
+
+        view
+    }
+
+    fn start_watch_folder_loop(&mut self, cx: &mut Context<Self>) {
+        let scanner = self.watch_scanner.clone();
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+
+                let watch_cfg = this
+                    .update(cx, |view, _| {
+                        if !view.settings.watch_folder_enabled {
+                            return None;
+                        }
+                        let dir = view.settings.watch_folder_path.clone()?;
+                        Some((
+                            dir,
+                            view.settings.output_dir.clone(),
+                            view.settings.watch_folder_auto_convert,
+                        ))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((watch_dir, output_dir, auto_convert)) = watch_cfg else {
+                    continue;
+                };
+
+                let scanner_bg = scanner.clone();
+                let new_files = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Ok(mut guard) = scanner_bg.lock() else {
+                            return Vec::new();
+                        };
+                        guard.poll(&watch_dir, Some(&output_dir))
+                    })
+                    .await;
+
+                if !new_files.is_empty() {
+                    let count = new_files.len();
+                    let _ = this.update(cx, |view, cx| {
+                        view.watch_ingested_count += count;
+                        view.enqueue_paths(new_files, cx);
+                        if auto_convert && !view.is_converting {
+                            view.start_conversion(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        });
+        self._watch_task = Some(task);
+    }
+
+    fn open_watch_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        let current = self.settings.watch_folder_path.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dialog = rfd::FileDialog::new().set_title("Select Watch Folder");
+                    if let Some(dir) = current
+                        && dir.is_dir()
+                    {
+                        dialog = dialog.set_directory(&dir);
+                    }
+                    dialog.pick_folder()
+                })
+                .await;
+
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Ok(mut guard) = view.watch_scanner.lock() {
+                        guard.seed_existing(&dir);
+                    }
+                    view.settings.watch_folder_path = Some(dir);
+                    let _ = view.settings.save();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_watch_folder(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.watch_folder_enabled {
+            let Some(dir) = self.settings.watch_folder_path.clone() else {
+                self.show_watch_drawer = true;
+                self.status_notice =
+                    Some("Choose a watch folder first before enabling watch mode.".to_string());
+                cx.notify();
+                return;
+            };
+            if dir == self.settings.output_dir {
+                self.status_notice = Some(
+                    "Watch folder cannot be the same as the output folder (would loop)."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if let Ok(mut guard) = self.watch_scanner.lock() {
+                guard.seed_existing(&dir);
+            }
+            self.settings.watch_folder_enabled = true;
+            self.status_notice = None;
+        } else {
+            self.settings.watch_folder_enabled = false;
+        }
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn mutate_audio_routing(
+        &mut self,
+        item_id: QueueItemId,
+        f: impl FnOnce(&mut AudioRoutingConfig),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
+            if item.audio_routing.is_none()
+                && let Some(meta) = &item.metadata
+            {
+                item.audio_routing = Some(AudioRoutingConfig::from_streams(&meta.audio_streams));
+            }
+            if let Some(routing) = item.audio_routing.as_mut() {
+                f(routing);
+            }
+            cx.notify();
+        }
+    }
+
+    fn spawn_probe_output(&self, item_id: QueueItemId, output_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let meta = cx
+                .background_executor()
+                .spawn(async move { probe_file(&ffprobe, &output_path).ok() })
+                .await;
+            if let Some(meta) = meta {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                        item.output_metadata = Some(meta);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn select_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_item_id = Some(id);
+        let stem = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.custom_output_stem.clone())
+            .unwrap_or_default();
+        self.syncing_output_input = true;
+        self.output_name_input.update(cx, |input, cx| {
+            input.set_value(stem, window, cx);
+        });
+        self.syncing_output_input = false;
+        cx.notify();
+    }
+
+    pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut added_ids = Vec::new();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            if self.items.iter().any(|item| item.source_path == path) {
+                continue;
+            }
+            let item = QueueItem::new(path);
+            let id = item.id;
+            self.items.push(item);
+            added_ids.push(id);
+        }
+
+        if self.selected_item_id.is_none() {
+            self.selected_item_id = added_ids.first().copied();
+        }
+
+        for id in added_ids {
+            self.spawn_probe_and_thumbnail(id, cx);
+        }
+
+        self.status_notice = None;
+        cx.notify();
+    }
+
+    fn spawn_probe_and_thumbnail(&self, id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.source_path.clone())
+        else {
+            return;
+        };
+
+        let ffprobe = self.binaries.ffprobe.clone();
+        let ffmpeg = self.binaries.ffmpeg.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (meta, thumb) = cx
+                .background_executor()
+                .spawn(async move {
+                    let meta = ffprobe
+                        .as_deref()
+                        .and_then(|bin| probe_file(bin, &path).ok());
+                    let dur = meta.as_ref().and_then(|m| m.duration);
+                    let thumb = ffmpeg
+                        .as_deref()
+                        .and_then(|bin| extract_thumbnail_png(bin, &path, dur, 240, 136).ok())
+                        .and_then(|png| png_bytes_to_render_image(&png));
+                    (meta, thumb)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(item) = view.items.iter_mut().find(|i| i.id == id) {
+                    if item.audio_routing.is_none()
+                        && let Some(ref m) = meta
+                        && !m.audio_streams.is_empty()
+                    {
+                        item.audio_routing = Some(AudioRoutingConfig::from_streams(&m.audio_streams));
+                    }
+                    item.metadata = meta;
+                    item.metadata_loaded = true;
+                }
+                if let Some(img) = thumb {
+                    view.thumbnails.insert(id, img);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_add_files_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Add Media Files")
+                        .add_filter(
+                            "Media Files",
+                            &[
+                                "mp4", "mov", "mkv", "mxf", "avi", "webm", "m4v", "ts", "mts",
+                                "m2ts", "flv", "wmv", "mpg", "mpeg", "wav", "flac", "mp3", "m4a",
+                                "aac", "opus", "ogg", "aiff",
+                            ],
+                        )
+                        .pick_files()
+                })
+                .await;
+
+            if let Some(files) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.enqueue_paths(files, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_output_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        let current = self.settings.output_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dialog = rfd::FileDialog::new().set_title("Select Output Folder");
+                    if current.is_dir() {
+                        dialog = dialog.set_directory(&current);
+                    }
+                    dialog.pick_folder()
+                })
+                .await;
+
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.settings.output_dir = dir;
+                    let _ = view.settings.save();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn select_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
+        self.selected_preset = preset;
+        self.settings.default_preset = preset;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn update_options(&mut self, f: impl FnOnce(&mut AppSettings), cx: &mut Context<Self>) {
+        f(&mut self.settings);
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn preview_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_item(id, window, cx);
+        self.show_inspector = true;
+        if let Some(item) = self.items.iter().find(|i| i.id == id) {
+            let path = item.source_path.clone();
+            let fps = item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.frame_rate.as_ref())
+                .map(|fr| fr.as_f64());
+            let dims = item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.oriented_dimensions());
+            let dur = item.metadata.as_ref().and_then(|m| m.duration);
+            let trim = item.trim.clone();
+            let crop = item.crop.clone();
+            let ffmpeg = self.binaries.ffmpeg.clone();
+
+            self.mpv_preview.update(cx, |preview, cx| {
+                preview.load_item(id, &path, fps, dims, dur, trim, crop, ffmpeg, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn start_conversion(&mut self, cx: &mut Context<Self>) {
+        if self.is_converting {
+            return;
+        }
+        let Some(ffmpeg_path) = self.binaries.ffmpeg.clone() else {
+            self.status_notice =
+                Some("ffmpeg not found on PATH (or set AMC_FFMPEG_PATH).".to_string());
+            cx.notify();
+            return;
+        };
+        if !QueueState::has_waiting(&self.items) {
+            return;
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel_flag.clone());
+        self.is_converting = true;
+        self.status_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let next_job = this
+                    .update(cx, |view, cx| {
+                        let next_id = QueueState::next_waiting_id(&view.items)?;
+                        let idx = view.items.iter().position(|i| i.id == next_id)?;
+                        let preset = view.items[idx].effective_preset(view.selected_preset);
+                        let output_path = view.items[idx].expected_output_path_with_template(
+                            &view.settings.output_dir,
+                            view.selected_preset,
+                            &view.settings.preset_options,
+                            &view.settings.filename_template,
+                            view.settings.overwrite_existing,
+                        );
+                        let source_path = view.items[idx].source_path.clone();
+                        let trim = view.items[idx].trim.clone();
+                        let crop = view.items[idx].crop.clone();
+                        let audio_routing = view.items[idx].audio_routing.clone();
+                        let dims = view.items[idx]
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.primary_video())
+                            .and_then(|v| v.oriented_dimensions());
+                        let duration = view.items[idx]
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.duration);
+                        let options = view.settings.preset_options.clone();
+
+                        view.items[idx].status = ConversionStatus::Converting;
+                        view.items[idx].progress = 0.0;
+                        view.items[idx].error_message = None;
+                        view.items[idx].output_path = Some(output_path.clone());
+                        cx.notify();
+
+                        Some((
+                            next_id,
+                            source_path,
+                            output_path,
+                            preset,
+                            options,
+                            trim,
+                            crop,
+                            audio_routing,
+                            dims,
+                            duration,
+                        ))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((
+                    item_id,
+                    source_path,
+                    output_path,
+                    preset,
+                    options,
+                    trim,
+                    crop,
+                    audio_routing,
+                    dims,
+                    duration,
+                )) = next_job
+                else {
+                    break;
+                };
+
+                let cmd = match FfmpegCommandBuilder::build_full(
+                    &source_path,
+                    &output_path,
+                    preset,
+                    &options,
+                    &trim,
+                    crop.as_ref(),
+                    audio_routing.as_ref(),
+                    dims,
+                    duration,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                                item.status = ConversionStatus::Failed;
+                                item.error_message = Some(err.to_string());
+                            }
+                            cx.notify();
+                        });
+                        continue;
+                    }
+                };
+
+                let (tx, rx) = mpsc::channel();
+                let ffmpeg_for_worker = ffmpeg_path.clone();
+                let cancel_for_worker = cancel_flag.clone();
+
+                let worker = cx.background_executor().spawn(async move {
+                    run_conversion(&ffmpeg_for_worker, &cmd, cancel_for_worker, |prog| {
+                        let _ = tx.send(prog);
+                    })
+                });
+
+                let poll_this = this.clone();
+                let poll_task = cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        let mut latest = None;
+                        while let Ok(p) = rx.try_recv() {
+                            latest = Some(p);
+                        }
+                        if let Some(p) = latest {
+                            let done = p.finished;
+                            let ok = poll_this.update(cx, |view, cx| {
+                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
+                                {
+                                    item.progress = p.fraction;
+                                    item.speed_label = p.speed_label();
+                                    item.eta_label = p.eta_label();
+                                    cx.notify();
+                                }
+                            });
+                            if ok.is_err() || done {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let result = worker.await;
+                drop(poll_task);
+
+                let _ = this.update(cx, |view, cx| {
+                    let mut probed_output = None;
+                    if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                        match result {
+                            Ok(()) => {
+                                item.status = ConversionStatus::Done;
+                                item.progress = 1.0;
+                                item.eta_label = None;
+                                probed_output = item.output_path.clone();
+                            }
+                            Err(ConversionError::Cancelled) => {
+                                item.status = ConversionStatus::Cancelled;
+                                item.progress = 0.0;
+                                item.eta_label = None;
+                            }
+                            Err(err) => {
+                                item.status = ConversionStatus::Failed;
+                                item.error_message = Some(err.to_string());
+                                item.eta_label = None;
+                            }
+                        }
+                    }
+                    if let Some(out_path) = probed_output {
+                        view.spawn_probe_output(item_id, out_path, cx);
+                    }
+                    cx.notify();
+                });
+            }
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_converting = false;
+                view.cancel_flag = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_conversion(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        QueueState::cancel_active_and_waiting(&mut self.items);
+        self.status_notice = Some("Conversion cancelled.".to_string());
+        cx.notify();
+    }
+
+    fn reset_all_items(&mut self, cx: &mut Context<Self>) {
+        for item in &mut self.items {
+            if item.status != ConversionStatus::Converting {
+                item.reset();
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        if self.is_converting {
+            return;
+        }
+        self.items.clear();
+        self.thumbnails.clear();
+        self.selected_item_id = None;
+        cx.notify();
+    }
+
+    fn option_group(&self, label: &'static str, buttons: Vec<AnyElement>, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(muted).mr_1().child(label))
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn render_preset_options_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let opts = &self.settings.preset_options;
+        let mut groups: Vec<AnyElement> = Vec::new();
+
+        match self.selected_preset {
+            ExportPreset::H264 | ExportPreset::H265 => {
+                groups.push(self.option_group(
+                    "Encoder:",
+                    HardwareAccel::all()
+                        .iter()
+                        .copied()
+                        .map(|hw| {
+                            let active = opts.hardware_accel == hw;
+                            let btn = Button::new(SharedString::from(format!("hw-{hw:?}")))
+                                .xsmall()
+                                .label(hw.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.hardware_accel = hw, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Container:",
+                    CodecContainer::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.container == c;
+                            let btn = Button::new(SharedString::from(format!("cont-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.container = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Quality:",
+                    CodecQualityLevel::ALL
+                        .iter()
+                        .copied()
+                        .map(|q| {
+                            let active = opts.quality == q;
+                            let btn = Button::new(SharedString::from(format!("qual-{q:?}")))
+                                .xsmall()
+                                .label(q.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.quality = q, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Speed:",
+                    EncodingSpeed::ALL
+                        .iter()
+                        .copied()
+                        .map(|sp| {
+                            let active = opts.speed == sp;
+                            let btn = Button::new(SharedString::from(format!("spd-{sp:?}")))
+                                .xsmall()
+                                .label(sp.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.speed = sp, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Max Res:",
+                    CodecResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.resolution_limit == r;
+                            let btn = Button::new(SharedString::from(format!("res-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.resolution_limit = r,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Audio:",
+                    CodecAudioFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|af| {
+                            let active = opts.audio_format == af;
+                            let btn = Button::new(SharedString::from(format!("aud-{af:?}")))
+                                .xsmall()
+                                .label(af.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.audio_format = af, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Av1 | ExportPreset::Vp9 => {
+                groups.push(self.option_group(
+                    "Quality:",
+                    CodecQualityLevel::ALL
+                        .iter()
+                        .copied()
+                        .map(|q| {
+                            let active = opts.quality == q;
+                            let btn = Button::new(SharedString::from(format!("avq-{q:?}")))
+                                .xsmall()
+                                .label(q.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.quality = q, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Speed:",
+                    EncodingSpeed::ALL
+                        .iter()
+                        .copied()
+                        .map(|sp| {
+                            let active = opts.speed == sp;
+                            let btn = Button::new(SharedString::from(format!("avsp-{sp:?}")))
+                                .xsmall()
+                                .label(sp.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.speed = sp, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Max Res:",
+                    CodecResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.resolution_limit == r;
+                            let btn = Button::new(SharedString::from(format!("avr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.resolution_limit = r,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::ProRes => {
+                groups.push(self.option_group(
+                    "ProRes Profile:",
+                    ProResProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|p| {
+                            let active = opts.prores_profile == p;
+                            let btn = Button::new(SharedString::from(format!("pr-{p:?}")))
+                                .xsmall()
+                                .label(p.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.prores_profile = p, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::DnxHr => {
+                groups.push(self.option_group(
+                    "DNxHR Profile:",
+                    DnxHrProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|p| {
+                            let active = opts.dnxhr_profile == p;
+                            let btn = Button::new(SharedString::from(format!("dnx-{p:?}")))
+                                .xsmall()
+                                .label(p.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.dnxhr_profile = p, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Container:",
+                    DnxHrContainer::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.dnxhr_container == c;
+                            let btn = Button::new(SharedString::from(format!("dnxc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.dnxhr_container = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Proxy => {
+                groups.push(self.option_group(
+                    "Proxy Codec:",
+                    ProxyCodec::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.proxy_codec == c;
+                            let btn = Button::new(SharedString::from(format!("pxc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.proxy_codec = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::StreamCopy => {
+                groups.push(self.option_group(
+                    "Container:",
+                    StreamCopyContainer::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.stream_copy_container == c;
+                            let btn = Button::new(SharedString::from(format!("scc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.stream_copy_container = c,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::AudioOnly => {
+                groups.push(self.option_group(
+                    "Format:",
+                    AudioOnlyFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let active = opts.audio_only_format == f;
+                            let btn = Button::new(SharedString::from(format!("aof-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.audio_only_format = f, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Bitrate:",
+                    AudioBitrate::ALL
+                        .iter()
+                        .copied()
+                        .map(|b| {
+                            let active = opts.audio_bitrate == b;
+                            let btn = Button::new(SharedString::from(format!("abr-{b:?}")))
+                                .xsmall()
+                                .label(b.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.audio_bitrate = b, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::AnimatedStill => {
+                groups.push(self.option_group(
+                    "Format:",
+                    AnimatedStillFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let active = opts.animated_still_format == f;
+                            let btn = Button::new(SharedString::from(format!("asf-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.animated_still_format = f,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            _ => {}
+        }
+
+        // Universal options: Metadata & Overwrite
+        let preserve = opts.preserve_metadata;
+        let overwrite = self.settings.overwrite_existing;
+        groups.push(self.option_group(
+            "Metadata:",
+            vec![
+                {
+                    let btn = Button::new("meta-keep").xsmall().label("Keep");
+                    let btn = if preserve { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.preset_options.preserve_metadata = true, cx);
+                    }))
+                    .into_any_element()
+                },
+                {
+                    let btn = Button::new("meta-strip").xsmall().label("Strip");
+                    let btn = if !preserve { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.preset_options.preserve_metadata = false, cx);
+                    }))
+                    .into_any_element()
+                },
+            ],
+            cx,
+        ));
+        groups.push(self.option_group(
+            "Collisions:",
+            vec![
+                {
+                    let btn = Button::new("ov-num").xsmall().label("Auto-Number");
+                    let btn = if !overwrite { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.overwrite_existing = false, cx);
+                    }))
+                    .into_any_element()
+                },
+                {
+                    let btn = Button::new("ov-yes").xsmall().label("Overwrite");
+                    let btn = if overwrite { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.update_options(|s| s.overwrite_existing = true, cx);
+                    }))
+                    .into_any_element()
+                },
+            ],
+            cx,
+        ));
+
+        div()
+            .w_full()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgba(0xffffff14))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .children(groups)
+            .into_any_element()
+    }
+
+    fn render_preset_selector_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let options_bar = self.render_preset_options_bar(cx);
+        let categories = [
+            "Web & Loops",
+            "Delivery",
+            "Editing & Mastering",
+            "Broadcast",
+            "Utility",
+            "Custom",
+        ];
+
+        div()
+            .w_full()
+            .p_3()
+            .bg(rgb(0x16181e))
+            .border_b_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child("EXPORT PRESETS & OPTIONS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(self.selected_preset.description()),
+                            )
+                            .child(
+                                Button::new("close-preset-drawer")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Done")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_preset_drawer = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .children(categories.into_iter().map(|cat| {
+                        let presets: Vec<ExportPreset> = ExportPreset::ALL
+                            .iter()
+                            .copied()
+                            .filter(|p| p.category() == cat)
+                            .collect();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(cat),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().children(
+                                    presets.into_iter().map(|preset| {
+                                        let active = preset == self.selected_preset;
+                                        let label = preset
+                                            .resolved_display_name(&self.settings.preset_options);
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "preset-{:?}",
+                                            preset
+                                        )))
+                                        .xsmall()
+                                        .label(label);
+                                        let btn = if active {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_preset(preset, cx);
+                                        }))
+                                    }),
+                                ),
+                            )
+                    })),
+            )
+            .child(options_bar)
+    }
+
+    fn render_watch_folder_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono = cx.theme().mono_font_family.clone();
+        let active = self.settings.watch_folder_enabled;
+        let auto_conv = self.settings.watch_folder_auto_convert;
+        let folder_display = self
+            .settings
+            .watch_folder_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "No watch folder selected".to_string());
+
+        div()
+            .w_full()
+            .px_4()
+            .py_3()
+            .bg(rgb(0x16181e))
+            .border_b_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(if active {
+                                rgba(0x16a34a33)
+                            } else {
+                                rgba(0x3f3f46aa)
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if active {
+                                rgb(0x86efac)
+                            } else {
+                                rgb(0xd4d4d8)
+                            })
+                            .child(if active { "WATCHING" } else { "PAUSED" }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(fg)
+                            .max_w(px(420.0))
+                            .truncate()
+                            .child(folder_display),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("({} ingested)", self.watch_ingested_count)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("wf-choose")
+                            .outline()
+                            .xsmall()
+                            .label("Choose Folder…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_watch_folder_dialog(cx);
+                            })),
+                    )
+                    .child({
+                        let btn = Button::new("wf-auto").xsmall().label(if auto_conv {
+                            "Auto-Convert: On"
+                        } else {
+                            "Auto-Convert: Off"
+                        });
+                        let btn = if auto_conv {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.update_options(
+                                |s| s.watch_folder_auto_convert = !s.watch_folder_auto_convert,
+                                cx,
+                            );
+                        }))
+                    })
+                    .child({
+                        let btn = Button::new("wf-toggle").xsmall().label(if active {
+                            "Stop Watching"
+                        } else {
+                            "Start Watching"
+                        });
+                        let btn = if active { btn.danger() } else { btn.primary() };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_watch_folder(cx);
+                        }))
+                    })
+                    .child(
+                        Button::new("wf-close")
+                            .ghost()
+                            .xsmall()
+                            .label("Hide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_watch_drawer = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_audio_routing_section(
+        &self,
+        item: &QueueItem,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let meta = item.metadata.as_ref()?;
+        if meta.audio_streams.is_empty() {
+            return None;
+        }
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let item_id = item.id;
+        let routing = item
+            .audio_routing
+            .clone()
+            .unwrap_or_else(|| AudioRoutingConfig::from_streams(&meta.audio_streams));
+        let track_count = routing.tracks.len();
+        let is_custom = routing.is_custom();
+        let mute_all = routing.mute_all;
+        let mixdown = routing.mixdown_to_stereo;
+
+        let track_rows: Vec<AnyElement> = routing
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(pos, route)| {
+                let stream = meta.audio_streams.get(route.source_audio_index);
+                let label = stream
+                    .map(|s| s.display_label(route.source_audio_index + 1))
+                    .unwrap_or_else(|| format!("Track {}", route.source_audio_index + 1));
+                let details = stream.map(|s| s.technical_details()).unwrap_or_default();
+                let enabled = route.enabled && !mute_all;
+                let downmix_label = route.downmix.label();
+
+                div()
+                    .w_full()
+                    .px_2()
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if enabled {
+                        rgb(0x1b1e26)
+                    } else {
+                        rgb(0x13151a)
+                    })
+                    .border_1()
+                    .border_color(if enabled {
+                        rgba(0xffffff16)
+                    } else {
+                        rgba(0xffffff0a)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let btn = Button::new(SharedString::from(format!(
+                                    "ar-en-{item_id}-{pos}"
+                                )))
+                                .xsmall()
+                                .label(if enabled { "On" } else { "Off" });
+                                let btn = if enabled { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_audio_routing(
+                                        item_id,
+                                        |r| r.toggle_track(pos),
+                                        cx,
+                                    );
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if enabled { fg } else { muted })
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .when(!details.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .truncate()
+                                                .child(details),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "ar-dm-{item_id}-{pos}"
+                                )))
+                                .outline()
+                                .xsmall()
+                                .label(downmix_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_audio_routing(
+                                        item_id,
+                                        |r| r.cycle_downmix(pos),
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .when(track_count > 1, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ar-up-{item_id}-{pos}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(pos == 0)
+                                    .label("↑")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| r.move_up(pos),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "ar-dn-{item_id}-{pos}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(pos + 1 >= track_count)
+                                    .label("↓")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| r.move_down(pos),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(format!("AUDIO ROUTING ({track_count})")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let btn = Button::new("ar-mute")
+                                        .xsmall()
+                                        .label(if mute_all { "Muted" } else { "Mute All" });
+                                    let btn = if mute_all { btn.danger() } else { btn.ghost() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| r.mute_all = !r.mute_all,
+                                            cx,
+                                        );
+                                    }))
+                                })
+                                .when(track_count >= 2, |el| {
+                                    let btn = Button::new("ar-mix")
+                                        .xsmall()
+                                        .label("Mix → Stereo");
+                                    let btn = if mixdown { btn.primary() } else { btn.ghost() };
+                                    el.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| {
+                                                r.mixdown_to_stereo = !r.mixdown_to_stereo;
+                                                if r.mixdown_to_stereo {
+                                                    r.mute_all = false;
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    })))
+                                })
+                                .when(is_custom, |el| {
+                                    el.child(
+                                        Button::new("ar-reset")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(it) = this
+                                                    .items
+                                                    .iter_mut()
+                                                    .find(|i| i.id == item_id)
+                                                    && let Some(m) = &it.metadata
+                                                {
+                                                    it.audio_routing = Some(
+                                                        AudioRoutingConfig::from_streams(
+                                                            &m.audio_streams,
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .children(track_rows)
+                .into_any_element(),
+        )
+    }
+
+    fn render_inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let mpv_ok = self.mpv_preview.read(cx).is_available();
+
+        let selected = self
+            .selected_item_id
+            .and_then(|id| self.items.iter().find(|i| i.id == id));
+
+        let cmd_preview = selected.and_then(|item| {
+            let out = item.expected_output_path_with_template(
+                &self.settings.output_dir,
+                self.selected_preset,
+                &self.settings.preset_options,
+                &self.settings.filename_template,
+                self.settings.overwrite_existing,
+            );
+            let dims = item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.oriented_dimensions());
+            FfmpegCommandBuilder::build_full(
+                &item.source_path,
+                &out,
+                item.effective_preset(self.selected_preset),
+                &self.settings.preset_options,
+                &item.trim,
+                item.crop.as_ref(),
+                item.audio_routing.as_ref(),
+                dims,
+                item.metadata.as_ref().and_then(|m| m.duration),
+            )
+            .ok()
+            .map(|c| format!("ffmpeg {}", c.args.join(" ")))
+        });
+
+        let audio_routing_ui = selected.and_then(|item| self.render_audio_routing_section(item, cx));
+
+        let quick_overrides: &[ExportPreset] = &[
+            ExportPreset::H264,
+            ExportPreset::H265,
+            ExportPreset::ProRes,
+            ExportPreset::StreamCopy,
+            ExportPreset::AudioOnly,
+            ExportPreset::VideoLoop,
+        ];
+
+        div()
+            .id("inspector-scroll-pane")
+            .w(px(404.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(0x14161b))
+            .border_l_1()
+            .border_color(border)
+            .p_3()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child("EMBEDDED LIBMPV PREVIEW & TRIM"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if mpv_ok { rgb(0x86efac) } else { rgb(0xfca5a5) })
+                            .child(if mpv_ok {
+                                "libmpv active"
+                            } else {
+                                "libmpv missing"
+                            }),
+                    ),
+            )
+            .child(self.mpv_preview.clone())
+            .child(div().h(px(1.0)).w_full().bg(border))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("CLIP OVERRIDES & INSPECTOR"),
+            )
+            .child(if let Some(item) = selected {
+                let item_id = item.id;
+                let current_override = item.preset_override;
+                let mut rows: Vec<(&'static str, String)> = vec![("File", item.file_name())];
+                if let Some(meta) = &item.metadata {
+                    if let Some(fmt) = &meta.format_long_name {
+                        rows.push(("Container", fmt.clone()));
+                    }
+                    if let Some(dur) = meta.duration {
+                        rows.push(("Duration", format_duration(dur)));
+                    }
+                    if let Some(size) = meta.size_bytes {
+                        rows.push(("Size", format_bytes(size)));
+                    }
+                    if let Some(v) = meta.primary_video() {
+                        if let Some((w, h)) = v.oriented_dimensions() {
+                            rows.push(("Resolution", format!("{w}×{h}")));
+                        }
+                        if let Some(codec) = &v.codec {
+                            let prof = v
+                                .profile
+                                .as_deref()
+                                .map(|p| format!(" ({p})"))
+                                .unwrap_or_default();
+                            rows.push(("Video", format!("{codec}{prof}")));
+                        }
+                        if let Some(pf) = &v.pixel_format {
+                            rows.push(("Pixel Format", pf.clone()));
+                        }
+                        if let Some(fr) = &v.frame_rate {
+                            rows.push(("Frame Rate", fr.display()));
+                        }
+                        if let Some(dr) = v.dynamic_range_label() {
+                            rows.push(("Dynamic Range", dr.to_string()));
+                        }
+                    }
+                    if let Some(a) = meta.audio_summary() {
+                        rows.push(("Audio", a));
+                    }
+                    if let Some(tc) = &meta.timecode {
+                        rows.push(("Timecode", tc.clone()));
+                    }
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    // Custom output filename input
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Output Filename (stem)"),
+                            )
+                            .child(Input::new(&self.output_name_input).xsmall()),
+                    )
+                    // Per-item preset override strip
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Per-Item Preset Override"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child({
+                                        let active = current_override.is_none();
+                                        let btn = Button::new("ovr-global")
+                                            .xsmall()
+                                            .label("Global");
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) =
+                                                this.items.iter_mut().find(|i| i.id == item_id)
+                                            {
+                                                it.preset_override = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .children(quick_overrides.iter().copied().map(|p| {
+                                        let active = current_override == Some(p);
+                                        let btn =
+                                            Button::new(SharedString::from(format!("ovr-{p:?}")))
+                                                .xsmall()
+                                                .label(p.display_name());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) =
+                                                this.items.iter_mut().find(|i| i.id == item_id)
+                                            {
+                                                it.preset_override = Some(p);
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })),
+                            ),
+                    )
+                    .when_some(audio_routing_ui, |el, section| {
+                        el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                            .child(section)
+                    })
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    // Metadata rows
+                    .child(div().flex().flex_col().gap_1().children(rows.into_iter().map(
+                        |(k, v)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(div().text_color(muted).child(k))
+                                .child(
+                                    div()
+                                        .text_color(fg)
+                                        .max_w(px(250.0))
+                                        .truncate()
+                                        .child(v),
+                                )
+                        },
+                    )))
+                    // Generated FFmpeg command preview
+                    .when_some(cmd_preview, |el, cmd| {
+                        el.child(
+                            div()
+                                .mt_1()
+                                .p_2()
+                                .rounded(px(6.0))
+                                .bg(rgb(0x0d0e11))
+                                .border_1()
+                                .border_color(border)
+                                .text_xs()
+                                .font_family(mono_font)
+                                .text_color(muted)
+                                .child(cmd),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Select any file in the queue to customize its filename, preset override, trim/crop, and inspect its ffprobe streams.")
+                    .into_any_element()
+            })
+    }
+}
+
+impl Render for ConverterAppView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_fg = cx.theme().foreground;
+        let theme_muted = cx.theme().muted_foreground;
+        let theme_border = cx.theme().border;
+        let can_start = QueueState::has_waiting(&self.items) && !self.is_converting;
+        let has_resettable = QueueState::has_resettable(&self.items) && !self.is_converting;
+        let overall = (QueueState::overall_progress(&self.items) * 100.0) as f32;
+
+        let waiting_count = self
+            .items
+            .iter()
+            .filter(|i| i.status == ConversionStatus::Waiting)
+            .count();
+        let done_count = self
+            .items
+            .iter()
+            .filter(|i| i.status == ConversionStatus::Done)
+            .count();
+
+        let output_label = self
+            .settings
+            .output_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("Out: {n}"))
+            .unwrap_or_else(|| "Output Folder".to_string());
+
+        let ffmpeg_ok = self.binaries.ffmpeg.is_some();
+        let ffprobe_ok = self.binaries.ffprobe.is_some();
+        let mpv_ok = self.mpv_preview.read(cx).is_available();
+
+        let entity = cx.entity().clone();
+        let cards: Vec<AnyElement> = self
+            .items
+            .iter()
+            .map(|item| {
+                let e_select = entity.clone();
+                let e_preview = entity.clone();
+                let e_metadata = entity.clone();
+                let e_reset = entity.clone();
+                let e_remove = entity.clone();
+
+                let callbacks = QueueCardCallbacks {
+                    on_select: Box::new(move |id, window, cx| {
+                        e_select.update(cx, |this, cx| {
+                            this.select_item(id, window, cx);
+                        });
+                    }),
+                    on_preview: Box::new(move |id, window, cx| {
+                        e_preview.update(cx, |this, cx| {
+                            this.preview_item(id, window, cx);
+                        });
+                    }),
+                    on_metadata: Box::new(move |id, _, cx| {
+                        e_metadata.update(cx, |this, cx| {
+                            this.metadata_view.open_for_item(id, &this.items);
+                            this.active_page = ActivePage::Metadata;
+                            cx.notify();
+                        });
+                    }),
+                    on_reset: Box::new(move |id, _, cx| {
+                        e_reset.update(cx, |this, cx| {
+                            if let Some(it) = this.items.iter_mut().find(|i| i.id == id) {
+                                it.reset();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_remove: Box::new(move |id, _, cx| {
+                        e_remove.update(cx, |this, cx| {
+                            this.items.retain(|i| i.id != id);
+                            this.thumbnails.remove(&id);
+                            if this.selected_item_id == Some(id) {
+                                this.selected_item_id = this.items.first().map(|i| i.id);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                };
+
+                render_queue_card(
+                    item,
+                    self.thumbnails.get(&item.id).cloned(),
+                    self.selected_item_id == Some(item.id),
+                    &self.settings.output_dir,
+                    self.selected_preset,
+                    &self.settings.preset_options,
+                    &self.settings.filename_template,
+                    self.settings.overwrite_existing,
+                    callbacks,
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        let preset_drawer = self
+            .show_preset_drawer
+            .then(|| self.render_preset_selector_drawer(cx).into_any_element());
+        let watch_drawer = self
+            .show_watch_drawer
+            .then(|| self.render_watch_folder_drawer(cx).into_any_element());
+        let inspector_panel = (self.active_page == ActivePage::Queue && self.show_inspector)
+            .then(|| self.render_inspector_panel(cx).into_any_element());
+        let metadata_panel = (self.active_page == ActivePage::Metadata).then(|| {
+            let e_close = entity.clone();
+            let e_mode = entity.clone();
+            let e_left = entity.clone();
+            let e_right = entity.clone();
+            let e_diffs = entity.clone();
+            let e_copy = entity.clone();
+            render_metadata_viewer(
+                &self.metadata_view,
+                &self.items,
+                MetadataViewerCallbacks {
+                    on_close: Box::new(move |_, cx| {
+                        e_close.update(cx, |this, cx| {
+                            this.metadata_view.open = false;
+                            this.active_page = ActivePage::Queue;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_mode: Box::new(move |mode, _, cx| {
+                        e_mode.update(cx, |this, cx| {
+                            this.metadata_view.mode = mode;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_left: Box::new(move |target, _, cx| {
+                        e_left.update(cx, |this, cx| {
+                            this.metadata_view.left = Some(target);
+                            this.metadata_view.copied_notice = false;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_right: Box::new(move |target, _, cx| {
+                        e_right.update(cx, |this, cx| {
+                            this.metadata_view.right = Some(target);
+                            cx.notify();
+                        });
+                    }),
+                    on_toggle_diffs_only: Box::new(move |_, cx| {
+                        e_diffs.update(cx, |this, cx| {
+                            this.metadata_view.diffs_only = !this.metadata_view.diffs_only;
+                            cx.notify();
+                        });
+                    }),
+                    on_copy_json: Box::new(move |json, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(json));
+                        e_copy.update(cx, |this, cx| {
+                            this.metadata_view.copied_notice = true;
+                            cx.notify();
+                        });
+                    }),
+                },
+                cx,
+            )
+            .into_any_element()
+        });
+        let watch_active = self.settings.watch_folder_enabled;
+        let active_page = self.active_page;
+        let active_downloads = self.download_view.read(cx).active_count();
+        let ytdlp_ok = self.binaries.yt_dlp.is_some();
+        let preset_label = self
+            .selected_preset
+            .resolved_display_name(&self.settings.preset_options);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x111216))
+            .text_color(theme_fg)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.enqueue_paths(paths.paths().to_vec(), cx);
+            }))
+            // Top Toolbar
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .bg(rgb(0x181a20))
+                    .border_b_1()
+                    .border_color(theme_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("add-files")
+                                    .outline()
+                                    .small()
+                                    .label("+ Add Files")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_add_files_dialog(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("preset-toggle")
+                                    .outline()
+                                    .small()
+                                    .label(format!("Preset: {preset_label} ▾"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_preset_drawer = !this.show_preset_drawer;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("output-dir")
+                                    .ghost()
+                                    .small()
+                                    .label(output_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_output_folder_dialog(cx);
+                                    })),
+                            )
+                            .child({
+                                let btn = Button::new("watch-drawer-toggle").small().label(
+                                    if watch_active {
+                                        "● Watch: Active"
+                                    } else {
+                                        "Watch Folder"
+                                    },
+                                );
+                                let btn = if watch_active {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_watch_drawer = !this.show_watch_drawer;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let dl_label = if active_downloads > 0 {
+                                    format!("Download ({active_downloads})")
+                                } else {
+                                    "Download URL".to_string()
+                                };
+                                let btn = Button::new("downloads-toggle").small().label(dl_label);
+                                let btn = if active_page == ActivePage::Downloads {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_page = if this.active_page == ActivePage::Downloads
+                                    {
+                                        ActivePage::Queue
+                                    } else {
+                                        ActivePage::Downloads
+                                    };
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn = Button::new("metadata-toggle").small().label("Metadata");
+                                let btn = if active_page == ActivePage::Metadata {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Metadata {
+                                        this.active_page = ActivePage::Queue;
+                                        this.metadata_view.open = false;
+                                    } else {
+                                        if let Some(sel) = this
+                                            .selected_item_id
+                                            .or_else(|| this.items.first().map(|i| i.id))
+                                        {
+                                            this.metadata_view.open_for_item(sel, &this.items);
+                                        } else {
+                                            this.metadata_view.open = true;
+                                        }
+                                        this.active_page = ActivePage::Metadata;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn = Button::new("settings-toggle").small().label("Settings");
+                                let btn = if active_page == ActivePage::Settings {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, window, cx| {
+                                    if this.active_page == ActivePage::Settings {
+                                        this.active_page = ActivePage::Queue;
+                                    } else {
+                                        let s = this.settings.clone();
+                                        let b = this.binaries.clone();
+                                        let mpv = this.mpv_preview.read(cx).is_available();
+                                        this.settings_view.update(cx, |sv, cx| {
+                                            sv.sync_from_app(s, b, mpv, window, cx);
+                                        });
+                                        this.active_page = ActivePage::Settings;
+                                    }
+                                    cx.notify();
+                                }))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(has_resettable, |el| {
+                                el.child(
+                                    Button::new("reset-all")
+                                        .ghost()
+                                        .small()
+                                        .label("Reset All")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_all_items(cx);
+                                        })),
+                                )
+                            })
+                            .when(!self.items.is_empty() && !self.is_converting, |el| {
+                                el.child(
+                                    Button::new("clear-queue")
+                                        .ghost()
+                                        .small()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_queue(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("toggle-inspector")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.show_inspector {
+                                        "Hide Preview"
+                                    } else {
+                                        "Show Preview"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_inspector = !this.show_inspector;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(if self.is_converting {
+                                Button::new("cancel-encode")
+                                    .danger()
+                                    .small()
+                                    .label("Stop Conversion")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_conversion(cx);
+                                    }))
+                            } else {
+                                Button::new("start-encode")
+                                    .primary()
+                                    .small()
+                                    .disabled(!can_start)
+                                    .label("Convert Queue")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_conversion(cx);
+                                    }))
+                            }),
+                    ),
+            )
+            // Collapsible Preset & Options Drawer
+            .when_some(preset_drawer, |el, drawer| el.child(drawer))
+            // Collapsible Watch Folder Drawer
+            .when_some(watch_drawer, |el, drawer| el.child(drawer))
+            // Notice banner (if any)
+            .when_some(self.status_notice.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .bg(rgba(0xca8a0428))
+                        .border_b_1()
+                        .border_color(rgba(0xca8a0455))
+                        .text_xs()
+                        .text_color(rgb(0xfde047))
+                        .child(msg),
+                )
+            })
+            // Main Split Area (Queue + Inspector | Metadata | Downloads | Settings)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .when_some(metadata_panel, |el, panel| el.child(panel))
+                    .when(active_page == ActivePage::Downloads, |el| {
+                        el.child(self.download_view.clone())
+                    })
+                    .when(active_page == ActivePage::Settings, |el| {
+                        el.child(self.settings_view.clone())
+                    })
+                    .when(active_page == ActivePage::Queue, |el| {
+                        el.child(
+                            div()
+                                .id("queue-scroll-pane")
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .p_4()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .when(cards.is_empty(), |el| {
+                                    el.items_center().justify_center().child(
+                                        div()
+                                            .w(px(460.0))
+                                            .p_8()
+                                            .rounded(px(14.0))
+                                            .border_2()
+                                            .border_dashed()
+                                            .border_color(rgba(0xffffff22))
+                                            .bg(rgb(0x16181e))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme_fg)
+                                                    .child("Drop video or audio files here"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme_muted)
+                                                    .child(format!(
+                                                        "Target preset: {} — {}",
+                                                        preset_label,
+                                                        self.selected_preset.category()
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("empty-add-files")
+                                                    .primary()
+                                                    .small()
+                                                    .label("Choose Media Files…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_add_files_dialog(cx);
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                .children(cards),
+                        )
+                    })
+                    .when_some(inspector_panel, |el, panel| el.child(panel)),
+            )
+            // Bottom Footer Status Bar
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .bg(rgb(0x181a20))
+                    .border_t_1()
+                    .border_color(theme_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(theme_muted)
+                            .child(format!(
+                                "{} queued  •  {} waiting  •  {} done",
+                                self.items.len(),
+                                waiting_count,
+                                done_count
+                            ))
+                            .child(
+                                div().w(px(180.0)).child(
+                                    Progress::new("overall-progress").value(overall),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(theme_muted)
+                            .child(format!(
+                                "ffmpeg: {}  ·  ffprobe: {}  ·  yt-dlp: {}  ·  libmpv: {}",
+                                if ffmpeg_ok { "ok" } else { "missing" },
+                                if ffprobe_ok { "ok" } else { "missing" },
+                                if ytdlp_ok { "ok" } else { "missing" },
+                                if mpv_ok { "ok" } else { "missing" }
+                            )),
+                    ),
+            )
+    }
+}

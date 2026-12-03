@@ -1,0 +1,40 @@
+pub mod app_view;
+pub mod download_view;
+pub mod metadata_view;
+pub mod mpv_preview;
+pub mod queue_card;
+pub mod settings_view;
+
+pub use app_view::ConverterAppView;
+
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::*;
+use std::path::PathBuf;
+
+pub fn launch_app(initial_files: Vec<PathBuf>) {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+
+            let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Aagedal Media Converter 5.0".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(860.0), px(560.0))),
+                ..Default::default()
+            };
+
+            let files = initial_files.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| ConverterAppView::new(files, window, cx))
+            })
+            .expect("Failed to open Aagedal Media Converter window");
+
+            cx.activate(true);
+        });
+}

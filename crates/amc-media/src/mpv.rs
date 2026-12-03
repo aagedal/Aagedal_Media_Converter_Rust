@@ -1,0 +1,650 @@
+//! Dynamic runtime FFI bridge to `libmpv` using `MPV_RENDER_API_TYPE_SW`.
+//!
+//! Why dynamic loading (`libloading`) + `MPV_RENDER_API_TYPE_SW` for Stage 1?
+//! - Compiles cleanly on Linux & macOS with zero `bindgen`/`clang` build requirements.
+//! - Degrades gracefully if `libmpv` isn't installed on a user's system.
+//! - Renders frames directly into GPUI's scene graph (allowing native GPUI overlays:
+//!   timecode HUD, trim handles, crop guides, audio meters).
+//! - Stage 2 will add zero-copy GPU surface interop (DMA-BUF/Vulkan on Linux,
+//!   `IOSurface`/`CVPixelBuffer` on macOS) behind this same `MpvPlayer` abstraction.
+
+use libloading::Library;
+use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+use std::path::Path;
+use std::ptr;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[repr(C)]
+struct MpvHandle {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct MpvRenderContext {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct MpvRenderParam {
+    param_type: c_int,
+    data: *mut c_void,
+}
+
+const MPV_FORMAT_STRING: c_int = 1;
+const MPV_FORMAT_FLAG: c_int = 3;
+const MPV_FORMAT_DOUBLE: c_int = 5;
+
+const MPV_RENDER_PARAM_INVALID: c_int = 0;
+const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
+const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
+const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
+const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
+
+#[derive(Debug, Error)]
+pub enum MpvError {
+    #[error("libmpv shared library not found ({0})")]
+    LibraryNotFound(String),
+    #[error("Missing libmpv symbol: {0}")]
+    MissingSymbol(String),
+    #[error("mpv_create() returned null")]
+    CreateFailed,
+    #[error("libmpv call failed ({code}): {context}")]
+    MpvApi { code: i32, context: String },
+    #[error("Invalid path or string containing interior NUL")]
+    InvalidCString,
+}
+
+#[derive(Debug, Clone)]
+pub struct MpvState {
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub speed: f64,
+    pub reverse: bool,
+    pub loaded_path: Option<String>,
+}
+
+impl Default for MpvState {
+    fn default() -> Self {
+        Self {
+            position: 0.0,
+            duration: 0.0,
+            paused: true,
+            speed: 1.0,
+            reverse: false,
+            loaded_path: None,
+        }
+    }
+}
+
+/// Decoded RGBA8 video frame ready for upload into GPUI (`image::RgbaImage` / `RenderImage`).
+#[derive(Debug, Clone)]
+pub struct MpvFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed RGBA8 (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
+
+struct MpvVtable {
+    _lib: Arc<Library>,
+    mpv_create: unsafe extern "C" fn() -> *mut MpvHandle,
+    mpv_initialize: unsafe extern "C" fn(*mut MpvHandle) -> c_int,
+    mpv_terminate_destroy: unsafe extern "C" fn(*mut MpvHandle),
+    mpv_set_option_string:
+        unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
+    mpv_command: unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int,
+    mpv_get_property:
+        unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
+    mpv_set_property:
+        unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
+    mpv_set_property_string:
+        unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
+    mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    mpv_render_context_create: unsafe extern "C" fn(
+        *mut *mut MpvRenderContext,
+        *mut MpvHandle,
+        *mut MpvRenderParam,
+    ) -> c_int,
+    mpv_render_context_update: unsafe extern "C" fn(*mut MpvRenderContext) -> u64,
+    mpv_render_context_render:
+        unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam) -> c_int,
+    mpv_render_context_free: unsafe extern "C" fn(*mut MpvRenderContext),
+}
+
+impl MpvVtable {
+    fn load() -> Result<Self, MpvError> {
+        let candidates: &[&str] = if cfg!(target_os = "macos") {
+            &[
+                "libmpv.2.dylib",
+                "libmpv.dylib",
+                "/opt/homebrew/lib/libmpv.2.dylib",
+                "/usr/local/lib/libmpv.2.dylib",
+            ]
+        } else {
+            &["libmpv.so.2", "libmpv.so"]
+        };
+
+        let mut last_err = String::new();
+        let mut loaded = None;
+        for name in candidates {
+            match unsafe { Library::new(name) } {
+                Ok(lib) => {
+                    loaded = Some(Arc::new(lib));
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        let lib = loaded.ok_or(MpvError::LibraryNotFound(last_err))?;
+
+        macro_rules! sym {
+            ($name:ident, $ty:ty) => {{
+                let s: libloading::Symbol<'_, $ty> = unsafe {
+                    lib.get(concat!(stringify!($name), "\0").as_bytes())
+                        .map_err(|_| MpvError::MissingSymbol(stringify!($name).into()))?
+                };
+                *s
+            }};
+        }
+
+        Ok(Self {
+            mpv_create: sym!(mpv_create, unsafe extern "C" fn() -> *mut MpvHandle),
+            mpv_initialize: sym!(mpv_initialize, unsafe extern "C" fn(*mut MpvHandle) -> c_int),
+            mpv_terminate_destroy: sym!(
+                mpv_terminate_destroy,
+                unsafe extern "C" fn(*mut MpvHandle)
+            ),
+            mpv_set_option_string: sym!(
+                mpv_set_option_string,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
+            ),
+            mpv_command: sym!(
+                mpv_command,
+                unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int
+            ),
+            mpv_get_property: sym!(
+                mpv_get_property,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
+            ),
+            mpv_set_property: sym!(
+                mpv_set_property,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
+            ),
+            mpv_set_property_string: sym!(
+                mpv_set_property_string,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
+            ),
+            mpv_error_string: sym!(
+                mpv_error_string,
+                unsafe extern "C" fn(c_int) -> *const c_char
+            ),
+            mpv_render_context_create: sym!(
+                mpv_render_context_create,
+                unsafe extern "C" fn(
+                    *mut *mut MpvRenderContext,
+                    *mut MpvHandle,
+                    *mut MpvRenderParam,
+                ) -> c_int
+            ),
+            mpv_render_context_update: sym!(
+                mpv_render_context_update,
+                unsafe extern "C" fn(*mut MpvRenderContext) -> u64
+            ),
+            mpv_render_context_render: sym!(
+                mpv_render_context_render,
+                unsafe extern "C" fn(*mut MpvRenderContext, *mut MpvRenderParam) -> c_int
+            ),
+            mpv_render_context_free: sym!(
+                mpv_render_context_free,
+                unsafe extern "C" fn(*mut MpvRenderContext)
+            ),
+            _lib: lib,
+        })
+    }
+
+    fn err_str(&self, code: c_int) -> String {
+        unsafe {
+            let p = (self.mpv_error_string)(code);
+            if p.is_null() {
+                format!("error {code}")
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+    }
+}
+
+pub struct MpvPlayer {
+    vt: MpvVtable,
+    handle: *mut MpvHandle,
+    render_ctx: *mut MpvRenderContext,
+    loaded_path: Option<String>,
+    reverse: bool,
+}
+
+// `MpvPlayer` owns its private mpv core and is synchronized externally via `Mutex` when shared.
+unsafe impl Send for MpvPlayer {}
+
+impl MpvPlayer {
+    pub fn new() -> Result<Self, MpvError> {
+        let vt = MpvVtable::load()?;
+        let handle = unsafe { (vt.mpv_create)() };
+        if handle.is_null() {
+            return Err(MpvError::CreateFailed);
+        }
+
+        let player = Self {
+            vt,
+            handle,
+            render_ctx: ptr::null_mut(),
+            loaded_path: None,
+            reverse: false,
+        };
+
+        // Configure headless libmpv VO so all video frames route through mpv_render_context.
+        for (k, v) in [
+            ("vo", "libmpv"),
+            ("hwdec", "no"),
+            ("keep-open", "yes"),
+            ("idle", "yes"),
+            ("pause", "yes"),
+            ("osd-level", "0"),
+            ("sw-fast", "yes"),
+            ("terminal", "no"),
+        ] {
+            let _ = player.set_option_str(k, v);
+        }
+
+        let rc = unsafe { (player.vt.mpv_initialize)(player.handle) };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("mpv_initialize: {}", player.vt.err_str(rc)),
+            });
+        }
+
+        let mut player = player;
+        let sw_api = CString::new("sw").unwrap();
+        let mut params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_API_TYPE,
+                data: sw_api.as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+
+        let mut render_ctx: *mut MpvRenderContext = ptr::null_mut();
+        let rc = unsafe {
+            (player.vt.mpv_render_context_create)(
+                &mut render_ctx,
+                player.handle,
+                params.as_mut_ptr(),
+            )
+        };
+        if rc < 0 || render_ctx.is_null() {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("mpv_render_context_create: {}", player.vt.err_str(rc)),
+            });
+        }
+        player.render_ctx = render_ctx;
+        Ok(player)
+    }
+
+    fn set_option_str(&self, name: &str, val: &str) -> Result<(), MpvError> {
+        let c_name = CString::new(name).map_err(|_| MpvError::InvalidCString)?;
+        let c_val = CString::new(val).map_err(|_| MpvError::InvalidCString)?;
+        let rc = unsafe {
+            (self.vt.mpv_set_option_string)(self.handle, c_name.as_ptr(), c_val.as_ptr())
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("set_option({name}={val}): {}", self.vt.err_str(rc)),
+            });
+        }
+        Ok(())
+    }
+
+    fn command(&self, args: &[&str]) -> Result<(), MpvError> {
+        let c_strings: Result<Vec<CString>, _> = args.iter().map(|s| CString::new(*s)).collect();
+        let c_strings = c_strings.map_err(|_| MpvError::InvalidCString)?;
+        let mut ptrs: Vec<*const c_char> = c_strings.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        let rc = unsafe { (self.vt.mpv_command)(self.handle, ptrs.as_ptr()) };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("command({:?}): {}", args, self.vt.err_str(rc)),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn load_file(&mut self, path: &Path) -> Result<(), MpvError> {
+        let s = path.to_string_lossy().into_owned();
+        let _ = self.set_ab_loop(None, None);
+        let _ = self.set_speed(1.0);
+        let _ = self.set_reverse(false);
+        self.command(&["loadfile", &s, "replace"])?;
+        self.loaded_path = Some(s);
+        self.set_paused(false)?;
+        Ok(())
+    }
+
+    pub fn set_property_str(&self, name: &str, val: &str) -> Result<(), MpvError> {
+        let c_name = CString::new(name).map_err(|_| MpvError::InvalidCString)?;
+        let c_val = CString::new(val).map_err(|_| MpvError::InvalidCString)?;
+        let rc = unsafe {
+            (self.vt.mpv_set_property_string)(self.handle, c_name.as_ptr(), c_val.as_ptr())
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("set_property({name}={val}): {}", self.vt.err_str(rc)),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn set_speed(&self, speed: f64) -> Result<(), MpvError> {
+        let c_name = CString::new("speed").unwrap();
+        let mut val: c_double = speed.clamp(0.1, 16.0);
+        let rc = unsafe {
+            (self.vt.mpv_set_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut val as *mut c_double as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: self.vt.err_str(rc),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn set_reverse(&mut self, reverse: bool) -> Result<(), MpvError> {
+        let dir = if reverse { "backward" } else { "forward" };
+        self.set_property_str("play-direction", dir)?;
+        self.reverse = reverse;
+        Ok(())
+    }
+
+    /// JKL shuttle control:
+    /// - `L` (+1): start forward 1x, or double speed up to 8x (or slow down if reversing)
+    /// - `K` (0): pause and reset speed to 1x forward
+    /// - `J` (-1): start reverse 1x, or double reverse speed up to 8x (or slow down if forward)
+    pub fn shuttle_jkl(&mut self, dir: i8) -> Result<(), MpvError> {
+        let _ = MPV_FORMAT_STRING;
+        if dir == 0 {
+            self.set_paused(true)?;
+            let _ = self.set_speed(1.0);
+            let _ = self.set_reverse(false);
+            return Ok(());
+        }
+        let current_speed = self.get_double_prop("speed").unwrap_or(1.0);
+        let paused = self.is_paused();
+        let want_reverse = dir < 0;
+
+        if paused || self.reverse != want_reverse {
+            let _ = self.set_reverse(want_reverse);
+            self.set_speed(1.0)?;
+            self.set_paused(false)?;
+        } else {
+            let next_speed = (current_speed * 2.0).min(8.0);
+            self.set_speed(next_speed)?;
+        }
+        Ok(())
+    }
+
+    pub fn frame_step(&self) -> Result<(), MpvError> {
+        self.command(&["frame-step"])
+    }
+
+    pub fn frame_back_step(&self) -> Result<(), MpvError> {
+        self.command(&["frame-back-step"])
+    }
+
+    pub fn set_ab_loop(&self, start: Option<f64>, end: Option<f64>) -> Result<(), MpvError> {
+        match start {
+            Some(s) => self.set_property_str("ab-loop-a", &format!("{s:.3}"))?,
+            None => self.set_property_str("ab-loop-a", "no")?,
+        }
+        match end {
+            Some(e) => self.set_property_str("ab-loop-b", &format!("{e:.3}"))?,
+            None => self.set_property_str("ab-loop-b", "no")?,
+        }
+        Ok(())
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), MpvError> {
+        let c_name = CString::new("pause").unwrap();
+        let mut flag: c_int = if paused { 1 } else { 0 };
+        let rc = unsafe {
+            (self.vt.mpv_set_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_FLAG,
+                &mut flag as *mut c_int as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: self.vt.err_str(rc),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        let c_name = CString::new("pause").unwrap();
+        let mut flag: c_int = 1;
+        let rc = unsafe {
+            (self.vt.mpv_get_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_FLAG,
+                &mut flag as *mut c_int as *mut c_void,
+            )
+        };
+        if rc < 0 { true } else { flag != 0 }
+    }
+
+    pub fn toggle_pause(&self) -> Result<bool, MpvError> {
+        let next = !self.is_paused();
+        self.set_paused(next)?;
+        Ok(next)
+    }
+
+    pub fn seek_relative(&self, seconds: f64) -> Result<(), MpvError> {
+        let arg = format!("{seconds:.3}");
+        self.command(&["seek", &arg, "relative"])
+    }
+
+    pub fn seek_absolute(&self, seconds: f64) -> Result<(), MpvError> {
+        let arg = format!("{:.3}", seconds.max(0.0));
+        self.command(&["seek", &arg, "absolute"])
+    }
+
+    pub fn get_double_prop(&self, name: &str) -> Option<f64> {
+        let c_name = CString::new(name).ok()?;
+        let mut val: c_double = 0.0;
+        let rc = unsafe {
+            (self.vt.mpv_get_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                &mut val as *mut c_double as *mut c_void,
+            )
+        };
+        if rc == 0 && val.is_finite() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn state(&self) -> MpvState {
+        MpvState {
+            position: self.get_double_prop("time-pos").unwrap_or(0.0),
+            duration: self.get_double_prop("duration").unwrap_or(0.0),
+            paused: self.is_paused(),
+            speed: self.get_double_prop("speed").unwrap_or(1.0),
+            reverse: self.reverse,
+            loaded_path: self.loaded_path.clone(),
+        }
+    }
+
+    /// Returns `true` if `libmpv` has a fresh video frame queued.
+    pub fn has_frame_update(&self) -> bool {
+        if self.render_ctx.is_null() {
+            return false;
+        }
+        let flags = unsafe { (self.vt.mpv_render_context_update)(self.render_ctx) };
+        (flags & 1) != 0
+    }
+
+    /// Renders the current video frame into an RGBA8 buffer (`width * height * 4`).
+    pub fn render_rgba(&self, width: u32, height: u32) -> Result<MpvFrame, MpvError> {
+        let width = width.max(2);
+        let height = height.max(2);
+        let mut size_arr: [c_int; 2] = [width as c_int, height as c_int];
+        let mut stride: usize = (width as usize) * 4;
+        let mut rgba = vec![0u8; stride * (height as usize)];
+        // Note: GPUI `RenderImage` expects BGRA on macOS/Linux (image::RgbaImage gets converted
+        // by GPUI's `RenderImage::new`, which expects RGBA input and converts to BGRA internally
+        // or takes BGRA directly—let's keep standard RGBA here and convert cleanly at the GPUI boundary).
+        let format = CString::new("rgb0").unwrap();
+
+        let mut params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_SIZE,
+                data: size_arr.as_mut_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_FORMAT,
+                data: format.as_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_STRIDE,
+                data: &mut stride as *mut usize as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_SW_POINTER,
+                data: rgba.as_mut_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+
+        let rc = unsafe { (self.vt.mpv_render_context_render)(self.render_ctx, params.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("mpv_render_context_render: {}", self.vt.err_str(rc)),
+            });
+        }
+
+        // `rgb0` leaves the 4th byte undefined; force full opacity for RGBA8 consumers.
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+
+        Ok(MpvFrame {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+impl Drop for MpvPlayer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.render_ctx.is_null() {
+                (self.vt.mpv_render_context_free)(self.render_ctx);
+                self.render_ctx = ptr::null_mut();
+            }
+            if !self.handle.is_null() {
+                (self.vt.mpv_terminate_destroy)(self.handle);
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binaries::MediaBinaries;
+    use std::process::Command;
+
+    #[test]
+    fn mpv_software_render_produces_non_black_frame() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else { return };
+        let Ok(mut player) = MpvPlayer::new() else {
+            return; // Skip if libmpv not available
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("bars.mp4");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        player.load_file(&src).unwrap();
+
+        // Wait briefly for libmpv to decode the first frame
+        let mut rendered = None;
+        for _ in 0..40 {
+            if player.has_frame_update() {
+                let frame = player.render_rgba(320, 180).unwrap();
+                let has_color = frame
+                    .rgba
+                    .as_chunks::<4>().0.iter()
+                    .any(|p| p[0] > 16 || p[1] > 16 || p[2] > 16);
+                if has_color {
+                    rendered = Some(frame);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let frame = rendered.expect("libmpv should decode and render a visible RGBA frame");
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 180);
+    }
+}

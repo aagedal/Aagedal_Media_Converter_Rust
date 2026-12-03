@@ -1,0 +1,667 @@
+use amc_core::YtDlpQuality;
+use amc_media::{CancelFlag, MediaBinaries, YtDlpError, run_download};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl DownloadStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Downloading",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+pub struct DownloadJob {
+    pub id: Uuid,
+    pub url: String,
+    pub quality: YtDlpQuality,
+    pub status: DownloadStatus,
+    pub progress: f64,
+    pub stage: String,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub output_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub cancel_flag: CancelFlag,
+}
+
+#[derive(Debug, Clone)]
+pub enum DownloadEvent {
+    Completed {
+        path: PathBuf,
+        auto_enqueue: bool,
+    },
+    EnqueueFile(PathBuf),
+    SettingsChanged {
+        quality: YtDlpQuality,
+        auto_enqueue: bool,
+        download_dir: PathBuf,
+    },
+    Close,
+}
+
+pub struct DownloadView {
+    binaries: MediaBinaries,
+    download_dir: PathBuf,
+    quality: YtDlpQuality,
+    auto_enqueue: bool,
+    url_input: Entity<InputState>,
+    jobs: Vec<DownloadJob>,
+    notice: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<DownloadEvent> for DownloadView {}
+
+impl DownloadView {
+    pub fn new(
+        binaries: MediaBinaries,
+        download_dir: PathBuf,
+        quality: YtDlpQuality,
+        auto_enqueue: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste video or audio URL (YouTube, Vimeo, Twitch, etc.)…")
+        });
+
+        let sub = cx.subscribe_in(&url_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.start_download_from_input(window, cx);
+            }
+        });
+
+        Self {
+            binaries,
+            download_dir,
+            quality,
+            auto_enqueue,
+            url_input,
+            jobs: Vec::new(),
+            notice: None,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|j| j.status == DownloadStatus::Running)
+            .count()
+    }
+
+    pub fn sync_config(
+        &mut self,
+        binaries: MediaBinaries,
+        download_dir: PathBuf,
+        quality: YtDlpQuality,
+        auto_enqueue: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.binaries = binaries;
+        self.download_dir = download_dir;
+        self.quality = quality;
+        self.auto_enqueue = auto_enqueue;
+        cx.notify();
+    }
+
+    fn emit_settings(&self, cx: &mut Context<Self>) {
+        cx.emit(DownloadEvent::SettingsChanged {
+            quality: self.quality,
+            auto_enqueue: self.auto_enqueue,
+            download_dir: self.download_dir.clone(),
+        });
+    }
+
+    fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() {
+                self.url_input.update(cx, |input, cx| {
+                    input.set_value(trimmed, window, cx);
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn pick_download_dir(&mut self, cx: &mut Context<Self>) {
+        let current = self.download_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut d = rfd::FileDialog::new().set_title("Select Download Folder");
+                    if current.is_dir() {
+                        d = d.set_directory(&current);
+                    }
+                    d.pick_folder()
+                })
+                .await;
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.download_dir = dir;
+                    view.emit_settings(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_download_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.notice = Some("URL must start with http:// or https://".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(ytdlp_path) = self.binaries.yt_dlp.clone() else {
+            self.notice =
+                Some("yt-dlp not found on PATH (or set AMC_YTDLP_PATH).".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.notice = None;
+        self.url_input.update(cx, |i, cx| {
+            i.set_value(String::new(), window, cx);
+        });
+
+        let job_id = Uuid::new_v4();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let quality = self.quality;
+        let download_dir = self.download_dir.clone();
+        let ffmpeg_path = self.binaries.ffmpeg.clone();
+
+        self.jobs.insert(
+            0,
+            DownloadJob {
+                id: job_id,
+                url: url.clone(),
+                quality,
+                status: DownloadStatus::Running,
+                progress: 0.0,
+                stage: "Starting yt-dlp…".to_string(),
+                speed: None,
+                eta: None,
+                output_path: None,
+                error: None,
+                cancel_flag: cancel_flag.clone(),
+            },
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = mpsc::channel();
+            let worker_cancel = cancel_flag.clone();
+            let worker_url = url.clone();
+
+            let worker = cx.background_executor().spawn(async move {
+                run_download(
+                    &ytdlp_path,
+                    ffmpeg_path.as_deref(),
+                    &worker_url,
+                    &download_dir,
+                    quality,
+                    worker_cancel,
+                    |prog| {
+                        let _ = tx.send(prog);
+                    },
+                )
+            });
+
+            let poll_this = this.clone();
+            let poll_task = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let mut latest = None;
+                    while let Ok(p) = rx.try_recv() {
+                        latest = Some(p);
+                    }
+                    if let Some(p) = latest {
+                        let ok = poll_this.update(cx, |view, cx| {
+                            if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
+                                job.progress = p.fraction;
+                                job.stage = p.stage;
+                                job.speed = p.speed;
+                                job.eta = p.eta;
+                                cx.notify();
+                            }
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let result = worker.await;
+            drop(poll_task);
+
+            let _ = this.update(cx, |view, cx| {
+                let auto = view.auto_enqueue;
+                let mut completed_path = None;
+                if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
+                    match result {
+                        Ok(path) => {
+                            job.status = DownloadStatus::Done;
+                            job.progress = 1.0;
+                            job.stage = "Download complete".to_string();
+                            job.eta = None;
+                            job.output_path = Some(path.clone());
+                            completed_path = Some(path);
+                        }
+                        Err(YtDlpError::Cancelled) => {
+                            job.status = DownloadStatus::Cancelled;
+                            job.stage = "Cancelled".to_string();
+                            job.eta = None;
+                        }
+                        Err(err) => {
+                            job.status = DownloadStatus::Failed;
+                            job.stage = "Failed".to_string();
+                            job.error = Some(err.to_string());
+                            job.eta = None;
+                        }
+                    }
+                }
+                if let Some(path) = completed_path {
+                    cx.emit(DownloadEvent::Completed {
+                        path,
+                        auto_enqueue: auto,
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_job(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.cancel_flag.store(true, Ordering::Relaxed);
+            job.stage = "Cancelling…".to_string();
+            cx.notify();
+        }
+    }
+
+    fn remove_job(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.jobs.retain(|j| j.id != id);
+        cx.notify();
+    }
+}
+
+impl Render for DownloadView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono = cx.theme().mono_font_family.clone();
+        let ytdlp_ok = self.binaries.yt_dlp.is_some();
+
+        let job_cards: Vec<AnyElement> = self
+            .jobs
+            .iter()
+            .map(|job| {
+                let id = job.id;
+                let (badge_bg, badge_fg) = match job.status {
+                    DownloadStatus::Running => (rgba(0x2563eb44), rgb(0x93c5fd)),
+                    DownloadStatus::Done => (rgba(0x16a34a44), rgb(0x86efac)),
+                    DownloadStatus::Failed => (rgba(0xdc262644), rgb(0xfca5a5)),
+                    DownloadStatus::Cancelled => (rgba(0xca8a0444), rgb(0xfde047)),
+                };
+                let title = job
+                    .output_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| job.url.clone());
+
+                let mut meta = vec![job.stage.clone()];
+                if let Some(sp) = &job.speed {
+                    meta.push(sp.clone());
+                }
+                if let Some(eta) = &job.eta {
+                    meta.push(eta.clone());
+                }
+                let caption = job
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| meta.join("  •  "));
+                let out_path = job.output_path.clone();
+
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(rgb(0x181a20))
+                    .border_1()
+                    .border_color(rgba(0xffffff16))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(job.quality.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(badge_bg)
+                                            .text_xs()
+                                            .text_color(badge_fg)
+                                            .child(job.status.label()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Progress::new(SharedString::from(format!("dl-prog-{id}")))
+                            .value((job.progress * 100.0) as f32),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if job.status == DownloadStatus::Failed {
+                                        Hsla::from(rgb(0xfca5a5))
+                                    } else {
+                                        muted
+                                    })
+                                    .truncate()
+                                    .child(caption),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(job.status == DownloadStatus::Running, |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("dl-can-{id}")))
+                                                .danger()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_job(id, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when_some(out_path, |el, path| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("dl-enq-{id}")))
+                                                .outline()
+                                                .xsmall()
+                                                .label("Send to Queue")
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(DownloadEvent::EnqueueFile(path.clone()));
+                                                })),
+                                        )
+                                    })
+                                    .when(job.status != DownloadStatus::Running, |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("dl-rm-{id}")))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Remove")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_job(id, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x111216))
+            // Header
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .bg(rgb(0x16181e))
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Web Downloader (yt-dlp)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if ytdlp_ok {
+                                        rgb(0x86efac)
+                                    } else {
+                                        rgb(0xfca5a5)
+                                    })
+                                    .child(if ytdlp_ok {
+                                        "yt-dlp ready"
+                                    } else {
+                                        "yt-dlp missing"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new("dl-close")
+                            .ghost()
+                            .xsmall()
+                            .label("Back to Queue")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(DownloadEvent::Close);
+                            })),
+                    ),
+            )
+            // Input & Options card
+            .child(
+                div()
+                    .w_full()
+                    .p_4()
+                    .bg(rgb(0x14161b))
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.url_input).small()))
+                            .child(
+                                Button::new("dl-paste")
+                                    .outline()
+                                    .small()
+                                    .label("Paste")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.paste_clipboard(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dl-start")
+                                    .primary()
+                                    .small()
+                                    .disabled(!ytdlp_ok)
+                                    .label("Download")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_download_from_input(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().text_xs().text_color(muted).child("Quality:"))
+                            .children(YtDlpQuality::ALL.iter().copied().map(|q| {
+                                let b = Button::new(SharedString::from(format!("dlq-{q:?}")))
+                                    .xsmall()
+                                    .label(q.label());
+                                let b = if self.quality == q {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.quality = q;
+                                    this.emit_settings(cx);
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(muted).child("Save to:"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono)
+                                            .text_color(fg)
+                                            .max_w(px(440.0))
+                                            .truncate()
+                                            .child(self.download_dir.display().to_string()),
+                                    )
+                                    .child(
+                                        Button::new("dl-folder")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Change…")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_download_dir(cx);
+                                            })),
+                                    ),
+                            )
+                            .child({
+                                let auto = self.auto_enqueue;
+                                let b = Button::new("dl-auto-enq").xsmall().label(if auto {
+                                    "Auto-Add to Convert Queue: On"
+                                } else {
+                                    "Auto-Add to Convert Queue: Off"
+                                });
+                                let b = if auto { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.auto_enqueue = !this.auto_enqueue;
+                                    this.emit_settings(cx);
+                                    cx.notify();
+                                }))
+                            }),
+                    )
+                    .when_some(self.notice.clone(), |el, msg| {
+                        el.child(div().text_xs().text_color(rgb(0xfcd34d)).child(msg))
+                    }),
+            )
+            // Downloads List
+            .child(
+                div()
+                    .id("downloads-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_4()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(job_cards.is_empty(), |el| {
+                        el.items_center().justify_center().child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child("Paste any supported URL above and press Enter or click Download."),
+                        )
+                    })
+                    .children(job_cards),
+            )
+    }
+}
