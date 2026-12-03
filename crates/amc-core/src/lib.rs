@@ -12,6 +12,7 @@ pub mod queue;
 pub mod settings;
 pub mod subtitles;
 pub mod transcription;
+pub mod upload;
 
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
 pub use command::{
@@ -39,6 +40,7 @@ pub use transcription::{
     TranscriptFormat, TranscriptSegment, WhisperConfig, WhisperModel, build_whisper_cpp_args,
     format_srt, format_srt_timestamp, format_txt, format_vtt, format_vtt_timestamp, parse_srt,
 };
+pub use upload::RcloneConfig;
 pub use preset::{
     AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,
     CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile,

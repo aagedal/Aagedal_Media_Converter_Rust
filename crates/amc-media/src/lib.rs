@@ -7,6 +7,7 @@ pub mod mpv;
 pub mod probe;
 pub mod thumbnail;
 pub mod transcription;
+pub mod upload;
 pub mod watch_folder;
 pub mod waveform;
 pub mod ytdlp;
@@ -24,6 +25,9 @@ pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
     TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,
     find_local_whisper_model, parse_whisper_progress_line, run_transcription,
+};
+pub use upload::{
+    RcloneProgress, UploadError, list_rclone_remotes, parse_rclone_stats_line, run_rclone_upload,
 };
 pub use watch_folder::{WatchFolderScanner, is_supported_media_file};
 pub use waveform::{WaveformError, extract_waveform_png};

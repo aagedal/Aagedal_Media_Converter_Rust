@@ -9,6 +9,7 @@ use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_im
 use crate::queue_card::{QueueCardCallbacks, render_queue_card};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
+use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
@@ -41,6 +42,7 @@ enum ActivePage {
     Merge,
     Analytics,
     Transcribe,
+    Upload,
     Metadata,
     Downloads,
     Settings,
@@ -63,6 +65,7 @@ pub struct ConverterAppView {
     analytics_view: Entity<AnalyticsView>,
     merge_view: Entity<MergeView>,
     transcription_view: Entity<TranscriptionView>,
+    upload_view: Entity<UploadView>,
     settings_view: Entity<SettingsView>,
     download_view: Entity<DownloadView>,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
@@ -106,6 +109,9 @@ impl ConverterAppView {
                 settings.whisper_model_path.clone(),
                 cx,
             )
+        });
+        let upload_view = cx.new(|cx| {
+            UploadView::new(binaries.clone(), settings.rclone.clone(), window, cx)
         });
         let download_view = cx.new(|cx| {
             DownloadView::new(
@@ -185,7 +191,10 @@ impl ConverterAppView {
                         dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
                     });
                     this.merge_view.update(cx, |mv, cx| {
-                        mv.sync_config(bins, out_dir, preset_opts, cx);
+                        mv.sync_config(bins.clone(), out_dir, preset_opts, cx);
+                    });
+                    this.upload_view.update(cx, |uv, cx| {
+                        uv.sync_binaries(bins, cx);
                     });
                     cx.notify();
                 }
@@ -268,6 +277,36 @@ impl ConverterAppView {
                 }
             },
         );
+
+        let upload_sub = cx.subscribe(&upload_view, |this, _, event: &UploadEvent, cx| match event {
+            UploadEvent::ConfigChanged(cfg) => {
+                this.settings.rclone = cfg.clone();
+                let _ = this.settings.save();
+            }
+            UploadEvent::RequestUploadCompletedQueue => {
+                let completed: Vec<PathBuf> = this
+                    .items
+                    .iter()
+                    .filter(|i| i.status == ConversionStatus::Done)
+                    .filter_map(|i| i.output_path.clone())
+                    .filter(|p| p.is_file())
+                    .collect();
+                if completed.is_empty() {
+                    this.status_notice = Some("No completed converted files in the queue yet.".into());
+                } else {
+                    this.upload_view.update(cx, |uv, cx| {
+                        for p in completed {
+                            uv.enqueue_upload(p, cx);
+                        }
+                    });
+                }
+                cx.notify();
+            }
+            UploadEvent::Close => {
+                this.active_page = ActivePage::Queue;
+                cx.notify();
+            }
+        });
 
         let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
             match event {
@@ -390,6 +429,7 @@ impl ConverterAppView {
             analytics_view,
             merge_view,
             transcription_view,
+            upload_view,
             settings_view,
             download_view,
             watch_scanner: Arc::new(Mutex::new(scanner)),
@@ -409,6 +449,7 @@ impl ConverterAppView {
                 analytics_sub,
                 merge_sub,
                 transcription_sub,
+                upload_sub,
                 download_sub,
                 input_sub,
                 meta_title_sub,
@@ -1309,6 +1350,15 @@ impl ConverterAppView {
                         }
                     }
                     if let Some(out_path) = probed_output {
+                        if view.settings.rclone.auto_upload_converted
+                            && view.settings.rclone.destination_spec().is_some()
+                            && view.binaries.rclone.is_some()
+                        {
+                            let up_path = out_path.clone();
+                            view.upload_view.update(cx, |uv, cx| {
+                                uv.enqueue_upload(up_path, cx);
+                            });
+                        }
                         view.spawn_probe_output(item_id, out_path, cx);
                     }
                     cx.notify();
@@ -3067,6 +3117,7 @@ impl Render for ConverterAppView {
         let watch_active = self.settings.watch_folder_enabled;
         let active_page = self.active_page;
         let active_downloads = self.download_view.read(cx).active_count();
+        let active_uploads = self.upload_view.read(cx).active_count();
         let ytdlp_ok = self.binaries.yt_dlp.is_some();
         let preset_label = self
             .selected_preset
@@ -3228,6 +3279,27 @@ impl Render for ConverterAppView {
                                 }))
                             })
                             .child({
+                                let up_label = if active_uploads > 0 {
+                                    format!("Upload ({active_uploads})")
+                                } else {
+                                    "Upload".to_string()
+                                };
+                                let btn = Button::new("upload-toggle").small().label(up_label);
+                                let btn = if active_page == ActivePage::Upload {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_page = if this.active_page == ActivePage::Upload {
+                                        ActivePage::Queue
+                                    } else {
+                                        ActivePage::Upload
+                                    };
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
                                 let btn = Button::new("metadata-toggle").small().label("Metadata");
                                 let btn = if active_page == ActivePage::Metadata {
                                     btn.primary()
@@ -3371,6 +3443,9 @@ impl Render for ConverterAppView {
                     })
                     .when(active_page == ActivePage::Transcribe, |el| {
                         el.child(self.transcription_view.clone())
+                    })
+                    .when(active_page == ActivePage::Upload, |el| {
+                        el.child(self.upload_view.clone())
                     })
                     .when(active_page == ActivePage::Downloads, |el| {
                         el.child(self.download_view.clone())
