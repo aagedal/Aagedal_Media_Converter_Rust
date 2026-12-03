@@ -1,0 +1,219 @@
+use amc_core::{FfmpegCommand, FfmpegProgress, FfmpegProgressParser};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use thiserror::Error;
+
+pub type CancelFlag = Arc<AtomicBool>;
+
+#[derive(Debug, Clone)]
+pub enum ConversionEvent {
+    Progress(FfmpegProgress),
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Error)]
+pub enum ConversionError {
+    #[error("Failed to start ffmpeg: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("Conversion cancelled")]
+    Cancelled,
+    #[error("FFmpeg exited with code {code:?}: {stderr}")]
+    FfmpegFailed { code: Option<i32>, stderr: String },
+}
+
+/// Runs an `FfmpegCommand` synchronously on the caller's worker thread, streaming parsed
+/// `-progress pipe:1` updates via `on_progress` and checking `cancel` cooperatively.
+pub fn run_conversion<F>(
+    ffmpeg_path: &Path,
+    command: &FfmpegCommand,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<(), ConversionError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ConversionError::Cancelled);
+    }
+
+    if let Some(parent) = command.output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut child = Command::new(ffmpeg_path)
+        .args(&command.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    // Drain stderr on a dedicated thread so FFmpeg can never deadlock on a full pipe buffer.
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    // Cancellation watchdog thread kills the child promptly if `cancel` flips while blocked on stdout.
+    let child_id = child.id();
+    let cancel_watch = Arc::clone(&cancel);
+    let finished_flag = Arc::new(AtomicBool::new(false));
+    let finished_watch = Arc::clone(&finished_flag);
+
+    let watchdog = thread::spawn(move || {
+        while !finished_watch.load(Ordering::Relaxed) {
+            if cancel_watch.load(Ordering::Relaxed) {
+                terminate_pid(child_id);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(60));
+        }
+    });
+
+    let mut parser = FfmpegProgressParser::new(command.effective_duration);
+    if let Some(out) = stdout {
+        let reader = BufReader::new(out);
+        for line in reader.lines() {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                break;
+            }
+            let Ok(line) = line else { break };
+            if let Some(progress) = parser.push_line(&line) {
+                on_progress(progress);
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    finished_flag.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&command.output_path);
+        return Err(ConversionError::Cancelled);
+    }
+
+    if !status.success() {
+        let tail: String = stderr_text
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(ConversionError::FfmpegFailed {
+            code: status.code(),
+            stderr: tail,
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    unsafe {
+        let _ = kill(pid as i32, SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_pid(_pid: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binaries::MediaBinaries;
+    use crate::probe::probe_file;
+    use crate::thumbnail::extract_thumbnail_png;
+    use amc_core::{ExportPreset, FfmpegCommandBuilder, PresetOptions, TrimPlan};
+
+    #[test]
+    fn end_to_end_generate_probe_thumbnail_and_convert() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return; // Skip if ffmpeg/ffprobe not installed
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("sample.mp4");
+        let dst = dir.path().join("sample_h264.mp4");
+
+        // Generate a 2-second test video with color bars + sine tone
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=25:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // 1. Probe with ffprobe
+        let meta = probe_file(&ffprobe, &src).unwrap();
+        assert!(meta.has_video());
+        assert!(meta.has_audio());
+        let v = meta.primary_video().unwrap();
+        assert_eq!(v.oriented_dimensions(), Some((640, 360)));
+        assert!(meta.duration.unwrap() > 1.5);
+
+        // 2. Extract PNG thumbnail
+        let png = extract_thumbnail_png(&ffmpeg, &src, meta.duration, 160, 90).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+
+        // 3. Convert with H.264 preset + live progress tracking
+        let cmd = FfmpegCommandBuilder::build(
+            &src,
+            &dst,
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            meta.duration,
+        )
+        .unwrap();
+
+        let mut progress_events = 0usize;
+        run_conversion(&ffmpeg, &cmd, Arc::new(AtomicBool::new(false)), |_| {
+            progress_events += 1;
+        })
+        .unwrap();
+
+        assert!(dst.exists());
+        assert!(progress_events >= 1);
+    }
+}

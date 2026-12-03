@@ -1,0 +1,564 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExportPreset {
+    VideoLoop,
+    VideoLoopWithSound,
+    H264,
+    H265,
+    Av1,
+    Vp9,
+    ProRes,
+    DnxHr,
+    CineForm,
+    LosslessFfv1,
+    TvHevc,
+    TvAvcIntra,
+    XdcamHd422,
+    Proxy,
+    StreamCopy,
+    AudioOnly,
+    AnimatedStill,
+}
+
+impl ExportPreset {
+    pub const ALL: &'static [ExportPreset] = &[
+        Self::VideoLoop,
+        Self::VideoLoopWithSound,
+        Self::H264,
+        Self::H265,
+        Self::Av1,
+        Self::Vp9,
+        Self::ProRes,
+        Self::DnxHr,
+        Self::CineForm,
+        Self::LosslessFfv1,
+        Self::TvHevc,
+        Self::TvAvcIntra,
+        Self::XdcamHd422,
+        Self::Proxy,
+        Self::StreamCopy,
+        Self::AudioOnly,
+        Self::AnimatedStill,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::VideoLoop => "VideoLoop",
+            Self::VideoLoopWithSound => "VideoLoop with sound",
+            Self::H264 => "H.264 / AVC",
+            Self::H265 => "H.265 / HEVC",
+            Self::Av1 => "AV1 (SVT-AV1)",
+            Self::Vp9 => "VP9 / WebM",
+            Self::ProRes => "ProRes",
+            Self::DnxHr => "DNxHR",
+            Self::CineForm => "CineForm",
+            Self::LosslessFfv1 => "Lossless (FFV1)",
+            Self::TvHevc => "TV (HEVC 10-bit 4:2:2)",
+            Self::TvAvcIntra => "TV (AVC-Intra MXF)",
+            Self::XdcamHd422 => "XDCAM HD422 (MXF)",
+            Self::Proxy => "Proxy",
+            Self::StreamCopy => "Stream Copy",
+            Self::AudioOnly => "Audio Only",
+            Self::AnimatedStill => "Animated Still",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::VideoLoop | Self::VideoLoopWithSound | Self::AnimatedStill => "Web & Loops",
+            Self::H264 | Self::H265 | Self::Av1 | Self::Vp9 => "Delivery",
+            Self::ProRes | Self::DnxHr | Self::CineForm | Self::LosslessFfv1 | Self::Proxy => {
+                "Editing & Mastering"
+            }
+            Self::TvHevc | Self::TvAvcIntra | Self::XdcamHd422 => "Broadcast",
+            Self::StreamCopy | Self::AudioOnly => "Utility",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::VideoLoop => {
+                "Muted H.264 1080p MP4 loop tuned for web playback (faststart, stripped SEI)."
+            }
+            Self::VideoLoopWithSound => {
+                "H.264 1080p MP4 loop with 128 kbps AAC audio and faststart."
+            }
+            Self::H264 => "Versatile H.264 / AVC delivery preset with CRF quality or hardware accel.",
+            Self::H265 => "10-bit H.265 / HEVC delivery with hvc1 tag for Apple & Linux playback.",
+            Self::Av1 => "10-bit SVT-AV1 constant quality encoding for compact high-efficiency web video.",
+            Self::Vp9 => "Royalty-free libvpx-vp9 + Opus in WebM or Matroska.",
+            Self::ProRes => "Apple ProRes intermediate with 24-bit PCM audio in MOV.",
+            Self::DnxHr => "Avid DNxHR editing/mastering intermediate with 24-bit PCM audio.",
+            Self::CineForm => "GoPro CineForm 10-bit 4:2:2 intermediate in MOV.",
+            Self::LosslessFfv1 => {
+                "Lossless FFV1 video and 64-bit float PCM audio in Matroska (archival reference)."
+            }
+            Self::TvHevc => "Broadcast 10-bit 4:2:2 HEVC with 16:9 framing and 24-bit PCM audio.",
+            Self::TvAvcIntra => "All-intra H.264 10-bit 4:2:2 broadcast MXF with 24-bit PCM audio.",
+            Self::XdcamHd422 => "Sony XDCAM HD422 50 Mbps CBR MPEG-2 4:2:2 in MXF OP1a.",
+            Self::Proxy => "Lightweight editing proxy (HEVC, ProRes Proxy, or DNxHR LB).",
+            Self::StreamCopy => "Rewrap without re-encoding video or audio streams.",
+            Self::AudioOnly => "Extract or transcode audio tracks only (WAV, FLAC, AAC, MP3, Opus).",
+            Self::AnimatedStill => "Convert clip to looping AVIF, GIF, APNG, or WebP.",
+        }
+    }
+
+    pub fn file_suffix(self, options: &PresetOptions) -> String {
+        match self {
+            Self::VideoLoop => "_loop".to_string(),
+            Self::VideoLoopWithSound => "_loop_audio".to_string(),
+            Self::H264 => "_h264".to_string(),
+            Self::H265 => "_h265".to_string(),
+            Self::Av1 => "_av1".to_string(),
+            Self::Vp9 => "_vp9".to_string(),
+            Self::ProRes => "_prores".to_string(),
+            Self::DnxHr => "_dnxhr".to_string(),
+            Self::CineForm => "_cineform".to_string(),
+            Self::LosslessFfv1 => "_lossless".to_string(),
+            Self::TvHevc => "_tv".to_string(),
+            Self::TvAvcIntra => "_avcintra".to_string(),
+            Self::XdcamHd422 => "_xdcam".to_string(),
+            Self::Proxy => "_proxy".to_string(),
+            Self::StreamCopy => "_copy".to_string(),
+            Self::AudioOnly => "_audio".to_string(),
+            Self::AnimatedStill => format!("_{}", options.animated_still_format.extension()),
+        }
+    }
+
+    pub fn output_extension(self, options: &PresetOptions, source_path: Option<&Path>) -> String {
+        match self {
+            Self::VideoLoop | Self::VideoLoopWithSound => "mp4".to_string(),
+            Self::H264 | Self::H265 | Self::Av1 => options.container.extension().to_string(),
+            Self::Vp9 => "webm".to_string(),
+            Self::ProRes | Self::CineForm | Self::TvHevc => "mov".to_string(),
+            Self::DnxHr => options.dnxhr_container.extension().to_string(),
+            Self::LosslessFfv1 => "mkv".to_string(),
+            Self::TvAvcIntra | Self::XdcamHd422 => "mxf".to_string(),
+            Self::Proxy => options.proxy_codec.extension().to_string(),
+            Self::StreamCopy => options
+                .stream_copy_container
+                .extension()
+                .map(str::to_string)
+                .or_else(|| {
+                    source_path
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                })
+                .unwrap_or_else(|| "mp4".to_string()),
+            Self::AudioOnly => options.audio_only_format.extension().to_string(),
+            Self::AnimatedStill => options.animated_still_format.extension().to_string(),
+        }
+    }
+
+    pub fn supports_video_filters(self) -> bool {
+        !matches!(self, Self::StreamCopy | Self::AudioOnly)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
+pub enum HardwareAccel {
+    #[default]
+    Software,
+    #[cfg(target_os = "macos")]
+    VideoToolbox,
+    Vaapi,
+    Nvenc,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodecContainer {
+    Mp4,
+    Mov,
+    Mkv,
+}
+
+impl CodecContainer {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Mkv => "mkv",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodecResolutionLimit {
+    Unlimited,
+    R2160,
+    R1440,
+    R1080,
+    R720,
+}
+
+impl CodecResolutionLimit {
+    pub fn max_short_edge(self) -> Option<u32> {
+        match self {
+            Self::Unlimited => None,
+            Self::R2160 => Some(2160),
+            Self::R1440 => Some(1440),
+            Self::R1080 => Some(1080),
+            Self::R720 => Some(720),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodecQualityLevel {
+    High,
+    Good,
+    Balanced,
+    Compact,
+}
+
+impl CodecQualityLevel {
+    pub fn h264_crf(self) -> u8 {
+        match self {
+            Self::High => 18,
+            Self::Good => 20,
+            Self::Balanced => 23,
+            Self::Compact => 27,
+        }
+    }
+
+    pub fn h265_crf(self) -> u8 {
+        match self {
+            Self::High => 20,
+            Self::Good => 23,
+            Self::Balanced => 26,
+            Self::Compact => 30,
+        }
+    }
+
+    pub fn av1_crf(self) -> u8 {
+        match self {
+            Self::High => 22,
+            Self::Good => 28,
+            Self::Balanced => 32,
+            Self::Compact => 38,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncodingSpeed {
+    Fast,
+    Medium,
+    Slow,
+}
+
+impl EncodingSpeed {
+    pub fn x26x_preset(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Medium => "medium",
+            Self::Slow => "slow",
+        }
+    }
+
+    pub fn svtav1_preset(self) -> u8 {
+        match self {
+            Self::Fast => 8,
+            Self::Medium => 6,
+            Self::Slow => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodecAudioFormat {
+    Aac,
+    Opus,
+    Pcm24,
+    Copy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioBitrate {
+    K128,
+    K192,
+    K256,
+    K320,
+}
+
+impl AudioBitrate {
+    pub fn ffmpeg_value(self) -> &'static str {
+        match self {
+            Self::K128 => "128k",
+            Self::K192 => "192k",
+            Self::K256 => "256k",
+            Self::K320 => "320k",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProResProfile {
+    Proxy,
+    Lt,
+    Standard,
+    Hq,
+    FourFourFourFour,
+    FourFourFourFourXq,
+}
+
+impl ProResProfile {
+    /// Numeric profile ID for `prores_ks` (`0`=proxy, `1`=lt, `2`=standard, `3`=hq, `4`=4444, `5`=4444xq)
+    pub fn ks_profile_index(self) -> &'static str {
+        match self {
+            Self::Proxy => "0",
+            Self::Lt => "1",
+            Self::Standard => "2",
+            Self::Hq => "3",
+            Self::FourFourFourFour => "4",
+            Self::FourFourFourFourXq => "5",
+        }
+    }
+
+    pub fn videotoolbox_name(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Lt => "lt",
+            Self::Standard => "standard",
+            Self::Hq => "hq",
+            Self::FourFourFourFour => "4444",
+            Self::FourFourFourFourXq => "xq",
+        }
+    }
+
+    pub fn pixel_format(self) -> &'static str {
+        match self {
+            Self::FourFourFourFour | Self::FourFourFourFourXq => "yuva444p10le",
+            _ => "yuv422p10le",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DnxHrProfile {
+    Lb,
+    Sq,
+    Hq,
+    Hqx,
+    Dnx444,
+}
+
+impl DnxHrProfile {
+    pub fn ffmpeg_profile(self) -> &'static str {
+        match self {
+            Self::Lb => "dnxhr_lb",
+            Self::Sq => "dnxhr_sq",
+            Self::Hq => "dnxhr_hq",
+            Self::Hqx => "dnxhr_hqx",
+            Self::Dnx444 => "dnxhr_444",
+        }
+    }
+
+    pub fn pixel_format(self) -> &'static str {
+        match self {
+            Self::Lb | Self::Sq | Self::Hq => "yuv422p",
+            Self::Hqx => "yuv422p10le",
+            Self::Dnx444 => "yuv444p10le",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DnxHrContainer {
+    Mov,
+    Mxf,
+}
+
+impl DnxHrContainer {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mov => "mov",
+            Self::Mxf => "mxf",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TvFramerateMode {
+    Source,
+    P25,
+    P50,
+    I50,
+    P2997,
+    P5994,
+    I5994,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TvResolutionLimit {
+    R720,
+    R1080,
+    R2160,
+    Unlimited,
+}
+
+impl TvResolutionLimit {
+    pub fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Self::R720 => Some((1280, 720)),
+            Self::R1080 => Some((1920, 1080)),
+            Self::R2160 => Some((3840, 2160)),
+            Self::Unlimited => None,
+        }
+    }
+
+    pub fn bitrate(self) -> &'static str {
+        match self {
+            Self::R720 => "8M",
+            Self::R1080 => "18M",
+            Self::R2160 => "60M",
+            Self::Unlimited => "100M",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyCodec {
+    Hevc,
+    ProRes,
+    Dnxhd,
+}
+
+impl ProxyCodec {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Hevc | Self::ProRes => "mov",
+            Self::Dnxhd => "mxf",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyResolutionLimit {
+    R480,
+    R720,
+    R1080,
+    Source,
+}
+
+impl ProxyResolutionLimit {
+    pub fn max_short_edge(self) -> Option<u32> {
+        match self {
+            Self::R480 => Some(480),
+            Self::R720 => Some(720),
+            Self::R1080 => Some(1080),
+            Self::Source => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamCopyContainer {
+    KeepCurrent,
+    Mov,
+    Mp4,
+    Mkv,
+}
+
+impl StreamCopyContainer {
+    pub fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::KeepCurrent => None,
+            Self::Mov => Some("mov"),
+            Self::Mp4 => Some("mp4"),
+            Self::Mkv => Some("mkv"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioOnlyFormat {
+    Wav,
+    Flac,
+    Aac,
+    Mp3,
+    Opus,
+}
+
+impl AudioOnlyFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+            Self::Aac => "m4a",
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimatedStillFormat {
+    Avif,
+    Gif,
+    Apng,
+    Webp,
+}
+
+impl AnimatedStillFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Avif => "avif",
+            Self::Gif => "gif",
+            Self::Apng => "apng",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetOptions {
+    pub hardware_accel: HardwareAccel,
+    pub container: CodecContainer,
+    pub resolution_limit: CodecResolutionLimit,
+    pub quality: CodecQualityLevel,
+    pub speed: EncodingSpeed,
+    pub audio_format: CodecAudioFormat,
+    pub audio_bitrate: AudioBitrate,
+    pub prores_profile: ProResProfile,
+    pub dnxhr_profile: DnxHrProfile,
+    pub dnxhr_container: DnxHrContainer,
+    pub tv_resolution: TvResolutionLimit,
+    pub tv_framerate: TvFramerateMode,
+    pub proxy_codec: ProxyCodec,
+    pub proxy_resolution: ProxyResolutionLimit,
+    pub stream_copy_container: StreamCopyContainer,
+    pub audio_only_format: AudioOnlyFormat,
+    pub animated_still_format: AnimatedStillFormat,
+    pub preserve_metadata: bool,
+}
+
+impl Default for PresetOptions {
+    fn default() -> Self {
+        Self {
+            hardware_accel: HardwareAccel::Software,
+            container: CodecContainer::Mp4,
+            resolution_limit: CodecResolutionLimit::Unlimited,
+            quality: CodecQualityLevel::Good,
+            speed: EncodingSpeed::Medium,
+            audio_format: CodecAudioFormat::Aac,
+            audio_bitrate: AudioBitrate::K192,
+            prores_profile: ProResProfile::Standard,
+            dnxhr_profile: DnxHrProfile::Hq,
+            dnxhr_container: DnxHrContainer::Mov,
+            tv_resolution: TvResolutionLimit::R1080,
+            tv_framerate: TvFramerateMode::P50,
+            proxy_codec: ProxyCodec::ProRes,
+            proxy_resolution: ProxyResolutionLimit::R1080,
+            stream_copy_container: StreamCopyContainer::KeepCurrent,
+            audio_only_format: AudioOnlyFormat::Wav,
+            animated_still_format: AnimatedStillFormat::Gif,
+            preserve_metadata: true,
+        }
+    }
+}

@@ -1,0 +1,1013 @@
+use crate::mpv_preview::{MpvPreviewView, png_bytes_to_render_image};
+use crate::queue_card::{QueueCardCallbacks, render_queue_card};
+use amc_core::{
+    AppSettings, ConversionStatus, ExportPreset, FfmpegCommandBuilder, QueueItem, QueueItemId,
+    QueueState, TrimPlan, format_bytes, format_duration,
+};
+use amc_media::{
+    CancelFlag, ConversionError, MediaBinaries, extract_thumbnail_png, probe_file, run_conversion,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+pub struct ConverterAppView {
+    binaries: MediaBinaries,
+    settings: AppSettings,
+    selected_preset: ExportPreset,
+    items: Vec<QueueItem>,
+    thumbnails: HashMap<QueueItemId, Arc<RenderImage>>,
+    selected_item_id: Option<QueueItemId>,
+    is_converting: bool,
+    cancel_flag: Option<CancelFlag>,
+    show_inspector: bool,
+    show_preset_drawer: bool,
+    status_notice: Option<String>,
+    mpv_preview: Entity<MpvPreviewView>,
+}
+
+impl ConverterAppView {
+    pub fn new(initial_files: Vec<PathBuf>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let binaries = MediaBinaries::discover();
+        let settings = AppSettings::load();
+        let selected_preset = settings.default_preset;
+        let mpv_preview = cx.new(MpvPreviewView::new);
+
+        let mut view = Self {
+            binaries,
+            settings,
+            selected_preset,
+            items: Vec::new(),
+            thumbnails: HashMap::new(),
+            selected_item_id: None,
+            is_converting: false,
+            cancel_flag: None,
+            show_inspector: true,
+            show_preset_drawer: false,
+            status_notice: None,
+            mpv_preview,
+        };
+
+        if !initial_files.is_empty() {
+            view.enqueue_paths(initial_files, cx);
+        }
+
+        view
+    }
+
+    pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut added_ids = Vec::new();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            if self.items.iter().any(|item| item.source_path == path) {
+                continue;
+            }
+            let item = QueueItem::new(path);
+            let id = item.id;
+            self.items.push(item);
+            added_ids.push(id);
+        }
+
+        if self.selected_item_id.is_none() {
+            self.selected_item_id = added_ids.first().copied();
+        }
+
+        for id in added_ids {
+            self.spawn_probe_and_thumbnail(id, cx);
+        }
+
+        self.status_notice = None;
+        cx.notify();
+    }
+
+    fn spawn_probe_and_thumbnail(&self, id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.source_path.clone())
+        else {
+            return;
+        };
+
+        let ffprobe = self.binaries.ffprobe.clone();
+        let ffmpeg = self.binaries.ffmpeg.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (meta, thumb) = cx
+                .background_executor()
+                .spawn(async move {
+                    let meta = ffprobe
+                        .as_deref()
+                        .and_then(|bin| probe_file(bin, &path).ok());
+                    let dur = meta.as_ref().and_then(|m| m.duration);
+                    let thumb = ffmpeg
+                        .as_deref()
+                        .and_then(|bin| extract_thumbnail_png(bin, &path, dur, 240, 136).ok())
+                        .and_then(|png| png_bytes_to_render_image(&png));
+                    (meta, thumb)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(item) = view.items.iter_mut().find(|i| i.id == id) {
+                    item.metadata = meta;
+                    item.metadata_loaded = true;
+                }
+                if let Some(img) = thumb {
+                    view.thumbnails.insert(id, img);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_add_files_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Add Media Files")
+                        .add_filter(
+                            "Media Files",
+                            &[
+                                "mp4", "mov", "mkv", "mxf", "avi", "webm", "m4v", "ts", "mts",
+                                "m2ts", "flv", "wmv", "mpg", "mpeg", "wav", "flac", "mp3", "m4a",
+                                "aac", "opus", "ogg", "aiff",
+                            ],
+                        )
+                        .pick_files()
+                })
+                .await;
+
+            if let Some(files) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.enqueue_paths(files, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_output_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        let current = self.settings.output_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dialog = rfd::FileDialog::new().set_title("Select Output Folder");
+                    if current.is_dir() {
+                        dialog = dialog.set_directory(&current);
+                    }
+                    dialog.pick_folder()
+                })
+                .await;
+
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.settings.output_dir = dir;
+                    let _ = view.settings.save();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn select_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
+        self.selected_preset = preset;
+        self.settings.default_preset = preset;
+        self.show_preset_drawer = false;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn preview_item(&mut self, id: QueueItemId, cx: &mut Context<Self>) {
+        self.selected_item_id = Some(id);
+        self.show_inspector = true;
+        if let Some(item) = self.items.iter().find(|i| i.id == id) {
+            let path = item.source_path.clone();
+            let fps = item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.frame_rate.as_ref())
+                .map(|fr| fr.as_f64());
+            self.mpv_preview.update(cx, |preview, cx| {
+                preview.load_file(&path, fps, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn start_conversion(&mut self, cx: &mut Context<Self>) {
+        if self.is_converting {
+            return;
+        }
+        let Some(ffmpeg_path) = self.binaries.ffmpeg.clone() else {
+            self.status_notice =
+                Some("ffmpeg not found on PATH (or set AMC_FFMPEG_PATH).".to_string());
+            cx.notify();
+            return;
+        };
+        if !QueueState::has_waiting(&self.items) {
+            return;
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel_flag.clone());
+        self.is_converting = true;
+        self.status_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                // Pull next waiting item from UI state
+                let next_job = this
+                    .update(cx, |view, cx| {
+                        let next_id = QueueState::next_waiting_id(&view.items)?;
+                        let idx = view.items.iter().position(|i| i.id == next_id)?;
+                        let preset = view.items[idx].effective_preset(view.selected_preset);
+                        let output_path = view.items[idx].expected_output_path(
+                            &view.settings.output_dir,
+                            view.selected_preset,
+                            &view.settings.preset_options,
+                            view.settings.overwrite_existing,
+                        );
+                        let source_path = view.items[idx].source_path.clone();
+                        let trim = view.items[idx].trim.clone();
+                        let duration = view.items[idx]
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.duration);
+                        let options = view.settings.preset_options.clone();
+
+                        view.items[idx].status = ConversionStatus::Converting;
+                        view.items[idx].progress = 0.0;
+                        view.items[idx].error_message = None;
+                        view.items[idx].output_path = Some(output_path.clone());
+                        cx.notify();
+
+                        Some((next_id, source_path, output_path, preset, options, trim, duration))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((item_id, source_path, output_path, preset, options, trim, duration)) =
+                    next_job
+                else {
+                    break;
+                };
+
+                let cmd = match FfmpegCommandBuilder::build(
+                    &source_path,
+                    &output_path,
+                    preset,
+                    &options,
+                    &trim,
+                    duration,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                                item.status = ConversionStatus::Failed;
+                                item.error_message = Some(err.to_string());
+                            }
+                            cx.notify();
+                        });
+                        continue;
+                    }
+                };
+
+                let (tx, rx) = mpsc::channel();
+                let ffmpeg_for_worker = ffmpeg_path.clone();
+                let cancel_for_worker = cancel_flag.clone();
+
+                let worker = cx.background_executor().spawn(async move {
+                    run_conversion(&ffmpeg_for_worker, &cmd, cancel_for_worker, |prog| {
+                        let _ = tx.send(prog);
+                    })
+                });
+
+                // Poll progress messages smoothly until conversion finishes
+                let poll_this = this.clone();
+                let poll_task = cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        let mut latest = None;
+                        while let Ok(p) = rx.try_recv() {
+                            latest = Some(p);
+                        }
+                        if let Some(p) = latest {
+                            let done = p.finished;
+                            let ok = poll_this.update(cx, |view, cx| {
+                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
+                                {
+                                    item.progress = p.fraction;
+                                    item.speed_label = p.speed_label();
+                                    item.eta_label = p.eta_label();
+                                    cx.notify();
+                                }
+                            });
+                            if ok.is_err() || done {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let result = worker.await;
+                drop(poll_task);
+
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                        match result {
+                            Ok(()) => {
+                                item.status = ConversionStatus::Done;
+                                item.progress = 1.0;
+                                item.eta_label = None;
+                            }
+                            Err(ConversionError::Cancelled) => {
+                                item.status = ConversionStatus::Cancelled;
+                                item.progress = 0.0;
+                                item.eta_label = None;
+                            }
+                            Err(err) => {
+                                item.status = ConversionStatus::Failed;
+                                item.error_message = Some(err.to_string());
+                                item.eta_label = None;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_converting = false;
+                view.cancel_flag = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_conversion(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        QueueState::cancel_active_and_waiting(&mut self.items);
+        self.status_notice = Some("Conversion cancelled.".to_string());
+        cx.notify();
+    }
+
+    fn reset_all_items(&mut self, cx: &mut Context<Self>) {
+        for item in &mut self.items {
+            if item.status != ConversionStatus::Converting {
+                item.reset();
+            }
+        }
+        cx.notify();
+    }
+
+    fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        if self.is_converting {
+            return;
+        }
+        self.items.clear();
+        self.thumbnails.clear();
+        self.selected_item_id = None;
+        cx.notify();
+    }
+
+    fn render_preset_selector_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let categories = [
+            "Web & Loops",
+            "Delivery",
+            "Editing & Mastering",
+            "Broadcast",
+            "Utility",
+        ];
+
+        div()
+            .w_full()
+            .p_3()
+            .bg(rgb(0x16181e))
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("EXPORT PRESETS — SELECT TARGET FORMAT"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(self.selected_preset.description()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .children(categories.into_iter().map(|cat| {
+                        let presets: Vec<ExportPreset> = ExportPreset::ALL
+                            .iter()
+                            .copied()
+                            .filter(|p| p.category() == cat)
+                            .collect();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child(cat),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().children(
+                                    presets.into_iter().map(|preset| {
+                                        let active = preset == self.selected_preset;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "preset-{:?}",
+                                            preset
+                                        )))
+                                        .xsmall()
+                                        .label(preset.display_name());
+                                        let btn = if active {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_preset(preset, cx);
+                                        }))
+                                    }),
+                                ),
+                            )
+                    })),
+            )
+    }
+
+    fn render_inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let selected = self
+            .selected_item_id
+            .and_then(|id| self.items.iter().find(|i| i.id == id));
+
+        let cmd_preview = selected.and_then(|item| {
+            let out = item.expected_output_path(
+                &self.settings.output_dir,
+                self.selected_preset,
+                &self.settings.preset_options,
+                self.settings.overwrite_existing,
+            );
+            FfmpegCommandBuilder::build(
+                &item.source_path,
+                &out,
+                item.effective_preset(self.selected_preset),
+                &self.settings.preset_options,
+                &TrimPlan::default(),
+                item.metadata.as_ref().and_then(|m| m.duration),
+            )
+            .ok()
+            .map(|c| format!("ffmpeg {}", c.args.join(" ")))
+        });
+
+        div()
+            .w(px(400.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(0x14161b))
+            .border_l_1()
+            .border_color(theme.border)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("EMBEDDED LIBMPV PREVIEW"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if self.mpv_preview.read(cx).is_available() {
+                                rgb(0x86efac)
+                            } else {
+                                rgb(0xfca5a5)
+                            })
+                            .child(if self.mpv_preview.read(cx).is_available() {
+                                "libmpv active"
+                            } else {
+                                "libmpv missing"
+                            }),
+                    ),
+            )
+            .child(self.mpv_preview.clone())
+            .child(
+                div()
+                    .h(px(1.0))
+                    .w_full()
+                    .bg(theme.border),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child("CLIP INSPECTOR"),
+            )
+            .child(if let Some(item) = selected {
+                let mut rows: Vec<(&'static str, String)> = vec![
+                    ("File", item.file_name()),
+                    (
+                        "Preset",
+                        item.effective_preset(self.selected_preset)
+                            .display_name()
+                            .to_string(),
+                    ),
+                ];
+                if let Some(meta) = &item.metadata {
+                    if let Some(fmt) = &meta.format_long_name {
+                        rows.push(("Container", fmt.clone()));
+                    }
+                    if let Some(dur) = meta.duration {
+                        rows.push(("Duration", format_duration(dur)));
+                    }
+                    if let Some(size) = meta.size_bytes {
+                        rows.push(("Size", format_bytes(size)));
+                    }
+                    if let Some(v) = meta.primary_video() {
+                        if let Some((w, h)) = v.oriented_dimensions() {
+                            rows.push(("Resolution", format!("{w}×{h}")));
+                        }
+                        if let Some(codec) = &v.codec {
+                            let prof = v
+                                .profile
+                                .as_deref()
+                                .map(|p| format!(" ({p})"))
+                                .unwrap_or_default();
+                            rows.push(("Video", format!("{codec}{prof}")));
+                        }
+                        if let Some(pf) = &v.pixel_format {
+                            rows.push(("Pixel Format", pf.clone()));
+                        }
+                        if let Some(fr) = &v.frame_rate {
+                            rows.push(("Frame Rate", fr.display()));
+                        }
+                        if let Some(dr) = v.dynamic_range_label() {
+                            rows.push(("Dynamic Range", dr.to_string()));
+                        }
+                    }
+                    if let Some(a) = meta.audio_summary() {
+                        rows.push(("Audio", a));
+                    }
+                    if let Some(tc) = &meta.timecode {
+                        rows.push(("Timecode", tc.clone()));
+                    }
+                }
+
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(div().flex().flex_col().gap_1().children(rows.into_iter().map(
+                        |(k, v)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(div().text_color(theme.muted_foreground).child(k))
+                                .child(
+                                    div()
+                                        .text_color(theme.foreground)
+                                        .max_w(px(250.0))
+                                        .truncate()
+                                        .child(v),
+                                )
+                        },
+                    )))
+                    .when_some(cmd_preview, |el, cmd| {
+                        el.child(
+                            div()
+                                .mt_2()
+                                .p_2()
+                                .rounded(px(6.0))
+                                .bg(rgb(0x0d0e11))
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .max_h(px(110.0))
+                                .overflow_hidden()
+                                .child(cmd),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Select any file in the queue to inspect its ffprobe streams and FFmpeg command.")
+                    .into_any_element()
+            })
+    }
+}
+
+impl Render for ConverterAppView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_fg = cx.theme().foreground;
+        let theme_muted = cx.theme().muted_foreground;
+        let theme_border = cx.theme().border;
+        let can_start = QueueState::has_waiting(&self.items) && !self.is_converting;
+        let has_resettable = QueueState::has_resettable(&self.items) && !self.is_converting;
+        let overall = (QueueState::overall_progress(&self.items) * 100.0) as f32;
+
+        let waiting_count = self
+            .items
+            .iter()
+            .filter(|i| i.status == ConversionStatus::Waiting)
+            .count();
+        let done_count = self
+            .items
+            .iter()
+            .filter(|i| i.status == ConversionStatus::Done)
+            .count();
+
+        let output_label = self
+            .settings
+            .output_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!("Out: {n}"))
+            .unwrap_or_else(|| "Output Folder".to_string());
+
+        let ffmpeg_ok = self.binaries.ffmpeg.is_some();
+        let ffprobe_ok = self.binaries.ffprobe.is_some();
+        let mpv_ok = self.mpv_preview.read(cx).is_available();
+
+        let entity = cx.entity().clone();
+        let cards: Vec<AnyElement> = self
+            .items
+            .iter()
+            .map(|item| {
+                let e_select = entity.clone();
+                let e_preview = entity.clone();
+                let e_reset = entity.clone();
+                let e_remove = entity.clone();
+
+                let callbacks = QueueCardCallbacks {
+                    on_select: Box::new(move |id, _, cx| {
+                        e_select.update(cx, |this, cx| {
+                            this.selected_item_id = Some(id);
+                            cx.notify();
+                        });
+                    }),
+                    on_preview: Box::new(move |id, _, cx| {
+                        e_preview.update(cx, |this, cx| {
+                            this.preview_item(id, cx);
+                        });
+                    }),
+                    on_reset: Box::new(move |id, _, cx| {
+                        e_reset.update(cx, |this, cx| {
+                            if let Some(it) = this.items.iter_mut().find(|i| i.id == id) {
+                                it.reset();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_remove: Box::new(move |id, _, cx| {
+                        e_remove.update(cx, |this, cx| {
+                            this.items.retain(|i| i.id != id);
+                            this.thumbnails.remove(&id);
+                            if this.selected_item_id == Some(id) {
+                                this.selected_item_id = this.items.first().map(|i| i.id);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                };
+
+                render_queue_card(
+                    item,
+                    self.thumbnails.get(&item.id).cloned(),
+                    self.selected_item_id == Some(item.id),
+                    &self.settings.output_dir,
+                    self.selected_preset,
+                    &self.settings.preset_options,
+                    self.settings.overwrite_existing,
+                    callbacks,
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        let preset_drawer = self
+            .show_preset_drawer
+            .then(|| self.render_preset_selector_drawer(cx).into_any_element());
+        let inspector_panel = self
+            .show_inspector
+            .then(|| self.render_inspector_panel(cx).into_any_element());
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x111216))
+            .text_color(theme_fg)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.enqueue_paths(paths.paths().to_vec(), cx);
+            }))
+            // Top Toolbar
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .bg(rgb(0x181a20))
+                    .border_b_1()
+                    .border_color(theme_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("add-files")
+                                    .outline()
+                                    .small()
+                                    .label("+ Add Files")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_add_files_dialog(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("preset-toggle")
+                                    .outline()
+                                    .small()
+                                    .label(format!(
+                                        "Preset: {} ▾",
+                                        self.selected_preset.display_name()
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_preset_drawer = !this.show_preset_drawer;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("output-dir")
+                                    .ghost()
+                                    .small()
+                                    .label(output_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_output_folder_dialog(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(has_resettable, |el| {
+                                el.child(
+                                    Button::new("reset-all")
+                                        .ghost()
+                                        .small()
+                                        .label("Reset All")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_all_items(cx);
+                                        })),
+                                )
+                            })
+                            .when(!self.items.is_empty() && !self.is_converting, |el| {
+                                el.child(
+                                    Button::new("clear-queue")
+                                        .ghost()
+                                        .small()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_queue(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("toggle-inspector")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.show_inspector {
+                                        "Hide Preview"
+                                    } else {
+                                        "Show Preview"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_inspector = !this.show_inspector;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(if self.is_converting {
+                                Button::new("cancel-encode")
+                                    .danger()
+                                    .small()
+                                    .label("Stop Conversion")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_conversion(cx);
+                                    }))
+                            } else {
+                                Button::new("start-encode")
+                                    .primary()
+                                    .small()
+                                    .disabled(!can_start)
+                                    .label("Convert Queue")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_conversion(cx);
+                                    }))
+                            }),
+                    ),
+            )
+            // Collapsible Preset Drawer
+            .when_some(preset_drawer, |el, drawer| el.child(drawer))
+            // Notice banner (if any)
+            .when_some(self.status_notice.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .bg(rgba(0xca8a0428))
+                        .border_b_1()
+                        .border_color(rgba(0xca8a0455))
+                        .text_xs()
+                        .text_color(rgb(0xfde047))
+                        .child(msg),
+                )
+            })
+            // Main Split Area (Queue + Inspector/MPV)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(
+                        // Queue pane
+                        div()
+                            .id("queue-scroll-pane")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .p_4()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when(cards.is_empty(), |el| {
+                                el.items_center().justify_center().child(
+                                    div()
+                                        .w(px(460.0))
+                                        .p_8()
+                                        .rounded(px(14.0))
+                                        .border_2()
+                                        .border_dashed()
+                                        .border_color(rgba(0xffffff22))
+                                        .bg(rgb(0x16181e))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme_fg)
+                                                .child("Drop video or audio files here"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme_muted)
+                                                .child(format!(
+                                                    "Target preset: {} — {}",
+                                                    self.selected_preset.display_name(),
+                                                    self.selected_preset.category()
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("empty-add-files")
+                                                .primary()
+                                                .small()
+                                                .label("Choose Media Files…")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_add_files_dialog(cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .children(cards),
+                    )
+                    .when_some(inspector_panel, |el, panel| el.child(panel)),
+            )
+            // Bottom Footer Status Bar
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .bg(rgb(0x181a20))
+                    .border_t_1()
+                    .border_color(theme_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(theme_muted)
+                            .child(format!(
+                                "{} queued  •  {} waiting  •  {} done",
+                                self.items.len(),
+                                waiting_count,
+                                done_count
+                            ))
+                            .child(
+                                div().w(px(180.0)).child(
+                                    Progress::new("overall-progress").value(overall),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(theme_muted)
+                            .child(format!(
+                                "ffmpeg: {}  ·  ffprobe: {}  ·  libmpv: {}",
+                                if ffmpeg_ok { "ok" } else { "missing" },
+                                if ffprobe_ok { "ok" } else { "missing" },
+                                if mpv_ok { "ok" } else { "missing" }
+                            )),
+                    ),
+            )
+    }
+}

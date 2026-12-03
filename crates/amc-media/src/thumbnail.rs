@@ -1,0 +1,54 @@
+use std::path::Path;
+use std::process::Command;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ThumbnailError {
+    #[error("Failed to run ffmpeg for thumbnail: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("Thumbnail extraction returned empty output")]
+    EmptyOutput,
+}
+
+/// Extracts a single PNG thumbnail scaled to fit within `max_width x max_height`.
+pub fn extract_thumbnail_png(
+    ffmpeg_path: &Path,
+    input: &Path,
+    duration_secs: Option<f64>,
+    max_width: u32,
+    max_height: u32,
+) -> Result<Vec<u8>, ThumbnailError> {
+    let seek = duration_secs
+        .filter(|d| d.is_finite() && *d > 1.5)
+        .map(|d| (d * 0.15).min(10.0))
+        .unwrap_or(0.0);
+
+    let scale_filter = format!(
+        "scale={max_width}:{max_height}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
+    );
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if seek > 0.05 {
+        cmd.args(["-ss", &format!("{seek:.3}")]);
+    }
+    cmd.arg("-i")
+        .arg(input)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale_filter,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ]);
+
+    let output = cmd.output()?;
+    if output.stdout.is_empty() {
+        return Err(ThumbnailError::EmptyOutput);
+    }
+    Ok(output.stdout)
+}
