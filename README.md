@@ -2,29 +2,34 @@
 
 # Aagedal Media Converter 5.0 (Rust + GPUI)
 
-Cross-platform Rust + [GPUI](https://www.gpui.rs/) (`gpui-kit` / `gpui-component`) rewrite of [Aagedal Media Converter](https://github.com/aagedal/Aagedal-Media-Converter), targeting **Linux (Wayland/Vulkan)** and **macOS (Metal)** first.
+Cross-platform Rust + [GPUI](https://www.gpui.rs/) (`gpui-kit`) rewrite of [Aagedal Media Converter](https://github.com/aagedal/Aagedal-Media-Converter), targeting **Linux (Wayland/Vulkan)** and **macOS (Metal)**.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate layout and M0–M5 porting roadmap.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate layout and completed M0–M5 roadmap.
 
 ## Workspace Structure
 
-- `crates/amc-core` — Pure domain models, 17 built-in export presets, FFmpeg command builder, `-progress` parser, queue state machine, TOML settings.
-- `crates/amc-media` — Binary discovery, `ffprobe` metadata inspection, PNG thumbnail extraction, FFmpeg batch runner with live progress + cancellation, and a dynamic `libmpv` FFI player (`MPV_RENDER_API_TYPE_SW` → GPUI `RenderImage`).
-- `crates/amc-ui` — GPUI desktop UI (dark studio theme, drag-and-drop queue cards, preset selector drawer, clip inspector, embedded `libmpv` preview panel).
+- `crates/amc-core` — Pure domain models: 21 built-in + 5 custom export presets, FFmpeg command builder, `-progress` parser, queue state machine, trim/crop/audio routing, EBU R128 loudness normalization, analytics parsers (LUFS/silence/PSNR/SSIM/VMAF), merge/crossfade plans, metadata/timecode editor, subtitles, Whisper SRT/VTT/TXT, rclone config, Image Sequences, SMPTE DCP & IMF XML manifests (RFC 3174 SHA-1), filename templates, TOML settings.
+- `crates/amc-media` — Subprocess orchestration & media engine: binary discovery (`ffmpeg`, `ffprobe`, `mpv`, `yt-dlp`, `whisper-cli`, `rclone`), `ffprobe` + C2PA prober, PNG thumbnail/filmstrip/waveform extractors, FFmpeg batch runner with 2-pass loudness + cancellation, dynamic `libmpv` FFI player (`MPV_RENDER_API_TYPE_SW`), watch folder scanner, `yt-dlp` downloader, analytics & merge runners, Whisper runner, `rclone` uploader, and DCP/IMF/Image Sequence packagers.
+- `crates/amc-ui` — GPUI desktop interface: dark studio theme, drag-and-drop queue cards, preset & options drawer, embedded `libmpv` preview with JKL scrubbing, filmstrip + waveform trim timeline, interactive crop overlay, pop-out Fullscreen Timecode Player window, Audio Track Routing, Metadata Viewer & Side-by-Side Comparison + Editor, Merge & Stitching Timeline, Analytics Suite, Whisper Transcription, `yt-dlp` Downloader, `rclone` Uploader, and Tabbed Settings.
 - `crates/amc-app` — Desktop executable (`aagedal-media-converter`).
+- `crates/amc-mcp` — Local Model Context Protocol (MCP) JSON-RPC stdio server (`aagedal-media-converter-mcp`) exposing 11 media automation tools sharing `amc-core` + `amc-media`.
+- `packaging/` — Linux `.desktop` & AppStream metainfo, Arch `PKGBUILD`, and macOS `.app` bundle assets.
 
 ## Prerequisites (Linux)
 
 - Rust toolchain (`rustup`, stable)
 - System libraries: `vulkan`, `wayland`, `libxkbcommon`, `fontconfig`, `openssl`, `libmpv`
-- Runtime media tools: `ffmpeg`, `ffprobe` (and `mpv` / `libmpv` for embedded preview)
+- Runtime media tools: `ffmpeg`, `ffprobe`, `libmpv` (optional: `yt-dlp`, `whisper-cli` / `whisper.cpp`, `rclone`)
 
 ## Build & Run
 
 ```bash
-# Run core + media integration tests (generates real test clip, probes, converts, and decodes via libmpv)
-cargo test -p amc-core -p amc-media
+# Run full workspace unit + real FFmpeg/libmpv/MCP integration test suite
+cargo test --workspace
 
 # Launch the GPUI desktop app (optionally pass files to enqueue immediately)
 cargo run -p amc-app -- /path/to/clip.mp4
+
+# Run the local MCP stdio server for AI agent automation
+cargo run -p amc-mcp
 ```
