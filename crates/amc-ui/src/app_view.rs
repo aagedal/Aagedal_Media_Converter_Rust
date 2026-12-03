@@ -8,6 +8,7 @@ use crate::metadata_view::{
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
 use crate::queue_card::{QueueCardCallbacks, render_queue_card};
 use crate::settings_view::{SettingsEvent, SettingsView};
+use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
@@ -39,6 +40,7 @@ enum ActivePage {
     Queue,
     Merge,
     Analytics,
+    Transcribe,
     Metadata,
     Downloads,
     Settings,
@@ -60,6 +62,7 @@ pub struct ConverterAppView {
     metadata_view: MetadataViewState,
     analytics_view: Entity<AnalyticsView>,
     merge_view: Entity<MergeView>,
+    transcription_view: Entity<TranscriptionView>,
     settings_view: Entity<SettingsView>,
     download_view: Entity<DownloadView>,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
@@ -79,11 +82,7 @@ pub struct ConverterAppView {
 impl ConverterAppView {
     pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
-        let binaries = MediaBinaries::discover_with_overrides(
-            settings.ffmpeg_path_override.as_deref(),
-            settings.ffprobe_path_override.as_deref(),
-            settings.ytdlp_path_override.as_deref(),
-        );
+        let binaries = MediaBinaries::discover_from_settings(&settings);
         let selected_preset = settings.default_preset;
         let mpv_preview = cx.new(MpvPreviewView::new);
         let libmpv_ok = mpv_preview.read(cx).is_available();
@@ -97,6 +96,14 @@ impl ConverterAppView {
                 settings.output_dir.clone(),
                 settings.preset_options.clone(),
                 window,
+                cx,
+            )
+        });
+        let transcription_view = cx.new(|cx| {
+            TranscriptionView::new(
+                binaries.clone(),
+                settings.output_dir.clone(),
+                settings.whisper_model_path.clone(),
                 cx,
             )
         });
@@ -167,11 +174,7 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 SettingsEvent::RedetectBinaries => {
-                    this.binaries = MediaBinaries::discover_with_overrides(
-                        this.settings.ffmpeg_path_override.as_deref(),
-                        this.settings.ffprobe_path_override.as_deref(),
-                        this.settings.ytdlp_path_override.as_deref(),
-                    );
+                    this.binaries = MediaBinaries::discover_from_settings(&this.settings);
                     let bins = this.binaries.clone();
                     let dl_dir = this.settings.download_dir.clone();
                     let out_dir = this.settings.output_dir.clone();
@@ -244,6 +247,27 @@ impl ConverterAppView {
                 cx.notify();
             }
         });
+
+        let transcription_sub = cx.subscribe(
+            &transcription_view,
+            |this, _, event: &TranscriptionEvent, cx| match event {
+                TranscriptionEvent::AttachSubtitle { item_id, srt_path } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                        item.subtitle = Some(SubtitleAttachment::new(srt_path.clone()));
+                        this.status_notice = Some("Attached Whisper SRT subtitles to clip.".into());
+                        cx.notify();
+                    }
+                }
+                TranscriptionEvent::ModelPathChanged(path) => {
+                    this.settings.whisper_model_path = path.clone();
+                    let _ = this.settings.save();
+                }
+                TranscriptionEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            },
+        );
 
         let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
             match event {
@@ -365,6 +389,7 @@ impl ConverterAppView {
             metadata_view: MetadataViewState::default(),
             analytics_view,
             merge_view,
+            transcription_view,
             settings_view,
             download_view,
             watch_scanner: Arc::new(Mutex::new(scanner)),
@@ -383,6 +408,7 @@ impl ConverterAppView {
                 settings_sub,
                 analytics_sub,
                 merge_sub,
+                transcription_sub,
                 download_sub,
                 input_sub,
                 meta_title_sub,
@@ -984,6 +1010,28 @@ impl ConverterAppView {
             mv.sync_config(bins, out_dir, opts, cx);
             mv.set_clips(clips, cx);
         });
+    }
+
+    fn open_transcription_for_item(&mut self, focus_id: Option<QueueItemId>, cx: &mut Context<Self>) {
+        let options: Vec<TranscribeItemOption> = self
+            .items
+            .iter()
+            .map(|item| TranscribeItemOption {
+                id: item.id,
+                label: item.file_name(),
+                path: item.source_path.clone(),
+            })
+            .collect();
+        let bins = self.binaries.clone();
+        let out_dir = self.settings.output_dir.clone();
+        let target_id = focus_id
+            .or(self.selected_item_id)
+            .or_else(|| self.items.first().map(|i| i.id));
+        self.transcription_view.update(cx, |tv, cx| {
+            tv.sync_from_app(bins, out_dir, options, target_id, cx);
+        });
+        self.active_page = ActivePage::Transcribe;
+        cx.notify();
     }
 
     fn open_analytics_for_item(&mut self, focus_id: Option<QueueItemId>, cx: &mut Context<Self>) {
@@ -3163,6 +3211,23 @@ impl Render for ConverterAppView {
                                 }))
                             })
                             .child({
+                                let btn =
+                                    Button::new("transcribe-toggle").small().label("Transcribe");
+                                let btn = if active_page == ActivePage::Transcribe {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Transcribe {
+                                        this.active_page = ActivePage::Queue;
+                                        cx.notify();
+                                    } else {
+                                        this.open_transcription_for_item(None, cx);
+                                    }
+                                }))
+                            })
+                            .child({
                                 let btn = Button::new("metadata-toggle").small().label("Metadata");
                                 let btn = if active_page == ActivePage::Metadata {
                                     btn.primary()
@@ -3303,6 +3368,9 @@ impl Render for ConverterAppView {
                     })
                     .when(active_page == ActivePage::Analytics, |el| {
                         el.child(self.analytics_view.clone())
+                    })
+                    .when(active_page == ActivePage::Transcribe, |el| {
+                        el.child(self.transcription_view.clone())
                     })
                     .when(active_page == ActivePage::Downloads, |el| {
                         el.child(self.download_view.clone())

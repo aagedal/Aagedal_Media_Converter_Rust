@@ -7,6 +7,7 @@ pub mod metadata_view;
 pub mod mpv_preview;
 pub mod queue_card;
 pub mod settings_view;
+pub mod transcription_view;
 
 pub use app_view::ConverterAppView;
 

@@ -6,6 +6,7 @@ pub mod merge;
 pub mod mpv;
 pub mod probe;
 pub mod thumbnail;
+pub mod transcription;
 pub mod watch_folder;
 pub mod waveform;
 pub mod ytdlp;
@@ -20,6 +21,10 @@ pub use merge::{MergeError, run_merge};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use probe::{ProbeError, detect_c2pa_presence, probe_file};
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
+pub use transcription::{
+    TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,
+    find_local_whisper_model, parse_whisper_progress_line, run_transcription,
+};
 pub use watch_folder::{WatchFolderScanner, is_supported_media_file};
 pub use waveform::{WaveformError, extract_waveform_png};
 pub use ytdlp::{YtDlpError, YtDlpProgress, build_ytdlp_args, parse_ytdlp_progress_line, run_download};

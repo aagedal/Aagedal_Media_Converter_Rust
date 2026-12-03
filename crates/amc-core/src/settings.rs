@@ -64,6 +64,12 @@ pub struct AppSettings {
     pub ffprobe_path_override: Option<PathBuf>,
     #[serde(default)]
     pub ytdlp_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub whisper_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub whisper_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub rclone_path_override: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -91,6 +97,9 @@ impl Default for AppSettings {
             ffmpeg_path_override: None,
             ffprobe_path_override: None,
             ytdlp_path_override: None,
+            whisper_path_override: None,
+            whisper_model_path: None,
+            rclone_path_override: None,
         }
     }
 }
