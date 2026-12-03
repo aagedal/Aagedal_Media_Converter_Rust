@@ -1,4 +1,5 @@
 use crate::audio_routing::AudioRoutingConfig;
+use crate::cinema::ImageSequenceImport;
 use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_template};
 use crate::crop::CropRect;
 use crate::loudness::LoudnessConfig;
@@ -50,6 +51,7 @@ pub struct QueueItem {
     pub loudness_override: Option<LoudnessConfig>,
     pub metadata_edits: Option<MetadataEdits>,
     pub subtitle: Option<SubtitleAttachment>,
+    pub image_sequence: Option<ImageSequenceImport>,
     pub metadata: Option<MediaMetadata>,
     pub output_metadata: Option<MediaMetadata>,
     pub metadata_loaded: bool,
@@ -74,6 +76,7 @@ impl QueueItem {
             loudness_override: None,
             metadata_edits: None,
             subtitle: None,
+            image_sequence: None,
             metadata: None,
             output_metadata: None,
             metadata_loaded: false,

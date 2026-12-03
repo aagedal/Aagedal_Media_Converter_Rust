@@ -142,6 +142,7 @@ pub fn render_queue_card(
         .short_badge();
     let sub_badge = item.subtitle.as_ref().map(|s| s.short_badge());
     let meta_badge = item.metadata_edits.as_ref().and_then(|m| m.short_badge());
+    let seq_badge = item.image_sequence.as_ref().map(|s| s.short_badge());
 
     let progress_pct = match item.status {
         ConversionStatus::Done => 100.0,
@@ -327,6 +328,18 @@ pub fn render_queue_card(
                                             .bg(rgba(0x14b8a633))
                                             .text_xs()
                                             .text_color(rgb(0x5eead4))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(seq_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x6366f133))
+                                            .text_xs()
+                                            .text_color(rgb(0xa5b4fc))
                                             .child(label),
                                     )
                                 })

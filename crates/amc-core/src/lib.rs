@@ -1,4 +1,5 @@
 pub mod audio_routing;
+pub mod cinema;
 pub mod command;
 pub mod crop;
 pub mod filename;
@@ -15,6 +16,11 @@ pub mod transcription;
 pub mod upload;
 
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
+pub use cinema::{
+    DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfProfile,
+    SmptePackageAsset, build_assetmap_xml, build_cpl_xml, build_pkl_xml, build_volindex_xml,
+    detect_image_sequence, sha1_base64,
+};
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
     resolve_output_path_with_template,

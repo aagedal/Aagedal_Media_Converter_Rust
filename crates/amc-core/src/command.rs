@@ -1,4 +1,5 @@
 use crate::audio_routing::AudioRoutingConfig;
+use crate::cinema::ImageSequenceImport;
 use crate::crop::CropRect;
 use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
 use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
@@ -59,6 +60,7 @@ pub struct CommandExtras<'a> {
     pub loudness_measurement: Option<&'a LoudnessMeasurement>,
     pub metadata_edits: Option<&'a MetadataEdits>,
     pub subtitle: Option<&'a SubtitleAttachment>,
+    pub image_sequence: Option<&'a ImageSequenceImport>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -169,6 +171,7 @@ impl FfmpegCommandBuilder {
                 loudness_measurement,
                 metadata_edits: None,
                 subtitle: None,
+                image_sequence: None,
             },
             source_dimensions,
             source_duration,
@@ -259,8 +262,20 @@ impl FfmpegCommandBuilder {
             args.push(format!("{start:.3}"));
         }
 
-        args.push("-i".into());
-        args.push(input.to_string_lossy().into_owned());
+        // Image sequence input flags when source is a numbered image sequence
+        if let Some(seq) = extras.image_sequence {
+            args.extend([
+                "-framerate".into(),
+                seq.fps.max(1).to_string(),
+                "-start_number".into(),
+                seq.start_number.to_string(),
+                "-i".into(),
+                seq.pattern_path.to_string_lossy().into_owned(),
+            ]);
+        } else {
+            args.push("-i".into());
+            args.push(input.to_string_lossy().into_owned());
+        }
 
         // Optional external subtitle input for SoftMux
         if let Some(sub) = soft_mux_sub {
@@ -1166,6 +1181,14 @@ impl FfmpegCommandBuilder {
                     "-movflags".into(),
                     "+faststart".into(),
                 ]);
+            }
+            ExportPreset::ImageSequence => {
+                args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
+                args.extend(options.image_sequence_format.ffmpeg_codec_args());
+            }
+            ExportPreset::Dcp | ExportPreset::Imf => {
+                // Full multi-asset SMPTE packages are built by `amc_media::cinema`
+                args.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "libopenjpeg".into()]);
             }
             ExportPreset::Custom1
             | ExportPreset::Custom2

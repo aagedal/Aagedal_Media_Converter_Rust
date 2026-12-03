@@ -1,5 +1,6 @@
 pub mod analytics;
 pub mod binaries;
+pub mod cinema;
 pub mod converter;
 pub mod filmstrip;
 pub mod merge;
@@ -16,6 +17,7 @@ pub use analytics::{
     AnalyticsError, analyze_loudness, detect_silence, ffmpeg_supports_filter, measure_video_quality,
 };
 pub use binaries::{MediaBinaries, probe_tool_version};
+pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
 pub use converter::{CancelFlag, ConversionError, ConversionEvent, run_conversion};
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use merge::{MergeError, run_merge};

@@ -1,3 +1,4 @@
+use crate::cinema::{DcpResolution, ImageSequenceFormat, ImfProfile};
 use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -22,6 +23,9 @@ pub enum ExportPreset {
     AudioOnly,
     AnimatedStill,
     WaveformVideo,
+    ImageSequence,
+    Dcp,
+    Imf,
     Custom1,
     Custom2,
     Custom3,
@@ -49,6 +53,9 @@ impl ExportPreset {
         Self::AudioOnly,
         Self::AnimatedStill,
         Self::WaveformVideo,
+        Self::ImageSequence,
+        Self::Dcp,
+        Self::Imf,
         Self::Custom1,
         Self::Custom2,
         Self::Custom3,
@@ -97,6 +104,9 @@ impl ExportPreset {
             Self::AudioOnly => "Audio Only",
             Self::AnimatedStill => "Animated Still",
             Self::WaveformVideo => "Waveform Video",
+            Self::ImageSequence => "Image Sequence",
+            Self::Dcp => "DCP (Cinema)",
+            Self::Imf => "IMF Package",
             Self::Custom1 => "Custom 1",
             Self::Custom2 => "Custom 2",
             Self::Custom3 => "Custom 3",
@@ -112,9 +122,13 @@ impl ExportPreset {
             | Self::AnimatedStill
             | Self::WaveformVideo => "Web & Loops",
             Self::H264 | Self::H265 | Self::Av1 | Self::Vp9 => "Delivery",
-            Self::ProRes | Self::DnxHr | Self::CineForm | Self::LosslessFfv1 | Self::Proxy => {
-                "Editing & Mastering"
-            }
+            Self::ProRes
+            | Self::DnxHr
+            | Self::CineForm
+            | Self::LosslessFfv1
+            | Self::Proxy
+            | Self::ImageSequence => "Editing & Mastering",
+            Self::Dcp | Self::Imf => "Cinema & Mastering",
             Self::TvHevc | Self::TvAvcIntra | Self::XdcamHd422 => "Broadcast",
             Self::StreamCopy | Self::AudioOnly => "Utility",
             Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
@@ -151,6 +165,15 @@ impl ExportPreset {
             Self::WaveformVideo => {
                 "Render an audio track into an animated waveform visualization MP4 video."
             }
+            Self::ImageSequence => {
+                "Export every video frame as numbered PNG, JPEG, TIFF, WebP, OpenEXR, or DPX stills."
+            }
+            Self::Dcp => {
+                "Digital Cinema Package (2K/4K Flat/Scope, JPEG 2000 XYZ, 24-bit PCM MXF + SMPTE XML)."
+            }
+            Self::Imf => {
+                "Interoperable Master Format package (App 2E JPEG 2000 or RDD 45 ProRes MXF + SMPTE XML)."
+            }
             Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
                 "User-defined FFmpeg argument slot (editable in Settings → Custom Presets)."
             }
@@ -185,6 +208,9 @@ impl ExportPreset {
             Self::AudioOnly => "_audio".to_string(),
             Self::AnimatedStill => format!("_{}", options.animated_still_format.extension()),
             Self::WaveformVideo => "_waveform".to_string(),
+            Self::ImageSequence => "_seq".to_string(),
+            Self::Dcp => "_DCP".to_string(),
+            Self::Imf => "_IMF".to_string(),
             Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
                 "_custom".to_string()
             }
@@ -223,6 +249,9 @@ impl ExportPreset {
             Self::AudioOnly => options.audio_only_format.extension().to_string(),
             Self::AnimatedStill => options.animated_still_format.extension().to_string(),
             Self::WaveformVideo => "mp4".to_string(),
+            Self::ImageSequence => options.image_sequence_format.extension().to_string(),
+            Self::Dcp => "dcp".to_string(),
+            Self::Imf => "imf".to_string(),
             Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
                 "mp4".to_string()
             }
@@ -232,7 +261,11 @@ impl ExportPreset {
     pub fn supports_video_filters(self) -> bool {
         !matches!(
             self,
-            Self::StreamCopy | Self::AudioOnly | Self::WaveformVideo
+            Self::StreamCopy
+                | Self::AudioOnly
+                | Self::WaveformVideo
+                | Self::Dcp
+                | Self::Imf
         )
     }
 }
@@ -989,6 +1022,12 @@ pub struct PresetOptions {
     pub waveform_color: WaveformColor,
     #[serde(default)]
     pub waveform_resolution: WaveformResolution,
+    #[serde(default)]
+    pub image_sequence_format: ImageSequenceFormat,
+    #[serde(default)]
+    pub dcp_resolution: DcpResolution,
+    #[serde(default)]
+    pub imf_profile: ImfProfile,
 }
 
 impl Default for PresetOptions {
@@ -1017,6 +1056,9 @@ impl Default for PresetOptions {
             waveform_style: WaveformStyle::default(),
             waveform_color: WaveformColor::default(),
             waveform_resolution: WaveformResolution::default(),
+            image_sequence_format: ImageSequenceFormat::default(),
+            dcp_resolution: DcpResolution::default(),
+            imf_profile: ImfProfile::default(),
         }
     }
 }

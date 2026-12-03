@@ -13,15 +13,17 @@ use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
-    ConversionStatus, DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset,
-    FfmpegCommandBuilder, HardwareAccel, LoudnessConfig, LoudnessTarget, MergeClip, MetadataEdits,
-    ProResProfile, ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
-    SubtitleAttachment, SubtitleMode, TrimPlan, WaveformColor, WaveformResolution, WaveformStyle,
+    ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodingSpeed,
+    ExportPreset, FfmpegCommandBuilder, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
+    LoudnessConfig, LoudnessTarget, MergeClip, MetadataEdits, ProResProfile, ProxyCodec,
+    QueueItem, QueueItemId, QueueState, StreamCopyContainer, SubtitleAttachment, SubtitleMode,
+    TrimPlan, WaveformColor, WaveformResolution, WaveformStyle, detect_image_sequence,
     format_bytes, format_duration, validate_timecode,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
-    extract_thumbnail_png, probe_file, run_conversion,
+    extract_thumbnail_png, probe_file, run_conversion, run_dcp_package, run_image_sequence_export,
+    run_imf_package,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -834,6 +836,48 @@ impl ConverterAppView {
         .detach();
     }
 
+    fn open_add_image_sequence_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Select First Frame of Numbered Image Sequence")
+                        .add_filter(
+                            "Image Sequence Frames",
+                            &["png", "jpg", "jpeg", "tif", "tiff", "webp", "exr", "dpx"],
+                        )
+                        .pick_file()
+                })
+                .await;
+
+            if let Some(frame_path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    let Some(seq) = detect_image_sequence(&frame_path) else {
+                        view.status_notice = Some(
+                            "Could not detect a numbered image sequence from that filename (expected e.g. frame_0001.png)."
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    };
+                    let mut item = QueueItem::new(frame_path);
+                    let count = seq.frame_count;
+                    item.image_sequence = Some(seq);
+                    let id = item.id;
+                    view.items.push(item);
+                    if view.selected_item_id.is_none() {
+                        view.selected_item_id = Some(id);
+                    }
+                    view.spawn_probe_and_thumbnail(id, cx);
+                    view.status_notice = Some(format!("Imported image sequence ({count} frames @ 24 fps)."));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn open_add_files_dialog(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -1145,6 +1189,12 @@ impl ConverterAppView {
                             .clone();
                         let metadata_edits = view.items[idx].metadata_edits.clone();
                         let subtitle = view.items[idx].subtitle.clone();
+                        let image_sequence = view.items[idx].image_sequence.clone();
+                        let has_audio = view.items[idx]
+                            .metadata
+                            .as_ref()
+                            .map(|m| m.has_audio())
+                            .unwrap_or(false);
                         let dims = view.items[idx]
                             .metadata
                             .as_ref()
@@ -1153,7 +1203,12 @@ impl ConverterAppView {
                         let duration = view.items[idx]
                             .metadata
                             .as_ref()
-                            .and_then(|m| m.duration);
+                            .and_then(|m| m.duration)
+                            .or_else(|| {
+                                image_sequence
+                                    .as_ref()
+                                    .map(|s| s.estimated_duration())
+                            });
                         let options = view.settings.preset_options.clone();
 
                         view.items[idx].status = ConversionStatus::Converting;
@@ -1174,6 +1229,8 @@ impl ConverterAppView {
                             loudness,
                             metadata_edits,
                             subtitle,
+                            image_sequence,
+                            has_audio,
                             dims,
                             duration,
                         ))
@@ -1193,6 +1250,8 @@ impl ConverterAppView {
                     loudness,
                     metadata_edits,
                     subtitle,
+                    image_sequence,
+                    has_audio,
                     dims,
                     duration,
                 )) = next_job
@@ -1208,6 +1267,10 @@ impl ConverterAppView {
                         ExportPreset::StreamCopy
                             | ExportPreset::VideoLoop
                             | ExportPreset::AnimatedStill
+                            | ExportPreset::WaveformVideo
+                            | ExportPreset::ImageSequence
+                            | ExportPreset::Dcp
+                            | ExportPreset::Imf
                     )
                     && !audio_routing.as_ref().is_some_and(|r| r.mute_all);
 
@@ -1256,45 +1319,113 @@ impl ConverterAppView {
                     None
                 };
 
-                let cmd = match FfmpegCommandBuilder::build_with_extras(
-                    &source_path,
-                    &output_path,
-                    preset,
-                    &options,
-                    &trim,
-                    &CommandExtras {
-                        crop: crop.as_ref(),
-                        audio_routing: audio_routing.as_ref(),
-                        loudness: Some(&loudness),
-                        loudness_measurement: measured_loudness.as_ref(),
-                        metadata_edits: metadata_edits.as_ref(),
-                        subtitle: subtitle.as_ref(),
-                    },
-                    dims,
-                    duration,
-                ) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        let _ = this.update(cx, |view, cx| {
-                            if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
-                                item.status = ConversionStatus::Failed;
-                                item.error_message = Some(err.to_string());
-                            }
-                            cx.notify();
-                        });
-                        continue;
-                    }
-                };
-
                 let (tx, rx) = mpsc::channel();
                 let ffmpeg_for_worker = ffmpeg_path.clone();
                 let cancel_for_worker = cancel_flag.clone();
 
-                let worker = cx.background_executor().spawn(async move {
-                    run_conversion(&ffmpeg_for_worker, &cmd, cancel_for_worker, |prog| {
-                        let _ = tx.send(prog);
+                let worker = if matches!(
+                    preset,
+                    ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
+                ) {
+                    let pkg_dir = output_path.with_extension("");
+                    let title = pkg_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Aagedal_Package")
+                        .to_string();
+                    let src_clone = source_path.clone();
+                    let trim_clone = trim.clone();
+                    let opts_clone = options.clone();
+                    cx.background_executor().spawn(async move {
+                        match preset {
+                            ExportPreset::Dcp => run_dcp_package(
+                                &ffmpeg_for_worker,
+                                &src_clone,
+                                &pkg_dir,
+                                &DcpConfig {
+                                    resolution: opts_clone.dcp_resolution,
+                                    content_title: title,
+                                    ..Default::default()
+                                },
+                                &trim_clone,
+                                has_audio,
+                                duration,
+                                cancel_for_worker,
+                                |prog| {
+                                    let _ = tx.send(prog);
+                                },
+                            )
+                            .map(|_| ()),
+                            ExportPreset::Imf => run_imf_package(
+                                &ffmpeg_for_worker,
+                                &src_clone,
+                                &pkg_dir,
+                                &ImfConfig {
+                                    profile: opts_clone.imf_profile,
+                                    content_title: title,
+                                },
+                                &trim_clone,
+                                has_audio,
+                                duration,
+                                cancel_for_worker,
+                                |prog| {
+                                    let _ = tx.send(prog);
+                                },
+                            )
+                            .map(|_| ()),
+                            _ => run_image_sequence_export(
+                                &ffmpeg_for_worker,
+                                &src_clone,
+                                &pkg_dir,
+                                opts_clone.image_sequence_format,
+                                &trim_clone,
+                                duration,
+                                cancel_for_worker,
+                                |prog| {
+                                    let _ = tx.send(prog);
+                                },
+                            )
+                            .map(|_| ()),
+                        }
                     })
-                });
+                } else {
+                    let cmd = match FfmpegCommandBuilder::build_with_extras(
+                        &source_path,
+                        &output_path,
+                        preset,
+                        &options,
+                        &trim,
+                        &CommandExtras {
+                            crop: crop.as_ref(),
+                            audio_routing: audio_routing.as_ref(),
+                            loudness: Some(&loudness),
+                            loudness_measurement: measured_loudness.as_ref(),
+                            metadata_edits: metadata_edits.as_ref(),
+                            subtitle: subtitle.as_ref(),
+                            image_sequence: image_sequence.as_ref(),
+                        },
+                        dims,
+                        duration,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
+                                {
+                                    item.status = ConversionStatus::Failed;
+                                    item.error_message = Some(err.to_string());
+                                }
+                                cx.notify();
+                            });
+                            continue;
+                        }
+                    };
+                    cx.background_executor().spawn(async move {
+                        run_conversion(&ffmpeg_for_worker, &cmd, cancel_for_worker, |prog| {
+                            let _ = tx.send(prog);
+                        })
+                    })
+                };
 
                 let poll_this = this.clone();
                 let poll_task = cx.spawn(async move |cx| {
@@ -1837,6 +1968,72 @@ impl ConverterAppView {
                     cx,
                 ));
             }
+            ExportPreset::ImageSequence => {
+                groups.push(self.option_group(
+                    "Frame Format:",
+                    ImageSequenceFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|fmt| {
+                            let active = opts.image_sequence_format == fmt;
+                            let btn = Button::new(SharedString::from(format!("imgseq-{fmt:?}")))
+                                .xsmall()
+                                .label(fmt.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.image_sequence_format = fmt,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Dcp => {
+                groups.push(self.option_group(
+                    "DCP Container:",
+                    DcpResolution::ALL
+                        .iter()
+                        .copied()
+                        .map(|res| {
+                            let active = opts.dcp_resolution == res;
+                            let btn = Button::new(SharedString::from(format!("dcp-{res:?}")))
+                                .xsmall()
+                                .label(res.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.dcp_resolution = res, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
+            ExportPreset::Imf => {
+                groups.push(self.option_group(
+                    "IMF Profile:",
+                    ImfProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|prof| {
+                            let active = opts.imf_profile == prof;
+                            let btn = Button::new(SharedString::from(format!("imf-{prof:?}")))
+                                .xsmall()
+                                .label(prof.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.imf_profile = prof, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
             _ => {}
         }
 
@@ -1962,6 +2159,7 @@ impl ConverterAppView {
             "Delivery",
             "Editing & Mastering",
             "Broadcast",
+            "Cinema & Mastering",
             "Utility",
             "Custom",
         ];
@@ -2462,6 +2660,7 @@ impl ConverterAppView {
                     loudness_measurement: None,
                     metadata_edits: item.metadata_edits.as_ref(),
                     subtitle: item.subtitle.as_ref(),
+                    image_sequence: item.image_sequence.as_ref(),
                 },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
@@ -3157,6 +3356,15 @@ impl Render for ConverterAppView {
                                     .label("+ Add Files")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_add_files_dialog(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-img-seq")
+                                    .ghost()
+                                    .small()
+                                    .label("+ Seq")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_add_image_sequence_dialog(cx);
                                     })),
                             )
                             .child(

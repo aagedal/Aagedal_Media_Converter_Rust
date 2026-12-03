@@ -1,0 +1,551 @@
+use crate::converter::{CancelFlag, ConversionError, run_conversion};
+use amc_core::{
+    DcpConfig, FfmpegCommand, FfmpegProgress, ImageSequenceFormat, ImfConfig, ImfProfile,
+    SmptePackageAsset, TrimPlan, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
+    build_volindex_xml, sha1_base64,
+};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+fn hash_file_asset(
+    path: &Path,
+    filename: String,
+    mime_type: &str,
+    uuid: Uuid,
+    is_packing_list: bool,
+) -> Result<SmptePackageAsset, ConversionError> {
+    let bytes = std::fs::read(path)?;
+    let size_bytes = bytes.len() as u64;
+    let sha1_b64 = sha1_base64(&bytes);
+    Ok(SmptePackageAsset {
+        uuid,
+        filename,
+        mime_type: mime_type.to_string(),
+        size_bytes,
+        sha1_b64,
+        is_packing_list,
+    })
+}
+
+fn push_trim_input(args: &mut Vec<String>, input: &Path, trim: &TrimPlan) {
+    if let Some(start) = trim.start
+        && start > 0.0005
+    {
+        args.push("-ss".into());
+        args.push(format!("{start:.3}"));
+    }
+    args.push("-i".into());
+    args.push(input.to_string_lossy().into_owned());
+    if let Some(end) = trim.end
+        && end > 0.0005
+    {
+        let dur = (end - trim.start.unwrap_or(0.0)).max(0.05);
+        args.push("-t".into());
+        args.push(format!("{dur:.3}"));
+    }
+}
+
+fn write_smpte_manifests(
+    pkg_dir: &Path,
+    title: &str,
+    fps: u32,
+    duration_secs: f64,
+    video_mxf: &Path,
+    audio_mxf: Option<&Path>,
+) -> Result<(), ConversionError> {
+    let video_uuid = Uuid::new_v4();
+    let audio_uuid = audio_mxf.map(|_| Uuid::new_v4());
+    let cpl_uuid = Uuid::new_v4();
+    let pkl_uuid = Uuid::new_v4();
+    let map_uuid = Uuid::new_v4();
+
+    let duration_frames = ((duration_secs.max(0.1)) * (fps as f64)).round().max(1.0) as u64;
+
+    let cpl_name = format!("CPL_{cpl_uuid}.xml");
+    let cpl_path = pkg_dir.join(&cpl_name);
+    std::fs::write(
+        &cpl_path,
+        build_cpl_xml(cpl_uuid, title, fps, duration_frames, video_uuid, audio_uuid),
+    )?;
+
+    let mut assets = vec![hash_file_asset(
+        video_mxf,
+        video_mxf
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.mxf")
+            .to_string(),
+        "application/mxf",
+        video_uuid,
+        false,
+    )?];
+
+    if let (Some(a_path), Some(a_id)) = (audio_mxf, audio_uuid) {
+        assets.push(hash_file_asset(
+            a_path,
+            a_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audio.mxf")
+                .to_string(),
+            "application/mxf",
+            a_id,
+            false,
+        )?);
+    }
+
+    assets.push(hash_file_asset(
+        &cpl_path,
+        cpl_name,
+        "text/xml",
+        cpl_uuid,
+        false,
+    )?);
+
+    let pkl_name = format!("PKL_{pkl_uuid}.xml");
+    let pkl_path = pkg_dir.join(&pkl_name);
+    std::fs::write(&pkl_path, build_pkl_xml(pkl_uuid, title, &assets))?;
+
+    assets.push(hash_file_asset(
+        &pkl_path,
+        pkl_name,
+        "text/xml",
+        pkl_uuid,
+        true,
+    )?);
+
+    std::fs::write(pkg_dir.join("VOLINDEX.xml"), build_volindex_xml())?;
+    std::fs::write(
+        pkg_dir.join("ASSETMAP.xml"),
+        build_assetmap_xml(map_uuid, &assets),
+    )?;
+    Ok(())
+}
+
+/// Generates a structured Digital Cinema Package (DCP) directory containing JPEG 2000 XYZ
+/// video MXF, 24-bit 48 kHz PCM audio MXF (when audio is present), and SMPTE XML manifests
+/// (`ASSETMAP.xml`, `VOLINDEX.xml`, `PKL_*.xml`, `CPL_*.xml`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_dcp_package<F>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    package_dir: &Path,
+    config: &DcpConfig,
+    trim: &TrimPlan,
+    has_audio: bool,
+    source_duration: Option<f64>,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<PathBuf, ConversionError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    std::fs::create_dir_all(package_dir)?;
+    let eff_dur = trim.effective_duration(source_duration).unwrap_or(1.0);
+    let (w, h) = config.resolution.dimensions();
+    let fps = config.fps.clamp(24, 48);
+    let max_bps = format!("{}M", config.max_bitrate_mbps.clamp(50, 250));
+
+    let video_mxf = package_dir.join("video.mxf");
+    let mut v_args = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-nostdin".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-stats_period".into(),
+        "0.25".into(),
+    ];
+    push_trim_input(&mut v_args, input, trim);
+    v_args.extend([
+        "-map".into(),
+        "0:v:0".into(),
+        "-an".into(),
+        "-vf".into(),
+        format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=xyz12le"
+        ),
+        "-c:v".into(),
+        "jpeg2000".into(),
+        "-b:v".into(),
+        max_bps,
+        "-f".into(),
+        "mxf".into(),
+        video_mxf.to_string_lossy().into_owned(),
+    ]);
+
+    let v_cmd = FfmpegCommand {
+        args: v_args,
+        output_path: video_mxf.clone(),
+        effective_duration: Some(eff_dur),
+    };
+    run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
+        p.fraction *= if has_audio { 0.85 } else { 0.95 };
+        on_progress(p);
+    })?;
+
+    let audio_mxf_opt = if has_audio {
+        let a_mxf = package_dir.join("audio.mxf");
+        let mut a_args = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-stats_period".into(),
+            "0.25".into(),
+        ];
+        push_trim_input(&mut a_args, input, trim);
+        a_args.extend([
+            "-map".into(),
+            "0:a:0".into(),
+            "-vn".into(),
+            "-c:a".into(),
+            "pcm_s24le".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "1".into(),
+            "-f".into(),
+            "mxf_opatom".into(),
+            a_mxf.to_string_lossy().into_owned(),
+        ]);
+        let a_cmd = FfmpegCommand {
+            args: a_args,
+            output_path: a_mxf.clone(),
+            effective_duration: Some(eff_dur),
+        };
+        run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
+            p.fraction = 0.85 + p.fraction * 0.12;
+            on_progress(p);
+        })?;
+        Some(a_mxf)
+    } else {
+        None
+    };
+
+    write_smpte_manifests(
+        package_dir,
+        &config.content_title,
+        fps,
+        eff_dur,
+        &video_mxf,
+        audio_mxf_opt.as_deref(),
+    )?;
+
+    Ok(package_dir.to_path_buf())
+}
+
+/// Generates a structured Interoperable Master Format (IMF) package directory supporting
+/// App 2E (JPEG 2000 MXF) and RDD 45 (ProRes 422 HQ / 4444 MXF) + SMPTE XML manifests.
+#[allow(clippy::too_many_arguments)]
+pub fn run_imf_package<F>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    package_dir: &Path,
+    config: &ImfConfig,
+    trim: &TrimPlan,
+    has_audio: bool,
+    source_duration: Option<f64>,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<PathBuf, ConversionError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    std::fs::create_dir_all(package_dir)?;
+    let eff_dur = trim.effective_duration(source_duration).unwrap_or(1.0);
+    let video_mxf = package_dir.join("video_imf.mxf");
+
+    let mut v_args = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-nostdin".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-stats_period".into(),
+        "0.25".into(),
+    ];
+    push_trim_input(&mut v_args, input, trim);
+    v_args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
+
+    match config.profile {
+        ImfProfile::App2eJ2k => {
+            v_args.extend([
+                "-c:v".into(),
+                "jpeg2000".into(),
+                "-pix_fmt".into(),
+                "yuv422p10le".into(),
+                "-b:v".into(),
+                "200M".into(),
+            ]);
+        }
+        ImfProfile::Rdd45ProResHq => {
+            v_args.extend([
+                "-c:v".into(),
+                "prores_ks".into(),
+                "-profile:v".into(),
+                "3".into(),
+                "-pix_fmt".into(),
+                "yuv422p10le".into(),
+            ]);
+        }
+        ImfProfile::Rdd45ProRes4444 => {
+            v_args.extend([
+                "-c:v".into(),
+                "prores_ks".into(),
+                "-profile:v".into(),
+                "4".into(),
+                "-pix_fmt".into(),
+                "yuv444p10le".into(),
+            ]);
+        }
+    }
+    v_args.extend([
+        "-f".into(),
+        "mxf".into(),
+        video_mxf.to_string_lossy().into_owned(),
+    ]);
+
+    let v_cmd = FfmpegCommand {
+        args: v_args,
+        output_path: video_mxf.clone(),
+        effective_duration: Some(eff_dur),
+    };
+    run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
+        p.fraction *= if has_audio { 0.85 } else { 0.95 };
+        on_progress(p);
+    })?;
+
+    let audio_mxf_opt = if has_audio {
+        let a_mxf = package_dir.join("audio_imf.mxf");
+        let mut a_args = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-stats_period".into(),
+            "0.25".into(),
+        ];
+        push_trim_input(&mut a_args, input, trim);
+        a_args.extend([
+            "-map".into(),
+            "0:a:0".into(),
+            "-vn".into(),
+            "-c:a".into(),
+            "pcm_s24le".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "1".into(),
+            "-f".into(),
+            "mxf_opatom".into(),
+            a_mxf.to_string_lossy().into_owned(),
+        ]);
+        let a_cmd = FfmpegCommand {
+            args: a_args,
+            output_path: a_mxf.clone(),
+            effective_duration: Some(eff_dur),
+        };
+        run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
+            p.fraction = 0.85 + p.fraction * 0.12;
+            on_progress(p);
+        })?;
+        Some(a_mxf)
+    } else {
+        None
+    };
+
+    write_smpte_manifests(
+        package_dir,
+        &config.content_title,
+        24,
+        eff_dur,
+        &video_mxf,
+        audio_mxf_opt.as_deref(),
+    )?;
+
+    Ok(package_dir.to_path_buf())
+}
+
+/// Exports every video frame into a dedicated directory as a numbered image sequence (`frame_%05d.<ext>`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_sequence_export<F>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    seq_dir: &Path,
+    format: ImageSequenceFormat,
+    trim: &TrimPlan,
+    source_duration: Option<f64>,
+    cancel: CancelFlag,
+    on_progress: F,
+) -> Result<PathBuf, ConversionError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    std::fs::create_dir_all(seq_dir)?;
+    let pattern = seq_dir.join(format!("frame_%05d.{}", format.extension()));
+    let eff_dur = trim.effective_duration(source_duration);
+
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-nostdin".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-stats_period".into(),
+        "0.25".into(),
+    ];
+    push_trim_input(&mut args, input, trim);
+    args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
+    args.extend(format.ffmpeg_codec_args());
+    args.push(pattern.to_string_lossy().into_owned());
+
+    let cmd = FfmpegCommand {
+        args,
+        output_path: pattern,
+        effective_duration: eff_dur,
+    };
+    run_conversion(ffmpeg_path, &cmd, cancel, on_progress)?;
+    Ok(seq_dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binaries::MediaBinaries;
+    use crate::probe::probe_file;
+    use amc_core::{
+        CommandExtras, DcpResolution, ExportPreset, FfmpegCommandBuilder, PresetOptions,
+        detect_image_sequence,
+    };
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn exports_image_sequence_reimports_and_builds_dcp_and_imf_packages() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cinema_src.mp4");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Export Image Sequence (PNG) -> detect -> re-encode back to MP4
+        let seq_dir = dir.path().join("frames_seq");
+        run_image_sequence_export(
+            &ffmpeg,
+            &src,
+            &seq_dir,
+            ImageSequenceFormat::Png,
+            &TrimPlan::default(),
+            Some(0.5),
+            cancel.clone(),
+            |_| {},
+        )
+        .unwrap();
+
+        let detected = detect_image_sequence(&seq_dir.join("frame_00001.png")).unwrap();
+        assert!(detected.frame_count >= 10);
+
+        let reencoded = dir.path().join("from_seq.mp4");
+        let seq_cmd = FfmpegCommandBuilder::build_with_extras(
+            &seq_dir.join("frame_00001.png"),
+            &reencoded,
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                image_sequence: Some(&detected),
+                ..Default::default()
+            },
+            None,
+            Some(detected.estimated_duration()),
+        )
+        .unwrap();
+        run_conversion(&ffmpeg, &seq_cmd, cancel.clone(), |_| {}).unwrap();
+        assert!(probe_file(&ffprobe, &reencoded).unwrap().has_video());
+
+        // 2. Build SMPTE DCP Package (2K Flat JPEG 2000 XYZ + PCM MXF + XML manifests)
+        let dcp_dir = dir.path().join("TestFilm_DCP");
+        let dcp_cfg = DcpConfig {
+            resolution: DcpResolution::Flat2K,
+            fps: 24,
+            max_bitrate_mbps: 100,
+            content_title: "TestFilm_FTR".to_string(),
+        };
+        run_dcp_package(
+            &ffmpeg,
+            &src,
+            &dcp_dir,
+            &dcp_cfg,
+            &TrimPlan::default(),
+            true,
+            Some(0.5),
+            cancel.clone(),
+            |_| {},
+        )
+        .unwrap();
+        assert!(dcp_dir.join("video.mxf").is_file());
+        assert!(dcp_dir.join("audio.mxf").is_file());
+        assert!(dcp_dir.join("ASSETMAP.xml").is_file());
+        assert!(dcp_dir.join("VOLINDEX.xml").is_file());
+        let dcp_meta = probe_file(&ffprobe, &dcp_dir.join("video.mxf")).unwrap();
+        assert_eq!(
+            dcp_meta.primary_video().unwrap().oriented_dimensions(),
+            Some((1998, 1080))
+        );
+
+        // 3. Build SMPTE IMF RDD 45 ProRes HQ Package
+        let imf_dir = dir.path().join("TestFilm_IMF");
+        let imf_cfg = ImfConfig {
+            profile: ImfProfile::Rdd45ProResHq,
+            content_title: "TestFilm_IMF".to_string(),
+        };
+        run_imf_package(
+            &ffmpeg,
+            &src,
+            &imf_dir,
+            &imf_cfg,
+            &TrimPlan::default(),
+            true,
+            Some(0.5),
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(imf_dir.join("video_imf.mxf").is_file());
+        assert!(imf_dir.join("audio_imf.mxf").is_file());
+        assert!(imf_dir.join("ASSETMAP.xml").is_file());
+    }
+}
