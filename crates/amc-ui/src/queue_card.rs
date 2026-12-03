@@ -15,6 +15,7 @@ pub type QueueCardAction = Box<dyn Fn(QueueItemId, &mut Window, &mut App)>;
 pub struct QueueCardCallbacks {
     pub on_select: QueueCardAction,
     pub on_preview: QueueCardAction,
+    pub on_metadata: QueueCardAction,
     pub on_reset: QueueCardAction,
     pub on_remove: QueueCardAction,
 }
@@ -127,6 +128,10 @@ pub fn render_queue_card(
     let preset_override_badge = item
         .preset_override
         .map(|p| format!("Override: {}", p.display_name()));
+    let audio_badge = item
+        .audio_routing
+        .as_ref()
+        .and_then(|r| r.short_badge());
 
     let progress_pct = match item.status {
         ConversionStatus::Done => 100.0,
@@ -136,6 +141,7 @@ pub fn render_queue_card(
 
     let on_select = callbacks.on_select;
     let on_preview = callbacks.on_preview;
+    let on_metadata = callbacks.on_metadata;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
 
@@ -266,6 +272,18 @@ pub fn render_queue_card(
                                             .child(label),
                                     )
                                 })
+                                .when_some(audio_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x10b98133))
+                                            .text_xs()
+                                            .text_color(rgb(0x6ee7b7))
+                                            .child(label),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .px_2()
@@ -335,6 +353,16 @@ pub fn render_queue_card(
                                         .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
                                             on_preview(id, window, cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("info-{id}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Info")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_metadata(id, window, cx);
                                         }),
                                 )
                                 .when(item.status.is_terminal(), |el| {

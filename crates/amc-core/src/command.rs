@@ -1,3 +1,4 @@
+use crate::audio_routing::AudioRoutingConfig;
 use crate::crop::CropRect;
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
@@ -87,6 +88,31 @@ impl FfmpegCommandBuilder {
         source_dimensions: Option<(u32, u32)>,
         source_duration: Option<f64>,
     ) -> Result<FfmpegCommand, CommandBuildError> {
+        Self::build_full(
+            input,
+            output,
+            preset,
+            options,
+            trim,
+            crop,
+            None,
+            source_dimensions,
+            source_duration,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_full(
+        input: &Path,
+        output: &Path,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        trim: &TrimPlan,
+        crop: Option<&CropRect>,
+        audio_routing: Option<&AudioRoutingConfig>,
+        source_dimensions: Option<(u32, u32)>,
+        source_duration: Option<f64>,
+    ) -> Result<FfmpegCommand, CommandBuildError> {
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
         let effective_duration = trim.effective_duration(source_duration);
 
@@ -126,6 +152,15 @@ impl FfmpegCommandBuilder {
             Self::inject_crop_filter(&mut args, &crop_filter);
         }
 
+        // Apply custom audio track routing if configured
+        if let Some(routing) = audio_routing
+            && routing.is_custom()
+            && preset != ExportPreset::VideoLoop
+            && preset != ExportPreset::AnimatedStill
+        {
+            Self::apply_audio_routing(&mut args, preset, routing);
+        }
+
         // Metadata handling
         if options.preserve_metadata {
             args.push("-map_metadata".into());
@@ -142,6 +177,87 @@ impl FfmpegCommandBuilder {
             output_path: output.to_path_buf(),
             effective_duration,
         })
+    }
+
+    fn apply_audio_routing(
+        args: &mut Vec<String>,
+        preset: ExportPreset,
+        routing: &AudioRoutingConfig,
+    ) {
+        let enabled = routing.enabled_tracks();
+
+        // Remove default `-map 0:a?` / `-map 0:a` (and `-map 0` for stream copy -> re-map video explicitly)
+        let mut i = 0;
+        let mut removed_whole_map = false;
+        while i < args.len() {
+            if args[i] == "-map" && i + 1 < args.len() {
+                let target = args[i + 1].as_str();
+                if target == "0:a?" || target == "0:a" {
+                    args.drain(i..=i + 1);
+                    continue;
+                }
+                if target == "0" && preset == ExportPreset::StreamCopy {
+                    args.drain(i..=i + 1);
+                    removed_whole_map = true;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if removed_whole_map {
+            args.extend(["-map".into(), "0:v?".into()]);
+        }
+
+        if routing.mute_all || enabled.is_empty() {
+            // Strip existing audio codec/bitrate flags so FFmpeg doesn't warn on `-an`
+            let mut j = 0;
+            while j < args.len() {
+                if matches!(
+                    args[j].as_str(),
+                    "-c:a" | "-b:a" | "-ar" | "-ac"
+                ) && j + 1 < args.len()
+                {
+                    args.drain(j..=j + 1);
+                    continue;
+                }
+                j += 1;
+            }
+            if !args.iter().any(|a| a == "-an") {
+                args.push("-an".into());
+            }
+            return;
+        }
+
+        if routing.mixdown_to_stereo && enabled.len() >= 2 && preset != ExportPreset::StreamCopy {
+            let inputs: String = enabled
+                .iter()
+                .map(|t| format!("[0:a:{}]", t.source_audio_index))
+                .collect();
+            let graph = format!(
+                "{inputs}amix=inputs={}:duration=longest:normalize=0,aformat=channel_layouts=stereo[amc_aout]",
+                enabled.len()
+            );
+            args.extend(["-filter_complex".into(), graph, "-map".into(), "[amc_aout]".into()]);
+            return;
+        }
+
+        for (out_idx, track) in enabled.iter().enumerate() {
+            args.extend([
+                "-map".into(),
+                format!("0:a:{}", track.source_audio_index),
+            ]);
+            if preset != ExportPreset::StreamCopy
+                && let Some(ch) = track.downmix.channel_count()
+            {
+                args.extend([format!("-ac:a:{out_idx}"), ch.to_string()]);
+            }
+            if let Some(title) = track.custom_title.as_deref().filter(|t| !t.trim().is_empty()) {
+                args.extend([
+                    format!("-metadata:s:a:{out_idx}"),
+                    format!("title={}", title.trim()),
+                ]);
+            }
+        }
     }
 
     fn inject_crop_filter(args: &mut Vec<String>, crop_filter: &str) {

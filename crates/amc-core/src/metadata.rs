@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ratio {
@@ -107,6 +108,8 @@ pub struct VideoStream {
     pub is_interlaced: Option<bool>,
     pub rotation: Option<i32>,
     pub hdr: Option<HdrInfo>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
 }
 
 impl VideoStream {
@@ -154,6 +157,88 @@ pub struct AudioStream {
     pub bit_depth: Option<u32>,
     pub bit_rate: Option<u64>,
     pub is_default: bool,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+}
+
+impl AudioStream {
+    pub fn display_label(&self, track_number: usize) -> String {
+        let mut parts = vec![format!("Track {track_number}")];
+        if let Some(title) = self.title.as_deref().filter(|t| !t.is_empty()) {
+            parts.push(title.to_string());
+        }
+        if let Some(layout) = self.channel_layout.as_deref().filter(|l| !l.is_empty()) {
+            parts.push(layout.to_string());
+        } else if let Some(ch) = self.channels {
+            parts.push(match ch {
+                1 => "Mono".to_string(),
+                2 => "Stereo".to_string(),
+                n => format!("{n} ch"),
+            });
+        }
+        parts.join(" • ")
+    }
+
+    pub fn technical_details(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(codec) = self.codec.as_deref() {
+            parts.push(codec.to_uppercase());
+        }
+        if let Some(sr) = self.sample_rate {
+            parts.push(format!("{:.1} kHz", sr as f64 / 1000.0));
+        }
+        if let Some(br) = self.bit_rate {
+            parts.push(format_bitrate(br));
+        }
+        if let Some(lang) = self.language.as_deref().filter(|l| !l.is_empty() && *l != "und") {
+            parts.push(lang.to_uppercase());
+        }
+        parts.join(" • ")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Chapter {
+    pub start_time: f64,
+    pub end_time: Option<f64>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataStream {
+    pub index: Option<usize>,
+    pub codec: Option<String>,
+    pub codec_tag: Option<String>,
+    pub handler_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum C2paStatus {
+    #[default]
+    Unknown,
+    NotFound,
+    Present {
+        detail: String,
+    },
+}
+
+impl C2paStatus {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Unknown => "Not checked".to_string(),
+            Self::NotFound => "None detected".to_string(),
+            Self::Present { detail } => format!("Present ({detail})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataDiffRow {
+    pub section: &'static str,
+    pub label: &'static str,
+    pub left: String,
+    pub right: String,
+    pub differs: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -177,6 +262,14 @@ pub struct MediaMetadata {
     pub video_streams: Vec<VideoStream>,
     pub audio_streams: Vec<AudioStream>,
     pub subtitle_streams: Vec<SubtitleStream>,
+    #[serde(default)]
+    pub data_streams: Vec<DataStream>,
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub c2pa: C2paStatus,
 }
 
 impl MediaMetadata {
@@ -244,6 +337,150 @@ impl MediaMetadata {
         } else {
             Some(parts.join(" · "))
         }
+    }
+
+    pub fn comparison_rows(&self, other: &MediaMetadata) -> Vec<MetadataDiffRow> {
+        let mut rows = Vec::new();
+        let mut push = |section: &'static str, label: &'static str, l: String, r: String| {
+            let differs = l != r;
+            rows.push(MetadataDiffRow {
+                section,
+                label,
+                left: l,
+                right: r,
+                differs,
+            });
+        };
+
+        let dash = "—".to_string();
+        push(
+            "Container",
+            "Format",
+            self.format_long_name.clone().unwrap_or_else(|| dash.clone()),
+            other.format_long_name.clone().unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Container",
+            "Duration",
+            self.duration.map(format_duration).unwrap_or_else(|| dash.clone()),
+            other.duration.map(format_duration).unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Container",
+            "File Size",
+            self.size_bytes.map(format_bytes).unwrap_or_else(|| dash.clone()),
+            other.size_bytes.map(format_bytes).unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Container",
+            "Overall Bitrate",
+            self.bit_rate.map(format_bitrate).unwrap_or_else(|| dash.clone()),
+            other.bit_rate.map(format_bitrate).unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Container",
+            "Timecode",
+            self.timecode.clone().unwrap_or_else(|| dash.clone()),
+            other.timecode.clone().unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Container",
+            "C2PA Credentials",
+            self.c2pa.label(),
+            other.c2pa.label(),
+        );
+
+        let lv = self.primary_video();
+        let rv = other.primary_video();
+        push(
+            "Video",
+            "Codec",
+            lv.and_then(|v| v.codec.clone()).unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.codec.clone()).unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Video",
+            "Profile",
+            lv.and_then(|v| v.profile.clone()).unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.profile.clone()).unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Video",
+            "Resolution",
+            lv.and_then(|v| v.oriented_dimensions())
+                .map(|(w, h)| format!("{w}×{h}"))
+                .unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.oriented_dimensions())
+                .map(|(w, h)| format!("{w}×{h}"))
+                .unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Video",
+            "Frame Rate",
+            lv.and_then(|v| v.frame_rate.as_ref().map(FrameRate::display))
+                .unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.frame_rate.as_ref().map(FrameRate::display))
+                .unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Video",
+            "Pixel Format",
+            lv.and_then(|v| v.pixel_format.clone()).unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.pixel_format.clone()).unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Video",
+            "Dynamic Range",
+            lv.and_then(|v| v.dynamic_range_label())
+                .map(str::to_string)
+                .unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.dynamic_range_label())
+                .map(str::to_string)
+                .unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Video",
+            "Color Space",
+            lv.and_then(|v| v.color_space.clone()).unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.color_space.clone()).unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Video",
+            "Video Bitrate",
+            lv.and_then(|v| v.bit_rate).map(format_bitrate).unwrap_or_else(|| dash.clone()),
+            rv.and_then(|v| v.bit_rate).map(format_bitrate).unwrap_or_else(|| dash.clone()),
+        );
+
+        push(
+            "Audio",
+            "Track Count",
+            self.audio_streams.len().to_string(),
+            other.audio_streams.len().to_string(),
+        );
+        push(
+            "Audio",
+            "Primary Track",
+            self.audio_summary().unwrap_or_else(|| dash.clone()),
+            other.audio_summary().unwrap_or_else(|| dash.clone()),
+        );
+        push(
+            "Streams",
+            "Subtitles / Chapters",
+            format!("{} sub · {} ch", self.subtitle_streams.len(), self.chapters.len()),
+            format!("{} sub · {} ch", other.subtitle_streams.len(), other.chapters.len()),
+        );
+
+        rows
+    }
+}
+
+pub fn format_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.2} Mbps", bps as f64 / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{:.0} kbps", bps as f64 / 1_000.0)
+    } else {
+        format!("{bps} bps")
     }
 }
 

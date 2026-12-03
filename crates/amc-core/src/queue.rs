@@ -1,3 +1,4 @@
+use crate::audio_routing::AudioRoutingConfig;
 use crate::command::{TrimPlan, resolve_output_path};
 use crate::crop::CropRect;
 use crate::metadata::MediaMetadata;
@@ -42,7 +43,9 @@ pub struct QueueItem {
     pub preset_override: Option<ExportPreset>,
     pub trim: TrimPlan,
     pub crop: Option<CropRect>,
+    pub audio_routing: Option<AudioRoutingConfig>,
     pub metadata: Option<MediaMetadata>,
+    pub output_metadata: Option<MediaMetadata>,
     pub metadata_loaded: bool,
     pub status: ConversionStatus,
     pub progress: f64,
@@ -61,7 +64,9 @@ impl QueueItem {
             preset_override: None,
             trim: TrimPlan::default(),
             crop: None,
+            audio_routing: None,
             metadata: None,
+            output_metadata: None,
             metadata_loaded: false,
             status: ConversionStatus::Waiting,
             progress: 0.0,
@@ -115,6 +120,7 @@ impl QueueItem {
         self.eta_label = None;
         self.error_message = None;
         self.output_path = None;
+        self.output_metadata = None;
     }
 }
 

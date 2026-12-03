@@ -1,6 +1,11 @@
-use amc_core::{AudioStream, FrameRate, HdrInfo, MediaMetadata, Ratio, SubtitleStream, VideoStream};
+use amc_core::{
+    AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo, MediaMetadata, Ratio,
+    SubtitleStream, VideoStream,
+};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 use thiserror::Error;
@@ -21,7 +26,17 @@ pub enum ProbeError {
 struct FfprobeOutput {
     #[serde(default)]
     streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    chapters: Vec<FfprobeChapter>,
     format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeChapter {
+    start_time: Option<String>,
+    end_time: Option<String>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +73,7 @@ struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     codec_long_name: Option<String>,
+    codec_tag_string: Option<String>,
     profile: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -93,6 +109,7 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
             "json",
             "-show_format",
             "-show_streams",
+            "-show_chapters",
         ])
         .arg(input)
         .output()?;
@@ -104,7 +121,64 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
         });
     }
 
-    parse_ffprobe_json(&output.stdout)
+    let mut meta = parse_ffprobe_json(&output.stdout)?;
+    meta.c2pa = detect_c2pa_presence(input);
+    Ok(meta)
+}
+
+/// Fast header/tail binary scan for C2PA Content Credentials JUMBF UUID or claim box markers.
+pub fn detect_c2pa_presence(path: &Path) -> C2paStatus {
+    // Standard C2PA ISO BMFF / JUMBF UUID: d8fec3d6-1b0e-483c-9297-5828877ec481
+    const C2PA_UUID: &[u8] = &[
+        0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7e, 0xc4,
+        0x81,
+    ];
+    const CHUNK_BYTES: usize = 512 * 1024;
+
+    let Ok(mut file) = File::open(path) else {
+        return C2paStatus::Unknown;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut buf = vec![0u8; (len as usize).min(CHUNK_BYTES)];
+    if file.read(&mut buf).is_ok()
+        && let Some(detail) = scan_c2pa_slice(&buf, C2PA_UUID)
+    {
+        return C2paStatus::Present { detail };
+    }
+
+    if len > CHUNK_BYTES as u64 {
+        let start = len.saturating_sub(CHUNK_BYTES as u64);
+        if file.seek(SeekFrom::Start(start)).is_ok() {
+            buf.resize(CHUNK_BYTES, 0);
+            if let Ok(n) = file.read(&mut buf)
+                && let Some(detail) = scan_c2pa_slice(&buf[..n], C2PA_UUID)
+            {
+                return C2paStatus::Present { detail };
+            }
+        }
+    }
+
+    C2paStatus::NotFound
+}
+
+fn scan_c2pa_slice(haystack: &[u8], uuid: &[u8]) -> Option<String> {
+    if contains_subslice(haystack, uuid) {
+        return Some("C2PA JUMBF UUID".to_string());
+    }
+    if contains_subslice(haystack, b"c2pa.claim") {
+        return Some("C2PA Claim".to_string());
+    }
+    if contains_subslice(haystack, b"jumb") && contains_subslice(haystack, b"c2pa") {
+        return Some("JUMBF C2PA Box".to_string());
+    }
+    None
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
@@ -120,6 +194,17 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
         meta.timecode = tag_ci(&fmt.tags, "timecode");
         meta.title = tag_ci(&fmt.tags, "title");
         meta.comment = tag_ci(&fmt.tags, "comment");
+        meta.tags = fmt.tags.into_iter().collect::<BTreeMap<_, _>>();
+    }
+
+    for ch in raw.chapters {
+        if let Some(start) = ch.start_time.and_then(|s| s.parse::<f64>().ok()) {
+            meta.chapters.push(Chapter {
+                start_time: start,
+                end_time: ch.end_time.and_then(|s| s.parse::<f64>().ok()),
+                title: tag_ci(&ch.tags, "title"),
+            });
+        }
     }
 
     for stream in raw.streams {
@@ -201,6 +286,7 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     is_interlaced,
                     rotation,
                     hdr: has_hdr_data.then_some(hdr),
+                    tags: stream.tags.into_iter().collect::<BTreeMap<_, _>>(),
                 });
             }
             Some("audio") => {
@@ -216,6 +302,7 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     bit_depth: stream.bits_per_raw_sample.and_then(|s| s.parse().ok()),
                     bit_rate: stream.bit_rate.and_then(|s| s.parse().ok()),
                     is_default: stream.disposition.map(|d| d.default != 0).unwrap_or(false),
+                    tags: stream.tags.into_iter().collect::<BTreeMap<_, _>>(),
                 });
             }
             Some("subtitle") => {
@@ -224,6 +311,17 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     language: tag_ci(&stream.tags, "language"),
                     title: tag_ci(&stream.tags, "title"),
                     codec: stream.codec_name,
+                });
+            }
+            Some("data") => {
+                if meta.timecode.is_none() {
+                    meta.timecode = tag_ci(&stream.tags, "timecode");
+                }
+                meta.data_streams.push(DataStream {
+                    index: stream.index,
+                    codec: stream.codec_name,
+                    codec_tag: stream.codec_tag_string,
+                    handler_name: tag_ci(&stream.tags, "handler_name"),
                 });
             }
             _ => {}

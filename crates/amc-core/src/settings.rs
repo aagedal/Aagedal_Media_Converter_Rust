@@ -10,6 +10,16 @@ pub struct AppSettings {
     pub default_preset: ExportPreset,
     pub preset_options: PresetOptions,
     pub overwrite_existing: bool,
+    #[serde(default)]
+    pub watch_folder_path: Option<PathBuf>,
+    #[serde(default)]
+    pub watch_folder_enabled: bool,
+    #[serde(default = "default_true")]
+    pub watch_folder_auto_convert: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -19,6 +29,9 @@ impl Default for AppSettings {
             default_preset: ExportPreset::H264,
             preset_options: PresetOptions::default(),
             overwrite_existing: false,
+            watch_folder_path: None,
+            watch_folder_enabled: false,
+            watch_folder_auto_convert: true,
         }
     }
 }

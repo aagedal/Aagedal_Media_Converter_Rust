@@ -1,14 +1,18 @@
+use crate::metadata_view::{
+    MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
+};
 use crate::mpv_preview::{MpvPreviewEvent, MpvPreviewView, png_bytes_to_render_image};
 use crate::queue_card::{QueueCardCallbacks, render_queue_card};
 use amc_core::{
-    AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
-    CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus, DnxHrContainer,
-    DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel, ProResProfile,
-    ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer, format_bytes,
-    format_duration,
+    AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
+    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, ConversionStatus,
+    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, HardwareAccel,
+    ProResProfile, ProxyCodec, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
+    format_bytes, format_duration,
 };
 use amc_media::{
-    CancelFlag, ConversionError, MediaBinaries, extract_thumbnail_png, probe_file, run_conversion,
+    CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, extract_thumbnail_png,
+    probe_file, run_conversion,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -18,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -34,6 +38,11 @@ pub struct ConverterAppView {
     cancel_flag: Option<CancelFlag>,
     show_inspector: bool,
     show_preset_drawer: bool,
+    show_watch_drawer: bool,
+    metadata_view: MetadataViewState,
+    watch_scanner: Arc<Mutex<WatchFolderScanner>>,
+    watch_ingested_count: usize,
+    _watch_task: Option<Task<()>>,
     status_notice: Option<String>,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
@@ -82,6 +91,13 @@ impl ConverterAppView {
                 }
             });
 
+        let mut scanner = WatchFolderScanner::new();
+        if settings.watch_folder_enabled
+            && let Some(dir) = settings.watch_folder_path.as_deref()
+        {
+            scanner.seed_existing(dir);
+        }
+
         let mut view = Self {
             binaries,
             settings,
@@ -93,6 +109,11 @@ impl ConverterAppView {
             cancel_flag: None,
             show_inspector: true,
             show_preset_drawer: false,
+            show_watch_drawer: false,
+            metadata_view: MetadataViewState::default(),
+            watch_scanner: Arc::new(Mutex::new(scanner)),
+            watch_ingested_count: 0,
+            _watch_task: None,
             status_notice: None,
             mpv_preview,
             output_name_input,
@@ -100,11 +121,166 @@ impl ConverterAppView {
             _subscriptions: vec![mpv_sub, input_sub],
         };
 
+        view.start_watch_folder_loop(cx);
+
         if !initial_files.is_empty() {
             view.enqueue_paths(initial_files, cx);
         }
 
         view
+    }
+
+    fn start_watch_folder_loop(&mut self, cx: &mut Context<Self>) {
+        let scanner = self.watch_scanner.clone();
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+
+                let watch_cfg = this
+                    .update(cx, |view, _| {
+                        if !view.settings.watch_folder_enabled {
+                            return None;
+                        }
+                        let dir = view.settings.watch_folder_path.clone()?;
+                        Some((
+                            dir,
+                            view.settings.output_dir.clone(),
+                            view.settings.watch_folder_auto_convert,
+                        ))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((watch_dir, output_dir, auto_convert)) = watch_cfg else {
+                    continue;
+                };
+
+                let scanner_bg = scanner.clone();
+                let new_files = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Ok(mut guard) = scanner_bg.lock() else {
+                            return Vec::new();
+                        };
+                        guard.poll(&watch_dir, Some(&output_dir))
+                    })
+                    .await;
+
+                if !new_files.is_empty() {
+                    let count = new_files.len();
+                    let _ = this.update(cx, |view, cx| {
+                        view.watch_ingested_count += count;
+                        view.enqueue_paths(new_files, cx);
+                        if auto_convert && !view.is_converting {
+                            view.start_conversion(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        });
+        self._watch_task = Some(task);
+    }
+
+    fn open_watch_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        let current = self.settings.watch_folder_path.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dialog = rfd::FileDialog::new().set_title("Select Watch Folder");
+                    if let Some(dir) = current
+                        && dir.is_dir()
+                    {
+                        dialog = dialog.set_directory(&dir);
+                    }
+                    dialog.pick_folder()
+                })
+                .await;
+
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Ok(mut guard) = view.watch_scanner.lock() {
+                        guard.seed_existing(&dir);
+                    }
+                    view.settings.watch_folder_path = Some(dir);
+                    let _ = view.settings.save();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_watch_folder(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.watch_folder_enabled {
+            let Some(dir) = self.settings.watch_folder_path.clone() else {
+                self.show_watch_drawer = true;
+                self.status_notice =
+                    Some("Choose a watch folder first before enabling watch mode.".to_string());
+                cx.notify();
+                return;
+            };
+            if dir == self.settings.output_dir {
+                self.status_notice = Some(
+                    "Watch folder cannot be the same as the output folder (would loop)."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            if let Ok(mut guard) = self.watch_scanner.lock() {
+                guard.seed_existing(&dir);
+            }
+            self.settings.watch_folder_enabled = true;
+            self.status_notice = None;
+        } else {
+            self.settings.watch_folder_enabled = false;
+        }
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn mutate_audio_routing(
+        &mut self,
+        item_id: QueueItemId,
+        f: impl FnOnce(&mut AudioRoutingConfig),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
+            if item.audio_routing.is_none()
+                && let Some(meta) = &item.metadata
+            {
+                item.audio_routing = Some(AudioRoutingConfig::from_streams(&meta.audio_streams));
+            }
+            if let Some(routing) = item.audio_routing.as_mut() {
+                f(routing);
+            }
+            cx.notify();
+        }
+    }
+
+    fn spawn_probe_output(&self, item_id: QueueItemId, output_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let meta = cx
+                .background_executor()
+                .spawn(async move { probe_file(&ffprobe, &output_path).ok() })
+                .await;
+            if let Some(meta) = meta {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                        item.output_metadata = Some(meta);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn select_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,6 +357,12 @@ impl ConverterAppView {
 
             let _ = this.update(cx, |view, cx| {
                 if let Some(item) = view.items.iter_mut().find(|i| i.id == id) {
+                    if item.audio_routing.is_none()
+                        && let Some(ref m) = meta
+                        && !m.audio_streams.is_empty()
+                    {
+                        item.audio_routing = Some(AudioRoutingConfig::from_streams(&m.audio_streams));
+                    }
                     item.metadata = meta;
                     item.metadata_loaded = true;
                 }
@@ -327,6 +509,7 @@ impl ConverterAppView {
                         let source_path = view.items[idx].source_path.clone();
                         let trim = view.items[idx].trim.clone();
                         let crop = view.items[idx].crop.clone();
+                        let audio_routing = view.items[idx].audio_routing.clone();
                         let dims = view.items[idx]
                             .metadata
                             .as_ref()
@@ -352,6 +535,7 @@ impl ConverterAppView {
                             options,
                             trim,
                             crop,
+                            audio_routing,
                             dims,
                             duration,
                         ))
@@ -367,6 +551,7 @@ impl ConverterAppView {
                     options,
                     trim,
                     crop,
+                    audio_routing,
                     dims,
                     duration,
                 )) = next_job
@@ -374,13 +559,14 @@ impl ConverterAppView {
                     break;
                 };
 
-                let cmd = match FfmpegCommandBuilder::build_with_crop(
+                let cmd = match FfmpegCommandBuilder::build_full(
                     &source_path,
                     &output_path,
                     preset,
                     &options,
                     &trim,
                     crop.as_ref(),
+                    audio_routing.as_ref(),
                     dims,
                     duration,
                 ) {
@@ -439,12 +625,14 @@ impl ConverterAppView {
                 drop(poll_task);
 
                 let _ = this.update(cx, |view, cx| {
+                    let mut probed_output = None;
                     if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
                         match result {
                             Ok(()) => {
                                 item.status = ConversionStatus::Done;
                                 item.progress = 1.0;
                                 item.eta_label = None;
+                                probed_output = item.output_path.clone();
                             }
                             Err(ConversionError::Cancelled) => {
                                 item.status = ConversionStatus::Cancelled;
@@ -457,6 +645,9 @@ impl ConverterAppView {
                                 item.eta_label = None;
                             }
                         }
+                    }
+                    if let Some(out_path) = probed_output {
+                        view.spawn_probe_output(item_id, out_path, cx);
                     }
                     cx.notify();
                 });
@@ -1034,6 +1225,371 @@ impl ConverterAppView {
             .child(options_bar)
     }
 
+    fn render_watch_folder_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono = cx.theme().mono_font_family.clone();
+        let active = self.settings.watch_folder_enabled;
+        let auto_conv = self.settings.watch_folder_auto_convert;
+        let folder_display = self
+            .settings
+            .watch_folder_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "No watch folder selected".to_string());
+
+        div()
+            .w_full()
+            .px_4()
+            .py_3()
+            .bg(rgb(0x16181e))
+            .border_b_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(if active {
+                                rgba(0x16a34a33)
+                            } else {
+                                rgba(0x3f3f46aa)
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if active {
+                                rgb(0x86efac)
+                            } else {
+                                rgb(0xd4d4d8)
+                            })
+                            .child(if active { "WATCHING" } else { "PAUSED" }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(fg)
+                            .max_w(px(420.0))
+                            .truncate()
+                            .child(folder_display),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("({} ingested)", self.watch_ingested_count)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("wf-choose")
+                            .outline()
+                            .xsmall()
+                            .label("Choose Folder…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_watch_folder_dialog(cx);
+                            })),
+                    )
+                    .child({
+                        let btn = Button::new("wf-auto").xsmall().label(if auto_conv {
+                            "Auto-Convert: On"
+                        } else {
+                            "Auto-Convert: Off"
+                        });
+                        let btn = if auto_conv {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.update_options(
+                                |s| s.watch_folder_auto_convert = !s.watch_folder_auto_convert,
+                                cx,
+                            );
+                        }))
+                    })
+                    .child({
+                        let btn = Button::new("wf-toggle").xsmall().label(if active {
+                            "Stop Watching"
+                        } else {
+                            "Start Watching"
+                        });
+                        let btn = if active { btn.danger() } else { btn.primary() };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_watch_folder(cx);
+                        }))
+                    })
+                    .child(
+                        Button::new("wf-close")
+                            .ghost()
+                            .xsmall()
+                            .label("Hide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_watch_drawer = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_audio_routing_section(
+        &self,
+        item: &QueueItem,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let meta = item.metadata.as_ref()?;
+        if meta.audio_streams.is_empty() {
+            return None;
+        }
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let item_id = item.id;
+        let routing = item
+            .audio_routing
+            .clone()
+            .unwrap_or_else(|| AudioRoutingConfig::from_streams(&meta.audio_streams));
+        let track_count = routing.tracks.len();
+        let is_custom = routing.is_custom();
+        let mute_all = routing.mute_all;
+        let mixdown = routing.mixdown_to_stereo;
+
+        let track_rows: Vec<AnyElement> = routing
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(pos, route)| {
+                let stream = meta.audio_streams.get(route.source_audio_index);
+                let label = stream
+                    .map(|s| s.display_label(route.source_audio_index + 1))
+                    .unwrap_or_else(|| format!("Track {}", route.source_audio_index + 1));
+                let details = stream.map(|s| s.technical_details()).unwrap_or_default();
+                let enabled = route.enabled && !mute_all;
+                let downmix_label = route.downmix.label();
+
+                div()
+                    .w_full()
+                    .px_2()
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if enabled {
+                        rgb(0x1b1e26)
+                    } else {
+                        rgb(0x13151a)
+                    })
+                    .border_1()
+                    .border_color(if enabled {
+                        rgba(0xffffff16)
+                    } else {
+                        rgba(0xffffff0a)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let btn = Button::new(SharedString::from(format!(
+                                    "ar-en-{item_id}-{pos}"
+                                )))
+                                .xsmall()
+                                .label(if enabled { "On" } else { "Off" });
+                                let btn = if enabled { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_audio_routing(
+                                        item_id,
+                                        |r| r.toggle_track(pos),
+                                        cx,
+                                    );
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if enabled { fg } else { muted })
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .when(!details.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .truncate()
+                                                .child(details),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "ar-dm-{item_id}-{pos}"
+                                )))
+                                .outline()
+                                .xsmall()
+                                .label(downmix_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_audio_routing(
+                                        item_id,
+                                        |r| r.cycle_downmix(pos),
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .when(track_count > 1, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ar-up-{item_id}-{pos}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(pos == 0)
+                                    .label("↑")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| r.move_up(pos),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "ar-dn-{item_id}-{pos}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(pos + 1 >= track_count)
+                                    .label("↓")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| r.move_down(pos),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(format!("AUDIO ROUTING ({track_count})")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let btn = Button::new("ar-mute")
+                                        .xsmall()
+                                        .label(if mute_all { "Muted" } else { "Mute All" });
+                                    let btn = if mute_all { btn.danger() } else { btn.ghost() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| r.mute_all = !r.mute_all,
+                                            cx,
+                                        );
+                                    }))
+                                })
+                                .when(track_count >= 2, |el| {
+                                    let btn = Button::new("ar-mix")
+                                        .xsmall()
+                                        .label("Mix → Stereo");
+                                    let btn = if mixdown { btn.primary() } else { btn.ghost() };
+                                    el.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_audio_routing(
+                                            item_id,
+                                            |r| {
+                                                r.mixdown_to_stereo = !r.mixdown_to_stereo;
+                                                if r.mixdown_to_stereo {
+                                                    r.mute_all = false;
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    })))
+                                })
+                                .when(is_custom, |el| {
+                                    el.child(
+                                        Button::new("ar-reset")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(it) = this
+                                                    .items
+                                                    .iter_mut()
+                                                    .find(|i| i.id == item_id)
+                                                    && let Some(m) = &it.metadata
+                                                {
+                                                    it.audio_routing = Some(
+                                                        AudioRoutingConfig::from_streams(
+                                                            &m.audio_streams,
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .children(track_rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
@@ -1057,19 +1613,22 @@ impl ConverterAppView {
                 .as_ref()
                 .and_then(|m| m.primary_video())
                 .and_then(|v| v.oriented_dimensions());
-            FfmpegCommandBuilder::build_with_crop(
+            FfmpegCommandBuilder::build_full(
                 &item.source_path,
                 &out,
                 item.effective_preset(self.selected_preset),
                 &self.settings.preset_options,
                 &item.trim,
                 item.crop.as_ref(),
+                item.audio_routing.as_ref(),
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
             )
             .ok()
             .map(|c| format!("ffmpeg {}", c.args.join(" ")))
         });
+
+        let audio_routing_ui = selected.and_then(|item| self.render_audio_routing_section(item, cx));
 
         let quick_overrides: &[ExportPreset] = &[
             ExportPreset::H264,
@@ -1237,6 +1796,10 @@ impl ConverterAppView {
                                     })),
                             ),
                     )
+                    .when_some(audio_routing_ui, |el, section| {
+                        el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                            .child(section)
+                    })
                     .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                     // Metadata rows
                     .child(div().flex().flex_col().gap_1().children(rows.into_iter().map(
@@ -1323,6 +1886,7 @@ impl Render for ConverterAppView {
             .map(|item| {
                 let e_select = entity.clone();
                 let e_preview = entity.clone();
+                let e_metadata = entity.clone();
                 let e_reset = entity.clone();
                 let e_remove = entity.clone();
 
@@ -1335,6 +1899,12 @@ impl Render for ConverterAppView {
                     on_preview: Box::new(move |id, window, cx| {
                         e_preview.update(cx, |this, cx| {
                             this.preview_item(id, window, cx);
+                        });
+                    }),
+                    on_metadata: Box::new(move |id, _, cx| {
+                        e_metadata.update(cx, |this, cx| {
+                            this.metadata_view.open_for_item(id, &this.items);
+                            cx.notify();
                         });
                     }),
                     on_reset: Box::new(move |id, _, cx| {
@@ -1375,9 +1945,67 @@ impl Render for ConverterAppView {
         let preset_drawer = self
             .show_preset_drawer
             .then(|| self.render_preset_selector_drawer(cx).into_any_element());
-        let inspector_panel = self
-            .show_inspector
+        let watch_drawer = self
+            .show_watch_drawer
+            .then(|| self.render_watch_folder_drawer(cx).into_any_element());
+        let inspector_panel = (!self.metadata_view.open && self.show_inspector)
             .then(|| self.render_inspector_panel(cx).into_any_element());
+        let metadata_panel = self.metadata_view.open.then(|| {
+            let e_close = entity.clone();
+            let e_mode = entity.clone();
+            let e_left = entity.clone();
+            let e_right = entity.clone();
+            let e_diffs = entity.clone();
+            let e_copy = entity.clone();
+            render_metadata_viewer(
+                &self.metadata_view,
+                &self.items,
+                MetadataViewerCallbacks {
+                    on_close: Box::new(move |_, cx| {
+                        e_close.update(cx, |this, cx| {
+                            this.metadata_view.open = false;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_mode: Box::new(move |mode, _, cx| {
+                        e_mode.update(cx, |this, cx| {
+                            this.metadata_view.mode = mode;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_left: Box::new(move |target, _, cx| {
+                        e_left.update(cx, |this, cx| {
+                            this.metadata_view.left = Some(target);
+                            this.metadata_view.copied_notice = false;
+                            cx.notify();
+                        });
+                    }),
+                    on_set_right: Box::new(move |target, _, cx| {
+                        e_right.update(cx, |this, cx| {
+                            this.metadata_view.right = Some(target);
+                            cx.notify();
+                        });
+                    }),
+                    on_toggle_diffs_only: Box::new(move |_, cx| {
+                        e_diffs.update(cx, |this, cx| {
+                            this.metadata_view.diffs_only = !this.metadata_view.diffs_only;
+                            cx.notify();
+                        });
+                    }),
+                    on_copy_json: Box::new(move |json, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(json));
+                        e_copy.update(cx, |this, cx| {
+                            this.metadata_view.copied_notice = true;
+                            cx.notify();
+                        });
+                    }),
+                },
+                cx,
+            )
+            .into_any_element()
+        });
+        let watch_active = self.settings.watch_folder_enabled;
+        let meta_open = self.metadata_view.open;
 
         div()
             .size_full()
@@ -1436,7 +2064,48 @@ impl Render for ConverterAppView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_output_folder_dialog(cx);
                                     })),
-                            ),
+                            )
+                            .child({
+                                let btn = Button::new("watch-drawer-toggle").small().label(
+                                    if watch_active {
+                                        "● Watch: Active"
+                                    } else {
+                                        "Watch Folder"
+                                    },
+                                );
+                                let btn = if watch_active {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_watch_drawer = !this.show_watch_drawer;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let btn = Button::new("metadata-toggle").small().label(
+                                    if meta_open {
+                                        "Queue View"
+                                    } else {
+                                        "Metadata"
+                                    },
+                                );
+                                let btn = if meta_open { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.metadata_view.open {
+                                        this.metadata_view.open = false;
+                                    } else if let Some(sel) = this
+                                        .selected_item_id
+                                        .or_else(|| this.items.first().map(|i| i.id))
+                                    {
+                                        this.metadata_view.open_for_item(sel, &this.items);
+                                    } else {
+                                        this.metadata_view.open = true;
+                                    }
+                                    cx.notify();
+                                }))
+                            }),
                     )
                     .child(
                         div()
@@ -1501,6 +2170,8 @@ impl Render for ConverterAppView {
             )
             // Collapsible Preset & Options Drawer
             .when_some(preset_drawer, |el, drawer| el.child(drawer))
+            // Collapsible Watch Folder Drawer
+            .when_some(watch_drawer, |el, drawer| el.child(drawer))
             // Notice banner (if any)
             .when_some(self.status_notice.clone(), |el, msg| {
                 el.child(
@@ -1516,68 +2187,71 @@ impl Render for ConverterAppView {
                         .child(msg),
                 )
             })
-            // Main Split Area (Queue + Inspector/MPV)
+            // Main Split Area (Metadata Viewer OR Queue + Inspector/MPV)
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .child(
-                        div()
-                            .id("queue-scroll-pane")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_4()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .when(cards.is_empty(), |el| {
-                                el.items_center().justify_center().child(
-                                    div()
-                                        .w(px(460.0))
-                                        .p_8()
-                                        .rounded(px(14.0))
-                                        .border_2()
-                                        .border_dashed()
-                                        .border_color(rgba(0xffffff22))
-                                        .bg(rgb(0x16181e))
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .text_lg()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme_fg)
-                                                .child("Drop video or audio files here"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(theme_muted)
-                                                .child(format!(
-                                                    "Target preset: {} — {}",
-                                                    self.selected_preset.display_name(),
-                                                    self.selected_preset.category()
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("empty-add-files")
-                                                .primary()
-                                                .small()
-                                                .label("Choose Media Files…")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_add_files_dialog(cx);
-                                                })),
-                                        ),
-                                )
-                            })
-                            .children(cards),
-                    )
+                    .when_some(metadata_panel, |el, panel| el.child(panel))
+                    .when(!meta_open, |el| {
+                        el.child(
+                            div()
+                                .id("queue-scroll-pane")
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .p_4()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .when(cards.is_empty(), |el| {
+                                    el.items_center().justify_center().child(
+                                        div()
+                                            .w(px(460.0))
+                                            .p_8()
+                                            .rounded(px(14.0))
+                                            .border_2()
+                                            .border_dashed()
+                                            .border_color(rgba(0xffffff22))
+                                            .bg(rgb(0x16181e))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme_fg)
+                                                    .child("Drop video or audio files here"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme_muted)
+                                                    .child(format!(
+                                                        "Target preset: {} — {}",
+                                                        self.selected_preset.display_name(),
+                                                        self.selected_preset.category()
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("empty-add-files")
+                                                    .primary()
+                                                    .small()
+                                                    .label("Choose Media Files…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_add_files_dialog(cx);
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                .children(cards),
+                        )
+                    })
                     .when_some(inspector_panel, |el, panel| el.child(panel)),
             )
             // Bottom Footer Status Bar

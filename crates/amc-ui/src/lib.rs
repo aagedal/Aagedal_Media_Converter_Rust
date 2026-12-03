@@ -1,4 +1,5 @@
 pub mod app_view;
+pub mod metadata_view;
 pub mod mpv_preview;
 pub mod queue_card;
 

@@ -243,5 +243,86 @@ mod tests {
         let out_meta = probe_file(&ffprobe, &dst_cropped).unwrap();
         assert_eq!(out_meta.primary_video().unwrap().oriented_dimensions(), Some((360, 360)));
         assert!(out_meta.duration.unwrap() <= 1.25);
+
+        // 5. Verify multi-track Audio Track Routing (keep track 2 only, mute all, stereo mixdown)
+        let multi = dir.path().join("multi_audio.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&multi)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let multi_meta = probe_file(&ffprobe, &multi).unwrap();
+        assert_eq!(multi_meta.audio_streams.len(), 2);
+
+        // 5a: Mute all
+        let mut mute_cfg = amc_core::AudioRoutingConfig::from_streams(&multi_meta.audio_streams);
+        mute_cfg.mute_all = true;
+        let muted_out = dir.path().join("muted.mp4");
+        let cmd_mute = FfmpegCommandBuilder::build_full(
+            &multi,
+            &muted_out,
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            None,
+            Some(&mute_cfg),
+            Some((320, 180)),
+            multi_meta.duration,
+        )
+        .unwrap();
+        run_conversion(&ffmpeg, &cmd_mute, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        assert_eq!(probe_file(&ffprobe, &muted_out).unwrap().audio_streams.len(), 0);
+
+        // 5b: Mix both tracks down to single stereo track
+        let mut mix_cfg = amc_core::AudioRoutingConfig::from_streams(&multi_meta.audio_streams);
+        mix_cfg.mixdown_to_stereo = true;
+        let mixed_out = dir.path().join("mixed.mp4");
+        let cmd_mix = FfmpegCommandBuilder::build_full(
+            &multi,
+            &mixed_out,
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            None,
+            Some(&mix_cfg),
+            Some((320, 180)),
+            multi_meta.duration,
+        )
+        .unwrap();
+        run_conversion(&ffmpeg, &cmd_mix, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let mixed_meta = probe_file(&ffprobe, &mixed_out).unwrap();
+        assert_eq!(mixed_meta.audio_streams.len(), 1);
+        assert_eq!(mixed_meta.audio_streams[0].channels, Some(2));
     }
 }
