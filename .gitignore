@@ -1,7 +1,14 @@
 /target
+/dist
 Cargo.lock
 **/*.rs.bk
 *.swp
 .DS_Store
 .env
 /tmp/
+packaging/linux/media-build/sources/
+packaging/linux/media-build/build/
+packaging/linux/media-build/compiled/
+packaging/linux/media-build/dist/
+packaging/linux/media-build/.tools-venv/
+packaging/linux/media-build/.build-progress

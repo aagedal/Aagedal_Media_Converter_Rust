@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Build and assemble a self-contained Linux bundle containing:
+#   - aagedal-media-converter & aagedal-media-converter-mcp
+#   - bin/ffmpeg & bin/ffprobe (built via packaging/linux/media-build)
+#   - lib/libmpv.so.2 (built via packaging/linux/media-build)
+#   - desktop entry, AppStream metainfo, and icon
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ARCH="$(uname -m)"
+MEDIA_DIR="${ROOT_DIR}/packaging/linux/media-build/dist/${ARCH}"
+SKIP_CARGO=0
+
+usage() {
+    cat << 'EOF'
+Usage: packaging/linux/bundle-linux.sh [OPTIONS]
+
+Options:
+  --media-dir <path>   Path containing bin/{ffmpeg,ffprobe} and lib/libmpv.so.2
+                       (default: packaging/linux/media-build/dist/<arch>)
+  --skip-cargo         Skip running cargo build --release --workspace
+  -h, --help           Show this help message
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --media-dir) MEDIA_DIR="$2"; shift ;;
+        --skip-cargo) SKIP_CARGO=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    esac
+    shift
+done
+
+OUT_DIR="${ROOT_DIR}/dist/aagedal-media-converter-linux-${ARCH}"
+
+for req in "${MEDIA_DIR}/bin/ffmpeg" "${MEDIA_DIR}/bin/ffprobe" "${MEDIA_DIR}/lib/libmpv.so.2"; do
+    if [ ! -e "${req}" ]; then
+        echo "ERROR: Required bundled media artifact missing: ${req}" >&2
+        echo "Run packaging/linux/media-build/build.sh first." >&2
+        exit 1
+    fi
+done
+
+if [ "${SKIP_CARGO}" -eq 0 ]; then
+    cargo build --release --workspace --manifest-path "${ROOT_DIR}/Cargo.toml"
+fi
+
+rm -rf "${OUT_DIR}"
+mkdir -p \
+    "${OUT_DIR}/bin" \
+    "${OUT_DIR}/lib" \
+    "${OUT_DIR}/share/applications" \
+    "${OUT_DIR}/share/metainfo" \
+    "${OUT_DIR}/share/icons/hicolor/scalable/apps"
+
+install -m755 "${ROOT_DIR}/target/release/aagedal-media-converter" "${OUT_DIR}/aagedal-media-converter"
+install -m755 "${ROOT_DIR}/target/release/aagedal-media-converter-mcp" "${OUT_DIR}/aagedal-media-converter-mcp"
+
+install -m755 "${MEDIA_DIR}/bin/ffmpeg" "${OUT_DIR}/bin/ffmpeg"
+install -m755 "${MEDIA_DIR}/bin/ffprobe" "${OUT_DIR}/bin/ffprobe"
+install -m755 "${MEDIA_DIR}/lib/libmpv.so.2" "${OUT_DIR}/lib/libmpv.so.2"
+ln -sf libmpv.so.2 "${OUT_DIR}/lib/libmpv.so"
+
+if [ -f "${MEDIA_DIR}/README.md" ]; then
+    install -m644 "${MEDIA_DIR}/README.md" "${OUT_DIR}/MEDIA_BUILD.md"
+fi
+
+install -m644 "${ROOT_DIR}/packaging/linux/aagedal-media-converter.desktop" \
+    "${OUT_DIR}/share/applications/aagedal-media-converter.desktop"
+install -m644 "${ROOT_DIR}/packaging/linux/com.aagedal.MediaConverter.metainfo.xml" \
+    "${OUT_DIR}/share/metainfo/com.aagedal.MediaConverter.metainfo.xml"
+install -m644 "${ROOT_DIR}/assets/icon.svg" \
+    "${OUT_DIR}/share/icons/hicolor/scalable/apps/aagedal-media-converter.svg"
+
+echo "Built Linux bundle at: ${OUT_DIR}"
+ls -lh "${OUT_DIR}" "${OUT_DIR}/bin" "${OUT_DIR}/lib"
