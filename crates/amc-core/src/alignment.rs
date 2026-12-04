@@ -197,11 +197,12 @@ pub fn ctc_forced_align_words(
 
     let num_tokens = tokens.len();
     let num_states = num_tokens * 2 + 1;
+    let safe_blank_id = blank_id.min(vocab_size - 1);
     let state_token = |s: usize| -> usize {
         if s.is_multiple_of(2) {
-            blank_id
+            safe_blank_id
         } else {
-            tokens[s / 2]
+            tokens[s / 2].min(vocab_size - 1)
         }
     };
 
@@ -211,9 +212,9 @@ pub fn ctc_forced_align_words(
     // Backpointer encodes predecessor delta: 0 => stay (s), 1 => s-1, 2 => s-2
     let mut backptr = vec![0u8; num_frames * num_states];
 
-    prev_dp[0] = log_probs[blank_id.min(vocab_size - 1)];
+    prev_dp[0] = log_probs[safe_blank_id];
     if num_states > 1 {
-        prev_dp[1] = log_probs[tokens[0]];
+        prev_dp[1] = log_probs[tokens[0].min(vocab_size - 1)];
     }
 
     for t in 1..num_frames {

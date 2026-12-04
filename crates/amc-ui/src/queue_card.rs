@@ -133,7 +133,7 @@ pub fn render_queue_card(
         .map(|c| format!("Crop {}", c.short_label()));
     let preset_override_badge = item
         .preset_override
-        .map(|p| format!("Override: {}", p.display_name()));
+        .map(|p| format!("Override: {}", p.resolved_display_name(options)));
     let audio_badge = item
         .audio_routing
         .as_ref()
@@ -147,7 +147,7 @@ pub fn render_queue_card(
 
     let progress_pct = match item.status {
         ConversionStatus::Done => 100.0,
-        ConversionStatus::Converting => (item.progress * 100.0) as f32,
+        ConversionStatus::Converting => (item.progress * 100.0).clamp(0.0, 100.0) as f32,
         _ => 0.0,
     };
 

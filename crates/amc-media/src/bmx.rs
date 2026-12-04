@@ -1,7 +1,7 @@
 use crate::converter::CancelFlag;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -59,6 +59,7 @@ pub fn parse_mxf2raw_info(raw: &str) -> MxfInspectSummary {
         }
         if trimmed.starts_with("Track #") {
             summary.track_count += 1;
+            top_section = "Track";
             continue;
         }
         if !line.starts_with(' ') && !line.starts_with('\t') {
@@ -68,6 +69,8 @@ pub fn parse_mxf2raw_info(raw: &str) -> MxfInspectSummary {
                 top_section = "Files";
             } else if trimmed.starts_with("Clip") {
                 top_section = "Clip";
+            } else {
+                top_section = "";
             }
             continue;
         }
@@ -177,7 +180,9 @@ where
         return Err(BmxError::Cancelled);
     }
 
-    if let Some(parent) = output_target.parent() {
+    if let Some(parent) = output_target.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
 
@@ -246,24 +251,53 @@ where
     });
 
     if let Some(out) = stdout {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
+        // `bmxtranswrap -p` emits progress updates terminated by either `\r` or `\n`.
+        let mut reader = BufReader::new(out);
+        let mut chunk = Vec::new();
+        let mut byte = [0u8; 1];
+        while let Ok(n) = reader.read(&mut byte) {
+            if n == 0 {
+                break;
+            }
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 break;
             }
+            if byte[0] == b'\r' || byte[0] == b'\n' {
+                if !chunk.is_empty() {
+                    let line = String::from_utf8_lossy(&chunk);
+                    if let Some(frac) = parse_bmx_progress_line(&line) {
+                        on_progress(frac);
+                    }
+                    chunk.clear();
+                }
+            } else {
+                chunk.push(byte[0]);
+            }
+        }
+        if !chunk.is_empty() {
+            let line = String::from_utf8_lossy(&chunk);
             if let Some(frac) = parse_bmx_progress_line(&line) {
                 on_progress(frac);
             }
         }
     }
 
-    let status = child.wait()?;
-    finished.store(true, Ordering::Relaxed);
+    // Join watchdog before reaping child so PID cannot be reused and signalled.
+    finished.store(true, Ordering::Release);
     let _ = watchdog.join();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
-        if clip_type != "avid" {
+        if clip_type == "avid" {
+            if let Some(dir) = effective_output.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        } else {
             let _ = std::fs::remove_file(&effective_output);
         }
         return Err(BmxError::Cancelled);

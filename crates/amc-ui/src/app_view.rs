@@ -23,8 +23,8 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
-    extract_thumbnail_png, probe_file_with_bmx, rewrap_mxf_in_place, run_conversion,
-    run_dcp_package, run_image_sequence_export, run_imf_package,
+    extract_thumbnail_png, is_supported_media_file, probe_file_with_bmx, rewrap_mxf_in_place,
+    run_conversion, run_dcp_package, run_image_sequence_export, run_imf_package,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -217,10 +217,15 @@ impl ConverterAppView {
                     end,
                 } => {
                     if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
-                        item.trim = TrimPlan {
+                        let next_trim = TrimPlan {
                             start: *start,
                             end: *end,
                         };
+                        let crop = item.crop.clone();
+                        item.trim = next_trim.clone();
+                        this.mpv_preview.update(cx, |pv, cx| {
+                            pv.sync_item_edits(*item_id, next_trim, crop, cx);
+                        });
                         cx.notify();
                     }
                 }
@@ -881,12 +886,53 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    fn clear_inspector_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.syncing_output_input = true;
+        self.output_name_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.meta_title_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.meta_artist_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.meta_album_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.meta_copyright_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.meta_comment_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.meta_timecode_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.syncing_output_input = false;
+    }
+
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut added_ids = Vec::new();
-        for path in paths {
-            if !path.is_file() {
-                continue;
+        // Expand dropped folders into supported media files (up to depth 2) while keeping direct files as-is.
+        fn collect_media_paths(path: PathBuf, depth: usize, out: &mut Vec<PathBuf>) {
+            if path.is_file() {
+                out.push(path);
+            } else if path.is_dir()
+                && depth < 2
+                && let Ok(entries) = std::fs::read_dir(&path)
+            {
+                let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for child in children {
+                    if child.is_dir() {
+                        collect_media_paths(child, depth + 1, out);
+                    } else if child.is_file() && is_supported_media_file(&child) {
+                        out.push(child);
+                    }
+                }
             }
+        }
+
+        let mut expanded = Vec::new();
+        for path in paths {
+            collect_media_paths(path, 0, &mut expanded);
+        }
+
+        let mut added_ids = Vec::new();
+        for path in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
                 continue;
             }
@@ -1044,8 +1090,18 @@ impl ConverterAppView {
 
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
+                    if view.settings.watch_folder_path.as_deref() == Some(dir.as_path())
+                        && view.settings.watch_folder_enabled
+                    {
+                        view.settings.watch_folder_enabled = false;
+                        view.status_notice = Some(
+                            "Output folder matched Watch Folder — paused watch mode to prevent an encode loop."
+                                .to_string(),
+                        );
+                    }
                     view.settings.output_dir = dir;
                     let _ = view.settings.save();
+                    view.sync_all_child_views(cx);
                     cx.notify();
                 });
             }
@@ -1095,6 +1151,10 @@ impl ConverterAppView {
     }
 
     fn open_fullscreen_player(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        // Pause the embedded preview player before launching fullscreen so audio doesn't play twice.
+        self.mpv_preview.update(cx, |pv, cx| {
+            pv.pause_playback(cx);
+        });
         let Some(item) = self.items.iter().find(|i| i.id == item_id) else {
             return;
         };
@@ -1574,6 +1634,8 @@ impl ConverterAppView {
                             |mut prog| {
                                 if bmx_clip_type.is_some() && bmx_bin.is_some() {
                                     prog.fraction *= 0.90;
+                                    // Keep poll_task alive for the upcoming `bmxtranswrap` pass.
+                                    prog.finished = false;
                                 }
                                 let _ = tx.send(prog);
                             },
@@ -1714,13 +1776,14 @@ impl ConverterAppView {
         cx.notify();
     }
 
-    fn clear_queue(&mut self, cx: &mut Context<Self>) {
+    fn clear_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_converting {
             return;
         }
         self.items.clear();
         self.thumbnails.clear();
         self.selected_item_id = None;
+        self.clear_inspector_inputs(window, cx);
         cx.notify();
     }
 
@@ -3909,12 +3972,29 @@ impl Render for ConverterAppView {
                             }
                         });
                     }),
-                    on_remove: Box::new(move |id, _, cx| {
+                    on_remove: Box::new(move |id, window, cx| {
                         e_remove.update(cx, |this, cx| {
+                            if this
+                                .items
+                                .iter()
+                                .any(|i| i.id == id && i.status == ConversionStatus::Converting)
+                            {
+                                this.status_notice = Some(
+                                    "Cannot remove an item while it is actively encoding. Stop conversion first."
+                                        .to_string(),
+                                );
+                                cx.notify();
+                                return;
+                            }
                             this.items.retain(|i| i.id != id);
                             this.thumbnails.remove(&id);
                             if this.selected_item_id == Some(id) {
-                                this.selected_item_id = this.items.first().map(|i| i.id);
+                                if let Some(next_id) = this.items.first().map(|i| i.id) {
+                                    this.select_item(next_id, window, cx);
+                                } else {
+                                    this.selected_item_id = None;
+                                    this.clear_inspector_inputs(window, cx);
+                                }
                             }
                             cx.notify();
                         });
@@ -3966,6 +4046,7 @@ impl Render for ConverterAppView {
                     on_set_mode: Box::new(move |mode, _, cx| {
                         e_mode.update(cx, |this, cx| {
                             this.metadata_view.mode = mode;
+                            this.metadata_view.copied_notice = false;
                             cx.notify();
                         });
                     }),
@@ -3979,6 +4060,7 @@ impl Render for ConverterAppView {
                     on_set_right: Box::new(move |target, _, cx| {
                         e_right.update(cx, |this, cx| {
                             this.metadata_view.right = Some(target);
+                            this.metadata_view.copied_notice = false;
                             cx.notify();
                         });
                     }),
@@ -4264,8 +4346,8 @@ impl Render for ConverterAppView {
                                         .ghost()
                                         .small()
                                         .label("Clear")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_queue(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_queue(window, cx);
                                         })),
                                 )
                             })
@@ -4317,9 +4399,26 @@ impl Render for ConverterAppView {
                         .bg(rgba(0xca8a0428))
                         .border_b_1()
                         .border_color(rgba(0xca8a0455))
-                        .text_xs()
-                        .text_color(rgb(0xfde047))
-                        .child(msg),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xfde047))
+                                .child(msg),
+                        )
+                        .child(
+                            Button::new("dismiss-status-notice")
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.status_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             // Main Split Area (Queue + Inspector | Metadata | Downloads | Settings)

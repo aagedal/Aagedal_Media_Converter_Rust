@@ -365,7 +365,12 @@ impl SettingsView {
 
     fn ensure_slots(&mut self) {
         if self.settings.preset_options.custom_slots.len() < 5 {
-            self.settings.preset_options.custom_slots = CustomPresetSlot::defaults();
+            let defaults = CustomPresetSlot::defaults();
+            let existing = self.settings.preset_options.custom_slots.len();
+            self.settings
+                .preset_options
+                .custom_slots
+                .extend(defaults.into_iter().skip(existing));
         }
     }
 
@@ -400,8 +405,8 @@ impl SettingsView {
     fn commit_and_redetect(&mut self, cx: &mut Context<Self>) {
         let _ = self.settings.save();
         self.binaries = MediaBinaries::discover_from_settings(&self.settings);
+        // `SettingsEvent::Updated` already re-discovers binaries and syncs child views in `ConverterAppView`.
         cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
-        cx.emit(SettingsEvent::RedetectBinaries);
         self.refresh_versions(cx);
         cx.notify();
     }
@@ -495,7 +500,18 @@ impl SettingsView {
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
                     match target {
-                        FolderTarget::Output => view.settings.output_dir = dir,
+                        FolderTarget::Output => {
+                            if view.settings.watch_folder_path.as_deref() == Some(dir.as_path()) {
+                                view.watch_warning = Some(
+                                    "Output folder matched Watch Folder — paused watch mode to prevent an encode loop."
+                                        .into(),
+                                );
+                                view.settings.watch_folder_enabled = false;
+                            } else {
+                                view.watch_warning = None;
+                            }
+                            view.settings.output_dir = dir;
+                        }
                         FolderTarget::Download => view.settings.download_dir = dir,
                         FolderTarget::Watch => {
                             if dir == view.settings.output_dir {
@@ -2019,13 +2035,16 @@ impl SettingsView {
                             let b = Button::new(SharedString::from(format!("si-wm-{m:?}")))
                                 .xsmall()
                                 .label(m.label());
-                            let b = if self.settings.whisper_model == m {
+                            let b = if self.settings.whisper_model == m
+                                && self.settings.whisper_model_path.is_none()
+                            {
                                 b.primary()
                             } else {
                                 b.ghost()
                             };
                             b.on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings.whisper_model = m;
+                                this.settings.whisper_model_path = None;
                                 this.commit(cx);
                             }))
                             .into_any_element()

@@ -55,15 +55,23 @@ pub fn list_rclone_remotes(rclone_path: &Path) -> Result<Vec<String>, UploadErro
 /// Parses an `rclone --stats-one-line` line such as:
 /// `2026/12/03 23:00:01 NOTICE: 12.34 MiB / 50.00 MiB, 25%, 4.20 MiB/s, ETA 9s`
 pub fn parse_rclone_stats_line(line: &str) -> Option<RcloneProgress> {
-    let pct_pos = line.find('%')?;
-    let before_pct = &line[..pct_pos];
-    let pct_token = before_pct
-        .rsplit(|c: char| c == ',' || c.is_whitespace())
-        .next()?
-        .trim();
-    let pct = pct_token.parse::<f64>().ok()?;
+    // Scan comma-separated segments for `<number>%` so `%` in filenames (e.g. `%20`) cannot hijack parsing.
+    let mut found: Option<(f64, usize)> = None;
+    let mut byte_offset = 0usize;
+    for part in line.split(',') {
+        let trimmed = part.trim();
+        if let Some(num_str) = trimmed.strip_suffix('%')
+            && let Ok(pct) = num_str.trim().parse::<f64>()
+            && pct.is_finite()
+        {
+            found = Some((pct, byte_offset + part.len()));
+            break;
+        }
+        byte_offset += part.len() + 1;
+    }
+    let (pct, after_offset) = found?;
 
-    let after_pct = &line[pct_pos + 1..];
+    let after_pct = line.get(after_offset..).unwrap_or("");
     let mut speed = None;
     let mut eta = None;
     for part in after_pct.split(',') {
@@ -131,6 +139,10 @@ where
     let mut stderr_tail = Vec::new();
     if let Some(err) = child.stderr.take() {
         for line in BufReader::new(err).lines().map_while(Result::ok) {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                break;
+            }
             if let Some(prog) = parse_rclone_stats_line(&line) {
                 on_progress(prog);
             }
@@ -141,9 +153,13 @@ where
         }
     }
 
-    let status = child.wait()?;
-    finished.store(true, Ordering::Relaxed);
+    // Stop watchdog before reaping `child` so PID cannot be recycled and signalled.
+    finished.store(true, Ordering::Release);
     let _ = watchdog.join();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
 
     if cancel.load(Ordering::Relaxed) {
         return Err(UploadError::Cancelled);
@@ -156,14 +172,20 @@ where
         });
     }
 
-    let file_name = local_file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    let final_remote = if dest.ends_with(':') || dest.ends_with('/') {
-        format!("{dest}{file_name}")
+    // `rclone copy <dir> <dest>` copies directory contents directly into `<dest>`;
+    // `rclone copy <file> <dest>` places `<file_name>` under `<dest>`.
+    let final_remote = if local_file.is_dir() {
+        dest
     } else {
-        format!("{dest}/{file_name}")
+        let file_name = local_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if dest.ends_with(':') || dest.ends_with('/') {
+            format!("{dest}{file_name}")
+        } else {
+            format!("{dest}/{file_name}")
+        }
     };
 
     Ok(final_remote)
@@ -194,5 +216,10 @@ mod tests {
         assert!((p.fraction - 0.25).abs() < 1e-6);
         assert_eq!(p.speed.as_deref(), Some("4.20 MiB/s"));
         assert_eq!(p.eta.as_deref(), Some("ETA 9s"));
+
+        // Percent signs in filenames must not break percentage parsing
+        let pct_name = "2026/12/03 23:00:01 NOTICE: my%20clip.mp4: 25 MiB / 50 MiB, 50%, 5.0 MiB/s, ETA 5s";
+        let p2 = parse_rclone_stats_line(pct_name).unwrap();
+        assert!((p2.fraction - 0.50).abs() < 1e-6);
     }
 }

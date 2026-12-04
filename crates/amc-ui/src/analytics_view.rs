@@ -63,7 +63,16 @@ pub struct AnalyticsView {
     is_running: bool,
     running_label: String,
     cancel_flag: Option<CancelFlag>,
+    generation: u64,
     notice: Option<String>,
+}
+
+impl Drop for AnalyticsView {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl EventEmitter<AnalyticsEvent> for AnalyticsView {}
@@ -92,6 +101,7 @@ impl AnalyticsView {
             is_running: false,
             running_label: String::new(),
             cancel_flag: None,
+            generation: 0,
             notice: None,
         }
     }
@@ -120,13 +130,24 @@ impl AnalyticsView {
             if self.selected_item_id != Some(target_id) {
                 self.selected_item_id = Some(target_id);
                 self.custom_file_path = None;
+                self.quality_ref_override = None;
+                self.quality_dist_override = None;
+                self.generation = self.generation.wrapping_add(1);
                 self.clear_results();
             }
-        } else if self
-            .selected_item_id
-            .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
+        } else if self.custom_file_path.is_none()
+            && self
+                .selected_item_id
+                .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
         {
-            self.selected_item_id = self.items.first().map(|i| i.id);
+            let next_id = self.items.first().map(|i| i.id);
+            if self.selected_item_id != next_id {
+                self.selected_item_id = next_id;
+                self.quality_ref_override = None;
+                self.quality_dist_override = None;
+                self.generation = self.generation.wrapping_add(1);
+                self.clear_results();
+            }
         }
         cx.notify();
     }
@@ -187,6 +208,7 @@ impl AnalyticsView {
 
         let cfg = LoudnessConfig::for_target(self.target_preset);
         let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
         self.is_running = true;
         self.running_label = "Measuring EBU R128 loudness & True Peak…".to_string();
         self.cancel_flag = Some(cancel.clone());
@@ -202,6 +224,10 @@ impl AnalyticsView {
             let _ = this.update(cx, |view, cx| {
                 view.is_running = false;
                 view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(m) => {
                         view.loudness_result = Some(m);
@@ -238,6 +264,7 @@ impl AnalyticsView {
         let noise_db = self.silence_noise_db;
         let min_dur = self.silence_min_duration;
         let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
         self.is_running = true;
         self.running_label = format!("Scanning silence below {noise_db:.0} dB…");
         self.cancel_flag = Some(cancel.clone());
@@ -253,6 +280,10 @@ impl AnalyticsView {
             let _ = this.update(cx, |view, cx| {
                 view.is_running = false;
                 view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(intervals) => {
                         view.silence_results = Some(intervals);
@@ -291,6 +322,7 @@ impl AnalyticsView {
 
         let include_vmaf = self.include_vmaf && self.vmaf_available;
         let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
         self.is_running = true;
         self.running_label = if include_vmaf {
             "Computing PSNR, SSIM, and VMAF…".to_string()
@@ -312,6 +344,10 @@ impl AnalyticsView {
             let _ = this.update(cx, |view, cx| {
                 view.is_running = false;
                 view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(metrics) => {
                         view.quality_result = Some(metrics);
@@ -339,6 +375,8 @@ impl AnalyticsView {
             if let Some(path) = picked {
                 let _ = this.update(cx, |view, cx| {
                     view.custom_file_path = Some(path);
+                    view.selected_item_id = None;
+                    view.generation = view.generation.wrapping_add(1);
                     view.clear_results();
                     cx.notify();
                 });
@@ -420,13 +458,21 @@ impl Render for AnalyticsView {
         let (target_i, target_lra, target_tp) = target_cfg.effective_targets();
         let (ref_path, dist_path) = self.effective_quality_pair();
 
-        let suggested_trim = self.selected_item().and_then(|item| {
-            let dur = item.duration?;
-            let intervals = self.silence_results.as_deref()?;
-            suggest_non_silent_trim(dur, intervals).map(|(s, e)| (item.id, s, e))
-        });
+        let suggested_trim = if self.custom_file_path.is_none() {
+            self.selected_item().and_then(|item| {
+                let dur = item.duration?;
+                let intervals = self.silence_results.as_deref()?;
+                suggest_non_silent_trim(dur, intervals).map(|(s, e)| (item.id, s, e))
+            })
+        } else {
+            None
+        };
 
-        let selected_id = self.selected_item_id;
+        let selected_id = if self.custom_file_path.is_none() {
+            self.selected_item_id
+        } else {
+            None
+        };
 
         div()
             .size_full()
@@ -537,6 +583,7 @@ impl Render for AnalyticsView {
                                 self.custom_file_path.is_none() && selected_id == Some(id);
                             let btn = Button::new(SharedString::from(format!("an-clip-{id}")))
                                 .xsmall()
+                                .disabled(self.is_running)
                                 .label(item.label.clone());
                             let btn = if active { btn.primary() } else { btn.ghost() };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -544,6 +591,7 @@ impl Render for AnalyticsView {
                                 this.custom_file_path = None;
                                 this.quality_ref_override = None;
                                 this.quality_dist_override = None;
+                                this.generation = this.generation.wrapping_add(1);
                                 this.clear_results();
                                 cx.notify();
                             }))
@@ -790,8 +838,12 @@ impl Render for AnalyticsView {
                                                     cx,
                                                 ))
                                                 .child(self.metric_tile(
-                                                    "Gain Offset",
-                                                    format!("{:+.2} dB", m.target_offset),
+                                                    "Gain to Target",
+                                                    if m.input_i.is_finite() {
+                                                        format!("{:+.2} dB", target_i - m.input_i)
+                                                    } else {
+                                                        "N/A".to_string()
+                                                    },
                                                     format!("Thresh: {:.1} LUFS", m.input_thresh),
                                                     None,
                                                     cx,
@@ -959,10 +1011,17 @@ impl Render for AnalyticsView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme_muted)
-                                                    .child(format!(
-                                                        "Found {} silent interval(s):",
-                                                        intervals.len()
-                                                    )),
+                                                    .child(if intervals.len() > 16 {
+                                                        format!(
+                                                            "Found {} silent intervals (showing first 16):",
+                                                            intervals.len()
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Found {} silent interval(s):",
+                                                            intervals.len()
+                                                        )
+                                                    }),
                                             )
                                             .children(intervals.iter().enumerate().take(16).map(
                                                 |(idx, seg)| {

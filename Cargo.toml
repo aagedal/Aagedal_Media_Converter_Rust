@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/amc-metadata",
     "crates/amc-core",
     "crates/amc-media",
     "crates/amc-ui",
@@ -15,6 +16,7 @@ license = "GPL-3.0-or-later"
 authors = ["Truls Aagedal"]
 
 [workspace.dependencies]
+amc-metadata = { path = "crates/amc-metadata" }
 amc-core = { path = "crates/amc-core" }
 amc-media = { path = "crates/amc-media" }
 amc-ui = { path = "crates/amc-ui" }

@@ -43,6 +43,7 @@ pub fn build_ytdlp_args(
     let mut args: Vec<String> = vec![
         "--newline".into(),
         "--no-color".into(),
+        "--no-quiet".into(),
         "--progress".into(),
         "--no-playlist".into(),
         "--restrict-filenames".into(),
@@ -56,6 +57,7 @@ pub fn build_ytdlp_args(
 
     if let Some(ffmpeg) = ffmpeg_path
         && let Some(parent) = ffmpeg.parent()
+        && !parent.as_os_str().is_empty()
     {
         args.push("--ffmpeg-location".into());
         args.push(parent.to_string_lossy().into_owned());
@@ -103,6 +105,7 @@ pub fn build_ytdlp_args(
         }
     }
 
+    args.push("--".into());
     args.push(url.trim().to_string());
     args
 }
@@ -171,7 +174,8 @@ where
     F: FnMut(YtDlpProgress),
 {
     let clean_url = url.trim();
-    if clean_url.is_empty() || (!clean_url.starts_with("http://") && !clean_url.starts_with("https://")) {
+    let lower = clean_url.to_ascii_lowercase();
+    if clean_url.is_empty() || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
         return Err(YtDlpError::InvalidUrl);
     }
     if cancel.load(Ordering::Relaxed) {
@@ -236,9 +240,12 @@ where
         }
     }
 
-    let status = child.wait()?;
-    finished_flag.store(true, Ordering::Relaxed);
+    finished_flag.store(true, Ordering::Release);
     let _ = watchdog.join();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {

@@ -104,7 +104,7 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
     let output = Command::new(ffprobe_path)
         .args([
             "-v",
-            "quiet",
+            "error",
             "-print_format",
             "json",
             "-show_format",
@@ -122,7 +122,142 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
     }
 
     let mut meta = parse_ffprobe_json(&output.stdout)?;
-    meta.c2pa = detect_c2pa_presence(input);
+    enrich_with_native_metadata(&mut meta, input);
+    Ok(meta)
+}
+
+/// Enriches a `MediaMetadata` struct with pure-Rust native container, C2PA, XMP, EXIF,
+/// and Sony NRT camera metadata parsed in-process via `amc-metadata`.
+pub fn enrich_with_native_metadata(meta: &mut MediaMetadata, input: &Path) {
+    if let Ok(native) = amc_metadata::probe_path(input) {
+        meta.native_format = native.format.map(|f| f.display_name().to_string());
+
+        if let Some(c2pa) = native.c2pa {
+            if !c2pa.manifests.is_empty() {
+                meta.c2pa = C2paStatus::Present {
+                    detail: c2pa.summary_detail(),
+                };
+                meta.c2pa_data = Some(c2pa);
+            } else {
+                meta.c2pa = detect_c2pa_presence(input);
+            }
+        } else {
+            meta.c2pa = detect_c2pa_presence(input);
+        }
+
+        if let Some(cam) = native.camera {
+            if meta.timecode.is_none() {
+                meta.timecode = cam.start_timecode.clone();
+            }
+            meta.camera = Some(cam);
+        }
+
+        if let Some(xmp) = native.xmp {
+            if meta.title.is_none() {
+                meta.title = xmp.title.clone();
+            }
+            if meta.comment.is_none() {
+                meta.comment = xmp.description.clone();
+            }
+            meta.xmp = Some(xmp);
+        }
+
+        for (k, v) in native.tags {
+            meta.tags.entry(k).or_insert(v);
+        }
+    } else {
+        meta.c2pa = detect_c2pa_presence(input);
+    }
+}
+
+/// Probes a media file completely in-process using pure Rust (`amc-metadata`) without invoking
+/// `ffprobe`. Useful as a fast fallback when `ffprobe` is unavailable or for image/sidecar files.
+pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::MetadataError> {
+    let native = amc_metadata::probe_path(input)?;
+    let mut meta = MediaMetadata {
+        duration: native.duration_secs,
+        format_name: native.format.map(|f| f.display_name().to_string()),
+        format_long_name: native.format.map(|f| f.display_name().to_string()),
+        native_format: native.format.map(|f| f.display_name().to_string()),
+        size_bytes: Some(native.file_size),
+        bit_rate: native
+            .duration_secs
+            .filter(|&d| d > 0.0)
+            .map(|d| ((native.file_size as f64 * 8.0) / d).round() as u64),
+        timecode: native
+            .camera
+            .as_ref()
+            .and_then(|c| c.start_timecode.clone()),
+        title: native.xmp.as_ref().and_then(|x| x.title.clone()),
+        comment: native.xmp.as_ref().and_then(|x| x.description.clone()),
+        tags: native.tags,
+        ..Default::default()
+    };
+
+    for (idx, v) in native.video_tracks.into_iter().enumerate() {
+        let frame_rate = v
+            .frame_rate
+            .filter(|&fps| fps.is_finite() && fps > 0.0)
+            .and_then(|fps| FrameRate::parse(&format!("{fps:.4}")));
+        meta.video_streams.push(VideoStream {
+            index: Some(idx),
+            codec: (!v.codec.is_empty()).then_some(v.codec),
+            width: v.width,
+            height: v.height,
+            frame_rate,
+            duration: v.duration_secs,
+            color_primaries: v.color_primaries,
+            color_transfer: v.color_transfer,
+            color_space: v.color_matrix,
+            color_range: v.full_range.map(|full| {
+                if full {
+                    "pc".to_string()
+                } else {
+                    "tv".to_string()
+                }
+            }),
+            rotation: v.rotation,
+            ..Default::default()
+        });
+    }
+
+    for (idx, a) in native.audio_tracks.into_iter().enumerate() {
+        meta.audio_streams.push(AudioStream {
+            index: Some(idx),
+            language: a.language,
+            title: a.title,
+            codec: (!a.codec.is_empty()).then_some(a.codec),
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+            bit_depth: a.bit_depth,
+            ..Default::default()
+        });
+    }
+
+    for (idx, s) in native.subtitle_tracks.into_iter().enumerate() {
+        meta.subtitle_streams.push(SubtitleStream {
+            index: Some(idx),
+            language: s.language,
+            title: s.title,
+            codec: (!s.codec.is_empty()).then_some(s.codec),
+        });
+    }
+
+    if let Some(c2pa) = native.c2pa {
+        if !c2pa.manifests.is_empty() {
+            meta.c2pa = C2paStatus::Present {
+                detail: c2pa.summary_detail(),
+            };
+            meta.c2pa_data = Some(c2pa);
+        } else {
+            meta.c2pa = detect_c2pa_presence(input);
+        }
+    } else {
+        meta.c2pa = detect_c2pa_presence(input);
+    }
+
+    meta.camera = native.camera;
+    meta.xmp = native.xmp;
     Ok(meta)
 }
 
@@ -174,9 +309,10 @@ pub fn detect_c2pa_presence(path: &Path) -> C2paStatus {
         return C2paStatus::Unknown;
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut buf = vec![0u8; (len as usize).min(CHUNK_BYTES)];
-    if file.read(&mut buf).is_ok()
-        && let Some(detail) = scan_c2pa_slice(&buf, C2PA_UUID)
+    let head_len = len.min(CHUNK_BYTES as u64) as usize;
+    let mut buf = vec![0u8; head_len];
+    if let Ok(n) = file.read(&mut buf)
+        && let Some(detail) = scan_c2pa_slice(&buf[..n], C2PA_UUID)
     {
         return C2paStatus::Present { detail };
     }
@@ -378,4 +514,130 @@ fn tag_ci(tags: &HashMap<String, String>, key: &str) -> Option<String> {
         .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MediaBinaries;
+
+    #[test]
+    fn probes_real_mp4_and_mkv_with_native_xmp_and_sony_nrt_sidecar() {
+        let binaries = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (&binaries.ffmpeg, &binaries.ffprobe) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("C0042.MP4");
+        let mkv = dir.path().join("sample.mkv");
+
+        // 1. Generate a real H.264/AAC MP4 with FFmpeg
+        let status = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&mp4)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // 2. Write lossless XMP UUID box into the real MP4
+        let xmp = amc_metadata::XmpData {
+            title: Some("Oslo Broadcast Test".into()),
+            description: Some("Pure-Rust XMP injection test".into()),
+            creators: vec!["Aagedal Studio".into()],
+            keywords: vec!["broadcast".into(), "rust".into()],
+            rating: Some(5),
+            ..Default::default()
+        };
+        amc_metadata::write_mp4_xmp(&mp4, &xmp).unwrap();
+
+        // 3. Create a matching Sony NonRealTimeMeta sidecar `C0042M01.XML`
+        let nrt_path = dir.path().join("C0042M01.XML");
+        std::fs::write(
+            &nrt_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<NonRealTimeMeta xmlns="urn:schemas-professionalDisc:nonRealTimeMeta:ver.2.20">
+  <Duration value="25"/>
+  <LtcChangeTable tcFps="25">
+    <LtcChange frameCount="0" value="00001501" status="increment"/>
+  </LtcChangeTable>
+  <Device manufacturer="Sony" modelName="FX6" serialNo="998877"/>
+  <AcquisitionRecord>
+    <Group name="CameraUnitMetadataSet">
+      <Item name="CaptureGammaEquation" value="s-log3-cine"/>
+      <Item name="CaptureColorPrimaries" value="s-gamut3-cine"/>
+      <Item name="ExposureIndex" value="800"/>
+    </Group>
+  </AcquisitionRecord>
+</NonRealTimeMeta>"#,
+        )
+        .unwrap();
+
+        // 4. Verify ffprobe STILL reads the XMP-modified MP4 cleanly AND probe_file enriches XMP + Sony NRT!
+        let probed = probe_file(ffprobe, &mp4).unwrap();
+        assert_eq!(probed.primary_video().unwrap().width, Some(320));
+        assert_eq!(probed.primary_video().unwrap().height, Some(180));
+        assert_eq!(probed.timecode.as_deref(), Some("01:15:00:00"));
+        assert_eq!(
+            probed.xmp.as_ref().and_then(|x| x.title.as_deref()),
+            Some("Oslo Broadcast Test")
+        );
+        let cam = probed.camera.as_ref().expect("Sony NRT camera metadata");
+        assert_eq!(cam.make.as_deref(), Some("Sony"));
+        assert_eq!(cam.model.as_deref(), Some("FX6"));
+        assert_eq!(cam.capture_gamma.as_deref(), Some("s-log3-cine"));
+        assert_eq!(cam.exposure_index, Some(800));
+
+        // 5. Verify pure-Rust probe_file_native works without ffprobe on the MP4
+        let native_mp4 = probe_file_native(&mp4).unwrap();
+        assert_eq!(native_mp4.video_streams.len(), 1);
+        assert_eq!(native_mp4.video_streams[0].width, Some(320));
+        assert_eq!(native_mp4.video_streams[0].height, Some(180));
+        assert_eq!(native_mp4.audio_streams.len(), 1);
+
+        // 6. Generate a real Matroska MKV and verify pure-Rust EBML reader
+        let status = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+            ])
+            .arg(&mp4)
+            .args(["-c", "copy", "-metadata", "title=Matroska Native Check"])
+            .arg(&mkv)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let native_mkv = probe_file_native(&mkv).unwrap();
+        assert_eq!(native_mkv.video_streams.len(), 1);
+        assert_eq!(native_mkv.video_streams[0].width, Some(320));
+        assert_eq!(native_mkv.video_streams[0].height, Some(180));
+        assert_eq!(native_mkv.audio_streams.len(), 1);
+        assert_eq!(
+            native_mkv.tags.get("title").map(String::as_str),
+            Some("Matroska Native Check")
+        );
+    }
 }

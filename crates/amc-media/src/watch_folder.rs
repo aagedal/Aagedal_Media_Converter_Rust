@@ -72,6 +72,7 @@ impl WatchFolderScanner {
             return Vec::new();
         };
 
+        let mut present_files = HashSet::new();
         let mut seen_this_poll = HashSet::new();
         let mut ready = Vec::new();
 
@@ -80,10 +81,13 @@ impl WatchFolderScanner {
             if !path.is_file() || !is_supported_media_file(&path) {
                 continue;
             }
+            present_files.insert(path.clone());
             if self.processed.contains(&path) {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
+            // Use `fs::metadata` (follows symlinks) rather than `entry.metadata()` (`lstat`)
+            // so symlinked active transfers are stability-checked against the real target file.
+            let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
             let size = meta.len();
@@ -108,6 +112,8 @@ impl WatchFolderScanner {
             }
         }
 
+        // Prune deleted files so re-dropping a file with the same name later is not permanently ignored.
+        self.processed.retain(|p| present_files.contains(p));
         self.pending.retain(|p, _| seen_this_poll.contains(p));
         ready.sort();
         ready

@@ -7,8 +7,7 @@ use amc_core::{
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use thiserror::Error;
 
@@ -73,24 +72,7 @@ fn run_ffmpeg_stderr_capture(
         buf
     });
 
-    let child_id = child.id();
-    let cancel_watch = Arc::clone(&cancel);
-    let finished = Arc::new(AtomicBool::new(false));
-    let finished_watch = Arc::clone(&finished);
-
-    let watchdog = thread::spawn(move || {
-        while !finished_watch.load(Ordering::Relaxed) {
-            if cancel_watch.load(Ordering::Relaxed) {
-                terminate_pid(child_id);
-                break;
-            }
-            thread::sleep(std::time::Duration::from_millis(60));
-        }
-    });
-
-    let status = child.wait()?;
-    finished.store(true, Ordering::Relaxed);
-    let _ = watchdog.join();
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
@@ -202,15 +184,15 @@ pub fn measure_video_quality(
 ) -> Result<VideoQualityMetrics, AnalyticsError> {
     let use_vmaf = include_vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf");
     let graph = if use_vmaf {
-        "[0:v]setpts=PTS-STARTPTS[dist_raw];\
-         [1:v]setpts=PTS-STARTPTS[ref_raw];\
+        "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
+         [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
          [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
          [dist_s]split=3[d1][d2][d3];\
          [ref_s]split=3[r1][r2][r3];\
          [d1][r1]ssim;[d2][r2]psnr;[d3][r3]libvmaf"
     } else {
-        "[0:v]setpts=PTS-STARTPTS[dist_raw];\
-         [1:v]setpts=PTS-STARTPTS[ref_raw];\
+        "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
+         [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
          [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
          [dist_s]split=2[d1][d2];\
          [ref_s]split=2[r1][r2];\
@@ -249,26 +231,14 @@ pub fn measure_video_quality(
     Ok(metrics)
 }
 
-#[cfg(unix)]
-fn terminate_pid(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGTERM: i32 = 15;
-    unsafe {
-        let _ = kill(pid as i32, SIGTERM);
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_pid(_pid: u32) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::binaries::MediaBinaries;
     use crate::converter::run_conversion;
     use amc_core::{ExportPreset, FfmpegCommandBuilder, LoudnessTarget, PresetOptions};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn analyzes_loudness_two_pass_normalizes_detects_silence_and_measures_quality() {

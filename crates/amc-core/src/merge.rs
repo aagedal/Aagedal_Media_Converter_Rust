@@ -268,6 +268,20 @@ impl MergePlan {
             "0.25".into(),
         ];
 
+        let uses_vaapi = any_video
+            && options.hardware_accel == HardwareAccel::Vaapi
+            && !matches!(
+                self.preset,
+                ExportPreset::ProRes | ExportPreset::DnxHr | ExportPreset::Av1
+            );
+        if uses_vaapi {
+            let vaapi_dev = std::env::var("AMC_VAAPI_DEVICE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/dev/dri/renderD128".to_string());
+            args.extend(["-vaapi_device".into(), vaapi_dev]);
+        }
+
         for clip in &self.clips {
             if let Some(start) = clip.trim.start
                 && start > 0.0005
@@ -384,11 +398,23 @@ impl MergePlan {
             "[aout]"
         };
 
+        let final_video_label = if uses_vaapi {
+            let upload = if self.preset == ExportPreset::H265 {
+                "format=p010|nv12,hwupload"
+            } else {
+                "format=nv12,hwupload"
+            };
+            filters.push(format!("[vout]{upload}[vout_hw]"));
+            "[vout_hw]"
+        } else {
+            "[vout]"
+        };
+
         args.push("-filter_complex".into());
         args.push(filters.join(";"));
 
         if any_video {
-            args.extend(["-map".into(), "[vout]".into()]);
+            args.extend(["-map".into(), final_video_label.into()]);
             Self::append_video_codec(&mut args, self.preset, options);
         } else {
             args.push("-vn".into());
@@ -434,7 +460,12 @@ impl MergePlan {
                         args.extend(["-c:v".into(), "hevc_nvenc".into(), "-cq".into(), format!("{}", crf + 3)]);
                     }
                     HardwareAccel::Vaapi => {
-                        args.extend(["-c:v".into(), "hevc_vaapi".into()]);
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_vaapi".into(),
+                            "-qp".into(),
+                            format!("{}", options.quality.h265_crf()),
+                        ]);
                     }
                     HardwareAccel::Software => {
                         args.extend([
@@ -490,7 +521,12 @@ impl MergePlan {
                         args.extend(["-c:v".into(), "h264_nvenc".into(), "-cq".into(), format!("{crf}")]);
                     }
                     HardwareAccel::Vaapi => {
-                        args.extend(["-c:v".into(), "h264_vaapi".into()]);
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_vaapi".into(),
+                            "-qp".into(),
+                            format!("{crf}"),
+                        ]);
                     }
                     HardwareAccel::Software => {
                         args.extend([
@@ -503,7 +539,9 @@ impl MergePlan {
                         ]);
                     }
                 }
-                args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                if options.hardware_accel != HardwareAccel::Vaapi {
+                    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                }
             }
         }
     }

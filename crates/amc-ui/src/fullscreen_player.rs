@@ -53,14 +53,10 @@ impl FullscreenPlayerView {
 
         let (player, init_error) = match MpvPlayer::new() {
             Ok(mut p) => {
-                if let Err(err) = p.load_file(&path) {
+                if let Err(err) = p.load_file_at(&path, trim.start) {
                     (Some(Arc::new(Mutex::new(p))), Some(err.to_string()))
                 } else {
                     let _ = p.set_ab_loop(trim.start, trim.end);
-                    if let Some(s) = trim.start {
-                        let _ = p.seek_absolute(s);
-                    }
-                    let _ = p.set_paused(false);
                     (Some(Arc::new(Mutex::new(p))), None)
                 }
             }
@@ -69,6 +65,13 @@ impl FullscreenPlayerView {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        let initial_state = MpvState {
+            position: trim.start.unwrap_or(0.0),
+            duration: duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
+            paused: false,
+            ..Default::default()
+        };
 
         let mut view = Self {
             focus_handle,
@@ -80,7 +83,7 @@ impl FullscreenPlayerView {
             current_frame: None,
             filmstrip: None,
             waveform: None,
-            state: MpvState::default(),
+            state: initial_state,
             trim,
             show_hud: true,
             on_trim_changed,
@@ -285,8 +288,14 @@ impl FullscreenPlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.alt
+        {
+            return;
+        }
         match event.keystroke.key.as_str() {
-            "escape" => {
+            "escape" | "f" => {
                 window.remove_window();
             }
             "space" => self.toggle_pause(cx),
@@ -295,6 +304,14 @@ impl FullscreenPlayerView {
             "l" => self.shuttle_jkl(1, cx),
             "left" => self.step_frame(false, cx),
             "right" => self.step_frame(true, cx),
+            "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
+            "end" => {
+                let target = self
+                    .trim
+                    .end
+                    .unwrap_or_else(|| (self.state.duration - 0.1).max(0.0));
+                self.seek_absolute(target, cx);
+            }
             "i" => self.set_trim_in(cx),
             "o" => self.set_trim_out(cx),
             "h" => {
@@ -585,7 +602,7 @@ impl Render for FullscreenPlayerView {
                                         .absolute()
                                         .top_0()
                                         .bottom_0()
-                                        .left(relative(out_frac))
+                                        .left(relative(out_frac.min(0.995)))
                                         .w(px(3.0))
                                         .bg(rgb(0xf59e0b)),
                                 )
@@ -596,7 +613,7 @@ impl Render for FullscreenPlayerView {
                                     .absolute()
                                     .top_0()
                                     .bottom_0()
-                                    .left(relative(playhead_frac))
+                                    .left(relative(playhead_frac.min(0.996)))
                                     .w(px(2.0))
                                     .bg(rgb(0xef4444)),
                             ),

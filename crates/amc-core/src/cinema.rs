@@ -250,23 +250,86 @@ impl Default for ImfConfig {
     }
 }
 
-/// Pure-Rust SHA-1 (RFC 3174) returning a Base64 digest for SMPTE DCP/IMF PKL manifests.
-pub fn sha1_base64(data: &[u8]) -> String {
-    let mut h0: u32 = 0x67452301;
-    let mut h1: u32 = 0xEFCDAB89;
-    let mut h2: u32 = 0x98BADCFE;
-    let mut h3: u32 = 0x10325476;
-    let mut h4: u32 = 0xC3D2E1F0;
+/// Streaming Pure-Rust SHA-1 (RFC 3174) hasher for SMPTE DCP/IMF PKL manifests.
+/// Streams arbitrary-size MXF files in constant memory without buffering the entire asset in RAM.
+#[derive(Debug, Clone)]
+pub struct Sha1Hasher {
+    state: [u32; 5],
+    buffer: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
 
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+impl Default for Sha1Hasher {
+    fn default() -> Self {
+        Self::new()
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+}
 
-    for chunk in padded.as_chunks::<64>().0 {
+impl Sha1Hasher {
+    pub fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
+            buffer: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buffer[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buffer;
+                self.compress_block(&block);
+                self.buf_len = 0;
+            }
+        }
+
+        let (chunks, remainder) = data.as_chunks::<64>();
+        for chunk in chunks {
+            self.compress_block(chunk);
+        }
+
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buf_len = remainder.len();
+        }
+    }
+
+    pub fn finalize_bytes(mut self) -> [u8; 20] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buffer[self.buf_len] = 0x80;
+        self.buf_len += 1;
+
+        if self.buf_len > 56 {
+            self.buffer[self.buf_len..64].fill(0);
+            let block = self.buffer;
+            self.compress_block(&block);
+            self.buf_len = 0;
+        }
+        self.buffer[self.buf_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress_block(&block);
+
+        let mut digest = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    pub fn finalize_base64(self) -> String {
+        encode_base64(&self.finalize_bytes())
+    }
+
+    fn compress_block(&mut self, chunk: &[u8; 64]) {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -280,7 +343,7 @@ pub fn sha1_base64(data: &[u8]) -> String {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
 
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        let [mut a, mut b, mut c, mut d, mut e] = self.state;
         for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
@@ -300,20 +363,19 @@ pub fn sha1_base64(data: &[u8]) -> String {
             b = a;
             a = temp;
         }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
     }
+}
 
-    let mut digest = [0u8; 20];
-    digest[0..4].copy_from_slice(&h0.to_be_bytes());
-    digest[4..8].copy_from_slice(&h1.to_be_bytes());
-    digest[8..12].copy_from_slice(&h2.to_be_bytes());
-    digest[12..16].copy_from_slice(&h3.to_be_bytes());
-    digest[16..20].copy_from_slice(&h4.to_be_bytes());
-    encode_base64(&digest)
+/// Pure-Rust SHA-1 (RFC 3174) returning a Base64 digest for SMPTE DCP/IMF PKL manifests.
+pub fn sha1_base64(data: &[u8]) -> String {
+    let mut hasher = Sha1Hasher::new();
+    hasher.update(data);
+    hasher.finalize_base64()
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -356,6 +418,30 @@ fn xml_escape(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Formats the current UTC wall-clock time as ISO-8601 (`YYYY-MM-DDTHH:MM:SS+00:00`) for SMPTE XML manifests.
+fn current_utc_iso8601() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}+00:00")
+}
+
 pub fn build_volindex_xml() -> String {
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <VolumeIndex xmlns="http://www.smpte-ra.org/schemas/429-9/2007/AM">
@@ -366,13 +452,14 @@ pub fn build_volindex_xml() -> String {
 }
 
 pub fn build_assetmap_xml(map_uuid: Uuid, assets: &[SmptePackageAsset]) -> String {
+    let issue_date = current_utc_iso8601();
     let mut out = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <AssetMap xmlns="http://www.smpte-ra.org/schemas/429-9/2007/AM">
   <Id>urn:uuid:{map_uuid}</Id>
   <Creator>Aagedal Media Converter 5.0</Creator>
   <VolumeCount>1</VolumeCount>
-  <IssueDate>2026-12-03T00:00:00+00:00</IssueDate>
+  <IssueDate>{issue_date}</IssueDate>
   <Issuer>Aagedal Media Converter</Issuer>
   <AssetList>
 "#
@@ -395,12 +482,13 @@ pub fn build_assetmap_xml(map_uuid: Uuid, assets: &[SmptePackageAsset]) -> Strin
 }
 
 pub fn build_pkl_xml(pkl_uuid: Uuid, title: &str, assets: &[SmptePackageAsset]) -> String {
+    let issue_date = current_utc_iso8601();
     let mut out = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <PackingList xmlns="http://www.smpte-ra.org/schemas/429-8/2007/PKL">
   <Id>urn:uuid:{pkl_uuid}</Id>
   <AnnotationText>{}</AnnotationText>
-  <IssueDate>2026-12-03T00:00:00+00:00</IssueDate>
+  <IssueDate>{issue_date}</IssueDate>
   <Issuer>Aagedal Media Converter</Issuer>
   <Creator>Aagedal Media Converter 5.0</Creator>
   <AssetList>
@@ -430,6 +518,7 @@ pub fn build_cpl_xml(
     audio_uuid: Option<Uuid>,
 ) -> String {
     let reel_uuid = Uuid::new_v4();
+    let issue_date = current_utc_iso8601();
     let audio_block = match audio_uuid {
         Some(au) => format!(
             r#"          <MainSound>
@@ -448,7 +537,7 @@ pub fn build_cpl_xml(
 <CompositionPlaylist xmlns="http://www.smpte-ra.org/schemas/429-7/2006/CPL">
   <Id>urn:uuid:{cpl_uuid}</Id>
   <AnnotationText>{title}</AnnotationText>
-  <IssueDate>2026-12-03T00:00:00+00:00</IssueDate>
+  <IssueDate>{issue_date}</IssueDate>
   <Issuer>Aagedal Media Converter</Issuer>
   <Creator>Aagedal Media Converter 5.0</Creator>
   <ContentTitleText>{title}</ContentTitleText>
@@ -482,6 +571,15 @@ mod tests {
     fn computes_rfc3174_sha1_base64() {
         // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d -> Base64 "qZk+NkcGgWq6PiVxeFDCbJzQ2J0="
         assert_eq!(sha1_base64(b"abc"), "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=");
+
+        // Streaming across arbitrary chunk boundaries matches one-shot SHA-1 (including >56-byte padding boundary)
+        let payload: Vec<u8> = (0u8..=255).cycle().take(4099).collect();
+        let one_shot = sha1_base64(&payload);
+        let mut streamer = Sha1Hasher::new();
+        for chunk in payload.chunks(17) {
+            streamer.update(chunk);
+        }
+        assert_eq!(streamer.finalize_base64(), one_shot);
     }
 
     #[test]

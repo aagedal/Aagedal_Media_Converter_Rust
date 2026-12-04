@@ -1,16 +1,16 @@
 use amc_core::{
     AppSettings, CommandExtras, CropAspectPreset, CropRect, DcpConfig, ExportPreset,
     FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget, MergeClip, MergeMode,
-    MergePlan, MergeResolution, MergeTransition, MetadataEdits, PresetOptions, RcloneConfig,
-    SubtitleAttachment, SubtitleMode, TranscriptFormat, TrimPlan, WhisperConfig, WhisperModel,
-    YtDlpQuality, resolve_output_path_with_template, suggest_non_silent_trim,
+    MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode, PresetOptions,
+    RcloneConfig, SubtitleAttachment, SubtitleMode, TranscriptFormat, TrimPlan, WhisperConfig,
+    WhisperModel, YtDlpQuality, resolve_output_path_with_template, suggest_non_silent_trim,
 };
 use amc_media::{
     MediaBinaries, align_segments_with_wav2vec2, analyze_loudness, detect_silence,
     ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf,
-    measure_video_quality, probe_file, probe_file_with_bmx, rewrap_mxf_in_place, run_conversion,
-    run_dcp_package, run_download, run_image_sequence_export, run_imf_package, run_merge,
-    run_rclone_upload, run_transcription,
+    list_rclone_remotes, measure_video_quality, probe_file, probe_file_native, probe_file_with_bmx,
+    rewrap_mxf_in_place, run_conversion, run_dcp_package, run_download, run_image_sequence_export,
+    run_imf_package, run_merge, run_rclone_upload, run_transcription, transwrap_mxf,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -57,8 +57,18 @@ fn main() {
 }
 
 pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinaries) -> Option<Value> {
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let method_opt = req.get("method").and_then(Value::as_str);
     let id = req.get("id").cloned();
+
+    let Some(method) = method_opt else {
+        return id.map(|req_id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32600, "message": "Invalid Request: missing `method`" }
+            })
+        });
+    };
 
     // JSON-RPC notifications have no `id` and expect no response.
     if id.is_none() || method.starts_with("notifications/") {
@@ -144,12 +154,61 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "rewrap_mxf",
+            "description": "Rewrap an MXF file into a broadcast-compliant flavor (op1a, rdd9, as11op1a, avid, imf) using BBC bmxtranswrap.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string", "description": "Absolute path to the source MXF file." },
+                    "output_path": { "type": "string", "description": "Destination MXF path (or omit to rewrap in-place)." },
+                    "clip_type": { "type": "string", "description": "op1a, rdd9, as11op1a, avid, or imf (default op1a)." },
+                    "timecode": { "type": "string", "description": "Optional start timecode (HH:MM:SS:FF)." },
+                    "clip_name": { "type": "string", "description": "Optional MXF clip name." }
+                },
+                "required": ["input_path"]
+            }
+        },
+        {
+            "name": "list_rclone_remotes",
+            "description": "List configured rclone remotes available for cloud upload.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "probe_media",
-            "description": "Inspect a media file with ffprobe and C2PA provenance detection, returning structured streams and metadata.",
+            "description": "Inspect a media file with ffprobe (or pure-Rust fallback) enriched with native C2PA, Sony NRT camera, and XMP metadata.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Absolute path to the media file." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "inspect_native_metadata",
+            "description": "Pure-Rust, zero-subprocess media metadata inspector (ported from SwiftMediaMetadata). Extracts container tracks, C2PA Content Credentials (JUMBF/CBOR/COSE), Sony NonRealTimeMeta (RDD-18) camera & ASC CDL metadata, EXIF, and XMP.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to a video, audio, image, or sidecar file." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "write_mp4_xmp",
+            "description": "Losslessly write or update an XMP metadata packet inside an MP4/MOV/M4V file via an ISO-BMFF XMP uuid box without re-muxing or shifting mdat offsets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to the MP4/MOV/M4V file." },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "creator": { "type": "string" },
+                    "rights": { "type": "string" },
+                    "keywords": { "type": "array", "items": { "type": "string" } },
+                    "rating": { "type": "integer", "description": "Star rating (0-5)." },
+                    "digital_source_type": { "type": "string", "description": "IPTC DigitalSourceType URI." }
                 },
                 "required": ["path"]
             }
@@ -300,25 +359,32 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn parse_preset(raw: &str) -> Option<ExportPreset> {
-    let key = raw.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
+fn parse_preset(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
+    let normalize = |s: &str| {
+        s.trim()
+            .to_ascii_lowercase()
+            .replace([' ', '-', '_', '/', '(', ')'], "")
+    };
+    let key = normalize(raw);
     for p in ExportPreset::ALL {
         let variant = format!("{p:?}").to_ascii_lowercase();
-        let display = p.display_name().to_ascii_lowercase().replace([' ', '-', '_', '/', '(', ')'], "");
-        if key == variant || key == display {
+        let display = normalize(p.display_name());
+        let resolved = normalize(&p.resolved_display_name(options));
+        if key == variant || key == display || key == resolved {
             return Some(*p);
         }
     }
     None
 }
 
-fn parse_loudness_target(raw: &str) -> LoudnessTarget {
+fn parse_loudness_target(raw: &str) -> Option<LoudnessTarget> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "ebu_r128" | "ebu" | "r128" | "-23" => LoudnessTarget::EbuR128,
-        "atsc_a85" | "atsc" | "a85" | "-24" => LoudnessTarget::AtscA85,
-        "streaming" | "youtube" | "web" | "-14" => LoudnessTarget::Streaming,
-        "podcast" | "-16" => LoudnessTarget::Podcast,
-        _ => LoudnessTarget::Off,
+        "off" | "none" => Some(LoudnessTarget::Off),
+        "ebu_r128" | "ebu" | "r128" | "-23" => Some(LoudnessTarget::EbuR128),
+        "atsc_a85" | "atsc" | "a85" | "-24" => Some(LoudnessTarget::AtscA85),
+        "streaming" | "youtube" | "web" | "-14" => Some(LoudnessTarget::Streaming),
+        "podcast" | "-16" => Some(LoudnessTarget::Podcast),
+        _ => None,
     }
 }
 
@@ -396,18 +462,125 @@ fn dispatch_tool(
             let summary = inspect_mxf(mxf2raw, Path::new(path)).map_err(|e| e.to_string())?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
+        "rewrap_mxf" => {
+            let input_str = args
+                .get("input_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `input_path`")?;
+            let bmx_exe = binaries
+                .bmxtranswrap
+                .as_deref()
+                .ok_or("bmxtranswrap (bmxtools) binary not found")?;
+            let clip_type = args
+                .get("clip_type")
+                .and_then(Value::as_str)
+                .unwrap_or("op1a");
+            if !matches!(clip_type, "op1a" | "rdd9" | "as11op1a" | "avid" | "imf") {
+                return Err(format!(
+                    "Unsupported clip_type `{clip_type}` (expected op1a, rdd9, as11op1a, avid, or imf)"
+                ));
+            }
+            let tc = args.get("timecode").and_then(Value::as_str);
+            let clip_name = args.get("clip_name").and_then(Value::as_str);
+            let result_path = if let Some(out_str) = args.get("output_path").and_then(Value::as_str) {
+                transwrap_mxf(
+                    bmx_exe,
+                    Path::new(input_str),
+                    Path::new(out_str),
+                    clip_type,
+                    tc,
+                    clip_name,
+                    cancel,
+                    |_| {},
+                )
+            } else {
+                rewrap_mxf_in_place(
+                    bmx_exe,
+                    Path::new(input_str),
+                    clip_type,
+                    tc,
+                    clip_name,
+                    cancel,
+                    |_| {},
+                )
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "status": "done",
+                "output_path": result_path.display().to_string(),
+                "clip_type": clip_type,
+            }))
+        }
+        "list_rclone_remotes" => {
+            let rclone = binaries
+                .rclone
+                .as_deref()
+                .ok_or("rclone binary not found")?;
+            let remotes = list_rclone_remotes(rclone).map_err(|e| e.to_string())?;
+            Ok(json!({ "remotes": remotes }))
+        }
         "probe_media" => {
             let path = args
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("Missing required argument `path`")?;
-            let ffprobe = binaries
-                .ffprobe
-                .as_deref()
-                .ok_or("ffprobe binary not found")?;
-            let meta = probe_file_with_bmx(ffprobe, binaries.mxf2raw.as_deref(), Path::new(path))
-                .map_err(|e| e.to_string())?;
+            let meta = if let Some(ffprobe) = binaries.ffprobe.as_deref() {
+                probe_file_with_bmx(ffprobe, binaries.mxf2raw.as_deref(), Path::new(path))
+                    .map_err(|e| e.to_string())?
+            } else {
+                probe_file_native(Path::new(path)).map_err(|e| e.to_string())?
+            };
             serde_json::to_value(meta).map_err(|e| e.to_string())
+        }
+        "inspect_native_metadata" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let parsed = amc_metadata::probe_path(Path::new(path)).map_err(|e| e.to_string())?;
+            serde_json::to_value(parsed).map_err(|e| e.to_string())
+        }
+        "write_mp4_xmp" => {
+            let path_str = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let path = Path::new(path_str);
+            let mut xmp = amc_metadata::probe_path(path)
+                .ok()
+                .and_then(|p| p.xmp)
+                .unwrap_or_default();
+            if let Some(t) = args.get("title").and_then(Value::as_str) {
+                xmp.title = Some(t.to_string());
+            }
+            if let Some(d) = args.get("description").and_then(Value::as_str) {
+                xmp.description = Some(d.to_string());
+            }
+            if let Some(c) = args.get("creator").and_then(Value::as_str) {
+                xmp.creators = vec![c.to_string()];
+            }
+            if let Some(r) = args.get("rights").and_then(Value::as_str) {
+                xmp.rights = Some(r.to_string());
+            }
+            if let Some(arr) = args.get("keywords").and_then(Value::as_array) {
+                xmp.keywords = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Some(rating) = args.get("rating").and_then(Value::as_i64) {
+                xmp.rating = Some(rating as i32);
+            }
+            if let Some(dst) = args.get("digital_source_type").and_then(Value::as_str) {
+                xmp.digital_source_type = Some(dst.to_string());
+            }
+            amc_metadata::write_mp4_xmp(path, &xmp).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "status": "done",
+                "path": path_str,
+                "xmp": xmp,
+            }))
         }
         "convert_media" => {
             let input_str = args
@@ -420,10 +593,11 @@ fn dispatch_tool(
                 .as_deref()
                 .ok_or("ffmpeg binary not found")?;
 
+            let options = settings.preset_options.clone();
             let preset = args
                 .get("preset")
                 .and_then(Value::as_str)
-                .map(|s| parse_preset(s).ok_or_else(|| format!("Unknown preset: {s}")))
+                .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
                 .transpose()?
                 .unwrap_or(settings.default_preset);
 
@@ -436,7 +610,6 @@ fn dispatch_tool(
                 .get("overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(settings.overwrite_existing);
-            let options = settings.preset_options.clone();
 
             let meta = binaries
                 .ffprobe
@@ -449,23 +622,28 @@ fn dispatch_tool(
             let duration = meta.as_ref().and_then(|m| m.duration);
             let has_audio = meta.as_ref().map(|m| m.has_audio()).unwrap_or(true);
 
-            let trim = TrimPlan {
-                start: args.get("trim_start").and_then(Value::as_f64),
-                end: args.get("trim_end").and_then(Value::as_f64),
-            };
+            let trim = TrimPlan::normalized(
+                args.get("trim_start").and_then(Value::as_f64),
+                args.get("trim_end").and_then(Value::as_f64),
+            )
+            .map_err(|e| e.to_string())?;
 
-            let crop = args
-                .get("crop_aspect")
-                .and_then(Value::as_str)
-                .and_then(parse_crop_aspect)
-                .and_then(|asp| {
-                    let (w, h) = dims.unwrap_or((1920, 1080));
-                    CropRect::centered_for_aspect(w, h, asp)
-                });
+            let crop = if let Some(raw_asp) = args.get("crop_aspect").and_then(Value::as_str) {
+                let asp = parse_crop_aspect(raw_asp).ok_or_else(|| {
+                    format!("Unknown crop_aspect `{raw_asp}` (expected 16:9, 9:16, 4:5, 1:1, 4:3, or 2.39:1)")
+                })?;
+                let (w, h) = dims.ok_or("Cannot compute crop_aspect: failed to probe source video dimensions")?;
+                CropRect::centered_for_aspect(w, h, asp)
+            } else {
+                None
+            };
 
             let mut loudness = options.loudness.clone();
             if let Some(lt) = args.get("loudness_target").and_then(Value::as_str) {
-                loudness = LoudnessConfig::for_target(parse_loudness_target(lt));
+                let parsed = parse_loudness_target(lt).ok_or_else(|| {
+                    format!("Unknown loudness_target `{lt}` (expected ebu_r128, atsc_a85, streaming, podcast, or off)")
+                })?;
+                loudness = LoudnessConfig::for_target(parsed);
             }
             if let Some(tp) = args.get("two_pass_loudness").and_then(Value::as_bool) {
                 loudness.two_pass = tp;
@@ -486,20 +664,21 @@ fn dispatch_tool(
             };
             let meta_edits_opt = (!meta_edits.is_empty()).then_some(meta_edits);
 
-            let subtitle = args
-                .get("subtitle_path")
-                .and_then(Value::as_str)
-                .map(|p| {
-                    let mut s = SubtitleAttachment::new(PathBuf::from(p));
-                    if args
-                        .get("subtitle_mode")
-                        .and_then(Value::as_str)
-                        .is_some_and(|m| m.eq_ignore_ascii_case("burn"))
-                    {
+            let subtitle = if let Some(p) = args.get("subtitle_path").and_then(Value::as_str) {
+                let mut s = SubtitleAttachment::new(PathBuf::from(p));
+                if let Some(m) = args.get("subtitle_mode").and_then(Value::as_str) {
+                    if m.eq_ignore_ascii_case("burn") {
                         s.mode = SubtitleMode::BurnIn;
+                    } else if m.eq_ignore_ascii_case("mux") {
+                        s.mode = SubtitleMode::SoftMux;
+                    } else {
+                        return Err(format!("Unknown subtitle_mode `{m}` (expected `mux` or `burn`)"));
                     }
-                    s
-                });
+                }
+                Some(s)
+            } else {
+                None
+            };
 
             let output_path = resolve_output_path_with_template(
                 &input_path,
@@ -514,11 +693,19 @@ fn dispatch_tool(
             match preset {
                 ExportPreset::Dcp => {
                     let pkg_dir = output_path.with_extension("");
-                    let title = pkg_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Aagedal_DCP")
-                        .to_string();
+                    let title = args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            pkg_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Aagedal_DCP")
+                                .to_string()
+                        });
                     let out = run_dcp_package(
                         ffmpeg,
                         &input_path,
@@ -540,11 +727,19 @@ fn dispatch_tool(
                 }
                 ExportPreset::Imf => {
                     let pkg_dir = output_path.with_extension("");
-                    let title = pkg_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Aagedal_IMF")
-                        .to_string();
+                    let title = args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            pkg_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Aagedal_IMF")
+                                .to_string()
+                        });
                     let out = run_imf_package(
                         ffmpeg,
                         &input_path,
@@ -580,8 +775,18 @@ fn dispatch_tool(
                 _ => {}
             }
 
+            let mut warnings: Vec<String> = Vec::new();
             let measured = if loudness.is_enabled() && loudness.two_pass {
-                analyze_loudness(ffmpeg, &input_path, &loudness, Some(&trim), cancel.clone()).ok()
+                match analyze_loudness(ffmpeg, &input_path, &loudness, Some(&trim), cancel.clone())
+                {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Pass-1 loudness analysis failed ({err}); fell back to single-pass loudnorm."
+                        ));
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -616,23 +821,30 @@ fn dispatch_tool(
                 && let Some(clip_type) = options.mxf_wrapper.bmx_type_for_preset(preset)
                 && let Some(bmx_exe) = binaries.bmxtranswrap.as_deref()
             {
+                let bmx_strict = options.mxf_wrapper != MxfWrapperMode::AutoBmx;
                 let tc = meta_edits_opt
                     .as_ref()
                     .and_then(|e| e.timecode_override.as_deref());
                 let clip_name = meta_edits_opt
                     .as_ref()
                     .and_then(|e| e.title.as_deref());
-                if let Ok(rewrapped) =
-                    rewrap_mxf_in_place(bmx_exe, &final_output, clip_type, tc, clip_name, cancel, |_| {})
-                {
-                    final_output = rewrapped;
+                match rewrap_mxf_in_place(bmx_exe, &final_output, clip_type, tc, clip_name, cancel, |_| {}) {
+                    Ok(rewrapped) => final_output = rewrapped,
+                    Err(err) if bmx_strict => return Err(err.to_string()),
+                    Err(err) => warnings.push(format!(
+                        "bmxtranswrap ({clip_type}) failed ({err}); kept FFmpeg MXF output."
+                    )),
                 }
             }
-            Ok(json!({
+            let mut resp = json!({
                 "status": "done",
                 "output_path": final_output.display().to_string(),
                 "preset": format!("{preset:?}"),
-            }))
+            });
+            if !warnings.is_empty() {
+                resp["warnings"] = json!(warnings);
+            }
+            Ok(resp)
         }
         "analyze_loudness" => {
             let path = args
@@ -643,12 +855,15 @@ fn dispatch_tool(
                 .ffmpeg
                 .as_deref()
                 .ok_or("ffmpeg binary not found")?;
-            let target = args
-                .get("target")
-                .and_then(Value::as_str)
-                .map(parse_loudness_target)
-                .filter(|t| *t != LoudnessTarget::Off)
-                .unwrap_or(LoudnessTarget::EbuR128);
+            let target = if let Some(raw) = args.get("target").and_then(Value::as_str) {
+                parse_loudness_target(raw)
+                    .filter(|t| *t != LoudnessTarget::Off)
+                    .ok_or_else(|| {
+                        format!("Unknown loudness target `{raw}` (expected ebu_r128, atsc_a85, streaming, or podcast)")
+                    })?
+            } else {
+                LoudnessTarget::EbuR128
+            };
             let cfg = LoudnessConfig::for_target(target);
             let m = analyze_loudness(ffmpeg, Path::new(path), &cfg, None, cancel)
                 .map_err(|e| e.to_string())?;
@@ -753,27 +968,44 @@ fn dispatch_tool(
             }
 
             let mode = match args.get("mode").and_then(Value::as_str) {
+                None | Some("reencode") => MergeMode::Reencode,
                 Some("stream_copy") => MergeMode::StreamCopy,
-                _ => MergeMode::Reencode,
+                Some(other) => {
+                    return Err(format!("Unknown mode `{other}` (expected reencode or stream_copy)"));
+                }
             };
             let transition = match args.get("transition").and_then(Value::as_str) {
+                None | Some("cut") => MergeTransition::Cut,
                 Some("crossfade_05s") => MergeTransition::Crossfade05s,
                 Some("crossfade_10s") => MergeTransition::Crossfade10s,
                 Some("crossfade_15s") => MergeTransition::Crossfade15s,
-                _ => MergeTransition::Cut,
+                Some(other) => {
+                    return Err(format!(
+                        "Unknown transition `{other}` (expected cut, crossfade_05s, crossfade_10s, or crossfade_15s)"
+                    ));
+                }
             };
             let resolution = match args.get("resolution").and_then(Value::as_str) {
+                None | Some("match_first") => MergeResolution::MatchFirst,
                 Some("4k") => MergeResolution::Uhd4K,
                 Some("1080p") => MergeResolution::Fhd1080p,
                 Some("720p") => MergeResolution::Hd720p,
                 Some("vertical_1080p") => MergeResolution::Vertical1080p,
-                _ => MergeResolution::MatchFirst,
+                Some(other) => {
+                    return Err(format!(
+                        "Unknown resolution `{other}` (expected match_first, 4k, 1080p, 720p, or vertical_1080p)"
+                    ));
+                }
             };
             let fps = args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32;
             let preset = args
                 .get("preset")
                 .and_then(Value::as_str)
-                .and_then(parse_preset)
+                .map(|s| {
+                    parse_preset(s, &settings.preset_options)
+                        .ok_or_else(|| format!("Unknown preset: {s}"))
+                })
+                .transpose()?
                 .unwrap_or(ExportPreset::H264);
 
             let plan = MergePlan {
@@ -785,7 +1017,7 @@ fn dispatch_tool(
                 output_path: PathBuf::from(out_str),
                 preset,
             };
-            run_merge(ffmpeg, &plan, &PresetOptions::default(), cancel, |_| {})
+            run_merge(ffmpeg, &plan, &settings.preset_options, cancel, |_| {})
                 .map_err(|e| e.to_string())?;
             Ok(json!({
                 "status": "done",
@@ -808,12 +1040,18 @@ fn dispatch_tool(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| settings.download_dir.clone());
             let quality = match args.get("quality").and_then(Value::as_str) {
+                None => settings.ytdlp_quality,
+                Some("best") => YtDlpQuality::Best,
                 Some("1080p") => YtDlpQuality::Best1080p,
                 Some("720p") => YtDlpQuality::Best720p,
                 Some("mp3") => YtDlpQuality::AudioMp3,
                 Some("m4a") => YtDlpQuality::AudioM4a,
                 Some("opus") => YtDlpQuality::AudioOpus,
-                _ => YtDlpQuality::Best,
+                Some(other) => {
+                    return Err(format!(
+                        "Unknown quality `{other}` (expected best, 1080p, 720p, mp3, m4a, or opus)"
+                    ));
+                }
             };
             let saved = run_download(
                 ytdlp,
@@ -846,17 +1084,29 @@ fn dispatch_tool(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| settings.output_dir.clone());
             let model = match args.get("model").and_then(Value::as_str) {
+                None => settings.whisper_model,
                 Some("tiny") => WhisperModel::Tiny,
+                Some("base") => WhisperModel::Base,
                 Some("small") => WhisperModel::Small,
                 Some("medium") => WhisperModel::Medium,
                 Some("large-v3") => WhisperModel::LargeV3,
                 Some("large-v3-turbo") => WhisperModel::LargeV3Turbo,
-                _ => WhisperModel::Base,
+                Some(other) => {
+                    return Err(format!(
+                        "Unknown whisper model `{other}` (expected tiny, base, small, medium, large-v3, or large-v3-turbo)"
+                    ));
+                }
             };
             let format = match args.get("format").and_then(Value::as_str) {
+                None => settings.whisper_format,
+                Some("srt") => TranscriptFormat::Srt,
                 Some("vtt") => TranscriptFormat::Vtt,
                 Some("txt") => TranscriptFormat::Txt,
-                _ => TranscriptFormat::Srt,
+                Some(other) => {
+                    return Err(format!(
+                        "Unknown transcript format `{other}` (expected srt, vtt, or txt)"
+                    ));
+                }
             };
             let cfg = WhisperConfig {
                 model,
@@ -868,12 +1118,12 @@ fn dispatch_tool(
                 language: args
                     .get("language")
                     .and_then(Value::as_str)
-                    .unwrap_or("auto")
-                    .to_string(),
+                    .map(str::to_string)
+                    .unwrap_or_else(|| settings.whisper_language.clone()),
                 translate_to_english: args
                     .get("translate_to_english")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                    .unwrap_or(settings.whisper_translate_to_english),
                 format,
                 vad_enabled: args
                     .get("vad_enabled")
@@ -939,6 +1189,11 @@ fn dispatch_tool(
                 .ok_or("Valid HuggingFace wav2vec2 model directory not found")?;
             let raw_srt = std::fs::read_to_string(srt_str).map_err(|e| e.to_string())?;
             let mut segments = amc_core::parse_srt(&raw_srt);
+            if segments.is_empty() {
+                return Err(format!(
+                    "No valid SRT subtitle cues found in {srt_str}; refusing to align or overwrite."
+                ));
+            }
             let aligned_words = align_segments_with_wav2vec2(
                 ffmpeg,
                 &model_dir,
@@ -952,6 +1207,7 @@ fn dispatch_tool(
                 .get("write_srt")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
+                && aligned_words > 0
             {
                 std::fs::write(srt_str, amc_core::format_srt(&segments))
                     .map_err(|e| e.to_string())?;
@@ -1114,5 +1370,75 @@ mod tests {
         let text = conv_resp["result"]["content"][0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert!(Path::new(parsed["output_path"].as_str().unwrap()).is_file());
+
+        // 5. Missing `method` returns JSON-RPC -32600 Invalid Request
+        let bad_req = handle_request(&json!({"jsonrpc": "2.0", "id": 6}), &settings, &binaries)
+            .unwrap();
+        assert_eq!(bad_req["error"]["code"], -32600);
+
+        // 6. Invalid enum arguments are explicitly rejected instead of silently ignored
+        let bad_conv = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "convert_media",
+                    "arguments": {
+                        "input_path": src.to_string_lossy(),
+                        "crop_aspect": "invalid_aspect"
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(bad_conv["result"]["isError"], true);
+
+        // 7. Pure-Rust write_mp4_xmp + inspect_native_metadata round-trip via MCP
+        let xmp_write_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_mp4_xmp",
+                    "arguments": {
+                        "path": src.to_string_lossy(),
+                        "title": "MCP Native XMP Title",
+                        "creator": "Aagedal MCP",
+                        "keywords": ["rust", "metadata"],
+                        "rating": 4
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(xmp_write_resp["result"]["isError"], false);
+
+        let native_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect_native_metadata",
+                    "arguments": { "path": src.to_string_lossy() }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(native_resp["result"]["isError"], false);
+        let native_json: Value =
+            serde_json::from_str(native_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(native_json["xmp"]["title"], "MCP Native XMP Title");
+        assert_eq!(native_json["xmp"]["rating"], 4);
+        assert_eq!(native_json["video_tracks"][0]["width"], 320);
     }
 }

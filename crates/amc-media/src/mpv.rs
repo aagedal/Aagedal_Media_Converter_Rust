@@ -88,6 +88,16 @@ pub struct MpvFrame {
     pub rgba: Vec<u8>,
 }
 
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    _error: c_int,
+    _reply_userdata: u64,
+    _data: *mut c_void,
+}
+
+const MPV_EVENT_NONE: c_int = 0;
+
 struct MpvVtable {
     _lib: Arc<Library>,
     library_path: String,
@@ -103,6 +113,7 @@ struct MpvVtable {
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
     mpv_set_property_string:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
+    mpv_wait_event: unsafe extern "C" fn(*mut MpvHandle, c_double) -> *mut MpvEvent,
     mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     mpv_render_context_create: unsafe extern "C" fn(
         *mut *mut MpvRenderContext,
@@ -224,6 +235,10 @@ impl MpvVtable {
                 mpv_set_property_string,
                 unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
             ),
+            mpv_wait_event: sym!(
+                mpv_wait_event,
+                unsafe extern "C" fn(*mut MpvHandle, c_double) -> *mut MpvEvent
+            ),
             mpv_error_string: sym!(
                 mpv_error_string,
                 unsafe extern "C" fn(c_int) -> *const c_char
@@ -278,6 +293,7 @@ unsafe impl Send for MpvPlayer {}
 
 impl MpvPlayer {
     pub fn new() -> Result<Self, MpvError> {
+        ensure_c_numeric_locale();
         let vt = MpvVtable::load()?;
         let handle = unsafe { (vt.mpv_create)() };
         if handle.is_null() {
@@ -300,7 +316,7 @@ impl MpvPlayer {
             ("idle", "yes"),
             ("pause", "yes"),
             ("osd-level", "0"),
-            ("sw-fast", "yes"),
+            ("sws-fast", "yes"),
             ("terminal", "no"),
         ] {
             let _ = player.set_option_str(k, v);
@@ -381,14 +397,39 @@ impl MpvPlayer {
     }
 
     pub fn load_file(&mut self, path: &Path) -> Result<(), MpvError> {
+        self.load_file_at(path, None)
+    }
+
+    /// Loads `path` into libmpv, optionally starting playback at `start_secs` without a race
+    /// against asynchronous file open.
+    pub fn load_file_at(&mut self, path: &Path, start_secs: Option<f64>) -> Result<(), MpvError> {
         let s = path.to_string_lossy().into_owned();
         let _ = self.set_ab_loop(None, None);
         let _ = self.set_speed(1.0);
         let _ = self.set_reverse(false);
+        match start_secs.filter(|t| t.is_finite() && *t > 0.0005) {
+            Some(t) => {
+                let _ = self.set_property_str("start", &format!("{t:.3}"));
+            }
+            None => {
+                let _ = self.set_property_str("start", "none");
+            }
+        }
         self.command(&["loadfile", &s, "replace"])?;
         self.loaded_path = Some(s);
         self.set_paused(false)?;
+        self.drain_events();
         Ok(())
+    }
+
+    /// Non-blocking drain of libmpv's internal event queue to prevent queue overflow.
+    pub fn drain_events(&self) {
+        for _ in 0..64 {
+            let ev = unsafe { (self.vt.mpv_wait_event)(self.handle, 0.0) };
+            if ev.is_null() || unsafe { (*ev).event_id } == MPV_EVENT_NONE {
+                break;
+            }
+        }
     }
 
     pub fn set_property_str(&self, name: &str, val: &str) -> Result<(), MpvError> {
@@ -549,6 +590,7 @@ impl MpvPlayer {
     }
 
     pub fn state(&self) -> MpvState {
+        self.drain_events();
         MpvState {
             position: self.get_double_prop("time-pos").unwrap_or(0.0),
             duration: self.get_double_prop("duration").unwrap_or(0.0),
@@ -564,20 +606,32 @@ impl MpvPlayer {
         if self.render_ctx.is_null() {
             return false;
         }
+        self.drain_events();
         let flags = unsafe { (self.vt.mpv_render_context_update)(self.render_ctx) };
         (flags & 1) != 0
     }
 
     /// Renders the current video frame into an RGBA8 buffer (`width * height * 4`).
     pub fn render_rgba(&self, width: u32, height: u32) -> Result<MpvFrame, MpvError> {
-        let width = width.max(2);
-        let height = height.max(2);
+        // Clamp dimensions to safe bounds so `c_int` casts and buffer size multiplications cannot overflow.
+        let width = width.clamp(2, 16_384);
+        let height = height.clamp(2, 16_384);
         let mut size_arr: [c_int; 2] = [width as c_int, height as c_int];
-        let mut stride: usize = (width as usize) * 4;
-        let mut rgba = vec![0u8; stride * (height as usize)];
-        // Note: GPUI `RenderImage` expects BGRA on macOS/Linux (image::RgbaImage gets converted
-        // by GPUI's `RenderImage::new`, which expects RGBA input and converts to BGRA internally
-        // or takes BGRA directly—let's keep standard RGBA here and convert cleanly at the GPUI boundary).
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| MpvError::MpvApi {
+                code: -1,
+                context: "render_rgba pixel count overflow".to_string(),
+            })?;
+        let mut stride: usize = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| MpvError::MpvApi {
+                code: -1,
+                context: "render_rgba stride overflow".to_string(),
+            })?;
+        // libmpv requires `MPV_RENDER_PARAM_SW_POINTER` to be at least pixel-aligned (4 bytes for `rgb0`).
+        // Allocate a `Vec<u32>` so alignment is guaranteed >= 4 bytes.
+        let mut aligned_pixels = vec![0u32; pixel_count];
         let format = CString::new("rgb0").unwrap();
 
         let mut params = [
@@ -595,7 +649,7 @@ impl MpvPlayer {
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_POINTER,
-                data: rgba.as_mut_ptr() as *mut c_void,
+                data: aligned_pixels.as_mut_ptr() as *mut c_void,
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_INVALID,
@@ -611,9 +665,11 @@ impl MpvPlayer {
             });
         }
 
-        // `rgb0` leaves the 4th byte undefined; force full opacity for RGBA8 consumers.
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+        // Convert to tightly packed RGBA8 and set alpha=255 (`rgb0` leaves the 4th byte undefined).
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        for px in aligned_pixels {
+            let [r, g, b, _] = px.to_ne_bytes();
+            rgba.extend_from_slice(&[r, g, b, 255]);
         }
 
         Ok(MpvFrame {
@@ -621,6 +677,23 @@ impl MpvPlayer {
             height,
             rgba,
         })
+    }
+}
+
+/// Ensures `LC_NUMERIC` is set to `"C"` as mandated by `libmpv` before `mpv_create()`.
+fn ensure_c_numeric_locale() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unsafe extern "C" {
+            fn setlocale(category: c_int, locale: *const c_char) -> *const c_char;
+        }
+        #[cfg(target_os = "linux")]
+        const LC_NUMERIC: c_int = 1;
+        #[cfg(target_os = "macos")]
+        const LC_NUMERIC: c_int = 4;
+        unsafe {
+            let _ = setlocale(LC_NUMERIC, c"C".as_ptr());
+        }
     }
 }
 
