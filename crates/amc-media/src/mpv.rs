@@ -90,6 +90,7 @@ pub struct MpvFrame {
 
 struct MpvVtable {
     _lib: Arc<Library>,
+    library_path: String,
     mpv_create: unsafe extern "C" fn() -> *mut MpvHandle,
     mpv_initialize: unsafe extern "C" fn(*mut MpvHandle) -> c_int,
     mpv_terminate_destroy: unsafe extern "C" fn(*mut MpvHandle),
@@ -114,33 +115,77 @@ struct MpvVtable {
     mpv_render_context_free: unsafe extern "C" fn(*mut MpvRenderContext),
 }
 
-impl MpvVtable {
-    fn load() -> Result<Self, MpvError> {
-        let candidates: &[&str] = if cfg!(target_os = "macos") {
+/// Builds the ordered list of `libmpv` dynamic library candidates to try:
+/// 1. Explicit `AMC_LIBMPV_PATH` override
+/// 2. Bundled shared libraries next to the running executable (`lib/`, `../lib/`, `../Frameworks/`)
+/// 3. System library search paths
+pub fn libmpv_candidate_paths(exe_dir: Option<&Path>, env_override: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+
+    if let Some(explicit) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(explicit.to_string());
+    }
+
+    if let Some(dir) = exe_dir {
+        let bundled: &[std::path::PathBuf] = if cfg!(target_os = "macos") {
             &[
-                "libmpv.2.dylib",
-                "libmpv.dylib",
-                "/opt/homebrew/lib/libmpv.2.dylib",
-                "/usr/local/lib/libmpv.2.dylib",
+                dir.join("../Frameworks/libmpv.2.dylib"),
+                dir.join("../Frameworks/libmpv.dylib"),
+                dir.join("lib/libmpv.2.dylib"),
+                dir.join("libmpv.2.dylib"),
             ]
         } else {
-            &["libmpv.so.2", "libmpv.so"]
+            &[
+                dir.join("lib/libmpv.so.2"),
+                dir.join("lib/libmpv.so"),
+                dir.join("../lib/libmpv.so.2"),
+                dir.join("../lib/libmpv.so"),
+                dir.join("libmpv.so.2"),
+            ]
         };
+        for path in bundled {
+            if path.is_file() {
+                candidates.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let system: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "libmpv.2.dylib",
+            "libmpv.dylib",
+            "/opt/homebrew/lib/libmpv.2.dylib",
+            "/usr/local/lib/libmpv.2.dylib",
+        ]
+    } else {
+        &["libmpv.so.2", "libmpv.so"]
+    };
+    candidates.extend(system.iter().map(|s| (*s).to_string()));
+    candidates
+}
+
+impl MpvVtable {
+    fn load() -> Result<Self, MpvError> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let env_override = std::env::var("AMC_LIBMPV_PATH").ok();
+        let candidates = libmpv_candidate_paths(exe_dir.as_deref(), env_override.as_deref());
 
         let mut last_err = String::new();
         let mut loaded = None;
-        for name in candidates {
+        for name in &candidates {
             match unsafe { Library::new(name) } {
                 Ok(lib) => {
-                    loaded = Some(Arc::new(lib));
+                    loaded = Some((Arc::new(lib), name.clone()));
                     break;
                 }
                 Err(e) => {
-                    last_err = e.to_string();
+                    last_err = format!("{name}: {e}");
                 }
             }
         }
-        let lib = loaded.ok_or(MpvError::LibraryNotFound(last_err))?;
+        let (lib, library_path) = loaded.ok_or(MpvError::LibraryNotFound(last_err))?;
 
         macro_rules! sym {
             ($name:ident, $ty:ty) => {{
@@ -204,6 +249,7 @@ impl MpvVtable {
                 unsafe extern "C" fn(*mut MpvRenderContext)
             ),
             _lib: lib,
+            library_path,
         })
     }
 
@@ -297,6 +343,11 @@ impl MpvPlayer {
         }
         player.render_ctx = render_ctx;
         Ok(player)
+    }
+
+    /// Returns the path or SONAME of the loaded `libmpv` shared library.
+    pub fn library_path(&self) -> &str {
+        &self.vt.library_path
     }
 
     fn set_option_str(&self, name: &str, val: &str) -> Result<(), MpvError> {
@@ -593,6 +644,23 @@ mod tests {
     use super::*;
     use crate::binaries::MediaBinaries;
     use std::process::Command;
+
+    #[test]
+    fn prefers_env_override_and_bundled_libmpv_before_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = if cfg!(target_os = "macos") {
+            dir.path().join("lib/libmpv.2.dylib")
+        } else {
+            dir.path().join("lib/libmpv.so.2")
+        };
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"").unwrap();
+
+        let candidates = libmpv_candidate_paths(Some(dir.path()), Some("/custom/libmpv.so.2"));
+        assert_eq!(candidates[0], "/custom/libmpv.so.2");
+        assert_eq!(candidates[1], bundled.to_string_lossy());
+        assert!(candidates.len() >= 3);
+    }
 
     #[test]
     fn mpv_software_render_produces_non_black_frame() {

@@ -32,4 +32,11 @@ cargo run -p amc-app -- /path/to/clip.mp4
 
 # Run the local MCP stdio server for AI agent automation
 cargo run -p amc-mcp
+
+# Build bundled Linux FFmpeg 9.1 (with Aagedal patches) + self-contained libmpv.so.2
+./packaging/linux/media-build/build.sh
+./packaging/linux/media-build/tools/verify.sh
+
+# Assemble self-contained Linux app bundle under dist/
+./packaging/linux/bundle-linux.sh
 ```
