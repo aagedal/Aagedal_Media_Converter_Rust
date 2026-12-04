@@ -1,3 +1,4 @@
+use amc_metadata::{C2paData, CameraMetadata, XmpData};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -270,6 +271,14 @@ pub struct MediaMetadata {
     pub tags: BTreeMap<String, String>,
     #[serde(default)]
     pub c2pa: C2paStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c2pa_data: Option<C2paData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmp: Option<XmpData>,
 }
 
 impl MediaMetadata {
@@ -469,6 +478,48 @@ impl MediaMetadata {
             format!("{} sub · {} ch", self.subtitle_streams.len(), self.chapters.len()),
             format!("{} sub · {} ch", other.subtitle_streams.len(), other.chapters.len()),
         );
+
+        if self.camera.is_some() || other.camera.is_some() {
+            let cam_name = |c: Option<&CameraMetadata>| -> String {
+                let Some(cam) = c else { return dash.clone() };
+                let parts: Vec<&str> = [cam.make.as_deref(), cam.model.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if parts.is_empty() {
+                    dash.clone()
+                } else {
+                    parts.join(" ")
+                }
+            };
+            let cam_gamma = |c: Option<&CameraMetadata>| -> String {
+                let Some(cam) = c else { return dash.clone() };
+                let parts: Vec<&str> = [
+                    cam.capture_gamma.as_deref(),
+                    cam.capture_color_primaries.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if parts.is_empty() {
+                    dash.clone()
+                } else {
+                    parts.join(" / ")
+                }
+            };
+            push(
+                "Camera",
+                "Make / Model",
+                cam_name(self.camera.as_ref()),
+                cam_name(other.camera.as_ref()),
+            );
+            push(
+                "Camera",
+                "Gamma / Gamut",
+                cam_gamma(self.camera.as_ref()),
+                cam_gamma(other.camera.as_ref()),
+            );
+        }
 
         rows
     }

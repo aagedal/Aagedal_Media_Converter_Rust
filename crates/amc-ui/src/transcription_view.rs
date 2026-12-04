@@ -54,15 +54,28 @@ pub struct TranscriptionView {
     selected_item_id: Option<QueueItemId>,
     custom_file_path: Option<PathBuf>,
     config: WhisperConfig,
+    cached_model_path: Option<PathBuf>,
+    cached_vad_path: Option<PathBuf>,
+    cached_w2v_dir: Option<PathBuf>,
 
     is_running: bool,
     progress: f64,
     stage: String,
     cancel_flag: Option<CancelFlag>,
+    generation: u64,
+    result_source_path: Option<PathBuf>,
     segments: Vec<TranscriptSegment>,
     last_srt_path: Option<PathBuf>,
     last_output_path: Option<PathBuf>,
     notice: Option<String>,
+}
+
+impl Drop for TranscriptionView {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl EventEmitter<TranscriptionEvent> for TranscriptionView {}
@@ -78,6 +91,9 @@ impl TranscriptionView {
             .ffmpeg
             .as_deref()
             .is_some_and(ffmpeg_supports_whisper);
+        let cached_model_path = find_local_whisper_model(&config);
+        let cached_vad_path = resolve_silero_vad_model(config.vad_model_path.as_deref());
+        let cached_w2v_dir = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref());
         Self {
             binaries,
             ffmpeg_whisper_ok,
@@ -86,15 +102,34 @@ impl TranscriptionView {
             selected_item_id: None,
             custom_file_path: None,
             config,
+            cached_model_path,
+            cached_vad_path,
+            cached_w2v_dir,
             is_running: false,
             progress: 0.0,
             stage: String::new(),
             cancel_flag: None,
+            generation: 0,
+            result_source_path: None,
             segments: Vec::new(),
             last_srt_path: None,
             last_output_path: None,
             notice: None,
         }
+    }
+
+    fn refresh_model_cache(&mut self) {
+        self.cached_model_path = find_local_whisper_model(&self.config);
+        self.cached_vad_path = resolve_silero_vad_model(self.config.vad_model_path.as_deref());
+        self.cached_w2v_dir = find_local_wav2vec2_model(self.config.wav2vec2_model_dir.as_deref());
+    }
+
+    fn clear_transcript_results(&mut self) {
+        self.segments.clear();
+        self.last_srt_path = None;
+        self.last_output_path = None;
+        self.result_source_path = None;
+        self.notice = None;
     }
 
     pub fn sync_settings(
@@ -115,6 +150,7 @@ impl TranscriptionView {
         }
         self.output_dir = output_dir;
         self.config = config;
+        self.refresh_model_cache();
         cx.notify();
     }
 
@@ -140,14 +176,25 @@ impl TranscriptionView {
         if let Some(id) = focus_id
             && self.items.iter().any(|i| i.id == id)
         {
-            self.selected_item_id = Some(id);
-            self.custom_file_path = None;
-        } else if self
-            .selected_item_id
-            .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
+            if self.selected_item_id != Some(id) || self.custom_file_path.is_some() {
+                self.selected_item_id = Some(id);
+                self.custom_file_path = None;
+                self.generation = self.generation.wrapping_add(1);
+                self.clear_transcript_results();
+            }
+        } else if self.custom_file_path.is_none()
+            && self
+                .selected_item_id
+                .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
         {
-            self.selected_item_id = self.items.first().map(|i| i.id);
+            let next = self.items.first().map(|i| i.id);
+            if self.selected_item_id != next {
+                self.selected_item_id = next;
+                self.generation = self.generation.wrapping_add(1);
+                self.clear_transcript_results();
+            }
         }
+        self.refresh_model_cache();
         cx.notify();
     }
 
@@ -168,6 +215,9 @@ impl TranscriptionView {
             if let Some(path) = picked {
                 let _ = this.update(cx, |view, cx| {
                     view.custom_file_path = Some(path);
+                    view.selected_item_id = None;
+                    view.generation = view.generation.wrapping_add(1);
+                    view.clear_transcript_results();
                     cx.notify();
                 });
             }
@@ -189,6 +239,7 @@ impl TranscriptionView {
             if let Some(path) = picked {
                 let _ = this.update(cx, |view, cx| {
                     view.config.model_path = Some(path.clone());
+                    view.refresh_model_cache();
                     cx.emit(TranscriptionEvent::ModelPathChanged(Some(path)));
                     cx.notify();
                 });
@@ -217,6 +268,7 @@ impl TranscriptionView {
                 let _ = this.update(cx, |view, cx| {
                     view.config.wav2vec2_model_dir = Some(dir);
                     view.config.wav2vec2_enabled = true;
+                    view.refresh_model_cache();
                     cx.emit(TranscriptionEvent::ConfigChanged(view.config.clone()));
                     cx.notify();
                 });
@@ -251,6 +303,9 @@ impl TranscriptionView {
 
         let mut segs = self.segments.clone();
         let srt_path = self.last_srt_path.clone();
+        let output_path = self.last_output_path.clone();
+        let format = self.config.format;
+        let run_gen = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         self.is_running = true;
         self.progress = 0.0;
@@ -274,7 +329,20 @@ impl TranscriptionView {
                     },
                 )?;
                 if let Some(p) = srt_path.as_deref() {
-                    let _ = std::fs::write(p, amc_core::format_srt(&segs));
+                    std::fs::write(p, amc_core::format_srt(&segs))?;
+                }
+                if let Some(out_p) = output_path.as_deref()
+                    && srt_path.as_deref() != Some(out_p)
+                {
+                    match format {
+                        TranscriptFormat::Vtt => {
+                            std::fs::write(out_p, format_vtt(&segs))?;
+                        }
+                        TranscriptFormat::Txt => {
+                            std::fs::write(out_p, format_txt(&segs))?;
+                        }
+                        TranscriptFormat::Srt => {}
+                    }
                 }
                 Ok::<(Vec<TranscriptSegment>, usize), amc_media::Wav2Vec2Error>((segs, count))
             });
@@ -308,6 +376,10 @@ impl TranscriptionView {
             let _ = this.update(cx, |view, cx| {
                 view.is_running = false;
                 view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((aligned_segs, word_count)) => {
                         view.progress = 1.0;
@@ -315,6 +387,9 @@ impl TranscriptionView {
                         view.notice = Some(format!(
                             "wav2vec2 CTC alignment complete ({word_count} words aligned)."
                         ));
+                    }
+                    Err(amc_media::Wav2Vec2Error::Cancelled) => {
+                        view.notice = Some("wav2vec2 alignment cancelled.".into());
                     }
                     Err(err) => {
                         view.notice = Some(format!("wav2vec2 alignment failed: {err}"));
@@ -353,6 +428,8 @@ impl TranscriptionView {
         let out_dir = self.output_dir.clone();
         let config = self.config.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
+        let input_for_result = input.clone();
 
         self.is_running = true;
         self.progress = 0.0;
@@ -408,12 +485,17 @@ impl TranscriptionView {
             let _ = this.update(cx, |view, cx| {
                 view.is_running = false;
                 view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(res) => {
                         view.progress = 1.0;
                         view.segments = res.segments;
                         view.last_srt_path = Some(res.srt_path);
                         view.last_output_path = Some(res.output_path);
+                        view.result_source_path = Some(input_for_result);
                         view.notice = None;
                     }
                     Err(TranscriptionError::Cancelled) => {
@@ -461,7 +543,7 @@ impl Render for TranscriptionView {
                     .then(|| "Built-in FFmpeg af_whisper".to_string())
             })
             .unwrap_or_else(|| "Not detected (install whisper-cli / whisper.cpp)".to_string());
-        let resolved_model = find_local_whisper_model(&self.config);
+        let resolved_model = self.cached_model_path.clone();
         let model_label = resolved_model
             .as_ref()
             .map(|p| p.display().to_string())
@@ -471,11 +553,16 @@ impl Render for TranscriptionView {
                     self.config.model.ggml_filename()
                 )
             });
-        let resolved_vad = resolve_silero_vad_model(self.config.vad_model_path.as_deref());
-        let resolved_w2v = find_local_wav2vec2_model(self.config.wav2vec2_model_dir.as_deref());
+        let resolved_vad = self.cached_vad_path.clone();
+        let resolved_w2v = self.cached_w2v_dir.clone();
 
-        let selected_id = self.selected_item_id;
-        let can_attach = selected_id.is_some() && self.last_srt_path.is_some();
+        let selected_id = if self.custom_file_path.is_none() {
+            self.selected_item_id
+        } else {
+            None
+        };
+        let results_match_active = active_path.is_some() && self.result_source_path == active_path;
+        let can_attach = selected_id.is_some() && self.last_srt_path.is_some() && results_match_active;
 
         div()
             .size_full()
@@ -569,11 +656,16 @@ impl Render for TranscriptionView {
                                 self.custom_file_path.is_none() && selected_id == Some(id);
                             let btn = Button::new(SharedString::from(format!("tr-clip-{id}")))
                                 .xsmall()
+                                .disabled(self.is_running)
                                 .label(item.label.clone());
                             let btn = if active { btn.primary() } else { btn.ghost() };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_item_id = Some(id);
-                                this.custom_file_path = None;
+                                if this.selected_item_id != Some(id) || this.custom_file_path.is_some() {
+                                    this.selected_item_id = Some(id);
+                                    this.custom_file_path = None;
+                                    this.generation = this.generation.wrapping_add(1);
+                                    this.clear_transcript_results();
+                                }
                                 cx.notify();
                             }))
                         })),
@@ -631,15 +723,19 @@ impl Render for TranscriptionView {
                                             .child("Model:"),
                                     )
                                     .children(WhisperModel::ALL.iter().copied().map(|m| {
-                                        let active = self.config.model == m;
+                                        let active = self.config.model == m
+                                            && self.config.model_path.is_none();
                                         let btn = Button::new(SharedString::from(format!(
                                             "wm-{m:?}"
                                         )))
                                         .xsmall()
+                                        .disabled(self.is_running)
                                         .label(m.label());
                                         let btn = if active { btn.primary() } else { btn.ghost() };
                                         btn.on_click(cx.listener(move |this, _, _, cx| {
                                             this.config.model = m;
+                                            this.config.model_path = None;
+                                            this.refresh_model_cache();
                                             cx.emit(TranscriptionEvent::ConfigChanged(
                                                 this.config.clone(),
                                             ));
@@ -650,11 +746,29 @@ impl Render for TranscriptionView {
                                         Button::new("wm-pick-bin")
                                             .outline()
                                             .xsmall()
+                                            .disabled(self.is_running)
                                             .label("Pick .bin Model…")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pick_model_file(cx);
                                             })),
-                                    ),
+                                    )
+                                    .when(self.config.model_path.is_some(), |el| {
+                                        el.child(
+                                            Button::new("wm-clear-bin")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(self.is_running)
+                                                .label("Clear Custom")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.config.model_path = None;
+                                                    this.refresh_model_cache();
+                                                    cx.emit(TranscriptionEvent::ModelPathChanged(
+                                                        None,
+                                                    ));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -893,8 +1007,9 @@ impl Render for TranscriptionView {
                                         .gap_3()
                                         .child(
                                             div().flex_1().child(
-                                                Progress::new("tr-progress")
-                                                    .value((self.progress * 100.0) as f32),
+                                                Progress::new("tr-progress").value(
+                                                    (self.progress * 100.0).clamp(0.0, 100.0) as f32,
+                                                ),
                                             ),
                                         )
                                         .child(
@@ -938,10 +1053,17 @@ impl Render for TranscriptionView {
                                                     div()
                                                         .text_sm()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .child(format!(
-                                                            "Transcript ({} segments)",
-                                                            self.segments.len()
-                                                        )),
+                                                        .child(if self.segments.len() > 60 {
+                                                            format!(
+                                                                "Transcript ({} segments — showing first 60)",
+                                                                self.segments.len()
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Transcript ({} segments)",
+                                                                self.segments.len()
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
@@ -959,6 +1081,7 @@ impl Render for TranscriptionView {
                                                 .when(
                                                     !self.segments.is_empty()
                                                         && !self.is_running
+                                                        && results_match_active
                                                         && resolved_w2v.is_some(),
                                                     |el| {
                                                         el.child(

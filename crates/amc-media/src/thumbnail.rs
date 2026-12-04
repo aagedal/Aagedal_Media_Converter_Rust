@@ -18,6 +18,8 @@ pub fn extract_thumbnail_png(
     max_width: u32,
     max_height: u32,
 ) -> Result<Vec<u8>, ThumbnailError> {
+    let max_width = max_width.max(1);
+    let max_height = max_height.max(1);
     let seek = duration_secs
         .filter(|d| d.is_finite() && *d > 1.5)
         .map(|d| (d * 0.15).min(10.0))
@@ -27,28 +29,41 @@ pub fn extract_thumbnail_png(
         "scale={max_width}:{max_height}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
     );
 
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if seek > 0.05 {
-        cmd.args(["-ss", &format!("{seek:.3}")]);
-    }
-    cmd.arg("-i")
-        .arg(input)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &scale_filter,
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "pipe:1",
-        ]);
+    let run_once = |seek_secs: f64| -> Result<Vec<u8>, ThumbnailError> {
+        let mut cmd = Command::new(ffmpeg_path);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        if seek_secs > 0.05 {
+            cmd.args(["-ss", &format!("{seek_secs:.3}")]);
+        }
+        cmd.arg("-i")
+            .arg(input)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &scale_filter,
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ]);
+        let output = cmd.output()?;
+        Ok(output.stdout)
+    };
 
-    let output = cmd.output()?;
-    if output.stdout.is_empty() {
-        return Err(ThumbnailError::EmptyOutput);
+    let bytes = run_once(seek)?;
+    if !bytes.is_empty() {
+        return Ok(bytes);
     }
-    Ok(output.stdout)
+
+    // Fallback to frame 0 if seeking failed (e.g., single-frame video or inaccurate duration metadata).
+    if seek > 0.05 {
+        let fallback = run_once(0.0)?;
+        if !fallback.is_empty() {
+            return Ok(fallback);
+        }
+    }
+
+    Err(ThumbnailError::EmptyOutput)
 }

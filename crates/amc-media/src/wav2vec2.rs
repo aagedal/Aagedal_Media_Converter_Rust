@@ -422,6 +422,23 @@ impl Wav2Vec2ForCtc {
         vb: VarBuilder,
         device: Device,
     ) -> Result<Self, Wav2Vec2Error> {
+        if config.hidden_size == 0
+            || config.num_attention_heads == 0
+            || !config.hidden_size.is_multiple_of(config.num_attention_heads)
+            || config.num_conv_pos_embedding_groups == 0
+            || !config
+                .hidden_size
+                .is_multiple_of(config.num_conv_pos_embedding_groups)
+            || config.conv_dim.is_empty()
+            || config.conv_stride.contains(&0)
+            || config.conv_kernel.contains(&0)
+            || config.vocab_size == 0
+        {
+            return Err(Wav2Vec2Error::Config(
+                "Invalid wav2vec2 config.json dimensions or zero stride/kernel".to_string(),
+            ));
+        }
+
         let w2v = vb.pp("wav2vec2");
         let fe = w2v.pp("feature_extractor").pp("conv_layers");
 
@@ -608,16 +625,18 @@ pub fn find_local_wav2vec2_model(explicit_dir: Option<&Path>) -> Option<PathBuf>
     None
 }
 
-/// Extracts raw 16 kHz mono f32le PCM samples from any media file via FFmpeg.
+/// Extracts raw 16 kHz mono f32le PCM samples from any media file via FFmpeg, streaming stdout
+/// directly into `Vec<f32>` with cooperative cancellation (halving peak RAM vs `.output()`).
 pub fn extract_f32_mono_16k(
     ffmpeg_path: &Path,
     input: &Path,
     cancel: CancelFlag,
 ) -> Result<Vec<f32>, Wav2Vec2Error> {
+    use std::io::Read as _;
     if cancel.load(Ordering::Relaxed) {
         return Err(Wav2Vec2Error::Cancelled);
     }
-    let out = Command::new(ffmpeg_path)
+    let mut child = Command::new(ffmpeg_path)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -630,21 +649,84 @@ pub fn extract_f32_mono_16k(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
+        .spawn()?;
+
+    let stderr = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let child_id = child.id();
+    let cancel_watch = std::sync::Arc::clone(&cancel);
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_watch = std::sync::Arc::clone(&finished);
+    let watchdog = std::thread::spawn(move || {
+        while !finished_watch.load(Ordering::Acquire) {
+            if cancel_watch.load(Ordering::Relaxed) {
+                crate::converter::terminate_pid(child_id);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+
+    let mut samples = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut carry = [0u8; 4];
+        let mut carry_len = 0usize;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                break;
+            }
+            let n = stdout.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let mut slice = &buf[..n];
+            if carry_len > 0 {
+                let need = 4 - carry_len;
+                let take = need.min(slice.len());
+                carry[carry_len..carry_len + take].copy_from_slice(&slice[..take]);
+                carry_len += take;
+                slice = &slice[take..];
+                if carry_len == 4 {
+                    samples.push(f32::from_le_bytes(carry));
+                    carry_len = 0;
+                }
+            }
+            let (chunks, rem) = slice.as_chunks::<4>();
+            samples.reserve(chunks.len());
+            for chunk in chunks {
+                samples.push(f32::from_le_bytes(*chunk));
+            }
+            if !rem.is_empty() {
+                carry[..rem.len()].copy_from_slice(rem);
+                carry_len = rem.len();
+            }
+        }
+    }
+
+    finished.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
         return Err(Wav2Vec2Error::Cancelled);
     }
-    if !out.status.success() {
-        return Err(Wav2Vec2Error::AudioExtract(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+    if !status.success() {
+        return Err(Wav2Vec2Error::AudioExtract(stderr_text.trim().to_string()));
     }
 
-    let mut samples = Vec::with_capacity(out.stdout.len() / 4);
-    for chunk in out.stdout.as_chunks::<4>().0 {
-        samples.push(f32::from_le_bytes(*chunk));
-    }
     Ok(samples)
 }
 
@@ -687,6 +769,9 @@ where
             continue;
         }
 
+        if !seg.start_secs.is_finite() || !seg.end_secs.is_finite() {
+            continue;
+        }
         // Pad segment window by ±0.25s so speech slightly outside Whisper's segment boundaries still aligns
         let win_start = (seg.start_secs - 0.25).clamp(0.0, total_secs);
         let win_end = (seg.end_secs + 0.25)
@@ -722,6 +807,20 @@ where
             frac,
             format!("Aligning words with wav2vec2 ({}/{total_segs})…", idx + 1),
         );
+    }
+
+    // Enforce monotonic non-overlapping SRT boundaries across adjacent segments after ±0.25s padding.
+    for i in 1..segments.len() {
+        let prev_end = segments[i - 1].end_secs;
+        let curr_start = segments[i].start_secs;
+        if prev_end > curr_start {
+            let midpoint = (prev_end + curr_start) * 0.5;
+            segments[i - 1].end_secs = midpoint.max(segments[i - 1].start_secs + 0.01);
+            segments[i].start_secs = segments[i - 1].end_secs;
+            if segments[i].end_secs < segments[i].start_secs + 0.02 {
+                segments[i].end_secs = segments[i].start_secs + 0.02;
+            }
+        }
     }
 
     Ok(aligned_words_total)

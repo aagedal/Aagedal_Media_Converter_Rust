@@ -20,8 +20,8 @@ pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
 pub use cinema::{
     DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfProfile,
-    SmptePackageAsset, build_assetmap_xml, build_cpl_xml, build_pkl_xml, build_volindex_xml,
-    detect_image_sequence, sha1_base64,
+    Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
+    build_volindex_xml, detect_image_sequence, sha1_base64,
 };
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
@@ -36,6 +36,10 @@ pub use loudness::{
 };
 pub use merge::{
     MergeClip, MergeMode, MergePlan, MergePlanError, MergeResolution, MergeTransition,
+};
+pub use amc_metadata::{
+    AscCdl, C2paAction, C2paClaim, C2paData, C2paManifest, C2paSignatureInfo, CameraMetadata,
+    XmpData,
 };
 pub use metadata::{
     AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo, MediaMetadata,

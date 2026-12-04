@@ -72,7 +72,9 @@ impl SubtitleAttachment {
         format!("Sub ({})", self.mode.short_label())
     }
 
-    /// Escapes a subtitle file path for FFmpeg's `subtitles=` libass filter syntax.
+    /// Escapes a subtitle file path for FFmpeg's single-quoted `subtitles='...'` libass filter syntax.
+    /// Level 1 (filtergraph parser) treats single quotes as verbatim except `'` itself (`'\\\''` emits `\'`);
+    /// Level 2 (`av_opt_set_from_string`) unescapes `\\`, `\:`, and `\'`.
     pub fn ffmpeg_burn_filter(&self) -> String {
         let raw = self.path.to_string_lossy();
         let mut escaped = String::with_capacity(raw.len() + 8);
@@ -80,10 +82,7 @@ impl SubtitleAttachment {
             match ch {
                 '\\' => escaped.push_str("\\\\"),
                 ':' => escaped.push_str("\\:"),
-                '\'' => escaped.push_str("\\'"),
-                '[' => escaped.push_str("\\["),
-                ']' => escaped.push_str("\\]"),
-                ',' => escaped.push_str("\\,"),
+                '\'' => escaped.push_str("'\\\\\\''"),
                 _ => escaped.push(ch),
             }
         }
@@ -112,7 +111,7 @@ mod tests {
     fn escapes_subtitle_filter_path_and_picks_codecs() {
         let sub = SubtitleAttachment::new(PathBuf::from("/tmp/my:clip's [1].srt"));
         let filter = sub.ffmpeg_burn_filter();
-        assert!(filter.contains(r"/tmp/my\:clip\'s \[1\].srt"));
+        assert!(filter.contains(r"/tmp/my\:clip'\\\''s [1].srt"));
         assert!(filter.contains("FontSize=24"));
 
         assert_eq!(SubtitleAttachment::soft_codec_for_extension("mp4"), "mov_text");

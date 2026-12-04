@@ -150,21 +150,24 @@ impl MpvPreviewView {
         self.source_dimensions = dimensions;
         self.trim = trim.clone();
         self.crop = crop;
+        self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
+        self.state = MpvState {
+            position: trim.start.unwrap_or(0.0),
+            duration: duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
+            ..Default::default()
+        };
 
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
-            if let Err(err) = guard.load_file(path) {
-                tracing::warn!("libmpv load_file failed: {err}");
+            if let Err(err) = guard.load_file_at(path, trim.start) {
+                tracing::warn!("libmpv load_file_at failed: {err}");
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
                 let _ = guard.set_ab_loop(trim.start, trim.end);
-                if let Some(s) = trim.start {
-                    let _ = guard.seek_absolute(s);
-                }
             }
         }
 
@@ -230,6 +233,16 @@ impl MpvPreviewView {
             && let Ok(guard) = player.lock()
         {
             let _ = guard.set_ab_loop(trim.start, trim.end);
+        }
+        cx.notify();
+    }
+
+    pub fn pause_playback(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_paused(true);
+            self.state = guard.state();
         }
         cx.notify();
     }
@@ -555,11 +568,11 @@ impl Render for MpvPreviewView {
             None
         };
 
-        let active_crop_preset = self
-            .crop
-            .as_ref()
-            .and_then(|c| c.preset)
-            .unwrap_or(CropAspectPreset::Original);
+        let active_crop_preset = match self.crop.as_ref() {
+            None => Some(CropAspectPreset::Original),
+            Some(c) if c.is_full_frame() => Some(CropAspectPreset::Original),
+            Some(c) => c.preset,
+        };
 
         let viewport_w = 376.0_f32;
         let viewport_h = 212.0_f32;
@@ -771,11 +784,11 @@ impl Render for MpvPreviewView {
                                 .border_color(rgb(0xf59e0b)),
                         )
                     })
-                    // Playhead needle
+                    // Playhead needle (clamped so the 2px line remains visible at 100%)
                     .child(
                         div()
                             .absolute()
-                            .left(relative(pos_frac))
+                            .left(relative(pos_frac.min(0.992)))
                             .top_0()
                             .bottom_0()
                             .w(px(2.0))
@@ -944,7 +957,7 @@ impl Render for MpvPreviewView {
                             .child("Crop:"),
                     )
                     .children(CropAspectPreset::ALL.iter().copied().map(|aspect| {
-                        let active = aspect == active_crop_preset;
+                        let active = active_crop_preset == Some(aspect);
                         let btn = Button::new(SharedString::from(format!("crop-{:?}", aspect)))
                             .xsmall()
                             .label(aspect.label());

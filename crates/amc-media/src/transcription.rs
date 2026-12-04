@@ -70,7 +70,7 @@ pub fn extract_whisper_wav(
         return Err(TranscriptionError::Cancelled);
     }
 
-    let output = Command::new(ffmpeg_path)
+    let mut child = Command::new(ffmpeg_path)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -82,15 +82,33 @@ pub fn extract_whisper_wav(
         .arg(input)
         .args(["-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1"])
         .arg(wav_out)
-        .output()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            use std::io::Read as _;
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(wav_out);
         return Err(TranscriptionError::Cancelled);
     }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(TranscriptionError::AudioExtractFailed(stderr));
+    if !status.success() {
+        return Err(TranscriptionError::AudioExtractFailed(
+            stderr_text.trim().to_string(),
+        ));
     }
     Ok(())
 }
@@ -150,7 +168,7 @@ where
     } else {
         None
     };
-    let vad_used = vad_model.is_some();
+    let mut vad_used = vad_model.is_some();
 
     if let Some(whisper_bin) = whisper_path {
         let bin_name = whisper_bin
@@ -159,6 +177,9 @@ where
             .unwrap_or("")
             .to_ascii_lowercase();
         let is_python_whisper = bin_name == "whisper";
+        if is_python_whisper {
+            vad_used = false;
+        }
 
         let model_path = if is_python_whisper {
             None
@@ -244,6 +265,10 @@ where
         let mut stderr_tail = Vec::new();
         if let Some(err) = child.stderr.take() {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    break;
+                }
                 if let Some(p) = parse_whisper_progress_line(&line) {
                     on_progress(WhisperProgress {
                         fraction: 0.12 + p * 0.85,
@@ -257,12 +282,18 @@ where
             }
         }
 
-        let status = child.wait()?;
-        finished.store(true, Ordering::Relaxed);
+        // Stop watchdog before reaping `child` so PID cannot be recycled and signalled.
+        finished.store(true, Ordering::Release);
         let _ = watchdog.join();
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
         let _ = stdout_handle.join();
 
         if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&srt_path);
+            let _ = std::fs::remove_file(output_dir.join("whisper_input.srt"));
             return Err(TranscriptionError::Cancelled);
         }
 
@@ -273,9 +304,12 @@ where
             });
         }
 
-        // Python whisper writes `<wav_stem>.srt`; normalize to `<input_stem>.srt`
+        // Python whisper writes `<wav_stem>.srt`; always replace `<input_stem>.srt` so re-runs aren't stale.
         let py_srt = output_dir.join("whisper_input.srt");
-        if is_python_whisper && py_srt.is_file() && !srt_path.is_file() {
+        if is_python_whisper && py_srt.is_file() {
+            if srt_path.exists() {
+                let _ = std::fs::remove_file(&srt_path);
+            }
             let _ = std::fs::rename(&py_srt, &srt_path);
         }
     } else if ffmpeg_supports_whisper(ffmpeg_path) {
@@ -328,6 +362,10 @@ where
         let mut stderr_tail = Vec::new();
         if let Some(err) = child.stderr.take() {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    break;
+                }
                 if let Some(p) = parse_whisper_progress_line(&line) {
                     on_progress(WhisperProgress {
                         fraction: 0.10 + p * 0.85,
@@ -341,11 +379,15 @@ where
             }
         }
 
-        let status = child.wait()?;
-        finished.store(true, Ordering::Relaxed);
+        finished.store(true, Ordering::Release);
         let _ = watchdog.join();
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
 
         if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&srt_path);
             return Err(TranscriptionError::Cancelled);
         }
         if !status.success() {
@@ -358,7 +400,16 @@ where
         return Err(TranscriptionError::MissingBackend);
     }
 
-    let raw_srt = std::fs::read_to_string(&srt_path).unwrap_or_default();
+    if !srt_path.is_file() {
+        return Err(TranscriptionError::WhisperFailed {
+            code: Some(0),
+            stderr: format!(
+                "Whisper exited cleanly but did not produce {}",
+                srt_path.display()
+            ),
+        });
+    }
+    let raw_srt = std::fs::read_to_string(&srt_path)?;
     let mut segments = parse_srt(&raw_srt);
 
     // Optional post-transcription wav2vec2 CTC forced alignment for word-level timestamps

@@ -58,6 +58,15 @@ pub struct MergeView {
     cancel_flag: Option<CancelFlag>,
     last_output: Option<PathBuf>,
     notice: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for MergeView {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl EventEmitter<MergeEvent> for MergeView {}
@@ -74,6 +83,11 @@ impl MergeView {
             let mut st = InputState::new(window, cx).placeholder("merged_timeline");
             st.set_value("merged_timeline", window, cx);
             st
+        });
+        let stem_sub = cx.subscribe_in(&output_stem_input, window, |_, _, ev, _, cx| {
+            if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                cx.notify();
+            }
         });
 
         Self {
@@ -94,6 +108,7 @@ impl MergeView {
             cancel_flag: None,
             last_output: None,
             notice: None,
+            _subscriptions: vec![stem_sub],
         }
     }
 
@@ -537,6 +552,7 @@ impl Render for MergeView {
                                     .bg(rgb(0x111216))
                                     .border_1()
                                     .border_color(rgba(0xffffff14))
+                                    .overflow_hidden()
                                     .p_1()
                                     .flex()
                                     .items_center()
@@ -557,8 +573,9 @@ impl Render for MergeView {
                                             SEGMENT_COLORS[idx % SEGMENT_COLORS.len()];
                                         div()
                                             .h_full()
+                                            .flex_1()
+                                            .min_w_0()
                                             .w(relative(frac))
-                                            .min_w(px(36.0))
                                             .px_2()
                                             .rounded(px(5.0))
                                             .bg(rgba(color))
@@ -810,8 +827,9 @@ impl Render for MergeView {
                                         .gap_3()
                                         .child(
                                             div().flex_1().child(
-                                                Progress::new("merge-progress")
-                                                    .value((self.progress * 100.0) as f32),
+                                                Progress::new("merge-progress").value(
+                                                    (self.progress * 100.0).clamp(0.0, 100.0) as f32,
+                                                ),
                                             ),
                                         )
                                         .child(

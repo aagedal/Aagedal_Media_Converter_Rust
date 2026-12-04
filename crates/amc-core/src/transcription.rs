@@ -179,12 +179,17 @@ pub fn parse_timestamp_secs(raw: &str) -> Option<f64> {
     let mut parts = clean.split(':');
     let a = parts.next()?.parse::<f64>().ok()?;
     let b = parts.next()?.parse::<f64>().ok()?;
-    match parts.next() {
+    let secs = match parts.next() {
         Some(c_str) => {
             let c = c_str.parse::<f64>().ok()?;
-            Some(a * 3600.0 + b * 60.0 + c)
+            a * 3600.0 + b * 60.0 + c
         }
-        None => Some(a * 60.0 + b),
+        None => a * 60.0 + b,
+    };
+    if secs.is_finite() && secs >= 0.0 {
+        Some(secs)
+    } else {
+        None
     }
 }
 
@@ -319,7 +324,9 @@ pub fn build_whisper_cpp_args_with_vad(
     args
 }
 
-/// Escapes a path value for an FFmpeg filtergraph option (`af_whisper`).
+/// Escapes a path value for a single-quoted FFmpeg filtergraph option (`af_whisper`).
+/// Inside `'...'`, FFmpeg Level-1 parsing treats all characters literally except `'` (`'\\\''` emits `\'`);
+/// Level-2 option parsing unescapes `\\`, `\:`, and `\'`.
 fn escape_ffmpeg_filter_value(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut out = String::with_capacity(raw.len() + 8);
@@ -327,11 +334,7 @@ fn escape_ffmpeg_filter_value(path: &Path) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             ':' => out.push_str("\\:"),
-            '\'' => out.push_str("\\'"),
-            '[' => out.push_str("\\["),
-            ']' => out.push_str("\\]"),
-            ',' => out.push_str("\\,"),
-            ';' => out.push_str("\\;"),
+            '\'' => out.push_str("'\\\\\\''"),
             _ => out.push(ch),
         }
     }
@@ -427,8 +430,10 @@ mod tests {
         );
         assert!(flt.starts_with("whisper=model='/models/ggml\\:base.bin'"));
         assert!(flt.contains("language=en"));
-        assert!(flt.contains("destination='/tmp/out\\'s \\[1\\].srt'"));
+        assert!(flt.contains(r"destination='/tmp/out'\\\''s [1].srt'"));
         assert!(flt.ends_with(":format=srt"));
+        assert!(parse_timestamp_secs("NaN:00").is_none());
+        assert!(parse_timestamp_secs("inf:00").is_none());
 
         let flt_vad = build_ffmpeg_whisper_filter_with_vad(
             Path::new("/models/ggml-base.bin"),

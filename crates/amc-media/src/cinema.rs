@@ -1,9 +1,10 @@
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
     DcpConfig, FfmpegCommand, FfmpegProgress, ImageSequenceFormat, ImfConfig, ImfProfile,
-    SmptePackageAsset, TrimPlan, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
-    build_volindex_xml, sha1_base64,
+    Sha1Hasher, SmptePackageAsset, TrimPlan, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
+    build_volindex_xml,
 };
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -14,9 +15,19 @@ fn hash_file_asset(
     uuid: Uuid,
     is_packing_list: bool,
 ) -> Result<SmptePackageAsset, ConversionError> {
-    let bytes = std::fs::read(path)?;
-    let size_bytes = bytes.len() as u64;
-    let sha1_b64 = sha1_base64(&bytes);
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha1Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut size_bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size_bytes += n as u64;
+    }
+    let sha1_b64 = hasher.finalize_base64();
     Ok(SmptePackageAsset {
         uuid,
         filename,
@@ -181,6 +192,7 @@ where
     };
     run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
         p.fraction *= if has_audio { 0.85 } else { 0.95 };
+        p.finished = false;
         on_progress(p);
     })?;
 
@@ -215,10 +227,15 @@ where
             output_path: a_mxf.clone(),
             effective_duration: Some(eff_dur),
         };
-        run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
+        if let Err(err) = run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
             p.fraction = 0.85 + p.fraction * 0.12;
+            p.finished = false;
             on_progress(p);
-        })?;
+        }) {
+            let _ = std::fs::remove_file(&video_mxf);
+            let _ = std::fs::remove_file(&a_mxf);
+            return Err(err);
+        }
         Some(a_mxf)
     } else {
         None
@@ -233,6 +250,11 @@ where
         audio_mxf_opt.as_deref(),
     )?;
 
+    on_progress(FfmpegProgress {
+        fraction: 1.0,
+        finished: true,
+        ..Default::default()
+    });
     Ok(package_dir.to_path_buf())
 }
 
@@ -314,6 +336,7 @@ where
     };
     run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
         p.fraction *= if has_audio { 0.85 } else { 0.95 };
+        p.finished = false;
         on_progress(p);
     })?;
 
@@ -348,10 +371,15 @@ where
             output_path: a_mxf.clone(),
             effective_duration: Some(eff_dur),
         };
-        run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
+        if let Err(err) = run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
             p.fraction = 0.85 + p.fraction * 0.12;
+            p.finished = false;
             on_progress(p);
-        })?;
+        }) {
+            let _ = std::fs::remove_file(&video_mxf);
+            let _ = std::fs::remove_file(&a_mxf);
+            return Err(err);
+        }
         Some(a_mxf)
     } else {
         None
@@ -366,6 +394,11 @@ where
         audio_mxf_opt.as_deref(),
     )?;
 
+    on_progress(FfmpegProgress {
+        fraction: 1.0,
+        finished: true,
+        ..Default::default()
+    });
     Ok(package_dir.to_path_buf())
 }
 
@@ -384,6 +417,7 @@ pub fn run_image_sequence_export<F>(
 where
     F: FnMut(FfmpegProgress),
 {
+    let existed_before = seq_dir.exists();
     std::fs::create_dir_all(seq_dir)?;
     let pattern = seq_dir.join(format!("frame_%05d.{}", format.extension()));
     let eff_dur = trim.effective_duration(source_duration);
@@ -407,7 +441,12 @@ where
         output_path: pattern,
         effective_duration: eff_dur,
     };
-    run_conversion(ffmpeg_path, &cmd, cancel, on_progress)?;
+    if let Err(err) = run_conversion(ffmpeg_path, &cmd, cancel, on_progress) {
+        if matches!(err, ConversionError::Cancelled) && !existed_before {
+            let _ = std::fs::remove_dir_all(seq_dir);
+        }
+        return Err(err);
+    }
     Ok(seq_dir.to_path_buf())
 }
 

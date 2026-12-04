@@ -60,9 +60,21 @@ pub struct UploadView {
     detected_remotes: Vec<String>,
     remote_input: Entity<InputState>,
     path_input: Entity<InputState>,
+    syncing_inputs: bool,
+    pending_input_sync: bool,
     jobs: Vec<UploadJob>,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for UploadView {
+    fn drop(&mut self) {
+        for job in &self.jobs {
+            if job.status == UploadStatus::Uploading {
+                job.cancel_flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 impl EventEmitter<UploadEvent> for UploadView {}
@@ -89,6 +101,9 @@ impl UploadView {
         });
 
         let r_sub = cx.subscribe_in(&remote_input, window, |this, state, ev, _, cx| {
+            if this.syncing_inputs {
+                return;
+            }
             if matches!(ev, InputEvent::Change) {
                 this.config.remote_name = state.read(cx).value().trim().to_string();
                 cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
@@ -96,6 +111,9 @@ impl UploadView {
             }
         });
         let p_sub = cx.subscribe_in(&path_input, window, |this, state, ev, _, cx| {
+            if this.syncing_inputs {
+                return;
+            }
             if matches!(ev, InputEvent::Change) {
                 this.config.remote_path = state.read(cx).value().trim().to_string();
                 cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
@@ -109,6 +127,8 @@ impl UploadView {
             detected_remotes: Vec::new(),
             remote_input,
             path_input,
+            syncing_inputs: false,
+            pending_input_sync: false,
             jobs: Vec::new(),
             notice: None,
             _subscriptions: vec![r_sub, p_sub],
@@ -136,6 +156,11 @@ impl UploadView {
         cx: &mut Context<Self>,
     ) {
         self.binaries = binaries;
+        if self.config.remote_name != config.remote_name
+            || self.config.remote_path != config.remote_path
+        {
+            self.pending_input_sync = true;
+        }
         self.config = config;
         self.refresh_remotes(cx);
     }
@@ -285,7 +310,18 @@ impl UploadView {
 }
 
 impl Render for UploadView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_input_sync {
+            self.pending_input_sync = false;
+            self.syncing_inputs = true;
+            let remote = self.config.remote_name.clone();
+            let path = self.config.remote_path.clone();
+            self.remote_input
+                .update(cx, |i, cx| i.set_value(remote, window, cx));
+            self.path_input
+                .update(cx, |i, cx| i.set_value(path, window, cx));
+            self.syncing_inputs = false;
+        }
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
         let theme_border = cx.theme().border;
@@ -698,14 +734,61 @@ impl Render for UploadView {
                                                                 move |this, _, _, cx| {
                                                                     if let Some(j) = this
                                                                         .jobs
-                                                                        .iter()
+                                                                        .iter_mut()
                                                                         .find(|j| j.id == id)
                                                                     {
                                                                         j.cancel_flag.store(
                                                                             true,
                                                                             Ordering::Relaxed,
                                                                         );
+                                                                        j.stage = "Cancelling…".into();
                                                                     }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        matches!(
+                                                            job.status,
+                                                            UploadStatus::Failed
+                                                                | UploadStatus::Cancelled
+                                                        ),
+                                                        |el| {
+                                                            let retry_path = job.local_path.clone();
+                                                            el.child(
+                                                                Button::new(SharedString::from(
+                                                                    format!("rc-retry-{id}"),
+                                                                ))
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label("Retry")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.jobs.retain(|j| {
+                                                                            j.id != id
+                                                                        });
+                                                                        this.enqueue_upload(
+                                                                            retry_path.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(job.status != UploadStatus::Uploading, |el| {
+                                                        el.child(
+                                                            Button::new(SharedString::from(
+                                                                format!("rc-rm-{id}"),
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("×")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.jobs
+                                                                        .retain(|j| j.id != id);
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -733,13 +816,20 @@ impl Render for UploadView {
                                                     Progress::new(SharedString::from(format!(
                                                         "rc-prog-{id}"
                                                     )))
-                                                    .value((job.progress * 100.0) as f32),
+                                                    .value(
+                                                        (job.progress * 100.0).clamp(0.0, 100.0)
+                                                            as f32,
+                                                    ),
                                                 ),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(theme_muted)
+                                                    .text_color(if job.error.is_some() {
+                                                        Hsla::from(rgb(0xfca5a5))
+                                                    } else {
+                                                        theme_muted
+                                                    })
                                                     .truncate()
                                                     .child(caption),
                                             ),

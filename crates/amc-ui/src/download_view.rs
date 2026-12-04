@@ -72,6 +72,16 @@ pub struct DownloadView {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Drop for DownloadView {
+    fn drop(&mut self) {
+        for job in &self.jobs {
+            if job.status == DownloadStatus::Running {
+                job.cancel_flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 impl EventEmitter<DownloadEvent> for DownloadView {}
 
 impl DownloadView {
@@ -179,7 +189,8 @@ impl DownloadView {
         if url.is_empty() {
             return;
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        let url_lower = url.to_ascii_lowercase();
+        if !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
             self.notice = Some("URL must start with http:// or https://".to_string());
             cx.notify();
             return;
@@ -412,7 +423,7 @@ impl Render for DownloadView {
                     )
                     .child(
                         Progress::new(SharedString::from(format!("dl-prog-{id}")))
-                            .value((job.progress * 100.0) as f32),
+                            .value((job.progress * 100.0).clamp(0.0, 100.0) as f32),
                     )
                     .child(
                         div()

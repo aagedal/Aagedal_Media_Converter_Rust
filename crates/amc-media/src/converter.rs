@@ -41,7 +41,9 @@ where
         return Err(ConversionError::Cancelled);
     }
 
-    if let Some(parent) = command.output_path.parent() {
+    if let Some(parent) = command.output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
 
@@ -95,9 +97,13 @@ where
         }
     }
 
-    let status = child.wait()?;
-    finished_flag.store(true, Ordering::Relaxed);
+    // Stop watchdog before reaping `child` so `child_id` cannot be recycled and signalled.
+    finished_flag.store(true, Ordering::Release);
     let _ = watchdog.join();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
@@ -124,8 +130,37 @@ where
     Ok(())
 }
 
+/// Waits for a spawned child process while polling `cancel` cooperatively without any PID-reuse race.
+/// Sends SIGTERM on Unix and escalates to `child.kill()` if the process does not exit promptly.
+pub(crate) fn wait_child_cancellable(
+    child: &mut std::process::Child,
+    cancel: &CancelFlag,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut sigterm_sent_at: Option<std::time::Instant> = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            match sigterm_sent_at {
+                None => {
+                    terminate_pid(child.id());
+                    #[cfg(not(unix))]
+                    let _ = child.kill();
+                    sigterm_sent_at = Some(std::time::Instant::now());
+                }
+                Some(t) if t.elapsed() >= std::time::Duration::from_millis(800) => {
+                    let _ = child.kill();
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 #[cfg(unix)]
-fn terminate_pid(pid: u32) {
+pub(crate) fn terminate_pid(pid: u32) {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -136,7 +171,7 @@ fn terminate_pid(pid: u32) {
 }
 
 #[cfg(not(unix))]
-fn terminate_pid(_pid: u32) {}
+pub(crate) fn terminate_pid(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {

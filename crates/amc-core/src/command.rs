@@ -256,6 +256,17 @@ impl FfmpegCommandBuilder {
             "0.25".into(),
         ];
 
+        // VA-API hardware encoders require initializing the render device before inputs
+        let uses_vaapi = options.hardware_accel == HardwareAccel::Vaapi
+            && matches!(preset, ExportPreset::H264 | ExportPreset::H265);
+        if uses_vaapi {
+            let vaapi_dev = std::env::var("AMC_VAAPI_DEVICE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/dev/dri/renderD128".to_string());
+            args.extend(["-vaapi_device".into(), vaapi_dev]);
+        }
+
         // Input-side seek when trimming
         if let Some(start) = trim.start {
             args.push("-ss".into());
@@ -304,11 +315,20 @@ impl FfmpegCommandBuilder {
             Self::inject_crop_filter(&mut args, &crop_filter);
         }
 
-        // Inject hard subtitle burn-in filter at the end of `-vf`
+        // Inject hard subtitle burn-in filter into `-vf`
         if preset.supports_video_filters()
             && let Some(sub) = subtitle.filter(|s| s.mode == SubtitleMode::BurnIn)
         {
             Self::append_video_filter(&mut args, &sub.ffmpeg_burn_filter());
+        }
+
+        // Upload frames to VA-API hardware surfaces at the end of `-vf` (after crop & subtitle burn-in)
+        if uses_vaapi {
+            let upload_clause = match preset {
+                ExportPreset::H265 => "format=p010|nv12,hwupload",
+                _ => "format=nv12,hwupload",
+            };
+            Self::append_video_filter(&mut args, upload_clause);
         }
 
         // Map soft-mux subtitle stream if attached
@@ -411,6 +431,10 @@ impl FfmpegCommandBuilder {
         }
 
         if routing.mute_all || enabled.is_empty() {
+            // AudioOnly already emits `-vn`; adding `-an` would leave zero output streams.
+            if preset == ExportPreset::AudioOnly {
+                return;
+            }
             // Strip existing audio codec/bitrate flags so FFmpeg doesn't warn on `-an`
             let mut j = 0;
             while j < args.len() {
@@ -497,7 +521,15 @@ impl FfmpegCommandBuilder {
         if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
             && vf_idx + 1 < args.len()
         {
-            args[vf_idx + 1] = format!("{},{vf_clause}", args[vf_idx + 1]);
+            let existing = &args[vf_idx + 1];
+            // For GIF palettegen/paletteuse chains, insert new filters BEFORE `split[s0][s1]`
+            // so filters (like subtitle burn-in) operate on true-color frames rather than `pal8`.
+            if let Some(split_pos) = existing.find(",split[s0][s1]") {
+                let (before, after) = existing.split_at(split_pos);
+                args[vf_idx + 1] = format!("{before},{vf_clause}{after}");
+            } else {
+                args[vf_idx + 1] = format!("{existing},{vf_clause}");
+            }
         } else {
             args.push("-vf".into());
             args.push(vf_clause.to_string());
@@ -1304,15 +1336,30 @@ pub fn resolve_output_path_with_template(
         });
 
     let ext = preset.output_extension(options, Some(source));
+    let is_dir_preset = matches!(
+        preset,
+        ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
+    );
     let candidate = output_dir.join(format!("{stem}.{ext}"));
+    let collision_path = |p: &Path| -> PathBuf {
+        if is_dir_preset {
+            p.with_extension("")
+        } else {
+            p.to_path_buf()
+        }
+    };
 
-    if overwrite || (!candidate.exists() && candidate != source) {
+    // Never allow outputting directly onto the source file path, even when overwrite is enabled.
+    let candidate_target = collision_path(&candidate);
+    if candidate != source && candidate_target != source && (overwrite || !candidate_target.exists())
+    {
         return candidate;
     }
 
     for n in 1..10_000u32 {
         let numbered = output_dir.join(format!("{stem}_{n}.{ext}"));
-        if !numbered.exists() && numbered != source {
+        let numbered_target = collision_path(&numbered);
+        if numbered != source && numbered_target != source && !numbered_target.exists() {
             return numbered;
         }
     }
@@ -1407,5 +1454,71 @@ mod tests {
         assert!(cmd.args[af_idx + 1].contains("loudnorm=I=-23.0"));
         let ca_idx = cmd.args.iter().position(|a| a == "-c:a").unwrap();
         assert_eq!(cmd.args[ca_idx + 1], "aac");
+    }
+
+    #[test]
+    fn vaapi_command_initializes_device_and_hwupload_after_subtitles() {
+        let opts = PresetOptions {
+            hardware_accel: HardwareAccel::Vaapi,
+            ..Default::default()
+        };
+        let mut sub = SubtitleAttachment::new(PathBuf::from("/tmp/sub.srt"));
+        sub.mode = SubtitleMode::BurnIn;
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                subtitle: Some(&sub),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+
+        let dev_idx = cmd.args.iter().position(|a| a == "-vaapi_device").unwrap();
+        let in_idx = cmd.args.iter().position(|a| a == "-i").unwrap();
+        assert!(dev_idx < in_idx);
+        let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
+        let vf = &cmd.args[vf_idx + 1];
+        let sub_pos = vf.find("subtitles=").unwrap();
+        let upload_pos = vf.find("format=nv12,hwupload").unwrap();
+        assert!(sub_pos < upload_pos);
+    }
+
+    #[test]
+    fn resolve_output_never_overwrites_source_and_numbers_existing_dcp_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mp4");
+        std::fs::write(&src, b"data").unwrap();
+
+        let opts = PresetOptions::default();
+        // Even with overwrite=true and template="{name}", must not return `src` itself
+        let out = resolve_output_path_with_template(
+            &src,
+            dir.path(),
+            ExportPreset::H264,
+            &opts,
+            "{name}",
+            None,
+            true,
+        );
+        assert_ne!(out, src);
+
+        // Existing DCP directory collides when overwrite=false
+        std::fs::create_dir_all(dir.path().join("clip_DCP")).unwrap();
+        let dcp_out = resolve_output_path_with_template(
+            &src,
+            dir.path(),
+            ExportPreset::Dcp,
+            &opts,
+            "{name}{suffix}",
+            None,
+            false,
+        );
+        assert_eq!(dcp_out.with_extension(""), dir.path().join("clip_DCP_1"));
     }
 }

@@ -28,7 +28,10 @@ pub use converter::{CancelFlag, ConversionError, ConversionEvent, run_conversion
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use merge::{MergeError, run_merge};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
-pub use probe::{ProbeError, detect_c2pa_presence, probe_file, probe_file_with_bmx};
+pub use probe::{
+    ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,
+    probe_file_with_bmx,
+};
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
     TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,

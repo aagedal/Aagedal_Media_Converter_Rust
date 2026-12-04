@@ -1,0 +1,14 @@
+[package]
+name = "amc-metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust media metadata engine (Rust port of SwiftMediaMetadata): C2PA/JUMBF/CBOR, EXIF, XMP, Sony NRT, MP4/MOV, and Matroska/WebM with zero external binaries."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

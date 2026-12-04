@@ -319,11 +319,22 @@ pub fn render_metadata_viewer(
                         Some((name, meta)) => {
                             render_single_metadata(&name, meta, fg, muted, border, mono)
                         }
-                        None => div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("Add and probe a media file to inspect its full metadata.")
-                            .into_any_element(),
+                        None => {
+                            let is_probing = matches!(
+                                state.left,
+                                Some(CompareTarget::QueueItem(id))
+                                    if items.iter().any(|i| i.id == id && i.metadata.is_none())
+                            );
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(if is_probing {
+                                    "Probing metadata…"
+                                } else {
+                                    "Add and probe a media file to inspect its full metadata."
+                                })
+                                .into_any_element()
+                        }
                     },
                     MetadataMode::Compare => match (left_resolved, right_resolved) {
                         (Some((l_name, l_meta)), Some((r_name, r_meta))) => {
@@ -410,6 +421,11 @@ fn render_single_metadata(
     let mut container_rows = vec![("File", name.to_string())];
     if let Some(f) = &meta.format_long_name {
         container_rows.push(("Format", f.clone()));
+    }
+    if let Some(nf) = &meta.native_format
+        && meta.format_long_name.as_deref() != Some(nf.as_str())
+    {
+        container_rows.push(("Native Format", nf.clone()));
     }
     if let Some(d) = meta.duration {
         container_rows.push(("Duration", format_duration(d)));
@@ -517,9 +533,18 @@ fn render_single_metadata(
         if let Some(fo) = &v.field_order {
             rows.push(("Field Order", fo.clone()));
         }
+        if let Some(interlaced) = v.is_interlaced {
+            rows.push((
+                "Scan Type",
+                if interlaced { "Interlaced" } else { "Progressive" }.to_string(),
+            ));
+        }
         if let Some(hdr) = &v.hdr {
             if let Some(dv) = &hdr.dolby_vision {
                 rows.push(("Dolby Vision", dv.clone()));
+            }
+            if let Some(md) = &hdr.mastering_display {
+                rows.push(("Mastering Display", md.clone()));
             }
             if let Some(cll) = &hdr.content_light_level {
                 rows.push(("Content Light Level", cll.clone()));
@@ -571,14 +596,13 @@ fn render_single_metadata(
     if !meta.subtitle_streams.is_empty() || !meta.data_streams.is_empty() {
         let mut rows = Vec::new();
         for (i, s) in meta.subtitle_streams.iter().enumerate() {
-            let desc = format!(
-                "{} {}",
-                s.codec.as_deref().unwrap_or("unknown"),
-                s.language
-                    .as_deref()
-                    .map(|l| format!("({l})"))
-                    .unwrap_or_default()
-            );
+            let mut desc = s.codec.as_deref().unwrap_or("unknown").to_string();
+            if let Some(lang) = s.language.as_deref() {
+                desc.push_str(&format!(" ({lang})"));
+            }
+            if let Some(title) = s.title.as_deref().filter(|t| !t.is_empty()) {
+                desc.push_str(&format!(" — {title}"));
+            }
             rows.push((
                 if i == 0 { "Subtitle" } else { "Subtitle +" },
                 desc.trim().to_string(),
@@ -639,6 +663,198 @@ fn render_single_metadata(
             }))
             .into_any_element();
         sections.push(section_card("Chapters", border, muted, ch_list));
+    }
+
+    // 5b. C2PA Content Credentials (pure-Rust JUMBF/CBOR manifest details)
+    if let Some(c2pa) = &meta.c2pa_data
+        && let Some(active) = c2pa.active_manifest()
+    {
+        let mut rows = vec![
+            ("Source", c2pa.source.clone()),
+            ("Manifests", c2pa.manifests.len().to_string()),
+            ("Active Label", active.label.clone()),
+        ];
+        if !active.claim.claim_generator.is_empty() {
+            let gen_str = match &active.claim.claim_generator_version {
+                Some(v) => format!("{} ({v})", active.claim.claim_generator),
+                None => active.claim.claim_generator.clone(),
+            };
+            rows.push(("Claim Generator", gen_str));
+        }
+        if let Some(signer) = &active.signature.signer_name {
+            rows.push(("Signer", signer.clone()));
+        }
+        if let Some(alg) = &active.signature.algorithm {
+            rows.push(("Signature Algorithm", alg.clone()));
+        }
+        if let Some(title) = &active.claim.title {
+            rows.push(("Claim Title", title.clone()));
+        }
+        if !active.claim.assertion_labels.is_empty() {
+            rows.push(("Assertions", active.claim.assertion_labels.join(", ")));
+        }
+        if !active.actions.is_empty() {
+            let summary = active
+                .actions
+                .iter()
+                .map(|a| a.action.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            rows.push(("Actions", summary));
+        }
+        let ai_badge = active.is_ai_generated.then(|| {
+            div()
+                .px_2()
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .bg(rgba(0xf59e0b2e))
+                .text_xs()
+                .text_color(rgb(0xfcd34d))
+                .child("Digital Source Type: AI-Generated Content")
+        });
+        sections.push(section_card(
+            "C2PA Content Credentials",
+            border,
+            muted,
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when_some(ai_badge, |el, b| el.child(b))
+                .child(kv_grid(rows, fg, muted, &mono))
+                .into_any_element(),
+        ));
+    }
+
+    // 5c. Camera & Production Metadata (Sony NRT / EXIF / QuickTime / BRAW)
+    if let Some(cam) = &meta.camera {
+        let mut rows = Vec::new();
+        let make_model: Vec<&str> = [cam.make.as_deref(), cam.model.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !make_model.is_empty() {
+            rows.push(("Camera", make_model.join(" ")));
+        }
+        if let Some(sn) = &cam.serial_number {
+            rows.push(("Serial Number", sn.clone()));
+        }
+        if let Some(lens) = &cam.lens_model {
+            rows.push(("Lens", lens.clone()));
+        }
+        if let Some(fw) = &cam.firmware {
+            rows.push(("Firmware", fw.clone()));
+        }
+        if let Some(gamma) = &cam.capture_gamma {
+            rows.push(("Capture Gamma", gamma.clone()));
+        }
+        if let Some(prim) = &cam.capture_color_primaries {
+            rows.push(("Color Primaries", prim.clone()));
+        }
+        if let Some(mode) = &cam.recording_mode {
+            rows.push(("Recording Mode", mode.clone()));
+        }
+        if let Some(fps) = cam.capture_fps {
+            rows.push(("Capture FPS", format!("{fps:.2} fps")));
+        }
+        if let Some(iso) = cam.iso {
+            rows.push(("ISO", iso.to_string()));
+        }
+        if let Some(ei) = cam.exposure_index {
+            rows.push(("Exposure Index", format!("EI {ei}")));
+        }
+        if let Some(angle) = cam.shutter_angle {
+            rows.push(("Shutter Angle", format!("{angle:.1}°")));
+        }
+        if let Some(st) = &cam.shutter_time {
+            rows.push(("Shutter Speed", st.clone()));
+        }
+        if let Some(fnum) = cam.f_number {
+            rows.push(("Aperture", format!("f/{fnum:.1}")));
+        }
+        if let Some(fl) = cam.focal_length_mm {
+            rows.push(("Focal Length", format!("{fl:.1} mm")));
+        }
+        if let Some(wb) = cam.white_balance_k {
+            rows.push(("White Balance", format!("{wb} K")));
+        }
+        if let Some(nd) = &cam.nd_filter {
+            rows.push(("ND Filter", nd.clone()));
+        }
+        let slate: Vec<String> = [
+            cam.reel.as_deref().map(|r| format!("Reel {r}")),
+            cam.scene.as_deref().map(|s| format!("Scene {s}")),
+            cam.take.as_deref().map(|t| format!("Take {t}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !slate.is_empty() {
+            rows.push(("Slate", slate.join(" · ")));
+        }
+        if let (Some(lat), Some(lon)) = (cam.gps_latitude, cam.gps_longitude) {
+            let alt = cam
+                .gps_altitude
+                .map(|a| format!(" ({a:.1} m)"))
+                .unwrap_or_default();
+            rows.push(("GPS Location", format!("{lat:.6}, {lon:.6}{alt}")));
+        }
+        if let Some(cdl) = &cam.asc_cdl
+            && !cdl.is_identity()
+        {
+            rows.push(("ASC CDL", cdl.summary()));
+        }
+        if !rows.is_empty() {
+            sections.push(section_card(
+                "Camera & Production",
+                border,
+                muted,
+                kv_grid(rows, fg, muted, &mono),
+            ));
+        }
+    }
+
+    // 5d. XMP Metadata
+    if let Some(xmp) = &meta.xmp {
+        let mut rows = Vec::new();
+        if let Some(t) = &xmp.title {
+            rows.push(("Title", t.clone()));
+        }
+        if let Some(d) = &xmp.description {
+            rows.push(("Description", d.clone()));
+        }
+        if !xmp.creators.is_empty() {
+            rows.push(("Creators", xmp.creators.join(", ")));
+        }
+        if let Some(r) = &xmp.rights {
+            rows.push(("Rights", r.clone()));
+        }
+        if !xmp.keywords.is_empty() {
+            rows.push(("Keywords", xmp.keywords.join(", ")));
+        }
+        if let Some(rating) = xmp.rating {
+            rows.push(("Rating", format!("{rating} / 5")));
+        }
+        if let Some(label) = &xmp.label {
+            rows.push(("Label", label.clone()));
+        }
+        if let Some(tool) = &xmp.creator_tool {
+            rows.push(("Creator Tool", tool.clone()));
+        }
+        if let Some(dst) = &xmp.digital_source_type {
+            rows.push(("Digital Source Type", dst.clone()));
+        }
+        if let Some(cd) = &xmp.create_date {
+            rows.push(("Create Date", cd.clone()));
+        }
+        if !rows.is_empty() {
+            sections.push(section_card(
+                "XMP Metadata",
+                border,
+                muted,
+                kv_grid(rows, fg, muted, &mono),
+            ));
+        }
     }
 
     // 6. Container Tags

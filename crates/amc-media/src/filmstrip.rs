@@ -22,10 +22,10 @@ pub fn extract_filmstrip_png(
 ) -> Result<Vec<u8>, FilmstripError> {
     let count = frame_count.clamp(2, 16);
     let dur = duration_secs.filter(|d| d.is_finite() && *d > 0.2).unwrap_or(5.0);
-    let fps = (count as f64 / dur).max(0.05);
 
+    // Rational `fps={count}/{dur}` spans the full timeline even for multi-hour clips.
     let vf = format!(
-        "fps={fps:.4},scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={tile_w}:{tile_h},tile={count}x1"
+        "fps={count}/{dur:.3},scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={tile_w}:{tile_h},tile={count}x1"
     );
 
     let output = Command::new(ffmpeg_path)
