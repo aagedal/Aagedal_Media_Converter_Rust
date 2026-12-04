@@ -2,6 +2,7 @@
 # Build and assemble a self-contained Linux bundle containing:
 #   - aagedal-media-converter & aagedal-media-converter-mcp
 #   - bin/ffmpeg & bin/ffprobe (built via packaging/linux/media-build)
+#   - bin/raw2bmx, bin/bmxtranswrap, bin/mxf2raw (BBC bmxtools via packaging/linux/media-build)
 #   - lib/libmpv.so.2 (built via packaging/linux/media-build)
 #   - desktop entry, AppStream metainfo, and icon
 
@@ -17,7 +18,7 @@ usage() {
 Usage: packaging/linux/bundle-linux.sh [OPTIONS]
 
 Options:
-  --media-dir <path>   Path containing bin/{ffmpeg,ffprobe} and lib/libmpv.so.2
+  --media-dir <path>   Path containing bin/{ffmpeg,ffprobe,raw2bmx,bmxtranswrap,mxf2raw} and lib/libmpv.so.2
                        (default: packaging/linux/media-build/dist/<arch>)
   --skip-cargo         Skip running cargo build --release --workspace
   -h, --help           Show this help message
@@ -36,7 +37,14 @@ done
 
 OUT_DIR="${ROOT_DIR}/dist/aagedal-media-converter-linux-${ARCH}"
 
-for req in "${MEDIA_DIR}/bin/ffmpeg" "${MEDIA_DIR}/bin/ffprobe" "${MEDIA_DIR}/lib/libmpv.so.2"; do
+for req in \
+    "${MEDIA_DIR}/bin/ffmpeg" \
+    "${MEDIA_DIR}/bin/ffprobe" \
+    "${MEDIA_DIR}/bin/raw2bmx" \
+    "${MEDIA_DIR}/bin/bmxtranswrap" \
+    "${MEDIA_DIR}/bin/mxf2raw" \
+    "${MEDIA_DIR}/lib/libmpv.so.2" \
+    "${MEDIA_DIR}/models/ggml-silero-v6.2.0.bin"; do
     if [ ! -e "${req}" ]; then
         echo "ERROR: Required bundled media artifact missing: ${req}" >&2
         echo "Run packaging/linux/media-build/build.sh first." >&2
@@ -52,6 +60,7 @@ rm -rf "${OUT_DIR}"
 mkdir -p \
     "${OUT_DIR}/bin" \
     "${OUT_DIR}/lib" \
+    "${OUT_DIR}/models" \
     "${OUT_DIR}/share/applications" \
     "${OUT_DIR}/share/metainfo" \
     "${OUT_DIR}/share/icons/hicolor/scalable/apps"
@@ -61,8 +70,12 @@ install -m755 "${ROOT_DIR}/target/release/aagedal-media-converter-mcp" "${OUT_DI
 
 install -m755 "${MEDIA_DIR}/bin/ffmpeg" "${OUT_DIR}/bin/ffmpeg"
 install -m755 "${MEDIA_DIR}/bin/ffprobe" "${OUT_DIR}/bin/ffprobe"
+install -m755 "${MEDIA_DIR}/bin/raw2bmx" "${OUT_DIR}/bin/raw2bmx"
+install -m755 "${MEDIA_DIR}/bin/bmxtranswrap" "${OUT_DIR}/bin/bmxtranswrap"
+install -m755 "${MEDIA_DIR}/bin/mxf2raw" "${OUT_DIR}/bin/mxf2raw"
 install -m755 "${MEDIA_DIR}/lib/libmpv.so.2" "${OUT_DIR}/lib/libmpv.so.2"
 ln -sf libmpv.so.2 "${OUT_DIR}/lib/libmpv.so"
+install -m644 "${MEDIA_DIR}/models/ggml-silero-v6.2.0.bin" "${OUT_DIR}/models/ggml-silero-v6.2.0.bin"
 
 if [ -f "${MEDIA_DIR}/README.md" ]; then
     install -m644 "${MEDIA_DIR}/README.md" "${OUT_DIR}/MEDIA_BUILD.md"

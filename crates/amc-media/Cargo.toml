@@ -7,6 +7,8 @@ authors.workspace = true
 
 [dependencies]
 amc-core.workspace = true
+candle-core.workspace = true
+candle-nn.workspace = true
 directories.workspace = true
 libloading.workspace = true
 serde.workspace = true

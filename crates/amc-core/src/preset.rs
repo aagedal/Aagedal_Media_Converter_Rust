@@ -643,6 +643,30 @@ pub enum TvFramerateMode {
     I5994,
 }
 
+impl TvFramerateMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Source,
+        Self::P25,
+        Self::P50,
+        Self::I50,
+        Self::P2997,
+        Self::P5994,
+        Self::I5994,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::P25 => "25p",
+            Self::P50 => "50p",
+            Self::I50 => "50i (TFF)",
+            Self::P2997 => "29.97p",
+            Self::P5994 => "59.94p",
+            Self::I5994 => "59.94i (TFF)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TvResolutionLimit {
     R720,
@@ -652,6 +676,17 @@ pub enum TvResolutionLimit {
 }
 
 impl TvResolutionLimit {
+    pub const ALL: &'static [Self] = &[Self::R720, Self::R1080, Self::R2160, Self::Unlimited];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::R720 => "720p",
+            Self::R1080 => "1080p",
+            Self::R2160 => "4K UHD",
+            Self::Unlimited => "Source",
+        }
+    }
+
     pub fn dimensions(self) -> Option<(u32, u32)> {
         match self {
             Self::R720 => Some((1280, 720)),
@@ -706,6 +741,17 @@ pub enum ProxyResolutionLimit {
 }
 
 impl ProxyResolutionLimit {
+    pub const ALL: &'static [Self] = &[Self::R480, Self::R720, Self::R1080, Self::Source];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::R480 => "480p",
+            Self::R720 => "720p",
+            Self::R1080 => "1080p",
+            Self::Source => "Source",
+        }
+    }
+
     pub fn max_short_edge(self) -> Option<u32> {
         match self {
             Self::R480 => Some(480),
@@ -992,6 +1038,69 @@ pub fn parse_shell_args(raw: &str) -> Vec<String> {
     args
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MxfWrapperMode {
+    /// Automatically rewrap broadcast MXF outputs with `bmxtranswrap` when bundled/available.
+    #[default]
+    AutoBmx,
+    /// Use FFmpeg's built-in MXF muxer directly without running `bmxtranswrap`.
+    FfmpegOnly,
+    /// Force `bmxtranswrap -t op1a` (SMPTE OP1a).
+    BmxOp1a,
+    /// Force `bmxtranswrap -t rdd9` (Sony XDCAM / SMPTE RDD 9).
+    BmxRdd9,
+    /// Force `bmxtranswrap -t as11op1a` (AMWA AS-11 OP1a).
+    BmxAs11Op1a,
+    /// Force `bmxtranswrap -t avid` (Avid OP-Atom).
+    BmxAvidOpAtom,
+}
+
+impl MxfWrapperMode {
+    pub const ALL: &'static [Self] = &[
+        Self::AutoBmx,
+        Self::FfmpegOnly,
+        Self::BmxOp1a,
+        Self::BmxRdd9,
+        Self::BmxAs11Op1a,
+        Self::BmxAvidOpAtom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoBmx => "Auto (bmxtools)",
+            Self::FfmpegOnly => "FFmpeg MXF",
+            Self::BmxOp1a => "bmx OP1a",
+            Self::BmxRdd9 => "bmx RDD 9",
+            Self::BmxAs11Op1a => "bmx AS-11",
+            Self::BmxAvidOpAtom => "bmx Avid OP-Atom",
+        }
+    }
+
+    /// Resolves the `bmxtranswrap -t <type>` flavor for a given preset, or `None` for FFmpeg-only.
+    pub fn bmx_type_for_preset(self, preset: ExportPreset) -> Option<&'static str> {
+        match self {
+            Self::FfmpegOnly => None,
+            Self::BmxOp1a => Some("op1a"),
+            Self::BmxRdd9 => Some("rdd9"),
+            Self::BmxAs11Op1a => Some("as11op1a"),
+            Self::BmxAvidOpAtom => Some("avid"),
+            Self::AutoBmx => match preset {
+                ExportPreset::XdcamHd422 => Some("rdd9"),
+                ExportPreset::TvAvcIntra | ExportPreset::DnxHr => Some("op1a"),
+                _ => None,
+            },
+        }
+    }
+}
+
+fn default_dcp_fps() -> u32 {
+    24
+}
+
+fn default_dcp_bitrate_mbps() -> u32 {
+    200
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresetOptions {
     pub hardware_accel: HardwareAccel,
@@ -1006,6 +1115,8 @@ pub struct PresetOptions {
     pub dnxhr_container: DnxHrContainer,
     pub tv_resolution: TvResolutionLimit,
     pub tv_framerate: TvFramerateMode,
+    #[serde(default)]
+    pub mxf_wrapper: MxfWrapperMode,
     pub proxy_codec: ProxyCodec,
     pub proxy_resolution: ProxyResolutionLimit,
     pub stream_copy_container: StreamCopyContainer,
@@ -1026,6 +1137,10 @@ pub struct PresetOptions {
     pub image_sequence_format: ImageSequenceFormat,
     #[serde(default)]
     pub dcp_resolution: DcpResolution,
+    #[serde(default = "default_dcp_fps")]
+    pub dcp_fps: u32,
+    #[serde(default = "default_dcp_bitrate_mbps")]
+    pub dcp_max_bitrate_mbps: u32,
     #[serde(default)]
     pub imf_profile: ImfProfile,
 }
@@ -1045,6 +1160,7 @@ impl Default for PresetOptions {
             dnxhr_container: DnxHrContainer::Mov,
             tv_resolution: TvResolutionLimit::R1080,
             tv_framerate: TvFramerateMode::P50,
+            mxf_wrapper: MxfWrapperMode::default(),
             proxy_codec: ProxyCodec::ProRes,
             proxy_resolution: ProxyResolutionLimit::R1080,
             stream_copy_container: StreamCopyContainer::KeepCurrent,
@@ -1058,6 +1174,8 @@ impl Default for PresetOptions {
             waveform_resolution: WaveformResolution::default(),
             image_sequence_format: ImageSequenceFormat::default(),
             dcp_resolution: DcpResolution::default(),
+            dcp_fps: default_dcp_fps(),
+            dcp_max_bitrate_mbps: default_dcp_bitrate_mbps(),
             imf_profile: ImfProfile::default(),
         }
     }

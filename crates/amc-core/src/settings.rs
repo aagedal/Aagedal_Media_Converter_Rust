@@ -1,5 +1,6 @@
 use crate::filename::DEFAULT_FILENAME_TEMPLATE;
 use crate::preset::{ExportPreset, PresetOptions};
+use crate::transcription::{TranscriptFormat, WhisperModel};
 use crate::upload::RcloneConfig;
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
@@ -64,11 +65,37 @@ pub struct AppSettings {
     #[serde(default)]
     pub ffprobe_path_override: Option<PathBuf>,
     #[serde(default)]
+    pub mpv_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub raw2bmx_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub bmxtranswrap_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub mxf2raw_path_override: Option<PathBuf>,
+    #[serde(default)]
     pub ytdlp_path_override: Option<PathBuf>,
     #[serde(default)]
     pub whisper_path_override: Option<PathBuf>,
     #[serde(default)]
     pub whisper_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub whisper_model: WhisperModel,
+    #[serde(default = "default_whisper_language")]
+    pub whisper_language: String,
+    #[serde(default)]
+    pub whisper_format: TranscriptFormat,
+    #[serde(default)]
+    pub whisper_translate_to_english: bool,
+    #[serde(default = "default_true")]
+    pub whisper_vad_enabled: bool,
+    #[serde(default)]
+    pub silero_vad_model_override: Option<PathBuf>,
+    #[serde(default = "default_vad_threshold")]
+    pub whisper_vad_threshold: f32,
+    #[serde(default)]
+    pub wav2vec2_enabled: bool,
+    #[serde(default)]
+    pub wav2vec2_model_dir: Option<PathBuf>,
     #[serde(default)]
     pub rclone_path_override: Option<PathBuf>,
     #[serde(default)]
@@ -77,6 +104,14 @@ pub struct AppSettings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_whisper_language() -> String {
+    "auto".to_string()
+}
+
+fn default_vad_threshold() -> f32 {
+    0.5
 }
 
 fn default_filename_template() -> String {
@@ -99,9 +134,22 @@ impl Default for AppSettings {
             ytdlp_auto_enqueue: true,
             ffmpeg_path_override: None,
             ffprobe_path_override: None,
+            mpv_path_override: None,
+            raw2bmx_path_override: None,
+            bmxtranswrap_path_override: None,
+            mxf2raw_path_override: None,
             ytdlp_path_override: None,
             whisper_path_override: None,
             whisper_model_path: None,
+            whisper_model: WhisperModel::default(),
+            whisper_language: default_whisper_language(),
+            whisper_format: TranscriptFormat::default(),
+            whisper_translate_to_english: false,
+            whisper_vad_enabled: true,
+            silero_vad_model_override: None,
+            whisper_vad_threshold: 0.5,
+            wav2vec2_enabled: false,
+            wav2vec2_model_dir: None,
             rclone_path_override: None,
             rclone: RcloneConfig::default(),
         }

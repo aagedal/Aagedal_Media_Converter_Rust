@@ -8,7 +8,11 @@ source "${SCRIPT_DIR}/../config.sh"
 
 FFMPEG="${ARCH_DIST_DIR}/bin/ffmpeg"
 FFPROBE="${ARCH_DIST_DIR}/bin/ffprobe"
+RAW2BMX="${ARCH_DIST_DIR}/bin/raw2bmx"
+BMXTRANSWRAP="${ARCH_DIST_DIR}/bin/bmxtranswrap"
+MXF2RAW="${ARCH_DIST_DIR}/bin/mxf2raw"
 LIBMPV="${ARCH_DIST_DIR}/lib/libmpv.so.2"
+SILERO_VAD="${ARCH_DIST_DIR}/models/ggml-silero-v${SILERO_VAD_VERSION}.bin"
 
 echo "=== Verifying Linux (${ARCH}) Media Bundle ==="
 
@@ -77,11 +81,31 @@ for sym in mpv_create mpv_initialize mpv_terminate_destroy mpv_render_context_cr
 done
 echo "All required libmpv symbols exported."
 
+for bmx_bin in "${RAW2BMX}" "${BMXTRANSWRAP}" "${MXF2RAW}"; do
+    if [ ! -x "${bmx_bin}" ]; then
+        echo "FAIL: Missing bmxtools executable ${bmx_bin}" >&2
+        exit 1
+    fi
+    echo "Checking $(basename "${bmx_bin}"):"
+    "${bmx_bin}" --version | head -n 1 || true
+    verify_linux_elf_deps "${bmx_bin}"
+    echo "  ldd OK"
+done
+echo "All required bmxtools binaries verified (raw2bmx, bmxtranswrap, mxf2raw)."
+
+if [ ! -s "${SILERO_VAD}" ]; then
+    echo "FAIL: Missing Silero VAD model ${SILERO_VAD}" >&2
+    exit 1
+fi
+echo "Silero VAD model present: ${SILERO_VAD} ($(stat -c%s "${SILERO_VAD}") bytes)"
+
 echo ""
 echo "=== Dynamic Dependencies ==="
 echo "--- ffmpeg ---"
 ldd "${FFMPEG}"
 echo "--- libmpv.so.2 ---"
 ldd "${LIBMPV}"
+echo "--- bmxtranswrap ---"
+ldd "${BMXTRANSWRAP}"
 echo ""
 echo "PASS: Linux media bundle verified!"

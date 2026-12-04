@@ -6,9 +6,11 @@ use amc_core::{
     YtDlpQuality, resolve_output_path_with_template, suggest_non_silent_trim,
 };
 use amc_media::{
-    MediaBinaries, analyze_loudness, detect_silence, ffmpeg_supports_filter, measure_video_quality,
-    probe_file, run_conversion, run_dcp_package, run_download, run_image_sequence_export,
-    run_imf_package, run_merge, run_rclone_upload, run_transcription,
+    MediaBinaries, align_segments_with_wav2vec2, analyze_loudness, detect_silence,
+    ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf,
+    measure_video_quality, probe_file, probe_file_with_bmx, rewrap_mxf_in_place, run_conversion,
+    run_dcp_package, run_download, run_image_sequence_export, run_imf_package, run_merge,
+    run_rclone_upload, run_transcription,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -127,8 +129,19 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "check_binaries",
-            "description": "Report discovered local paths and capabilities for ffmpeg, ffprobe, mpv, yt-dlp, whisper, rclone, and libvmaf.",
+            "description": "Report discovered local paths and capabilities for ffmpeg, ffprobe, bmxtools (raw2bmx, bmxtranswrap, mxf2raw), mpv, yt-dlp, whisper, rclone, af_whisper, and libvmaf.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "inspect_mxf",
+            "description": "Inspect broadcast MXF metadata (operational pattern, SMPTE ULs, AS-11, start timecode, track layout) using bundled BBC mxf2raw.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to an MXF file." }
+                },
+                "required": ["path"]
+            }
         },
         {
             "name": "probe_media",
@@ -236,7 +249,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "transcribe_media",
-            "description": "Transcribe speech from a media file using local Whisper CLI into SRT, WebVTT, or plain text.",
+            "description": "Transcribe speech from a media file using local Whisper (built-in FFmpeg af_whisper + Silero VAD or Whisper CLI) with optional wav2vec2 CTC word-level forced alignment.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -246,9 +259,27 @@ fn tool_definitions() -> Value {
                     "model_path": { "type": "string" },
                     "language": { "type": "string" },
                     "format": { "type": "string", "description": "srt, vtt, or txt" },
-                    "translate_to_english": { "type": "boolean" }
+                    "translate_to_english": { "type": "boolean" },
+                    "vad_enabled": { "type": "boolean", "description": "Enable bundled Silero VAD speech gating (default true)." },
+                    "vad_threshold": { "type": "number", "description": "Silero VAD probability threshold 0.05-0.95 (default 0.5)." },
+                    "wav2vec2_align": { "type": "boolean", "description": "Run pure-Rust Candle wav2vec2 CTC forced alignment for word-level timestamps." },
+                    "wav2vec2_model_dir": { "type": "string", "description": "Path to HuggingFace wav2vec2/MMS folder (config.json, vocab.json, *.safetensors)." }
                 },
                 "required": ["input_path"]
+            }
+        },
+        {
+            "name": "align_transcript",
+            "description": "Perform pure-Rust Candle wav2vec2 CTC forced alignment on an SRT file against a media file to produce millisecond-accurate word timestamps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string", "description": "Absolute path to the audio/video file." },
+                    "srt_path": { "type": "string", "description": "Absolute path to an existing SRT transcript to align." },
+                    "model_dir": { "type": "string", "description": "HuggingFace wav2vec2/MMS safetensors directory." },
+                    "write_srt": { "type": "boolean", "description": "Overwrite srt_path with refined segment timings (default false)." }
+                },
+                "required": ["input_path", "srt_path"]
             }
         },
         {
@@ -331,15 +362,39 @@ fn dispatch_tool(
                 .ffmpeg
                 .as_deref()
                 .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
+            let ff_whisper = binaries
+                .ffmpeg
+                .as_deref()
+                .is_some_and(ffmpeg_supports_whisper);
             Ok(json!({
                 "ffmpeg": binaries.ffmpeg.as_ref().map(|p| p.display().to_string()),
                 "ffprobe": binaries.ffprobe.as_ref().map(|p| p.display().to_string()),
+                "raw2bmx": binaries.raw2bmx.as_ref().map(|p| p.display().to_string()),
+                "bmxtranswrap": binaries.bmxtranswrap.as_ref().map(|p| p.display().to_string()),
+                "mxf2raw": binaries.mxf2raw.as_ref().map(|p| p.display().to_string()),
                 "mpv": binaries.mpv.as_ref().map(|p| p.display().to_string()),
                 "yt_dlp": binaries.yt_dlp.as_ref().map(|p| p.display().to_string()),
                 "whisper": binaries.whisper.as_ref().map(|p| p.display().to_string()),
                 "rclone": binaries.rclone.as_ref().map(|p| p.display().to_string()),
+                "silero_vad_model": binaries.silero_vad.as_ref().map(|p| p.display().to_string()),
+                "wav2vec2_backend": "candle-pure-rust",
+                "wav2vec2_model_dir": find_local_wav2vec2_model(settings.wav2vec2_model_dir.as_deref())
+                    .map(|p| p.display().to_string()),
+                "ffmpeg_whisper_supported": ff_whisper,
                 "libvmaf_supported": vmaf,
             }))
+        }
+        "inspect_mxf" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let mxf2raw = binaries
+                .mxf2raw
+                .as_deref()
+                .ok_or("mxf2raw (bmxtools) binary not found")?;
+            let summary = inspect_mxf(mxf2raw, Path::new(path)).map_err(|e| e.to_string())?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())
         }
         "probe_media" => {
             let path = args
@@ -350,7 +405,8 @@ fn dispatch_tool(
                 .ffprobe
                 .as_deref()
                 .ok_or("ffprobe binary not found")?;
-            let meta = probe_file(ffprobe, Path::new(path)).map_err(|e| e.to_string())?;
+            let meta = probe_file_with_bmx(ffprobe, binaries.mxf2raw.as_deref(), Path::new(path))
+                .map_err(|e| e.to_string())?;
             serde_json::to_value(meta).map_err(|e| e.to_string())
         }
         "convert_media" => {
@@ -469,8 +525,9 @@ fn dispatch_tool(
                         &pkg_dir,
                         &DcpConfig {
                             resolution: options.dcp_resolution,
+                            fps: options.dcp_fps,
+                            max_bitrate_mbps: options.dcp_max_bitrate_mbps,
                             content_title: title,
-                            ..Default::default()
                         },
                         &trim,
                         has_audio,
@@ -549,10 +606,31 @@ fn dispatch_tool(
             )
             .map_err(|e| e.to_string())?;
 
-            run_conversion(ffmpeg, &cmd, cancel, |_| {}).map_err(|e| e.to_string())?;
+            run_conversion(ffmpeg, &cmd, cancel.clone(), |_| {}).map_err(|e| e.to_string())?;
+            let mut final_output = output_path;
+            let is_mxf = final_output
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
+            if is_mxf
+                && let Some(clip_type) = options.mxf_wrapper.bmx_type_for_preset(preset)
+                && let Some(bmx_exe) = binaries.bmxtranswrap.as_deref()
+            {
+                let tc = meta_edits_opt
+                    .as_ref()
+                    .and_then(|e| e.timecode_override.as_deref());
+                let clip_name = meta_edits_opt
+                    .as_ref()
+                    .and_then(|e| e.title.as_deref());
+                if let Ok(rewrapped) =
+                    rewrap_mxf_in_place(bmx_exe, &final_output, clip_type, tc, clip_name, cancel, |_| {})
+                {
+                    final_output = rewrapped;
+                }
+            }
             Ok(json!({
                 "status": "done",
-                "output_path": output_path.display().to_string(),
+                "output_path": final_output.display().to_string(),
                 "preset": format!("{preset:?}"),
             }))
         }
@@ -758,10 +836,10 @@ fn dispatch_tool(
                 .ffmpeg
                 .as_deref()
                 .ok_or("ffmpeg binary not found")?;
-            let whisper = binaries
-                .whisper
-                .as_deref()
-                .ok_or("Whisper CLI binary not found")?;
+            let whisper = binaries.whisper.as_deref();
+            if whisper.is_none() && !ffmpeg_supports_whisper(ffmpeg) {
+                return Err("Neither Whisper CLI nor FFmpeg af_whisper filter is available".into());
+            }
             let out_dir = args
                 .get("output_dir")
                 .and_then(Value::as_str)
@@ -797,6 +875,27 @@ fn dispatch_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 format,
+                vad_enabled: args
+                    .get("vad_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(settings.whisper_vad_enabled),
+                vad_model_path: settings.silero_vad_model_override.clone(),
+                vad_threshold: args
+                    .get("vad_threshold")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .unwrap_or(settings.whisper_vad_threshold),
+                vad_min_speech_ms: 100,
+                vad_min_silence_ms: 500,
+                wav2vec2_enabled: args
+                    .get("wav2vec2_align")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(settings.wav2vec2_enabled),
+                wav2vec2_model_dir: args
+                    .get("wav2vec2_model_dir")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .or_else(|| settings.wav2vec2_model_dir.clone()),
             };
             let res = run_transcription(
                 ffmpeg,
@@ -812,8 +911,56 @@ fn dispatch_tool(
                 "status": "done",
                 "output_path": res.output_path.display().to_string(),
                 "srt_path": res.srt_path.display().to_string(),
+                "vad_used": res.vad_used,
+                "wav2vec2_aligned_words": res.wav2vec2_aligned_words,
                 "segment_count": res.segments.len(),
                 "segments": res.segments,
+            }))
+        }
+        "align_transcript" => {
+            let input_str = args
+                .get("input_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing `input_path`")?;
+            let srt_str = args
+                .get("srt_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing `srt_path`")?;
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let explicit_dir = args
+                .get("model_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .or_else(|| settings.wav2vec2_model_dir.clone());
+            let model_dir = find_local_wav2vec2_model(explicit_dir.as_deref())
+                .ok_or("Valid HuggingFace wav2vec2 model directory not found")?;
+            let raw_srt = std::fs::read_to_string(srt_str).map_err(|e| e.to_string())?;
+            let mut segments = amc_core::parse_srt(&raw_srt);
+            let aligned_words = align_segments_with_wav2vec2(
+                ffmpeg,
+                &model_dir,
+                Path::new(input_str),
+                &mut segments,
+                cancel,
+                |_, _| {},
+            )
+            .map_err(|e| e.to_string())?;
+            if args
+                .get("write_srt")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                std::fs::write(srt_str, amc_core::format_srt(&segments))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(json!({
+                "status": "done",
+                "aligned_words": aligned_words,
+                "segment_count": segments.len(),
+                "segments": segments,
             }))
         }
         "upload_rclone" => {

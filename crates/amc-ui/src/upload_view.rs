@@ -129,6 +129,17 @@ impl UploadView {
         self.refresh_remotes(cx);
     }
 
+    pub fn sync_config(
+        &mut self,
+        binaries: MediaBinaries,
+        config: RcloneConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.binaries = binaries;
+        self.config = config;
+        self.refresh_remotes(cx);
+    }
+
     pub fn refresh_remotes(&mut self, cx: &mut Context<Self>) {
         let Some(rclone) = self.binaries.rclone.clone() else {
             self.detected_remotes.clear();
