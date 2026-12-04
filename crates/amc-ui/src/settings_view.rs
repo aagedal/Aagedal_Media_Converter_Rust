@@ -1,14 +1,22 @@
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
-    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer,
-    DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ProResProfile, render_filename_stem,
+    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
+    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
+    ImfProfile, LoudnessConfig, LoudnessTarget, MxfWrapperMode, ProResProfile, ProxyCodec,
+    ProxyResolutionLimit, StreamCopyContainer, TranscriptFormat, TvFramerateMode,
+    TvResolutionLimit, WaveformColor, WaveformResolution, WaveformStyle, WhisperModel,
+    YtDlpQuality, render_filename_stem,
 };
-use amc_media::{MediaBinaries, probe_tool_version};
+use amc_media::{
+    MediaBinaries, ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model,
+    probe_tool_version,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -16,6 +24,7 @@ pub enum SettingsTab {
     Presets,
     CustomSlots,
     WatchFolder,
+    Integrations,
     Tools,
 }
 
@@ -25,6 +34,7 @@ impl SettingsTab {
         Self::Presets,
         Self::CustomSlots,
         Self::WatchFolder,
+        Self::Integrations,
         Self::Tools,
     ];
 
@@ -34,6 +44,7 @@ impl SettingsTab {
             Self::Presets => "Presets & Hardware",
             Self::CustomSlots => "Custom FFmpeg Slots",
             Self::WatchFolder => "Watch Folder",
+            Self::Integrations => "Web, Cloud & Whisper",
             Self::Tools => "Tools & Diagnostics",
         }
     }
@@ -50,9 +61,41 @@ pub enum SettingsEvent {
 pub struct ToolVersions {
     pub ffmpeg: Option<String>,
     pub ffprobe: Option<String>,
+    pub raw2bmx: Option<String>,
+    pub bmxtranswrap: Option<String>,
+    pub mxf2raw: Option<String>,
     pub ytdlp: Option<String>,
     pub mpv: Option<String>,
+    pub whisper: Option<String>,
+    pub rclone: Option<String>,
+    pub ffmpeg_whisper_ok: bool,
+    pub ffmpeg_vmaf_ok: bool,
 }
+
+#[derive(Clone, Copy)]
+enum BinaryOverrideTarget {
+    Ffmpeg,
+    Ffprobe,
+    Mpv,
+    Raw2bmx,
+    Bmxtranswrap,
+    Mxf2raw,
+    YtDlp,
+    Whisper,
+    Rclone,
+    WhisperModel,
+    SileroVad,
+}
+
+const WHISPER_LANGS: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("en", "English"),
+    ("nb", "Norwegian"),
+    ("de", "German"),
+    ("fr", "French"),
+    ("es", "Spanish"),
+    ("ja", "Japanese"),
+];
 
 pub struct SettingsView {
     tab: SettingsTab,
@@ -62,11 +105,17 @@ pub struct SettingsView {
     versions: ToolVersions,
     active_slot: usize,
     syncing_inputs: bool,
+    watch_warning: Option<String>,
     filename_template_input: Entity<InputState>,
     custom_name_input: Entity<InputState>,
     custom_suffix_input: Entity<InputState>,
     custom_ext_input: Entity<InputState>,
     custom_args_input: Entity<InputState>,
+    loud_lufs_input: Entity<InputState>,
+    loud_lra_input: Entity<InputState>,
+    loud_tp_input: Entity<InputState>,
+    rclone_remote_input: Entity<InputState>,
+    rclone_path_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,6 +161,33 @@ impl SettingsView {
             let mut s = InputState::new(window, cx)
                 .placeholder("-c:v libx264 -crf 20 -c:a aac -b:a 192k");
             s.set_value(slot0.ffmpeg_args.clone(), window, cx);
+            s
+        });
+
+        let loud_lufs_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("-16.0");
+            s.set_value(format!("{:.1}", settings.preset_options.loudness.target_lufs), window, cx);
+            s
+        });
+        let loud_lra_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("9.0");
+            s.set_value(format!("{:.1}", settings.preset_options.loudness.target_lra), window, cx);
+            s
+        });
+        let loud_tp_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("-1.0");
+            s.set_value(format!("{:.1}", settings.preset_options.loudness.target_tp), window, cx);
+            s
+        });
+
+        let rclone_remote_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Remote name (e.g. s3, gdrive)");
+            s.set_value(settings.rclone.remote_name.clone(), window, cx);
+            s
+        });
+        let rclone_path_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Remote folder (e.g. deliveries)");
+            s.set_value(settings.rclone.remote_path.clone(), window, cx);
             s
         });
 
@@ -164,6 +240,50 @@ impl SettingsView {
                 this.commit(cx);
             }
         });
+        let sub_lufs = cx.subscribe_in(&loud_lufs_input, window, |this, state, event, _, cx| {
+            if !this.syncing_inputs
+                && matches!(event, InputEvent::Change)
+                && let Ok(v) = state.read(cx).value().trim().parse::<f64>()
+            {
+                this.settings.preset_options.loudness.target = LoudnessTarget::Custom;
+                this.settings.preset_options.loudness.target_lufs = v.clamp(-70.0, -5.0);
+                this.commit(cx);
+            }
+        });
+        let sub_lra = cx.subscribe_in(&loud_lra_input, window, |this, state, event, _, cx| {
+            if !this.syncing_inputs
+                && matches!(event, InputEvent::Change)
+                && let Ok(v) = state.read(cx).value().trim().parse::<f64>()
+            {
+                this.settings.preset_options.loudness.target = LoudnessTarget::Custom;
+                this.settings.preset_options.loudness.target_lra = v.clamp(1.0, 50.0);
+                this.commit(cx);
+            }
+        });
+        let sub_tp = cx.subscribe_in(&loud_tp_input, window, |this, state, event, _, cx| {
+            if !this.syncing_inputs
+                && matches!(event, InputEvent::Change)
+                && let Ok(v) = state.read(cx).value().trim().parse::<f64>()
+            {
+                this.settings.preset_options.loudness.target = LoudnessTarget::Custom;
+                this.settings.preset_options.loudness.target_tp = v.clamp(-9.0, 0.0);
+                this.commit(cx);
+            }
+        });
+        let sub_rc_rem =
+            cx.subscribe_in(&rclone_remote_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs && matches!(event, InputEvent::Change) {
+                    this.settings.rclone.remote_name = state.read(cx).value().trim().to_string();
+                    this.commit(cx);
+                }
+            });
+        let sub_rc_path =
+            cx.subscribe_in(&rclone_path_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs && matches!(event, InputEvent::Change) {
+                    this.settings.rclone.remote_path = state.read(cx).value().trim().to_string();
+                    this.commit(cx);
+                }
+            });
 
         let mut view = Self {
             tab: SettingsTab::General,
@@ -173,12 +293,29 @@ impl SettingsView {
             versions: ToolVersions::default(),
             active_slot: 0,
             syncing_inputs: false,
+            watch_warning: None,
             filename_template_input,
             custom_name_input,
             custom_suffix_input,
             custom_ext_input,
             custom_args_input,
-            _subscriptions: vec![sub_tpl, sub_name, sub_suffix, sub_ext, sub_args],
+            loud_lufs_input,
+            loud_lra_input,
+            loud_tp_input,
+            rclone_remote_input,
+            rclone_path_input,
+            _subscriptions: vec![
+                sub_tpl,
+                sub_name,
+                sub_suffix,
+                sub_ext,
+                sub_args,
+                sub_lufs,
+                sub_lra,
+                sub_tp,
+                sub_rc_rem,
+                sub_rc_path,
+            ],
         };
         view.refresh_versions(cx);
         view
@@ -195,15 +332,35 @@ impl SettingsView {
         self.settings = settings;
         self.binaries = binaries;
         self.libmpv_ok = libmpv_ok;
+        self.sync_inputs_from_settings(window, cx);
+        self.load_slot_into_inputs(self.active_slot, window, cx);
+        self.refresh_versions(cx);
+        cx.notify();
+    }
+
+    fn sync_inputs_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.syncing_inputs = true;
         let tpl = self.settings.filename_template.clone();
         self.filename_template_input.update(cx, |i, cx| {
             i.set_value(tpl, window, cx);
         });
+        let loud = &self.settings.preset_options.loudness;
+        let lufs_s = format!("{:.1}", loud.target_lufs);
+        let lra_s = format!("{:.1}", loud.target_lra);
+        let tp_s = format!("{:.1}", loud.target_tp);
+        self.loud_lufs_input
+            .update(cx, |i, cx| i.set_value(lufs_s, window, cx));
+        self.loud_lra_input
+            .update(cx, |i, cx| i.set_value(lra_s, window, cx));
+        self.loud_tp_input
+            .update(cx, |i, cx| i.set_value(tp_s, window, cx));
+        let rc_rem = self.settings.rclone.remote_name.clone();
+        let rc_path = self.settings.rclone.remote_path.clone();
+        self.rclone_remote_input
+            .update(cx, |i, cx| i.set_value(rc_rem, window, cx));
+        self.rclone_path_input
+            .update(cx, |i, cx| i.set_value(rc_path, window, cx));
         self.syncing_inputs = false;
-        self.load_slot_into_inputs(self.active_slot, window, cx);
-        self.refresh_versions(cx);
-        cx.notify();
     }
 
     fn ensure_slots(&mut self) {
@@ -212,7 +369,12 @@ impl SettingsView {
         }
     }
 
-    fn load_slot_into_inputs(&mut self, slot_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_slot_into_inputs(
+        &mut self,
+        slot_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ensure_slots();
         self.active_slot = slot_idx.min(4);
         let slot = self.settings.preset_options.custom_slots[self.active_slot].clone();
@@ -235,12 +397,29 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn commit_and_redetect(&mut self, cx: &mut Context<Self>) {
+        let _ = self.settings.save();
+        self.binaries = MediaBinaries::discover_from_settings(&self.settings);
+        cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
+        cx.emit(SettingsEvent::RedetectBinaries);
+        self.refresh_versions(cx);
+        cx.notify();
+    }
+
     fn refresh_versions(&mut self, cx: &mut Context<Self>) {
         let bins = self.binaries.clone();
         cx.spawn(async move |this, cx| {
             let versions = cx
                 .background_executor()
                 .spawn(async move {
+                    let ffmpeg_whisper_ok = bins
+                        .ffmpeg
+                        .as_deref()
+                        .is_some_and(ffmpeg_supports_whisper);
+                    let ffmpeg_vmaf_ok = bins
+                        .ffmpeg
+                        .as_deref()
+                        .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
                     ToolVersions {
                         ffmpeg: bins
                             .ffmpeg
@@ -250,6 +429,18 @@ impl SettingsView {
                             .ffprobe
                             .as_deref()
                             .and_then(|p| probe_tool_version(p, "-version")),
+                        raw2bmx: bins
+                            .raw2bmx
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--version")),
+                        bmxtranswrap: bins
+                            .bmxtranswrap
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--version")),
+                        mxf2raw: bins
+                            .mxf2raw
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--version")),
                         ytdlp: bins
                             .yt_dlp
                             .as_deref()
@@ -258,6 +449,16 @@ impl SettingsView {
                             .mpv
                             .as_deref()
                             .and_then(|p| probe_tool_version(p, "--version")),
+                        whisper: bins
+                            .whisper
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--version")),
+                        rclone: bins
+                            .rclone
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--version")),
+                        ffmpeg_whisper_ok,
+                        ffmpeg_vmaf_ok,
                     }
                 })
                 .await;
@@ -275,6 +476,7 @@ impl SettingsView {
             FolderTarget::Output => Some(self.settings.output_dir.clone()),
             FolderTarget::Download => Some(self.settings.download_dir.clone()),
             FolderTarget::Watch => self.settings.watch_folder_path.clone(),
+            FolderTarget::Wav2Vec2Model => self.settings.wav2vec2_model_dir.clone(),
         };
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -295,13 +497,80 @@ impl SettingsView {
                     match target {
                         FolderTarget::Output => view.settings.output_dir = dir,
                         FolderTarget::Download => view.settings.download_dir = dir,
-                        FolderTarget::Watch => view.settings.watch_folder_path = Some(dir),
+                        FolderTarget::Watch => {
+                            if dir == view.settings.output_dir {
+                                view.watch_warning = Some(
+                                    "Watch folder cannot match the output folder (would loop)."
+                                        .into(),
+                                );
+                                view.settings.watch_folder_enabled = false;
+                            } else {
+                                view.watch_warning = None;
+                            }
+                            view.settings.watch_folder_path = Some(dir);
+                        }
+                        FolderTarget::Wav2Vec2Model => {
+                            view.settings.wav2vec2_model_dir = Some(dir);
+                        }
                     }
                     view.commit(cx);
                 });
             }
         })
         .detach();
+    }
+
+    fn pick_binary_override(
+        &mut self,
+        title: &'static str,
+        target: BinaryOverrideTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let is_model = matches!(
+            target,
+            BinaryOverrideTarget::WhisperModel | BinaryOverrideTarget::SileroVad
+        );
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut d = rfd::FileDialog::new().set_title(title);
+                    if is_model {
+                        d = d.add_filter("Whisper GGML Model", &["bin"]);
+                    }
+                    d.pick_file()
+                })
+                .await;
+
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.set_binary_override(target, Some(path), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn set_binary_override(
+        &mut self,
+        target: BinaryOverrideTarget,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            BinaryOverrideTarget::Ffmpeg => self.settings.ffmpeg_path_override = path,
+            BinaryOverrideTarget::Ffprobe => self.settings.ffprobe_path_override = path,
+            BinaryOverrideTarget::Mpv => self.settings.mpv_path_override = path,
+            BinaryOverrideTarget::Raw2bmx => self.settings.raw2bmx_path_override = path,
+            BinaryOverrideTarget::Bmxtranswrap => self.settings.bmxtranswrap_path_override = path,
+            BinaryOverrideTarget::Mxf2raw => self.settings.mxf2raw_path_override = path,
+            BinaryOverrideTarget::YtDlp => self.settings.ytdlp_path_override = path,
+            BinaryOverrideTarget::Whisper => self.settings.whisper_path_override = path,
+            BinaryOverrideTarget::Rclone => self.settings.rclone_path_override = path,
+            BinaryOverrideTarget::WhisperModel => self.settings.whisper_model_path = path,
+            BinaryOverrideTarget::SileroVad => self.settings.silero_vad_model_override = path,
+        }
+        self.commit_and_redetect(cx);
     }
 
     fn section_box(&self, title: &str, content: AnyElement, cx: &App) -> AnyElement {
@@ -325,6 +594,18 @@ impl SettingsView {
                     .child(title.to_uppercase()),
             )
             .child(content)
+            .into_any_element()
+    }
+
+    fn pill_row(&self, label: &'static str, btns: Vec<AnyElement>, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(div().w(px(150.0)).text_xs().text_color(muted).child(label))
+            .children(btns)
             .into_any_element()
     }
 
@@ -435,6 +716,28 @@ impl SettingsView {
             cx,
         );
 
+        let default_preset_card = self.section_box(
+            "Default Startup Export Preset",
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(ExportPreset::ALL.iter().copied().map(|preset| {
+                    let active = self.settings.default_preset == preset;
+                    let label = preset.resolved_display_name(&self.settings.preset_options);
+                    let btn = Button::new(SharedString::from(format!("s-defp-{preset:?}")))
+                        .xsmall()
+                        .label(label);
+                    let btn = if active { btn.primary() } else { btn.ghost() };
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.default_preset = preset;
+                        this.commit(cx);
+                    }))
+                }))
+                .into_any_element(),
+            cx,
+        );
+
         let naming_card = self.section_box(
             "Filename Template",
             div()
@@ -467,56 +770,79 @@ impl SettingsView {
         let preserve = self.settings.preset_options.preserve_metadata;
         let overwrite = self.settings.overwrite_existing;
         let behavior_card = self.section_box(
-            "Output Behavior",
+            "Output Behavior & Reset",
             div()
                 .flex()
+                .items_center()
+                .justify_between()
                 .flex_wrap()
-                .gap_6()
+                .gap_4()
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_xs().text_color(muted).child("Metadata:"))
-                        .child({
-                            let b = Button::new("s-meta-keep").xsmall().label("Preserve");
-                            let b = if preserve { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.preset_options.preserve_metadata = true;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let b = Button::new("s-meta-strip").xsmall().label("Strip");
-                            let b = if !preserve { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.preset_options.preserve_metadata = false;
-                                this.commit(cx);
-                            }))
-                        }),
+                        .flex_wrap()
+                        .gap_6()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_xs().text_color(muted).child("Metadata:"))
+                                .child({
+                                    let b = Button::new("s-meta-keep").xsmall().label("Preserve");
+                                    let b = if preserve { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.preserve_metadata = true;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let b = Button::new("s-meta-strip").xsmall().label("Strip");
+                                    let b = if !preserve { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.preserve_metadata = false;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_xs().text_color(muted).child("Existing Files:"))
+                                .child({
+                                    let b = Button::new("s-ov-num")
+                                        .xsmall()
+                                        .label("Auto-Number (_1)");
+                                    let b = if !overwrite { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.overwrite_existing = false;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let b = Button::new("s-ov-yes").xsmall().label("Overwrite");
+                                    let b = if overwrite { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.overwrite_existing = true;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_xs().text_color(muted).child("Existing Files:"))
-                        .child({
-                            let b = Button::new("s-ov-num").xsmall().label("Auto-Number (_1)");
-                            let b = if !overwrite { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.overwrite_existing = false;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let b = Button::new("s-ov-yes").xsmall().label("Overwrite");
-                            let b = if overwrite { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.overwrite_existing = true;
-                                this.commit(cx);
-                            }))
-                        }),
+                    Button::new("s-reset-all")
+                        .ghost()
+                        .xsmall()
+                        .label("Reset All Settings to Defaults")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.settings = AppSettings::default();
+                            this.watch_warning = None;
+                            this.sync_inputs_from_settings(window, cx);
+                            this.load_slot_into_inputs(0, window, cx);
+                            this.commit_and_redetect(cx);
+                        })),
                 )
                 .into_any_element(),
             cx,
@@ -527,6 +853,7 @@ impl SettingsView {
             .flex_col()
             .gap_3()
             .child(folders_card)
+            .child(default_preset_card)
             .child(naming_card)
             .child(behavior_card)
             .into_any_element()
@@ -536,24 +863,13 @@ impl SettingsView {
         let muted = cx.theme().muted_foreground;
         let opts = &self.settings.preset_options;
 
-        let pill_row = |label: &'static str, btns: Vec<AnyElement>| -> AnyElement {
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(div().w(px(140.0)).text_xs().text_color(muted).child(label))
-                .children(btns)
-                .into_any_element()
-        };
-
         let delivery_card = self.section_box(
-            "H.264 / H.265 / AV1 / VP9 Defaults",
+            "H.264 / H.265 / AV1 / VP9 Delivery Defaults",
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(pill_row(
+                .child(self.pill_row(
                     "Hardware Accel",
                     HardwareAccel::all()
                         .iter()
@@ -574,8 +890,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "Container",
                     CodecContainer::ALL
                         .iter()
@@ -596,8 +913,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "Quality (CRF)",
                     CodecQualityLevel::ALL
                         .iter()
@@ -618,9 +936,10 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
-                    "Speed",
+                .child(self.pill_row(
+                    "Encoding Speed",
                     EncodingSpeed::ALL
                         .iter()
                         .copied()
@@ -640,8 +959,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "Max Resolution",
                     CodecResolutionLimit::ALL
                         .iter()
@@ -662,8 +982,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "Audio Codec",
                     CodecAudioFormat::ALL
                         .iter()
@@ -684,8 +1005,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "Audio Bitrate",
                     AudioBitrate::ALL
                         .iter()
@@ -706,18 +1028,139 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
                 .into_any_element(),
             cx,
         );
 
-        let intermediate_card = self.section_box(
-            "Editing, Audio-Only & Animated Still Defaults",
+        let loud_target = opts.loudness.target;
+        let loud_two_pass = opts.loudness.two_pass;
+        let loudness_card = self.section_box(
+            "Loudness Normalization (EBU R128 / ATSC A/85 / Custom)",
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(pill_row(
+                .child(self.pill_row(
+                    "Target Standard",
+                    LoudnessTarget::ALL
+                        .iter()
+                        .copied()
+                        .map(|t| {
+                            let b = Button::new(SharedString::from(format!("sp-lt-{t:?}")))
+                                .xsmall()
+                                .label(t.label());
+                            let b = if loud_target == t {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                let two_pass = this.settings.preset_options.loudness.two_pass;
+                                let mut cfg = if t == LoudnessTarget::Custom {
+                                    let mut c = this.settings.preset_options.loudness.clone();
+                                    c.target = LoudnessTarget::Custom;
+                                    c
+                                } else {
+                                    LoudnessConfig::for_target(t)
+                                };
+                                cfg.two_pass = two_pass;
+                                this.settings.preset_options.loudness = cfg;
+                                this.sync_inputs_from_settings(window, cx);
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .when(opts.loudness.is_enabled(), |el| {
+                    el.child(self.pill_row(
+                        "Pass Mode",
+                        vec![
+                            {
+                                let b = Button::new("sp-l2p-on")
+                                    .xsmall()
+                                    .label("2-Pass Linear (Recommended)");
+                                let b = if loud_two_pass {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.preset_options.loudness.two_pass = true;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            {
+                                let b = Button::new("sp-l2p-off")
+                                    .xsmall()
+                                    .label("Single-Pass Dynamic");
+                                let b = if !loud_two_pass {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.preset_options.loudness.two_pass = false;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                        ],
+                        cx,
+                    ))
+                })
+                .when(loud_target == LoudnessTarget::Custom, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .pt_1()
+                            .child(div().w(px(150.0)).text_xs().text_color(muted).child("Custom Targets"))
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(div().text_xs().text_color(muted).child("Integrated LUFS"))
+                                    .child(Input::new(&self.loud_lufs_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(div().text_xs().text_color(muted).child("LRA (LU)"))
+                                    .child(Input::new(&self.loud_lra_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(div().text_xs().text_color(muted).child("True Peak dBTP"))
+                                    .child(Input::new(&self.loud_tp_input).xsmall()),
+                            ),
+                    )
+                })
+                .into_any_element(),
+            cx,
+        );
+
+        let broadcast_edit_card = self.section_box(
+            "Editing, Proxy & Broadcast MXF Defaults",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
                     "ProRes Profile",
                     ProResProfile::ALL
                         .iter()
@@ -738,8 +1181,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "DNxHR Profile",
                     DnxHrProfile::ALL
                         .iter()
@@ -760,8 +1204,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "DNxHR Container",
                     DnxHrContainer::ALL
                         .iter()
@@ -782,8 +1227,157 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
+                    "TV Resolution",
+                    TvResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let b = Button::new(SharedString::from(format!("sp-tvr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let b = if opts.tv_resolution == r {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.tv_resolution = r;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "TV Frame Rate",
+                    TvFramerateMode::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let b = Button::new(SharedString::from(format!("sp-tvf-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let b = if opts.tv_framerate == f {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.tv_framerate = f;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "MXF Wrapper (bmx)",
+                    MxfWrapperMode::ALL
+                        .iter()
+                        .copied()
+                        .map(|w| {
+                            let b = Button::new(SharedString::from(format!("sp-mxfw-{w:?}")))
+                                .xsmall()
+                                .label(w.label());
+                            let b = if opts.mxf_wrapper == w {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.mxf_wrapper = w;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Proxy Codec",
+                    ProxyCodec::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let b = Button::new(SharedString::from(format!("sp-pxc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let b = if opts.proxy_codec == c {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.proxy_codec = c;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Proxy Resolution",
+                    ProxyResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let b = Button::new(SharedString::from(format!("sp-pxr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let b = if opts.proxy_resolution == r {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.proxy_resolution = r;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Stream Copy Cont.",
+                    StreamCopyContainer::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let b = Button::new(SharedString::from(format!("sp-scc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let b = if opts.stream_copy_container == c {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.stream_copy_container = c;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let cinema_misc_card = self.section_box(
+            "Audio-Only, Stills, Waveform, Image Sequence & Cinema (DCP / IMF)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
                     "Audio Only Format",
                     AudioOnlyFormat::ALL
                         .iter()
@@ -804,8 +1398,9 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
                 ))
-                .child(pill_row(
+                .child(self.pill_row(
                     "Animated Still",
                     AnimatedStillFormat::ALL
                         .iter()
@@ -826,6 +1421,189 @@ impl SettingsView {
                             .into_any_element()
                         })
                         .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Waveform Style",
+                    WaveformStyle::ALL
+                        .iter()
+                        .copied()
+                        .map(|st| {
+                            let b = Button::new(SharedString::from(format!("sp-wfs-{st:?}")))
+                                .xsmall()
+                                .label(st.label());
+                            let b = if opts.waveform_style == st {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_style = st;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Waveform Color",
+                    WaveformColor::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let b = Button::new(SharedString::from(format!("sp-wfc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let b = if opts.waveform_color == c {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_color = c;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Waveform Res.",
+                    WaveformResolution::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let b = Button::new(SharedString::from(format!("sp-wfr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let b = if opts.waveform_resolution == r {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_resolution = r;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Image Sequence",
+                    ImageSequenceFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let b = Button::new(SharedString::from(format!("sp-is-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let b = if opts.image_sequence_format == f {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.image_sequence_format = f;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "DCP Container",
+                    DcpResolution::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let b = Button::new(SharedString::from(format!("sp-dcp-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let b = if opts.dcp_resolution == r {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.dcp_resolution = r;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "DCP Frame Rate",
+                    [24u32, 25, 30, 48]
+                        .into_iter()
+                        .map(|fps| {
+                            let b = Button::new(SharedString::from(format!("sp-dcpfps-{fps}")))
+                                .xsmall()
+                                .label(format!("{fps} fps"));
+                            let b = if opts.dcp_fps == fps {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.dcp_fps = fps;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "DCP Max Bitrate",
+                    [100u32, 150, 200, 250]
+                        .into_iter()
+                        .map(|mbps| {
+                            let b = Button::new(SharedString::from(format!("sp-dcpbr-{mbps}")))
+                                .xsmall()
+                                .label(format!("{mbps} Mbps"));
+                            let b = if opts.dcp_max_bitrate_mbps == mbps {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.dcp_max_bitrate_mbps = mbps;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "IMF Profile",
+                    ImfProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|p| {
+                            let b = Button::new(SharedString::from(format!("sp-imf-{p:?}")))
+                                .xsmall()
+                                .label(p.label());
+                            let b = if opts.imf_profile == p {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.imf_profile = p;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
                 ))
                 .into_any_element(),
             cx,
@@ -836,7 +1614,9 @@ impl SettingsView {
             .flex_col()
             .gap_3()
             .child(delivery_card)
-            .child(intermediate_card)
+            .child(loudness_card)
+            .child(broadcast_edit_card)
+            .child(cinema_misc_card)
             .into_any_element()
     }
 
@@ -860,6 +1640,7 @@ impl SettingsView {
                     div()
                         .flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .children(slot_presets.iter().enumerate().map(|(idx, p)| {
                             let label = p.resolved_display_name(&self.settings.preset_options);
@@ -1003,6 +1784,9 @@ impl SettingsView {
                                 })),
                         ),
                 )
+                .when_some(self.watch_warning.clone(), |el, warn| {
+                    el.child(div().text_xs().text_color(rgb(0xfca5a5)).child(warn))
+                })
                 .child(
                     div()
                         .flex()
@@ -1016,11 +1800,25 @@ impl SettingsView {
                             });
                             let b = if active { b.primary() } else { b.outline() };
                             b.on_click(cx.listener(|this, _, _, cx| {
-                                if this.settings.watch_folder_path.is_some() {
-                                    this.settings.watch_folder_enabled =
-                                        !this.settings.watch_folder_enabled;
+                                let Some(dir) = this.settings.watch_folder_path.as_ref() else {
+                                    this.watch_warning =
+                                        Some("Choose a watch folder first.".into());
+                                    cx.notify();
+                                    return;
+                                };
+                                if *dir == this.settings.output_dir {
+                                    this.watch_warning = Some(
+                                        "Watch folder cannot be the same as the output folder."
+                                            .into(),
+                                    );
+                                    this.settings.watch_folder_enabled = false;
                                     this.commit(cx);
+                                    return;
                                 }
+                                this.watch_warning = None;
+                                this.settings.watch_folder_enabled =
+                                    !this.settings.watch_folder_enabled;
+                                this.commit(cx);
                             }))
                         })
                         .child({
@@ -1048,71 +1846,708 @@ impl SettingsView {
         )
     }
 
+    fn render_integrations_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let ytdlp_card = self.section_box(
+            "Web Downloader (yt-dlp)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
+                    "Default Quality",
+                    YtDlpQuality::ALL
+                        .iter()
+                        .copied()
+                        .map(|q| {
+                            let b = Button::new(SharedString::from(format!("si-ytq-{q:?}")))
+                                .xsmall()
+                                .label(q.label());
+                            let b = if self.settings.ytdlp_quality == q {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.ytdlp_quality = q;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "After Download",
+                    vec![{
+                        let auto = self.settings.ytdlp_auto_enqueue;
+                        let b = Button::new("si-yt-auto").xsmall().label(if auto {
+                            "Auto-Add to Convert Queue: On"
+                        } else {
+                            "Auto-Add to Convert Queue: Off"
+                        });
+                        let b = if auto { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.ytdlp_auto_enqueue = !this.settings.ytdlp_auto_enqueue;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    }],
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let rclone_card = self.section_box(
+            "Cloud Delivery (rclone)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().w(px(150.0)).text_xs().text_color(muted).child("Remote & Folder"))
+                        .child(div().w(px(180.0)).child(Input::new(&self.rclone_remote_input).small()))
+                        .child(div().text_sm().text_color(muted).child(":"))
+                        .child(div().flex_1().child(Input::new(&self.rclone_path_input).small())),
+                )
+                .child(self.pill_row(
+                    "Bandwidth Cap",
+                    [
+                        (None, "Unlimited"),
+                        (Some("5M"), "5 MB/s"),
+                        (Some("20M"), "20 MB/s"),
+                        (Some("50M"), "50 MB/s"),
+                    ]
+                    .into_iter()
+                    .map(|(val, lbl)| {
+                        let active = self.settings.rclone.bandwidth_limit.as_deref() == val;
+                        let b = Button::new(SharedString::from(format!("si-rcbw-{lbl}")))
+                            .xsmall()
+                            .label(lbl);
+                        let b = if active { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.rclone.bandwidth_limit = val.map(str::to_string);
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Transfer Options",
+                    vec![
+                        {
+                            let auto = self.settings.rclone.auto_upload_converted;
+                            let b = Button::new("si-rc-auto").xsmall().label(if auto {
+                                "Auto-Upload Converted: On"
+                            } else {
+                                "Auto-Upload Converted: Off"
+                            });
+                            let b = if auto { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.rclone.auto_upload_converted =
+                                    !this.settings.rclone.auto_upload_converted;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        {
+                            let cs = self.settings.rclone.verify_checksum;
+                            let b = Button::new("si-rc-cs").xsmall().label("Checksum Verify");
+                            let b = if cs { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.rclone.verify_checksum =
+                                    !this.settings.rclone.verify_checksum;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                    ],
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let model_display = self
+            .settings
+            .whisper_model_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Auto-detect in ~/.local/share/whisper or ~/.cache/whisper".into());
+
+        let silero_display = self
+            .binaries
+            .silero_vad
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Not found (run media-build --vad-only)".into());
+
+        let w2v_resolved = find_local_wav2vec2_model(self.settings.wav2vec2_model_dir.as_deref());
+        let w2v_display = self
+            .settings
+            .wav2vec2_model_dir
+            .as_ref()
+            .or(w2v_resolved.as_ref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| {
+                "Choose a HuggingFace wav2vec2 / MMS folder (config.json, vocab.json, *.safetensors)"
+                    .into()
+            });
+
+        let whisper_card = self.section_box(
+            "Local Whisper, Silero VAD & wav2vec2 Forced Alignment",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
+                    "Default Model",
+                    WhisperModel::ALL
+                        .iter()
+                        .copied()
+                        .map(|m| {
+                            let b = Button::new(SharedString::from(format!("si-wm-{m:?}")))
+                                .xsmall()
+                                .label(m.label());
+                            let b = if self.settings.whisper_model == m {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.whisper_model = m;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Default Language",
+                    WHISPER_LANGS
+                        .iter()
+                        .copied()
+                        .map(|(code, lbl)| {
+                            let b = Button::new(SharedString::from(format!("si-wl-{code}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if self.settings.whisper_language == code {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.whisper_language = code.to_string();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Output Format",
+                    TranscriptFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|fmt| {
+                            let b = Button::new(SharedString::from(format!("si-wf-{fmt:?}")))
+                                .xsmall()
+                                .label(fmt.label());
+                            let b = if self.settings.whisper_format == fmt {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.whisper_format = fmt;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .chain(std::iter::once({
+                            let tr = self.settings.whisper_translate_to_english;
+                            let b = Button::new("si-wtr").xsmall().label("Translate → EN");
+                            let b = if tr { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.whisper_translate_to_english =
+                                    !this.settings.whisper_translate_to_english;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        }))
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Silero VAD",
+                    vec![
+                        {
+                            let en = self.settings.whisper_vad_enabled;
+                            let b = Button::new("si-vad-en").xsmall().label(if en {
+                                "VAD Gating: On"
+                            } else {
+                                "VAD Gating: Off"
+                            });
+                            let b = if en { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.whisper_vad_enabled =
+                                    !this.settings.whisper_vad_enabled;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        {
+                            let active = (self.settings.whisper_vad_threshold - 0.30).abs() < 0.05;
+                            let b = Button::new("si-vad-t30").xsmall().label("Sens. 0.30");
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.whisper_vad_threshold = 0.30;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        {
+                            let active = (self.settings.whisper_vad_threshold - 0.50).abs() < 0.05;
+                            let b = Button::new("si-vad-t50").xsmall().label("Balanced 0.50");
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.whisper_vad_threshold = 0.50;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        {
+                            let active = (self.settings.whisper_vad_threshold - 0.70).abs() < 0.05;
+                            let b = Button::new("si-vad-t70").xsmall().label("Strict 0.70");
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.whisper_vad_threshold = 0.70;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                    ],
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "wav2vec2 Alignment",
+                    vec![{
+                        let en = self.settings.wav2vec2_enabled;
+                        let b = Button::new("si-w2v-en").xsmall().label(if en {
+                            "Word-Level CTC Alignment: On"
+                        } else {
+                            "Word-Level CTC Alignment: Off"
+                        });
+                        let b = if en { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.wav2vec2_enabled = !this.settings.wav2vec2_enabled;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    }],
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pt_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Whisper GGML Model File (.bin)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(fg)
+                                        .child(model_display),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("si-wmodel-pick")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Choose .bin…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_binary_override(
+                                                "Select Whisper GGML Model (.bin)",
+                                                BinaryOverrideTarget::WhisperModel,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(self.settings.whisper_model_path.is_some(), |el| {
+                                    el.child(
+                                        Button::new("si-wmodel-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_binary_override(
+                                                    BinaryOverrideTarget::WhisperModel,
+                                                    None,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Silero VAD Model (bundled ggml-silero-v6.2.0.bin)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(if self.binaries.silero_vad.is_some() {
+                                            Hsla::from(rgb(0x86efac))
+                                        } else {
+                                            fg
+                                        })
+                                        .child(silero_display),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("si-vad-pick")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Override…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_binary_override(
+                                                "Select Silero VAD GGML Model (.bin)",
+                                                BinaryOverrideTarget::SileroVad,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(self.settings.silero_vad_model_override.is_some(), |el| {
+                                    el.child(
+                                        Button::new("si-vad-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_binary_override(
+                                                    BinaryOverrideTarget::SileroVad,
+                                                    None,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("wav2vec2 / MMS Model Folder (Candle pure-Rust)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono)
+                                        .text_color(if w2v_resolved.is_some() {
+                                            Hsla::from(rgb(0x86efac))
+                                        } else {
+                                            muted
+                                        })
+                                        .child(w2v_display),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("si-w2v-pick")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Choose Folder…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_folder(
+                                                "Select HuggingFace wav2vec2 Model Directory",
+                                                FolderTarget::Wav2Vec2Model,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(self.settings.wav2vec2_model_dir.is_some(), |el| {
+                                    el.child(
+                                        Button::new("si-w2v-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.wav2vec2_model_dir = None;
+                                                this.commit(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(ytdlp_card)
+            .child(rclone_card)
+            .child(whisper_card)
+            .into_any_element()
+    }
+
     fn render_tools_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
 
-        let rows: Vec<(&str, Option<String>, Option<String>)> = vec![
-            (
-                "ffmpeg",
-                self.binaries
+        struct ToolRow {
+            id: &'static str,
+            name: &'static str,
+            path: Option<String>,
+            version: Option<String>,
+            override_target: Option<BinaryOverrideTarget>,
+            is_overridden: bool,
+        }
+
+        let whisper_status_path = self
+            .binaries
+            .whisper
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .or_else(|| {
+                self.versions
+                    .ffmpeg_whisper_ok
+                    .then(|| "Built-in FFmpeg af_whisper filter (bundled)".to_string())
+            });
+
+        let rows: Vec<ToolRow> = vec![
+            ToolRow {
+                id: "ffmpeg",
+                name: "ffmpeg",
+                path: self
+                    .binaries
                     .ffmpeg
                     .as_ref()
                     .map(|p| p.display().to_string()),
-                self.versions.ffmpeg.clone(),
-            ),
-            (
-                "ffprobe",
-                self.binaries
+                version: self.versions.ffmpeg.clone(),
+                override_target: Some(BinaryOverrideTarget::Ffmpeg),
+                is_overridden: self.settings.ffmpeg_path_override.is_some(),
+            },
+            ToolRow {
+                id: "ffprobe",
+                name: "ffprobe",
+                path: self
+                    .binaries
                     .ffprobe
                     .as_ref()
                     .map(|p| p.display().to_string()),
-                self.versions.ffprobe.clone(),
-            ),
-            (
-                "yt-dlp",
-                self.binaries
-                    .yt_dlp
+                version: self.versions.ffprobe.clone(),
+                override_target: Some(BinaryOverrideTarget::Ffprobe),
+                is_overridden: self.settings.ffprobe_path_override.is_some(),
+            },
+            ToolRow {
+                id: "raw2bmx",
+                name: "raw2bmx (bmxtools)",
+                path: self
+                    .binaries
+                    .raw2bmx
                     .as_ref()
                     .map(|p| p.display().to_string()),
-                self.versions.ytdlp.clone(),
-            ),
-            (
-                "mpv CLI",
-                self.binaries.mpv.as_ref().map(|p| p.display().to_string()),
-                self.versions.mpv.clone(),
-            ),
-            (
-                "whisper (transcription)",
-                self.binaries
-                    .whisper
+                version: self.versions.raw2bmx.clone(),
+                override_target: Some(BinaryOverrideTarget::Raw2bmx),
+                is_overridden: self.settings.raw2bmx_path_override.is_some(),
+            },
+            ToolRow {
+                id: "bmxtranswrap",
+                name: "bmxtranswrap (bmxtools)",
+                path: self
+                    .binaries
+                    .bmxtranswrap
                     .as_ref()
                     .map(|p| p.display().to_string()),
-                None,
-            ),
-            (
-                "rclone (cloud upload)",
-                self.binaries
-                    .rclone
+                version: self.versions.bmxtranswrap.clone(),
+                override_target: Some(BinaryOverrideTarget::Bmxtranswrap),
+                is_overridden: self.settings.bmxtranswrap_path_override.is_some(),
+            },
+            ToolRow {
+                id: "mxf2raw",
+                name: "mxf2raw (bmxtools)",
+                path: self
+                    .binaries
+                    .mxf2raw
                     .as_ref()
                     .map(|p| p.display().to_string()),
-                None,
-            ),
-            (
-                "libmpv (embedded)",
-                if self.libmpv_ok {
+                version: self.versions.mxf2raw.clone(),
+                override_target: Some(BinaryOverrideTarget::Mxf2raw),
+                is_overridden: self.settings.mxf2raw_path_override.is_some(),
+            },
+            ToolRow {
+                id: "libmpv",
+                name: "libmpv (embedded preview)",
+                path: if self.libmpv_ok {
                     Some("Loaded via runtime FFI (MPV_RENDER_API_TYPE_SW)".to_string())
                 } else {
                     None
                 },
-                None,
-            ),
+                version: None,
+                override_target: None,
+                is_overridden: false,
+            },
+            ToolRow {
+                id: "mpv",
+                name: "mpv CLI",
+                path: self.binaries.mpv.as_ref().map(|p| p.display().to_string()),
+                version: self.versions.mpv.clone(),
+                override_target: Some(BinaryOverrideTarget::Mpv),
+                is_overridden: self.settings.mpv_path_override.is_some(),
+            },
+            ToolRow {
+                id: "ytdlp",
+                name: "yt-dlp (web downloads)",
+                path: self
+                    .binaries
+                    .yt_dlp
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.ytdlp.clone(),
+                override_target: Some(BinaryOverrideTarget::YtDlp),
+                is_overridden: self.settings.ytdlp_path_override.is_some(),
+            },
+            ToolRow {
+                id: "whisper",
+                name: "whisper (speech-to-text)",
+                path: whisper_status_path,
+                version: self.versions.whisper.clone(),
+                override_target: Some(BinaryOverrideTarget::Whisper),
+                is_overridden: self.settings.whisper_path_override.is_some(),
+            },
+            ToolRow {
+                id: "silero_vad",
+                name: "Silero VAD model (ggml)",
+                path: self
+                    .binaries
+                    .silero_vad
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self
+                    .binaries
+                    .silero_vad
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| format!("{} KB GGML model", m.len() / 1024)),
+                override_target: Some(BinaryOverrideTarget::SileroVad),
+                is_overridden: self.settings.silero_vad_model_override.is_some(),
+            },
+            ToolRow {
+                id: "wav2vec2",
+                name: "wav2vec2 forced aligner (Candle)",
+                path: Some(
+                    find_local_wav2vec2_model(self.settings.wav2vec2_model_dir.as_deref())
+                        .map(|p| format!("Built-in Candle engine · Model: {}", p.display()))
+                        .unwrap_or_else(|| {
+                            "Built-in Candle engine ready (select model folder in Web, Cloud & Whisper)"
+                                .to_string()
+                        }),
+                ),
+                version: Some("Pure-Rust Wav2Vec2ForCTC + Viterbi CTC aligner".to_string()),
+                override_target: None,
+                is_overridden: false,
+            },
+            ToolRow {
+                id: "rclone",
+                name: "rclone (cloud delivery)",
+                path: self
+                    .binaries
+                    .rclone
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.rclone.clone(),
+                override_target: Some(BinaryOverrideTarget::Rclone),
+                is_overridden: self.settings.rclone_path_override.is_some(),
+            },
         ];
 
         let cfg_path = AppSettings::config_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Unavailable".to_string());
+
+        let caps_summary = format!(
+            "FFmpeg built-in filters:  af_whisper: {}  ·  libvmaf: {}",
+            if self.versions.ffmpeg_whisper_ok {
+                "enabled"
+            } else {
+                "absent"
+            },
+            if self.versions.ffmpeg_vmaf_ok {
+                "enabled"
+            } else {
+                "absent"
+            }
+        );
 
         self.section_box(
             "Bundled & System Media Tools",
@@ -1120,8 +2555,11 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .children(rows.into_iter().map(|(name, path, version)| {
-                    let ok = path.is_some();
+                .child(div().text_xs().text_color(rgb(0x93c5fd)).child(caps_summary))
+                .children(rows.into_iter().map(|row| {
+                    let ok = row.path.is_some();
+                    let target = row.override_target;
+                    let row_name = row.name;
                     div()
                         .p_2()
                         .rounded(px(6.0))
@@ -1136,22 +2574,74 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(name),
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child(row.name),
+                                        )
+                                        .when(row.is_overridden, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0x2563eb44))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .child("Custom Path"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(if ok {
-                                            rgb(0x86efac)
-                                        } else {
-                                            rgb(0xfca5a5)
-                                        })
-                                        .child(if ok { "Detected" } else { "Not Found" }),
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if ok {
+                                                    rgb(0x86efac)
+                                                } else {
+                                                    rgb(0xfca5a5)
+                                                })
+                                                .child(if ok { "Detected" } else { "Not Found" }),
+                                        )
+                                        .when_some(target, |el, tgt| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "tool-ov-{}",
+                                                    row.id
+                                                )))
+                                                .outline()
+                                                .xsmall()
+                                                .label("Override…")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.pick_binary_override(row_name, tgt, cx);
+                                                })),
+                                            )
+                                            .when(row.is_overridden, |el| {
+                                                el.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "tool-clr-{}",
+                                                        row.id
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Reset")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_binary_override(tgt, None, cx);
+                                                    })),
+                                                )
+                                            })
+                                        }),
                                 ),
                         )
                         .child(
@@ -1159,9 +2649,12 @@ impl SettingsView {
                                 .text_xs()
                                 .font_family(mono.clone())
                                 .text_color(muted)
-                                .child(path.unwrap_or_else(|| "Install or set AMC_*_PATH".into())),
+                                .child(
+                                    row.path
+                                        .unwrap_or_else(|| "Install or set AMC_*_PATH".into()),
+                                ),
                         )
-                        .when_some(version, |el, v| {
+                        .when_some(row.version, |el, v| {
                             el.child(
                                 div()
                                     .text_xs()
@@ -1191,8 +2684,11 @@ impl SettingsView {
                                 .xsmall()
                                 .label("Re-Detect Binaries")
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.binaries =
+                                        MediaBinaries::discover_from_settings(&this.settings);
                                     cx.emit(SettingsEvent::RedetectBinaries);
                                     this.refresh_versions(cx);
+                                    cx.notify();
                                 })),
                         ),
                 )
@@ -1207,6 +2703,7 @@ enum FolderTarget {
     Output,
     Download,
     Watch,
+    Wav2Vec2Model,
 }
 
 impl Render for SettingsView {
@@ -1219,6 +2716,7 @@ impl Render for SettingsView {
             SettingsTab::Presets => self.render_presets_tab(cx),
             SettingsTab::CustomSlots => self.render_custom_slots_tab(cx),
             SettingsTab::WatchFolder => self.render_watch_tab(cx),
+            SettingsTab::Integrations => self.render_integrations_tab(cx),
             SettingsTab::Tools => self.render_tools_tab(cx),
         };
 

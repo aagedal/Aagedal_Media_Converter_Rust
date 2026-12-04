@@ -3,7 +3,9 @@ use amc_core::{
     format_txt, format_vtt,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, TranscriptionError, find_local_whisper_model, run_transcription,
+    CancelFlag, MediaBinaries, TranscriptionError, align_segments_with_wav2vec2,
+    ffmpeg_supports_whisper, find_local_wav2vec2_model, find_local_whisper_model,
+    resolve_silero_vad_model, run_transcription,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -29,6 +31,7 @@ pub enum TranscriptionEvent {
         item_id: QueueItemId,
         srt_path: PathBuf,
     },
+    ConfigChanged(WhisperConfig),
     ModelPathChanged(Option<PathBuf>),
     Close,
 }
@@ -45,6 +48,7 @@ const LANGUAGES: &[(&str, &str)] = &[
 
 pub struct TranscriptionView {
     binaries: MediaBinaries,
+    ffmpeg_whisper_ok: bool,
     output_dir: PathBuf,
     items: Vec<TranscribeItemOption>,
     selected_item_id: Option<QueueItemId>,
@@ -67,19 +71,21 @@ impl TranscriptionView {
     pub fn new(
         binaries: MediaBinaries,
         output_dir: PathBuf,
-        model_path: Option<PathBuf>,
+        config: WhisperConfig,
         _cx: &mut Context<Self>,
     ) -> Self {
+        let ffmpeg_whisper_ok = binaries
+            .ffmpeg
+            .as_deref()
+            .is_some_and(ffmpeg_supports_whisper);
         Self {
             binaries,
+            ffmpeg_whisper_ok,
             output_dir,
             items: Vec::new(),
             selected_item_id: None,
             custom_file_path: None,
-            config: WhisperConfig {
-                model_path,
-                ..Default::default()
-            },
+            config,
             is_running: false,
             progress: 0.0,
             stage: String::new(),
@@ -91,6 +97,27 @@ impl TranscriptionView {
         }
     }
 
+    pub fn sync_settings(
+        &mut self,
+        binaries: MediaBinaries,
+        output_dir: PathBuf,
+        config: WhisperConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let ff_changed = self.binaries.ffmpeg != binaries.ffmpeg;
+        self.binaries = binaries;
+        if ff_changed {
+            self.ffmpeg_whisper_ok = self
+                .binaries
+                .ffmpeg
+                .as_deref()
+                .is_some_and(ffmpeg_supports_whisper);
+        }
+        self.output_dir = output_dir;
+        self.config = config;
+        cx.notify();
+    }
+
     pub fn sync_from_app(
         &mut self,
         binaries: MediaBinaries,
@@ -99,7 +126,15 @@ impl TranscriptionView {
         focus_id: Option<QueueItemId>,
         cx: &mut Context<Self>,
     ) {
+        let ff_changed = self.binaries.ffmpeg != binaries.ffmpeg;
         self.binaries = binaries;
+        if ff_changed {
+            self.ffmpeg_whisper_ok = self
+                .binaries
+                .ffmpeg
+                .as_deref()
+                .is_some_and(ffmpeg_supports_whisper);
+        }
         self.output_dir = output_dir;
         self.items = items;
         if let Some(id) = focus_id
@@ -162,6 +197,135 @@ impl TranscriptionView {
         .detach();
     }
 
+    fn pick_wav2vec2_dir(&mut self, cx: &mut Context<Self>) {
+        let initial = self.config.wav2vec2_model_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut d =
+                        rfd::FileDialog::new().set_title("Select HuggingFace wav2vec2 Model Folder");
+                    if let Some(dir) = initial
+                        && dir.is_dir()
+                    {
+                        d = d.set_directory(&dir);
+                    }
+                    d.pick_folder()
+                })
+                .await;
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.config.wav2vec2_model_dir = Some(dir);
+                    view.config.wav2vec2_enabled = true;
+                    cx.emit(TranscriptionEvent::ConfigChanged(view.config.clone()));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_standalone_wav2vec2_align(&mut self, cx: &mut Context<Self>) {
+        if self.is_running || self.segments.is_empty() {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(input) = self.active_file() else {
+            self.notice = Some("Select a clip to align.".into());
+            cx.notify();
+            return;
+        };
+        let Some(model_dir) = find_local_wav2vec2_model(self.config.wav2vec2_model_dir.as_deref())
+        else {
+            self.notice = Some(
+                "Choose a HuggingFace wav2vec2 / MMS model folder (config.json, vocab.json, *.safetensors)."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let mut segs = self.segments.clone();
+        let srt_path = self.last_srt_path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.is_running = true;
+        self.progress = 0.0;
+        self.stage = "Loading wav2vec2 (Candle)…".into();
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = mpsc::channel();
+            let worker_cancel = cancel.clone();
+            let worker = cx.background_executor().spawn(async move {
+                let count = align_segments_with_wav2vec2(
+                    &ffmpeg,
+                    &model_dir,
+                    &input,
+                    &mut segs,
+                    worker_cancel,
+                    |frac, stage| {
+                        let _ = tx.send((frac, stage));
+                    },
+                )?;
+                if let Some(p) = srt_path.as_deref() {
+                    let _ = std::fs::write(p, amc_core::format_srt(&segs));
+                }
+                Ok::<(Vec<TranscriptSegment>, usize), amc_media::Wav2Vec2Error>((segs, count))
+            });
+
+            let poll_this = this.clone();
+            let poll_task = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let mut latest = None;
+                    while let Ok(p) = rx.try_recv() {
+                        latest = Some(p);
+                    }
+                    if let Some((frac, stage)) = latest {
+                        let ok = poll_this.update(cx, |view, cx| {
+                            view.progress = frac;
+                            view.stage = stage;
+                            cx.notify();
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let result = worker.await;
+            drop(poll_task);
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                match result {
+                    Ok((aligned_segs, word_count)) => {
+                        view.progress = 1.0;
+                        view.segments = aligned_segs;
+                        view.notice = Some(format!(
+                            "wav2vec2 CTC alignment complete ({word_count} words aligned)."
+                        ));
+                    }
+                    Err(err) => {
+                        view.notice = Some(format!("wav2vec2 alignment failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_transcription(&mut self, cx: &mut Context<Self>) {
         if self.is_running {
             return;
@@ -171,14 +335,15 @@ impl TranscriptionView {
             cx.notify();
             return;
         };
-        let Some(whisper) = self.binaries.whisper.clone() else {
+        let whisper = self.binaries.whisper.clone();
+        if whisper.is_none() && !self.ffmpeg_whisper_ok {
             self.notice = Some(
-                "Whisper CLI not found (install `whisper-cli` / `whisper.cpp` or OpenAI `whisper` on PATH)."
+                "Whisper backend not found (use bundled FFmpeg with af_whisper or install whisper-cli / whisper)."
                     .into(),
             );
             cx.notify();
             return;
-        };
+        }
         let Some(input) = self.active_file() else {
             self.notice = Some("Select a clip from the queue or choose a file to transcribe.".into());
             cx.notify();
@@ -203,7 +368,7 @@ impl TranscriptionView {
             let worker = cx.background_executor().spawn(async move {
                 run_transcription(
                     &ffmpeg,
-                    &whisper,
+                    whisper.as_deref(),
                     &input,
                     &out_dir,
                     &config,
@@ -291,6 +456,10 @@ impl Render for TranscriptionView {
             .whisper
             .as_ref()
             .map(|p| p.display().to_string())
+            .or_else(|| {
+                self.ffmpeg_whisper_ok
+                    .then(|| "Built-in FFmpeg af_whisper".to_string())
+            })
             .unwrap_or_else(|| "Not detected (install whisper-cli / whisper.cpp)".to_string());
         let resolved_model = find_local_whisper_model(&self.config);
         let model_label = resolved_model
@@ -302,6 +471,8 @@ impl Render for TranscriptionView {
                     self.config.model.ggml_filename()
                 )
             });
+        let resolved_vad = resolve_silero_vad_model(self.config.vad_model_path.as_deref());
+        let resolved_w2v = find_local_wav2vec2_model(self.config.wav2vec2_model_dir.as_deref());
 
         let selected_id = self.selected_item_id;
         let can_attach = selected_id.is_some() && self.last_srt_path.is_some();
@@ -469,6 +640,9 @@ impl Render for TranscriptionView {
                                         let btn = if active { btn.primary() } else { btn.ghost() };
                                         btn.on_click(cx.listener(move |this, _, _, cx| {
                                             this.config.model = m;
+                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                                this.config.clone(),
+                                            ));
                                             cx.notify();
                                         }))
                                     }))
@@ -530,6 +704,9 @@ impl Render for TranscriptionView {
                                         let btn = if active { btn.primary() } else { btn.ghost() };
                                         btn.on_click(cx.listener(move |this, _, _, cx| {
                                             this.config.language = code.to_string();
+                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                                this.config.clone(),
+                                            ));
                                             cx.notify();
                                         }))
                                     }))
@@ -542,8 +719,102 @@ impl Render for TranscriptionView {
                                         btn.on_click(cx.listener(|this, _, _, cx| {
                                             this.config.translate_to_english =
                                                 !this.config.translate_to_english;
+                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                                this.config.clone(),
+                                            ));
                                             cx.notify();
                                         }))
+                                    }),
+                            )
+                            // Silero VAD + wav2vec2 Forced Alignment row
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(90.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("VAD / Align:"),
+                                    )
+                                    .child({
+                                        let en = self.config.vad_enabled;
+                                        let vad_ok = resolved_vad.is_some();
+                                        let label = if en && vad_ok {
+                                            "Silero VAD: On"
+                                        } else if en {
+                                            "Silero VAD: Missing"
+                                        } else {
+                                            "Silero VAD: Off"
+                                        };
+                                        let btn = Button::new("tr-vad-toggle")
+                                            .xsmall()
+                                            .label(label);
+                                        let btn = if en && vad_ok {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.vad_enabled = !this.config.vad_enabled;
+                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                                this.config.clone(),
+                                            ));
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child({
+                                        let en = self.config.wav2vec2_enabled;
+                                        let w2v_ok = resolved_w2v.is_some();
+                                        let label = if en && w2v_ok {
+                                            "wav2vec2 Align: On"
+                                        } else if en {
+                                            "wav2vec2: Pick Model"
+                                        } else {
+                                            "wav2vec2 Align: Off"
+                                        };
+                                        let btn = Button::new("tr-w2v-toggle")
+                                            .xsmall()
+                                            .label(label);
+                                        let btn = if en && w2v_ok {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.wav2vec2_enabled =
+                                                !this.config.wav2vec2_enabled;
+                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                                this.config.clone(),
+                                            ));
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(
+                                        Button::new("tr-w2v-pick")
+                                            .outline()
+                                            .xsmall()
+                                            .label("wav2vec2 Model Folder…")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_wav2vec2_dir(cx);
+                                            })),
+                                    )
+                                    .when_some(resolved_w2v.as_ref(), |el, p| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x86efac))
+                                                .truncate()
+                                                .child(
+                                                    p.file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("wav2vec2")
+                                                        .to_string(),
+                                                ),
+                                        )
                                     }),
                             )
                             // Format & Run row
@@ -584,6 +855,11 @@ impl Render for TranscriptionView {
                                                     btn.on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.config.format = fmt;
+                                                            cx.emit(
+                                                                TranscriptionEvent::ConfigChanged(
+                                                                    this.config.clone(),
+                                                                ),
+                                                            );
                                                             cx.notify();
                                                         },
                                                     ))
@@ -680,6 +956,24 @@ impl Render for TranscriptionView {
                                                 .flex()
                                                 .items_center()
                                                 .gap_2()
+                                                .when(
+                                                    !self.segments.is_empty()
+                                                        && !self.is_running
+                                                        && resolved_w2v.is_some(),
+                                                    |el| {
+                                                        el.child(
+                                                            Button::new("tr-run-align")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label("Align Words (wav2vec2)")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.run_standalone_wav2vec2_align(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                    },
+                                                )
                                                 .child(
                                                     Button::new("tr-copy-txt")
                                                         .outline()
@@ -770,9 +1064,36 @@ impl Render for TranscriptionView {
                                                 .child(
                                                     div()
                                                         .flex_1()
-                                                        .text_xs()
-                                                        .text_color(theme_fg)
-                                                        .child(seg.text.clone()),
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme_fg)
+                                                                .child(seg.text.clone()),
+                                                        )
+                                                        .when(!seg.words.is_empty(), |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_wrap()
+                                                                    .gap(px(4.0))
+                                                                    .children(seg.words.iter().map(|w| {
+                                                                        div()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(rgba(0x3b82f624))
+                                                                            .text_xs()
+                                                                            .text_color(rgb(0x93c5fd))
+                                                                            .child(format!(
+                                                                                "{} ({:.2}s)",
+                                                                                w.word, w.start_secs
+                                                                            ))
+                                                                    })),
+                                                            )
+                                                        }),
                                                 )
                                         })),
                                 ),

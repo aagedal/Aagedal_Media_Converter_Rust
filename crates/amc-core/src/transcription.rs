@@ -1,3 +1,4 @@
+use crate::alignment::AlignedWord;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -84,13 +85,50 @@ impl TranscriptFormat {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WhisperConfig {
     pub model: WhisperModel,
     pub model_path: Option<PathBuf>,
     pub language: String,
     pub translate_to_english: bool,
     pub format: TranscriptFormat,
+    /// Enable Silero VAD speech gating to prevent hallucinations during silence/music.
+    #[serde(default = "default_true")]
+    pub vad_enabled: bool,
+    /// Optional explicit Silero VAD GGML `.bin` model path (falls back to bundled `ggml-silero-v6.2.0.bin`).
+    #[serde(default)]
+    pub vad_model_path: Option<PathBuf>,
+    /// Silero VAD speech probability threshold (`0.0`–`1.0`, default `0.5`).
+    #[serde(default = "default_vad_threshold")]
+    pub vad_threshold: f32,
+    /// Minimum speech segment duration in milliseconds (default `100`).
+    #[serde(default = "default_vad_min_speech_ms")]
+    pub vad_min_speech_ms: u32,
+    /// Minimum silence duration in milliseconds (default `500`).
+    #[serde(default = "default_vad_min_silence_ms")]
+    pub vad_min_silence_ms: u32,
+    /// Enable post-transcription wav2vec2 CTC forced alignment for word-level timestamps.
+    #[serde(default)]
+    pub wav2vec2_enabled: bool,
+    /// Directory containing HuggingFace wav2vec2 files (`config.json`, `vocab.json`, `model.safetensors`).
+    #[serde(default)]
+    pub wav2vec2_model_dir: Option<PathBuf>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_vad_threshold() -> f32 {
+    0.5
+}
+
+fn default_vad_min_speech_ms() -> u32 {
+    100
+}
+
+fn default_vad_min_silence_ms() -> u32 {
+    500
 }
 
 impl Default for WhisperConfig {
@@ -101,6 +139,13 @@ impl Default for WhisperConfig {
             language: "auto".to_string(),
             translate_to_english: false,
             format: TranscriptFormat::Srt,
+            vad_enabled: true,
+            vad_model_path: None,
+            vad_threshold: 0.5,
+            vad_min_speech_ms: 100,
+            vad_min_silence_ms: 500,
+            wav2vec2_enabled: false,
+            wav2vec2_model_dir: None,
         }
     }
 }
@@ -111,6 +156,8 @@ pub struct TranscriptSegment {
     pub start_secs: f64,
     pub end_secs: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<AlignedWord>,
 }
 
 pub fn format_srt_timestamp(secs: f64) -> String {
@@ -181,6 +228,7 @@ pub fn parse_srt(raw: &str) -> Vec<TranscriptSegment> {
             start_secs,
             end_secs,
             text,
+            words: Vec::new(),
         });
     }
     segments
@@ -229,6 +277,17 @@ pub fn build_whisper_cpp_args(
     config: &WhisperConfig,
     model_path: &Path,
 ) -> Vec<String> {
+    build_whisper_cpp_args_with_vad(wav_path, output_prefix, config, model_path, None)
+}
+
+/// Builds CLI arguments for `whisper-cli` / `whisper-cpp` with optional Silero VAD model.
+pub fn build_whisper_cpp_args_with_vad(
+    wav_path: &Path,
+    output_prefix: &Path,
+    config: &WhisperConfig,
+    model_path: &Path,
+    vad_model_path: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "-m".into(),
         model_path.to_string_lossy().into_owned(),
@@ -248,7 +307,73 @@ pub fn build_whisper_cpp_args(
     if config.translate_to_english {
         args.push("-tr".into());
     }
+    if config.vad_enabled
+        && let Some(vad) = vad_model_path
+    {
+        args.push("--vad".into());
+        args.push("-vm".into());
+        args.push(vad.to_string_lossy().into_owned());
+        args.push("-vt".into());
+        args.push(format!("{:.2}", config.vad_threshold.clamp(0.05, 0.95)));
+    }
     args
+}
+
+/// Escapes a path value for an FFmpeg filtergraph option (`af_whisper`).
+fn escape_ffmpeg_filter_value(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str("\\'"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds an FFmpeg `af_whisper` audio filter string for built-in whisper.cpp transcription,
+/// optionally enabling Silero VAD (`vad_model`, `vad_threshold`, speech/silence durations).
+pub fn build_ffmpeg_whisper_filter(
+    model_path: &Path,
+    destination_srt: &Path,
+    config: &WhisperConfig,
+) -> String {
+    build_ffmpeg_whisper_filter_with_vad(model_path, destination_srt, config, None)
+}
+
+pub fn build_ffmpeg_whisper_filter_with_vad(
+    model_path: &Path,
+    destination_srt: &Path,
+    config: &WhisperConfig,
+    vad_model_path: Option<&Path>,
+) -> String {
+    let lang = if config.language.trim().is_empty() {
+        "auto"
+    } else {
+        config.language.trim()
+    };
+    let model = escape_ffmpeg_filter_value(model_path);
+    let dest = escape_ffmpeg_filter_value(destination_srt);
+    let mut flt = format!("whisper=model='{model}':language={lang}:destination='{dest}':format=srt");
+    if config.vad_enabled
+        && let Some(vad) = vad_model_path
+    {
+        let vad_esc = escape_ffmpeg_filter_value(vad);
+        let thresh = config.vad_threshold.clamp(0.05, 0.95);
+        let min_speech_ms = config.vad_min_speech_ms.clamp(20, 10_000);
+        let min_silence_ms = config.vad_min_silence_ms.clamp(0, 10_000);
+        flt.push_str(&format!(
+            ":vad_model='{vad_esc}':vad_threshold={thresh:.2}:vad_min_speech_duration={min_speech_ms}ms:vad_min_silence_duration={min_silence_ms}ms"
+        ));
+    }
+    flt
 }
 
 #[cfg(test)]
@@ -287,5 +412,31 @@ mod tests {
         assert!(args.contains(&"nb".to_string()));
         assert!(args.contains(&"-tr".to_string()));
         assert!(args.contains(&"-osrt".to_string()));
+    }
+
+    #[test]
+    fn builds_ffmpeg_af_whisper_filter_with_escaping() {
+        let cfg = WhisperConfig {
+            language: "en".into(),
+            ..Default::default()
+        };
+        let flt = build_ffmpeg_whisper_filter(
+            Path::new("/models/ggml:base.bin"),
+            Path::new("/tmp/out's [1].srt"),
+            &cfg,
+        );
+        assert!(flt.starts_with("whisper=model='/models/ggml\\:base.bin'"));
+        assert!(flt.contains("language=en"));
+        assert!(flt.contains("destination='/tmp/out\\'s \\[1\\].srt'"));
+        assert!(flt.ends_with(":format=srt"));
+
+        let flt_vad = build_ffmpeg_whisper_filter_with_vad(
+            Path::new("/models/ggml-base.bin"),
+            Path::new("/tmp/out.srt"),
+            &cfg,
+            Some(Path::new("/models/ggml-silero-v6.2.0.bin")),
+        );
+        assert!(flt_vad.contains("vad_model='/models/ggml-silero-v6.2.0.bin'"));
+        assert!(flt_vad.contains("vad_threshold=0.50"));
     }
 }

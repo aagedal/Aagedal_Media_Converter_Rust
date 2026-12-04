@@ -8,11 +8,24 @@ OUT_DIR="${ROOT_DIR}/dist/${APP_NAME}"
 cargo build --release --workspace --manifest-path "${ROOT_DIR}/Cargo.toml"
 
 rm -rf "${OUT_DIR}"
-mkdir -p "${OUT_DIR}/Contents/MacOS" "${OUT_DIR}/Contents/Resources" "${OUT_DIR}/Contents/MacOS/bin"
+mkdir -p "${OUT_DIR}/Contents/MacOS" "${OUT_DIR}/Contents/Resources" "${OUT_DIR}/Contents/Resources/models" "${OUT_DIR}/Contents/MacOS/bin"
 
 cp "${ROOT_DIR}/packaging/macos/Info.plist" "${OUT_DIR}/Contents/Info.plist"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter-mcp" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter-mcp"
 cp "${ROOT_DIR}/assets/icon.svg" "${OUT_DIR}/Contents/Resources/icon.svg"
+
+if [ -n "${AMC_SILERO_VAD_PATH:-}" ] && [ -f "${AMC_SILERO_VAD_PATH}" ]; then
+  cp "${AMC_SILERO_VAD_PATH}" "${OUT_DIR}/Contents/Resources/models/ggml-silero-v6.2.0.bin"
+fi
+
+# Bundle any available media tools (ffmpeg, ffprobe, raw2bmx, bmxtranswrap, mxf2raw)
+for tool in ffmpeg ffprobe raw2bmx bmxtranswrap mxf2raw; do
+  if [ -n "${AMC_BUNDLE_BIN_DIR:-}" ] && [ -x "${AMC_BUNDLE_BIN_DIR}/${tool}" ]; then
+    cp "${AMC_BUNDLE_BIN_DIR}/${tool}" "${OUT_DIR}/Contents/MacOS/bin/${tool}"
+  elif command -v "${tool}" >/dev/null 2>&1; then
+    cp "$(command -v "${tool}")" "${OUT_DIR}/Contents/MacOS/bin/${tool}"
+  fi
+done
 
 echo "Built macOS bundle at: ${OUT_DIR}"

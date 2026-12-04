@@ -118,6 +118,7 @@ refresh_sys_pkgconfig() {
     local allowlist=(
         zlib
         expat
+        uuid
         fontconfig
         libva
         libva-drm
@@ -191,6 +192,8 @@ export NV_CODEC_HEADERS_VERSION="n13.1.15.0"
 export FFMPEG_VERSION="9.1"
 export LIBPLACEBO_VERSION="7.387.0"
 export MPV_VERSION="0.42.0"
+export BMX_VERSION="1.6"
+export SILERO_VAD_VERSION="6.2.0"
 
 # Progress tracking
 export PROGRESS_FILE="${PROGRESS_FILE:-${WORKSPACE}/.build-progress}"
@@ -248,7 +251,7 @@ copy_dist_binary() {
 # and NEVER links libraries from the build prefix or has unresolved symbols.
 verify_linux_elf_deps() {
     local target="$1"
-    local allowed_regex='^(ld-linux|libc\.so|libm\.so|libmvec\.so|libpthread\.so|libdl\.so|librt\.so|libstdc\+\+\.so|libgcc_s\.so|libz\.so|libfontconfig\.so|libexpat\.so|libva\.so|libva-drm\.so|libdrm\.so|libasound\.so|libpulse\.so|libpipewire-0\.3\.so|libatomic\.so)'
+    local allowed_regex='^(ld-linux|libc\.so|libm\.so|libmvec\.so|libpthread\.so|libdl\.so|librt\.so|libstdc\+\+\.so|libgcc_s\.so|libz\.so|libfontconfig\.so|libexpat\.so|libuuid\.so|libva\.so|libva-drm\.so|libdrm\.so|libasound\.so|libpulse\.so|libpipewire-0\.3\.so|libatomic\.so)'
     local bad=()
     local line lib
 
@@ -301,6 +304,8 @@ write_dist_readme() {
     local bin="${out_dir}/bin/ffmpeg"
     local probe="${out_dir}/bin/ffprobe"
     local mpv_lib="${out_dir}/lib/libmpv.so.2"
+    local bmx_transwrap="${out_dir}/bin/bmxtranswrap"
+    local silero_vad="${out_dir}/models/ggml-silero-v${SILERO_VAD_VERSION}.bin"
     local conf
 
     [ -x "${bin}" ] || return 0
@@ -312,14 +317,24 @@ write_dist_readme() {
         echo "- Built: $(date '+%Y-%m-%d %H:%M %Z') on $(uname -srm)"
         echo "- FFmpeg: ${FFMPEG_VERSION} (static codec stack + Aagedal patches)"
         echo "- libmpv: ${MPV_VERSION} (linked statically against FFmpeg ${FFMPEG_VERSION}, libplacebo ${LIBPLACEBO_VERSION}, libass ${LIBASS_VERSION})"
+        echo "- bmxtools: ${BMX_VERSION} (\`raw2bmx\`, \`bmxtranswrap\`, \`mxf2raw\` — static libMXF / libMXF++ / uriparser / expat)"
+        echo "- Silero VAD: v${SILERO_VAD_VERSION} (\`models/ggml-silero-v${SILERO_VAD_VERSION}.bin\`)"
         echo "- License: GPL version 3 or later (no nonfree components)"
         echo ""
         echo "## Artifacts"
         echo ""
         echo "- \`bin/ffmpeg\`"
         echo "- \`bin/ffprobe\`"
+        if [ -x "${bmx_transwrap}" ]; then
+            echo "- \`bin/raw2bmx\`"
+            echo "- \`bin/bmxtranswrap\`"
+            echo "- \`bin/mxf2raw\`"
+        fi
         if [ -f "${mpv_lib}" ]; then
             echo "- \`lib/libmpv.so.2\`"
+        fi
+        if [ -f "${silero_vad}" ]; then
+            echo "- \`models/ggml-silero-v${SILERO_VAD_VERSION}.bin\`"
         fi
         echo ""
         echo "## External libraries"
@@ -330,7 +345,7 @@ write_dist_readme() {
         echo "- Opus (${OPUS_VERSION}), Vorbis (${VORBIS_VERSION}), Ogg (${OGG_VERSION}), LAME (${LAME_VERSION}), FLAC (${FLAC_VERSION}), Theora (${THEORA_VERSION})"
         echo "- libass (${LIBASS_VERSION}), FreeType (${FREETYPE_VERSION}), HarfBuzz (${HARFBUZZ_VERSION}), FriBidi (${FRIBIDI_VERSION})"
         echo "- whisper.cpp (${WHISPER_VERSION}), libvmaf (${VMAF_VERSION}), nv-codec-headers (${NV_CODEC_HEADERS_VERSION})"
-        echo "- libplacebo (${LIBPLACEBO_VERSION}), mpv (${MPV_VERSION})"
+        echo "- libplacebo (${LIBPLACEBO_VERSION}), mpv (${MPV_VERSION}), bmx (${BMX_VERSION})"
         echo ""
         echo "## Dynamic library dependencies (\`ldd\`)"
         echo ""
@@ -341,6 +356,11 @@ write_dist_readme() {
             echo ""
             echo "=== lib/libmpv.so.2 ==="
             ldd "${mpv_lib}"
+        fi
+        if [ -x "${bmx_transwrap}" ]; then
+            echo ""
+            echo "=== bin/bmxtranswrap ==="
+            ldd "${bmx_transwrap}"
         fi
         echo '```'
         echo ""

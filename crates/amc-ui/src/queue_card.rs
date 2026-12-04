@@ -16,6 +16,7 @@ pub struct QueueCardCallbacks {
     pub on_select: QueueCardAction,
     pub on_preview: QueueCardAction,
     pub on_metadata: QueueCardAction,
+    pub on_reveal: QueueCardAction,
     pub on_reset: QueueCardAction,
     pub on_remove: QueueCardAction,
 }
@@ -153,6 +154,7 @@ pub fn render_queue_card(
     let on_select = callbacks.on_select;
     let on_preview = callbacks.on_preview;
     let on_metadata = callbacks.on_metadata;
+    let on_reveal = callbacks.on_reveal;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
 
@@ -423,6 +425,22 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_metadata(id, window, cx);
                                         }),
+                                )
+                                .when(
+                                    item.status == ConversionStatus::Done
+                                        && item.output_path.is_some(),
+                                    |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("reveal-{id}")))
+                                                .outline()
+                                                .xsmall()
+                                                .label("Open Folder")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_reveal(id, window, cx);
+                                                }),
+                                        )
+                                    },
                                 )
                                 .when(item.status.is_terminal(), |el| {
                                     el.child(

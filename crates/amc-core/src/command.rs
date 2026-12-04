@@ -987,6 +987,8 @@ impl FfmpegCommandBuilder {
                     "2".into(),
                     "-flags".into(),
                     "+cgop".into(),
+                    "-sc_threshold".into(),
+                    "1000000000".into(),
                     "-vf".into(),
                     vf,
                     "-r".into(),
@@ -999,6 +1001,8 @@ impl FfmpegCommandBuilder {
                     "pcm_s24le".into(),
                     "-ar".into(),
                     "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
                     "-f".into(),
                     "mxf".into(),
                 ]);

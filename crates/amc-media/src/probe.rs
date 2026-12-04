@@ -126,6 +126,41 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
     Ok(meta)
 }
 
+/// Probes a media file with `ffprobe` and enriches `.mxf` containers with broadcast metadata
+/// from BBC `mxf2raw` when available.
+pub fn probe_file_with_bmx(
+    ffprobe_path: &Path,
+    mxf2raw_path: Option<&Path>,
+    input: &Path,
+) -> Result<MediaMetadata, ProbeError> {
+    let mut meta = probe_file(ffprobe_path, input)?;
+    let is_mxf = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
+    if is_mxf
+        && let Some(mxf2raw) = mxf2raw_path
+        && let Ok(summary) = crate::bmx::inspect_mxf(mxf2raw, input)
+    {
+        if let Some(op) = summary.operational_pattern {
+            meta.tags.insert("bmx.operational_pattern".to_string(), op);
+        }
+        if let Some(clip) = summary.clip_name {
+            meta.tags.insert("bmx.clip_name".to_string(), clip);
+        }
+        if let Some(rate) = summary.edit_rate {
+            meta.tags.insert("bmx.edit_rate".to_string(), rate);
+        }
+        if let Some(tc) = summary.start_timecode {
+            if meta.timecode.is_none() {
+                meta.timecode = Some(tc.clone());
+            }
+            meta.tags.insert("bmx.start_timecode".to_string(), tc);
+        }
+    }
+    Ok(meta)
+}
+
 /// Fast header/tail binary scan for C2PA Content Credentials JUMBF UUID or claim box markers.
 pub fn detect_c2pa_presence(path: &Path) -> C2paStatus {
     // Standard C2PA ISO BMFF / JUMBF UUID: d8fec3d6-1b0e-483c-9297-5828877ec481

@@ -17,8 +17,10 @@ Usage: ./build.sh [OPTIONS]
 Options:
   --clean          Remove sources, build, compiled, dist, and progress before building
   --resume         Continue from last completed component (default)
-  --ffmpeg-only    Build codecs + FFmpeg/ffprobe only (skip libplacebo + libmpv)
+  --ffmpeg-only    Build codecs + FFmpeg/ffprobe only (skip libplacebo, libmpv, bmxtools)
   --mpv-only       Build libplacebo + libmpv (requires FFmpeg already built)
+  --bmx-only       Build BBC bmxtools (raw2bmx, bmxtranswrap, mxf2raw) only
+  --vad-only       Download and bundle Silero VAD GGML model only
   -h, --help       Show this help message
 EOF
 }
@@ -29,6 +31,8 @@ while [ $# -gt 0 ]; do
         --resume) MODE="resume" ;;
         --ffmpeg-only) TARGET="ffmpeg" ;;
         --mpv-only) TARGET="mpv" ;;
+        --bmx-only) TARGET="bmx" ;;
+        --vad-only) TARGET="vad" ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
@@ -40,7 +44,7 @@ source "${SCRIPT_DIR}/config.sh"
 echo "=========================================="
 echo "Aagedal Media Converter — Linux Media Build"
 echo "Architecture: ${ARCH} | CPUs: ${CPU_COUNT}"
-echo "FFmpeg ${FFMPEG_VERSION} + libmpv ${MPV_VERSION}"
+echo "FFmpeg ${FFMPEG_VERSION} + libmpv ${MPV_VERSION} + bmxtools ${BMX_VERSION}"
 echo "=========================================="
 
 if [ "${MODE}" = "clean" ]; then
@@ -77,10 +81,20 @@ MPV_SCRIPTS=(
     "14-mpv.sh"
 )
 
+BMX_SCRIPTS=(
+    "15-bmx.sh"
+)
+
+VAD_SCRIPTS=(
+    "16-silero-vad.sh"
+)
+
 case "${TARGET}" in
-    all) BUILD_SCRIPTS=("${FFMPEG_SCRIPTS[@]}" "${MPV_SCRIPTS[@]}") ;;
+    all) BUILD_SCRIPTS=("${FFMPEG_SCRIPTS[@]}" "${MPV_SCRIPTS[@]}" "${BMX_SCRIPTS[@]}" "${VAD_SCRIPTS[@]}") ;;
     ffmpeg) BUILD_SCRIPTS=("${FFMPEG_SCRIPTS[@]}") ;;
     mpv) BUILD_SCRIPTS=("${MPV_SCRIPTS[@]}") ;;
+    bmx) BUILD_SCRIPTS=("${BMX_SCRIPTS[@]}") ;;
+    vad) BUILD_SCRIPTS=("${VAD_SCRIPTS[@]}") ;;
 esac
 
 for script in "${BUILD_SCRIPTS[@]}"; do

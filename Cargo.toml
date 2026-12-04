@@ -35,3 +35,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3.19"
 smallvec = "1.15"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"

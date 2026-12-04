@@ -1,5 +1,6 @@
 pub mod analytics;
 pub mod binaries;
+pub mod bmx;
 pub mod cinema;
 pub mod converter;
 pub mod filmstrip;
@@ -10,27 +11,37 @@ pub mod thumbnail;
 pub mod transcription;
 pub mod upload;
 pub mod watch_folder;
+pub mod wav2vec2;
 pub mod waveform;
 pub mod ytdlp;
 
 pub use analytics::{
     AnalyticsError, analyze_loudness, detect_silence, ffmpeg_supports_filter, measure_video_quality,
 };
-pub use binaries::{MediaBinaries, probe_tool_version};
+pub use binaries::{MediaBinaries, probe_tool_version, resolve_silero_vad_model};
+pub use bmx::{
+    BmxError, MxfInspectSummary, inspect_mxf, parse_bmx_progress_line, parse_mxf2raw_info,
+    rewrap_mxf_in_place, transwrap_mxf,
+};
 pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
 pub use converter::{CancelFlag, ConversionError, ConversionEvent, run_conversion};
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use merge::{MergeError, run_merge};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
-pub use probe::{ProbeError, detect_c2pa_presence, probe_file};
+pub use probe::{ProbeError, detect_c2pa_presence, probe_file, probe_file_with_bmx};
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
     TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,
-    find_local_whisper_model, parse_whisper_progress_line, run_transcription,
+    ffmpeg_supports_whisper, find_local_whisper_model, parse_whisper_progress_line,
+    run_transcription,
 };
 pub use upload::{
     RcloneProgress, UploadError, list_rclone_remotes, parse_rclone_stats_line, run_rclone_upload,
 };
 pub use watch_folder::{WatchFolderScanner, is_supported_media_file};
+pub use wav2vec2::{
+    Wav2Vec2Error, Wav2Vec2ForCtc, Wav2Vec2ModelConfig, align_segments_with_wav2vec2,
+    extract_f32_mono_16k, find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
+};
 pub use waveform::{WaveformError, extract_waveform_png};
 pub use ytdlp::{YtDlpError, YtDlpProgress, build_ytdlp_args, parse_ytdlp_progress_line, run_download};

@@ -15,15 +15,16 @@ use amc_core::{
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
     ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodingSpeed,
     ExportPreset, FfmpegCommandBuilder, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
-    LoudnessConfig, LoudnessTarget, MergeClip, MetadataEdits, ProResProfile, ProxyCodec,
-    QueueItem, QueueItemId, QueueState, StreamCopyContainer, SubtitleAttachment, SubtitleMode,
-    TrimPlan, WaveformColor, WaveformResolution, WaveformStyle, detect_image_sequence,
-    format_bytes, format_duration, validate_timecode,
+    LoudnessConfig, LoudnessTarget, MergeClip, MetadataEdits, MxfWrapperMode, ProResProfile,
+    ProxyCodec, ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
+    SubtitleAttachment, SubtitleMode, TrimPlan, TvFramerateMode, TvResolutionLimit, WaveformColor,
+    WaveformResolution, WaveformStyle, WhisperConfig, detect_image_sequence, format_bytes,
+    format_duration, validate_timecode,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
-    extract_thumbnail_png, probe_file, run_conversion, run_dcp_package, run_image_sequence_export,
-    run_imf_package,
+    extract_thumbnail_png, probe_file_with_bmx, rewrap_mxf_in_place, run_conversion,
+    run_dcp_package, run_image_sequence_export, run_imf_package,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -63,6 +64,7 @@ pub struct ConverterAppView {
     show_inspector: bool,
     show_preset_drawer: bool,
     show_watch_drawer: bool,
+    show_all_item_overrides: bool,
     metadata_view: MetadataViewState,
     analytics_view: Entity<AnalyticsView>,
     merge_view: Entity<MergeView>,
@@ -78,6 +80,8 @@ pub struct ConverterAppView {
     output_name_input: Entity<InputState>,
     meta_title_input: Entity<InputState>,
     meta_artist_input: Entity<InputState>,
+    meta_album_input: Entity<InputState>,
+    meta_copyright_input: Entity<InputState>,
     meta_comment_input: Entity<InputState>,
     meta_timecode_input: Entity<InputState>,
     syncing_output_input: bool,
@@ -104,11 +108,25 @@ impl ConverterAppView {
                 cx,
             )
         });
+        let whisper_cfg = WhisperConfig {
+            model: settings.whisper_model,
+            model_path: settings.whisper_model_path.clone(),
+            language: settings.whisper_language.clone(),
+            translate_to_english: settings.whisper_translate_to_english,
+            format: settings.whisper_format,
+            vad_enabled: settings.whisper_vad_enabled,
+            vad_model_path: settings.silero_vad_model_override.clone(),
+            vad_threshold: settings.whisper_vad_threshold,
+            vad_min_speech_ms: 100,
+            vad_min_silence_ms: 500,
+            wav2vec2_enabled: settings.wav2vec2_enabled,
+            wav2vec2_model_dir: settings.wav2vec2_model_dir.clone(),
+        };
         let transcription_view = cx.new(|cx| {
             TranscriptionView::new(
                 binaries.clone(),
                 settings.output_dir.clone(),
-                settings.whisper_model_path.clone(),
+                whisper_cfg,
                 cx,
             )
         });
@@ -130,6 +148,9 @@ impl ConverterAppView {
         let meta_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title tag…"));
         let meta_artist_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Artist / Author…"));
+        let meta_album_input = cx.new(|cx| InputState::new(window, cx).placeholder("Album / Project…"));
+        let meta_copyright_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Copyright…"));
         let meta_comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Comment / Description…"));
         let meta_timecode_input =
@@ -160,44 +181,25 @@ impl ConverterAppView {
                 SettingsEvent::Updated(new_settings) => {
                     let watch_dir_changed =
                         this.settings.watch_folder_path != new_settings.watch_folder_path;
+                    let preset_changed =
+                        this.settings.default_preset != new_settings.default_preset;
                     this.settings = (**new_settings).clone();
+                    if preset_changed {
+                        this.selected_preset = this.settings.default_preset;
+                    }
+                    this.binaries = MediaBinaries::discover_from_settings(&this.settings);
                     if watch_dir_changed
                         && let Some(dir) = this.settings.watch_folder_path.as_deref()
                         && let Ok(mut guard) = this.watch_scanner.lock()
                     {
                         guard.seed_existing(dir);
                     }
-                    let bins = this.binaries.clone();
-                    let dl_dir = this.settings.download_dir.clone();
-                    let out_dir = this.settings.output_dir.clone();
-                    let preset_opts = this.settings.preset_options.clone();
-                    let q = this.settings.ytdlp_quality;
-                    let auto = this.settings.ytdlp_auto_enqueue;
-                    this.download_view.update(cx, |dv, cx| {
-                        dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
-                    });
-                    this.merge_view.update(cx, |mv, cx| {
-                        mv.sync_config(bins, out_dir, preset_opts, cx);
-                    });
+                    this.sync_all_child_views(cx);
                     cx.notify();
                 }
                 SettingsEvent::RedetectBinaries => {
                     this.binaries = MediaBinaries::discover_from_settings(&this.settings);
-                    let bins = this.binaries.clone();
-                    let dl_dir = this.settings.download_dir.clone();
-                    let out_dir = this.settings.output_dir.clone();
-                    let preset_opts = this.settings.preset_options.clone();
-                    let q = this.settings.ytdlp_quality;
-                    let auto = this.settings.ytdlp_auto_enqueue;
-                    this.download_view.update(cx, |dv, cx| {
-                        dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
-                    });
-                    this.merge_view.update(cx, |mv, cx| {
-                        mv.sync_config(bins.clone(), out_dir, preset_opts, cx);
-                    });
-                    this.upload_view.update(cx, |uv, cx| {
-                        uv.sync_binaries(bins, cx);
-                    });
+                    this.sync_all_child_views(cx);
                     cx.notify();
                 }
                 SettingsEvent::Close => {
@@ -268,6 +270,19 @@ impl ConverterAppView {
                         this.status_notice = Some("Attached Whisper SRT subtitles to clip.".into());
                         cx.notify();
                     }
+                }
+                TranscriptionEvent::ConfigChanged(cfg) => {
+                    this.settings.whisper_model = cfg.model;
+                    this.settings.whisper_model_path = cfg.model_path.clone();
+                    this.settings.whisper_language = cfg.language.clone();
+                    this.settings.whisper_format = cfg.format;
+                    this.settings.whisper_translate_to_english = cfg.translate_to_english;
+                    this.settings.whisper_vad_enabled = cfg.vad_enabled;
+                    this.settings.silero_vad_model_override = cfg.vad_model_path.clone();
+                    this.settings.whisper_vad_threshold = cfg.vad_threshold;
+                    this.settings.wav2vec2_enabled = cfg.wav2vec2_enabled;
+                    this.settings.wav2vec2_model_dir = cfg.wav2vec2_model_dir.clone();
+                    let _ = this.settings.save();
                 }
                 TranscriptionEvent::ModelPathChanged(path) => {
                     this.settings.whisper_model_path = path.clone();
@@ -384,6 +399,28 @@ impl ConverterAppView {
                     cx,
                 );
             });
+        let meta_album_sub =
+            cx.subscribe_in(&meta_album_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.album = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
+        let meta_copyright_sub =
+            cx.subscribe_in(&meta_copyright_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
+                this.update_selected_metadata_edits(
+                    |e| e.copyright = if val.is_empty() { None } else { Some(val) },
+                    cx,
+                );
+            });
         let meta_comment_sub =
             cx.subscribe_in(&meta_comment_input, window, |this, state, event, _, cx| {
                 if this.syncing_output_input || !matches!(event, InputEvent::Change) {
@@ -427,6 +464,7 @@ impl ConverterAppView {
             show_inspector: true,
             show_preset_drawer: false,
             show_watch_drawer: false,
+            show_all_item_overrides: false,
             metadata_view: MetadataViewState::default(),
             analytics_view,
             merge_view,
@@ -442,6 +480,8 @@ impl ConverterAppView {
             output_name_input,
             meta_title_input,
             meta_artist_input,
+            meta_album_input,
+            meta_copyright_input,
             meta_comment_input,
             meta_timecode_input,
             syncing_output_input: false,
@@ -456,6 +496,8 @@ impl ConverterAppView {
                 input_sub,
                 meta_title_sub,
                 meta_artist_sub,
+                meta_album_sub,
+                meta_copyright_sub,
                 meta_comment_sub,
                 meta_tc_sub,
             ],
@@ -602,14 +644,87 @@ impl ConverterAppView {
         }
     }
 
+    fn sync_all_child_views(&mut self, cx: &mut Context<Self>) {
+        let bins = self.binaries.clone();
+        let dl_dir = self.settings.download_dir.clone();
+        let out_dir = self.settings.output_dir.clone();
+        let preset_opts = self.settings.preset_options.clone();
+        let q = self.settings.ytdlp_quality;
+        let auto = self.settings.ytdlp_auto_enqueue;
+        let rclone_cfg = self.settings.rclone.clone();
+        let whisper_cfg = WhisperConfig {
+            model: self.settings.whisper_model,
+            model_path: self.settings.whisper_model_path.clone(),
+            language: self.settings.whisper_language.clone(),
+            translate_to_english: self.settings.whisper_translate_to_english,
+            format: self.settings.whisper_format,
+            vad_enabled: self.settings.whisper_vad_enabled,
+            vad_model_path: self.settings.silero_vad_model_override.clone(),
+            vad_threshold: self.settings.whisper_vad_threshold,
+            vad_min_speech_ms: 100,
+            vad_min_silence_ms: 500,
+            wav2vec2_enabled: self.settings.wav2vec2_enabled,
+            wav2vec2_model_dir: self.settings.wav2vec2_model_dir.clone(),
+        };
+        self.download_view.update(cx, |dv, cx| {
+            dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
+        });
+        self.merge_view.update(cx, |mv, cx| {
+            mv.sync_config(bins.clone(), out_dir.clone(), preset_opts, cx);
+        });
+        self.upload_view.update(cx, |uv, cx| {
+            uv.sync_config(bins.clone(), rclone_cfg, cx);
+        });
+        self.transcription_view.update(cx, |tv, cx| {
+            tv.sync_settings(bins, out_dir, whisper_cfg, cx);
+        });
+    }
+
+    fn reveal_output_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .and_then(|i| i.output_path.clone())
+        else {
+            return;
+        };
+        let target_dir = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.settings.output_dir.clone())
+        };
+        #[cfg(target_os = "macos")]
+        let spawn_res = std::process::Command::new("open")
+            .args(["-R"])
+            .arg(&path)
+            .spawn();
+        #[cfg(not(target_os = "macos"))]
+        let spawn_res = std::process::Command::new("xdg-open")
+            .arg(&target_dir)
+            .spawn();
+        if let Err(err) = spawn_res {
+            self.status_notice = Some(format!(
+                "Could not open {}: {err}",
+                target_dir.display()
+            ));
+            cx.notify();
+        }
+    }
+
     fn spawn_probe_output(&self, item_id: QueueItemId, output_path: PathBuf, cx: &mut Context<Self>) {
         let Some(ffprobe) = self.binaries.ffprobe.clone() else {
             return;
         };
+        let mxf2raw = self.binaries.mxf2raw.clone();
         cx.spawn(async move |this, cx| {
             let meta = cx
                 .background_executor()
-                .spawn(async move { probe_file(&ffprobe, &output_path).ok() })
+                .spawn(async move {
+                    probe_file_with_bmx(&ffprobe, mxf2raw.as_deref(), &output_path).ok()
+                })
                 .await;
             if let Some(meta) = meta {
                 let _ = this.update(cx, |view, cx| {
@@ -729,7 +844,7 @@ impl ConverterAppView {
 
     fn select_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_item_id = Some(id);
-        let (stem, title, artist, comment, tc) = self
+        let (stem, title, artist, album, copyright, comment, tc) = self
             .items
             .iter()
             .find(|i| i.id == id)
@@ -739,6 +854,8 @@ impl ConverterAppView {
                     i.custom_output_stem.clone().unwrap_or_default(),
                     e.and_then(|m| m.title.clone()).unwrap_or_default(),
                     e.and_then(|m| m.artist.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.album.clone()).unwrap_or_default(),
+                    e.and_then(|m| m.copyright.clone()).unwrap_or_default(),
                     e.and_then(|m| m.comment.clone()).unwrap_or_default(),
                     e.and_then(|m| m.timecode_override.clone())
                         .unwrap_or_default(),
@@ -752,6 +869,10 @@ impl ConverterAppView {
             .update(cx, |input, cx| input.set_value(title, window, cx));
         self.meta_artist_input
             .update(cx, |input, cx| input.set_value(artist, window, cx));
+        self.meta_album_input
+            .update(cx, |input, cx| input.set_value(album, window, cx));
+        self.meta_copyright_input
+            .update(cx, |input, cx| input.set_value(copyright, window, cx));
         self.meta_comment_input
             .update(cx, |input, cx| input.set_value(comment, window, cx));
         self.meta_timecode_input
@@ -798,6 +919,7 @@ impl ConverterAppView {
         };
 
         let ffprobe = self.binaries.ffprobe.clone();
+        let mxf2raw = self.binaries.mxf2raw.clone();
         let ffmpeg = self.binaries.ffmpeg.clone();
 
         cx.spawn(async move |this, cx| {
@@ -806,7 +928,7 @@ impl ConverterAppView {
                 .spawn(async move {
                     let meta = ffprobe
                         .as_deref()
-                        .and_then(|bin| probe_file(bin, &path).ok());
+                        .and_then(|bin| probe_file_with_bmx(bin, mxf2raw.as_deref(), &path).ok());
                     let dur = meta.as_ref().and_then(|m| m.duration);
                     let thumb = ffmpeg
                         .as_deref()
@@ -1152,6 +1274,7 @@ impl ConverterAppView {
             cx.notify();
             return;
         };
+        let bmxtranswrap_path = self.binaries.bmxtranswrap.clone();
         if !QueueState::has_waiting(&self.items) {
             return;
         }
@@ -1344,8 +1467,9 @@ impl ConverterAppView {
                                 &pkg_dir,
                                 &DcpConfig {
                                     resolution: opts_clone.dcp_resolution,
+                                    fps: opts_clone.dcp_fps,
+                                    max_bitrate_mbps: opts_clone.dcp_max_bitrate_mbps,
                                     content_title: title,
-                                    ..Default::default()
                                 },
                                 &trim_clone,
                                 has_audio,
@@ -1354,8 +1478,7 @@ impl ConverterAppView {
                                 |prog| {
                                     let _ = tx.send(prog);
                                 },
-                            )
-                            .map(|_| ()),
+                            ),
                             ExportPreset::Imf => run_imf_package(
                                 &ffmpeg_for_worker,
                                 &src_clone,
@@ -1371,8 +1494,7 @@ impl ConverterAppView {
                                 |prog| {
                                     let _ = tx.send(prog);
                                 },
-                            )
-                            .map(|_| ()),
+                            ),
                             _ => run_image_sequence_export(
                                 &ffmpeg_for_worker,
                                 &src_clone,
@@ -1384,8 +1506,7 @@ impl ConverterAppView {
                                 |prog| {
                                     let _ = tx.send(prog);
                                 },
-                            )
-                            .map(|_| ()),
+                            ),
                         }
                     })
                 } else {
@@ -1420,10 +1541,77 @@ impl ConverterAppView {
                             continue;
                         }
                     };
+                    let is_mxf_output = output_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
+                    let bmx_clip_type = if is_mxf_output {
+                        options.mxf_wrapper.bmx_type_for_preset(preset)
+                    } else {
+                        None
+                    };
+                    let bmx_strict = options.mxf_wrapper != MxfWrapperMode::AutoBmx;
+                    let bmx_bin = bmxtranswrap_path.clone();
+                    let out_path_worker = output_path.clone();
+                    let tc_override = metadata_edits
+                        .as_ref()
+                        .and_then(|e| e.timecode_override.clone())
+                        .filter(|tc| validate_timecode(tc));
+                    let clip_name = metadata_edits
+                        .as_ref()
+                        .and_then(|e| e.title.clone())
+                        .or_else(|| {
+                            output_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string)
+                        });
                     cx.background_executor().spawn(async move {
-                        run_conversion(&ffmpeg_for_worker, &cmd, cancel_for_worker, |prog| {
-                            let _ = tx.send(prog);
-                        })
+                        run_conversion(
+                            &ffmpeg_for_worker,
+                            &cmd,
+                            cancel_for_worker.clone(),
+                            |mut prog| {
+                                if bmx_clip_type.is_some() && bmx_bin.is_some() {
+                                    prog.fraction *= 0.90;
+                                }
+                                let _ = tx.send(prog);
+                            },
+                        )?;
+
+                        if let (Some(clip_type), Some(bmx_exe)) = (bmx_clip_type, bmx_bin) {
+                            match rewrap_mxf_in_place(
+                                &bmx_exe,
+                                &out_path_worker,
+                                clip_type,
+                                tc_override.as_deref(),
+                                clip_name.as_deref(),
+                                cancel_for_worker,
+                                |frac| {
+                                    let _ = tx.send(amc_core::FfmpegProgress {
+                                        fraction: 0.90 + frac * 0.10,
+                                        finished: frac >= 1.0,
+                                        ..Default::default()
+                                    });
+                                },
+                            ) {
+                                Ok(final_path) => return Ok(final_path),
+                                Err(amc_media::BmxError::Cancelled) => {
+                                    return Err(ConversionError::Cancelled);
+                                }
+                                Err(err) if bmx_strict => {
+                                    return Err(ConversionError::FfmpegFailed {
+                                        code: None,
+                                        stderr: err.to_string(),
+                                    });
+                                }
+                                Err(_) => {
+                                    // AutoBmx falls back gracefully to FFmpeg's MXF output if essence is not bmx-supported.
+                                }
+                            }
+                        }
+
+                        Ok(out_path_worker)
                     })
                 };
 
@@ -1462,11 +1650,14 @@ impl ConverterAppView {
                     let mut probed_output = None;
                     if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
                         match result {
-                            Ok(()) => {
+                            Ok(final_path) => {
                                 item.status = ConversionStatus::Done;
                                 item.progress = 1.0;
                                 item.eta_label = None;
-                                probed_output = item.output_path.clone();
+                                item.output_path = Some(final_path.clone());
+                                if final_path.is_file() {
+                                    probed_output = Some(final_path);
+                                }
                             }
                             Err(ConversionError::Cancelled) => {
                                 item.status = ConversionStatus::Cancelled;
@@ -1667,8 +1858,56 @@ impl ConverterAppView {
                         .collect(),
                     cx,
                 ));
+                if matches!(
+                    opts.audio_format,
+                    CodecAudioFormat::Aac | CodecAudioFormat::Opus
+                ) {
+                    groups.push(self.option_group(
+                        "Audio Bitrate:",
+                        AudioBitrate::ALL
+                            .iter()
+                            .copied()
+                            .map(|br| {
+                                let active = opts.audio_bitrate == br;
+                                let btn = Button::new(SharedString::from(format!("habr-{br:?}")))
+                                    .xsmall()
+                                    .label(br.label());
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_options(
+                                        |s| s.preset_options.audio_bitrate = br,
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ));
+                }
             }
             ExportPreset::Av1 | ExportPreset::Vp9 => {
+                if self.selected_preset == ExportPreset::Av1 {
+                    groups.push(self.option_group(
+                        "Container:",
+                        CodecContainer::ALL
+                            .iter()
+                            .copied()
+                            .map(|c| {
+                                let active = opts.container == c;
+                                let btn = Button::new(SharedString::from(format!("avc-{c:?}")))
+                                    .xsmall()
+                                    .label(c.label());
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_options(|s| s.preset_options.container = c, cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ));
+                }
                 groups.push(self.option_group(
                     "Quality:",
                     CodecQualityLevel::ALL
@@ -1723,6 +1962,49 @@ impl ConverterAppView {
                                     |s| s.preset_options.resolution_limit = r,
                                     cx,
                                 );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                if self.selected_preset == ExportPreset::Av1 {
+                    groups.push(self.option_group(
+                        "Audio:",
+                        CodecAudioFormat::ALL
+                            .iter()
+                            .copied()
+                            .map(|af| {
+                                let active = opts.audio_format == af;
+                                let btn = Button::new(SharedString::from(format!("avau-{af:?}")))
+                                    .xsmall()
+                                    .label(af.label());
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_options(
+                                        |s| s.preset_options.audio_format = af,
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ));
+                }
+                groups.push(self.option_group(
+                    "Audio Bitrate:",
+                    AudioBitrate::ALL
+                        .iter()
+                        .copied()
+                        .map(|br| {
+                            let active = opts.audio_bitrate == br;
+                            let btn = Button::new(SharedString::from(format!("avbr-{br:?}")))
+                                .xsmall()
+                                .label(br.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.audio_bitrate = br, cx);
                             }))
                             .into_any_element()
                         })
@@ -1790,6 +2072,109 @@ impl ConverterAppView {
                         .collect(),
                     cx,
                 ));
+                if opts.dnxhr_container == DnxHrContainer::Mxf {
+                    groups.push(self.option_group(
+                        "MXF Wrapper:",
+                        MxfWrapperMode::ALL
+                            .iter()
+                            .copied()
+                            .map(|w| {
+                                let active = opts.mxf_wrapper == w;
+                                let btn = Button::new(SharedString::from(format!("dmxf-{w:?}")))
+                                    .xsmall()
+                                    .label(w.label());
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_options(|s| s.preset_options.mxf_wrapper = w, cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ));
+                }
+            }
+            ExportPreset::TvHevc | ExportPreset::TvAvcIntra => {
+                groups.push(self.option_group(
+                    "TV Res:",
+                    TvResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.tv_resolution == r;
+                            let btn = Button::new(SharedString::from(format!("tvr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.tv_resolution = r, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Frame Rate:",
+                    TvFramerateMode::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let active = opts.tv_framerate == f;
+                            let btn = Button::new(SharedString::from(format!("tvf-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.tv_framerate = f, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                if self.selected_preset == ExportPreset::TvAvcIntra {
+                    groups.push(self.option_group(
+                        "MXF Wrapper:",
+                        MxfWrapperMode::ALL
+                            .iter()
+                            .copied()
+                            .map(|w| {
+                                let active = opts.mxf_wrapper == w;
+                                let btn = Button::new(SharedString::from(format!("tmxf-{w:?}")))
+                                    .xsmall()
+                                    .label(w.label());
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_options(|s| s.preset_options.mxf_wrapper = w, cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ));
+                }
+            }
+            ExportPreset::XdcamHd422 => {
+                groups.push(self.option_group(
+                    "MXF Wrapper (bmxtools):",
+                    MxfWrapperMode::ALL
+                        .iter()
+                        .copied()
+                        .map(|w| {
+                            let active = opts.mxf_wrapper == w;
+                            let btn = Button::new(SharedString::from(format!("xmxf-{w:?}")))
+                                .xsmall()
+                                .label(w.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.mxf_wrapper = w, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
             }
             ExportPreset::Proxy => {
                 groups.push(self.option_group(
@@ -1805,6 +2190,25 @@ impl ConverterAppView {
                             let btn = if active { btn.primary() } else { btn.ghost() };
                             btn.on_click(cx.listener(move |this, _, _, cx| {
                                 this.update_options(|s| s.preset_options.proxy_codec = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Proxy Res:",
+                    ProxyResolutionLimit::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let active = opts.proxy_resolution == r;
+                            let btn = Button::new(SharedString::from(format!("pxr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.proxy_resolution = r, cx);
                             }))
                             .into_any_element()
                         })
@@ -2012,6 +2416,45 @@ impl ConverterAppView {
                         .collect(),
                     cx,
                 ));
+                groups.push(self.option_group(
+                    "FPS:",
+                    [24u32, 25, 30, 48]
+                        .into_iter()
+                        .map(|fps| {
+                            let active = opts.dcp_fps == fps;
+                            let btn = Button::new(SharedString::from(format!("dcpfps-{fps}")))
+                                .xsmall()
+                                .label(format!("{fps}"));
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.dcp_fps = fps, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Max Bitrate:",
+                    [100u32, 150, 200, 250]
+                        .into_iter()
+                        .map(|mbps| {
+                            let active = opts.dcp_max_bitrate_mbps == mbps;
+                            let btn = Button::new(SharedString::from(format!("dcpbr-{mbps}")))
+                                .xsmall()
+                                .label(format!("{mbps}M"));
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.dcp_max_bitrate_mbps = mbps,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
             }
             ExportPreset::Imf => {
                 groups.push(self.option_group(
@@ -2040,34 +2483,35 @@ impl ConverterAppView {
         // Universal options: Loudness Normalization, Metadata & Overwrite
         let loud_target = opts.loudness.target;
         let loud_two_pass = opts.loudness.two_pass;
-        let mut loud_buttons: Vec<AnyElement> = [
-            LoudnessTarget::Off,
-            LoudnessTarget::EbuR128,
-            LoudnessTarget::AtscA85,
-            LoudnessTarget::Streaming,
-            LoudnessTarget::Podcast,
-        ]
-        .into_iter()
-        .map(|t| {
-            let active = loud_target == t;
-            let btn = Button::new(SharedString::from(format!("loud-{t:?}")))
-                .xsmall()
-                .label(t.short_label());
-            let btn = if active { btn.primary() } else { btn.ghost() };
-            btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.update_options(
-                    |s| {
-                        let two_pass = s.preset_options.loudness.two_pass;
-                        let mut cfg = LoudnessConfig::for_target(t);
-                        cfg.two_pass = two_pass;
-                        s.preset_options.loudness = cfg;
-                    },
-                    cx,
-                );
-            }))
-            .into_any_element()
-        })
-        .collect();
+        let mut loud_buttons: Vec<AnyElement> = LoudnessTarget::ALL
+            .iter()
+            .copied()
+            .map(|t| {
+                let active = loud_target == t;
+                let btn = Button::new(SharedString::from(format!("loud-{t:?}")))
+                    .xsmall()
+                    .label(t.short_label());
+                let btn = if active { btn.primary() } else { btn.ghost() };
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_options(
+                        |s| {
+                            let two_pass = s.preset_options.loudness.two_pass;
+                            let mut cfg = if t == LoudnessTarget::Custom {
+                                let mut c = s.preset_options.loudness.clone();
+                                c.target = LoudnessTarget::Custom;
+                                c
+                            } else {
+                                LoudnessConfig::for_target(t)
+                            };
+                            cfg.two_pass = two_pass;
+                            s.preset_options.loudness = cfg;
+                        },
+                        cx,
+                    );
+                }))
+                .into_any_element()
+            })
+            .collect();
         if opts.loudness.is_enabled() {
             let btn = Button::new("loud-2pass").xsmall().label("2-Pass");
             let btn = if loud_two_pass {
@@ -2674,11 +3118,18 @@ impl ConverterAppView {
         let quick_overrides: &[ExportPreset] = &[
             ExportPreset::H264,
             ExportPreset::H265,
+            ExportPreset::Av1,
             ExportPreset::ProRes,
+            ExportPreset::DnxHr,
             ExportPreset::StreamCopy,
             ExportPreset::AudioOnly,
             ExportPreset::VideoLoop,
         ];
+        let visible_overrides: &[ExportPreset] = if self.show_all_item_overrides {
+            ExportPreset::ALL
+        } else {
+            quick_overrides
+        };
 
         div()
             .id("inspector-scroll-pane")
@@ -2795,9 +3246,30 @@ impl ConverterAppView {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Per-Item Preset Override"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Per-Item Preset Override"),
+                                    )
+                                    .child(
+                                        Button::new("ovr-toggle-all")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if self.show_all_item_overrides {
+                                                "Compact ▴"
+                                            } else {
+                                                "All Presets (26) ▾"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_all_item_overrides =
+                                                    !this.show_all_item_overrides;
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .child(
                                 div()
@@ -2819,12 +3291,14 @@ impl ConverterAppView {
                                             }
                                         }))
                                     })
-                                    .children(quick_overrides.iter().copied().map(|p| {
+                                    .children(visible_overrides.iter().copied().map(|p| {
                                         let active = current_override == Some(p);
+                                        let label = p
+                                            .resolved_display_name(&self.settings.preset_options);
                                         let btn =
                                             Button::new(SharedString::from(format!("ovr-{p:?}")))
                                                 .xsmall()
-                                                .label(p.display_name());
+                                                .label(label);
                                         let btn = if active { btn.primary() } else { btn.ghost() };
                                         btn.on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(it) =
@@ -2837,6 +3311,51 @@ impl ConverterAppView {
                                     })),
                             ),
                     )
+                    // Image Sequence Frame Rate selector (when imported as numbered sequence)
+                    .when_some(item.image_sequence.clone(), |el, seq| {
+                        let cur_fps = seq.fps;
+                        el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!(
+                                                "Image Sequence FPS ({} frames, start #{})",
+                                                seq.frame_count, seq.start_number
+                                            )),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap_1().children(
+                                            [12u32, 24, 25, 30, 50, 60].into_iter().map(|fps| {
+                                                let active = cur_fps == fps;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "seqfps-{fps}"
+                                                )))
+                                                .xsmall()
+                                                .label(format!("{fps} fps"));
+                                                let btn =
+                                                    if active { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(it) = this
+                                                        .items
+                                                        .iter_mut()
+                                                        .find(|i| i.id == item_id)
+                                                        && let Some(s) = it.image_sequence.as_mut()
+                                                    {
+                                                        s.fps = fps;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                            }),
+                                        ),
+                                    ),
+                            )
+                    })
                     .when_some(audio_routing_ui, |el, section| {
                         el.child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                             .child(section)
@@ -2914,12 +3433,45 @@ impl ConverterAppView {
                                                 if let Some(it) =
                                                     this.items.iter_mut().find(|i| i.id == item_id)
                                                 {
-                                                    it.loudness_override =
-                                                        Some(LoudnessConfig::for_target(t));
+                                                    let two_pass = it
+                                                        .loudness_override
+                                                        .as_ref()
+                                                        .map(|c| c.two_pass)
+                                                        .unwrap_or(true);
+                                                    let mut cfg = LoudnessConfig::for_target(t);
+                                                    cfg.two_pass = two_pass;
+                                                    it.loudness_override = Some(cfg);
                                                     cx.notify();
                                                 }
                                             }))
                                         }),
+                                    )
+                                    .when(
+                                        current_loud.as_ref().is_some_and(|c| c.is_enabled()),
+                                        |el| {
+                                            let tp = current_loud
+                                                .as_ref()
+                                                .is_some_and(|c| c.two_pass);
+                                            let btn = Button::new("lovr-2pass")
+                                                .xsmall()
+                                                .label("2-Pass");
+                                            let btn =
+                                                if tp { btn.primary() } else { btn.ghost() };
+                                            el.child(btn.on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if let Some(it) = this
+                                                        .items
+                                                        .iter_mut()
+                                                        .find(|i| i.id == item_id)
+                                                        && let Some(c) =
+                                                            it.loudness_override.as_mut()
+                                                    {
+                                                        c.two_pass = !c.two_pass;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )))
+                                        },
                                     ),
                             )
                     })
@@ -2983,6 +3535,9 @@ impl ConverterAppView {
                                     ),
                             )
                             .when_some(current_sub, |el, sub| {
+                                let sub_lang = sub.language.clone();
+                                let sub_mode = sub.mode;
+                                let sub_font_size = sub.burn_style.font_size;
                                 el.child(
                                     div()
                                         .flex()
@@ -2999,7 +3554,7 @@ impl ConverterAppView {
                                         .child(
                                             div().flex().items_center().gap_1().children(
                                                 SubtitleMode::ALL.iter().copied().map(|m| {
-                                                    let active = sub.mode == m;
+                                                    let active = sub_mode == m;
                                                     let btn = Button::new(SharedString::from(
                                                         format!("subm-{m:?}"),
                                                     ))
@@ -3028,6 +3583,83 @@ impl ConverterAppView {
                                             ),
                                         ),
                                 )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(muted).child("Lang:"))
+                                        .children(
+                                            ["eng", "nor", "deu", "fra", "spa", "jpn"]
+                                                .into_iter()
+                                                .map(|code| {
+                                                    let active = sub_lang == code;
+                                                    let btn = Button::new(SharedString::from(
+                                                        format!("subl-{code}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .label(code);
+                                                    let btn = if active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some(it) = this
+                                                                .items
+                                                                .iter_mut()
+                                                                .find(|i| i.id == item_id)
+                                                                && let Some(s) =
+                                                                    it.subtitle.as_mut()
+                                                            {
+                                                                s.language = code.to_string();
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                }),
+                                        ),
+                                )
+                                .when(sub_mode == SubtitleMode::BurnIn, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("Burn Font:"),
+                                            )
+                                            .children([18u16, 24, 32, 42].into_iter().map(|sz| {
+                                                let active = sub_font_size == sz;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "subfs-{sz}"
+                                                )))
+                                                .xsmall()
+                                                .label(format!("{sz}px"));
+                                                let btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(it) = this
+                                                        .items
+                                                        .iter_mut()
+                                                        .find(|i| i.id == item_id)
+                                                        && let Some(s) = it.subtitle.as_mut()
+                                                    {
+                                                        s.burn_style.font_size = sz;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                            })),
+                                    )
+                                })
                             })
                     })
                     // Metadata Editor & Timecode Override
@@ -3040,6 +3672,10 @@ impl ConverterAppView {
                             .unwrap_or("");
                         let tc_invalid = !tc_val.is_empty() && !validate_timecode(tc_val);
                         let has_edits = item.metadata_edits.is_some();
+                        let strip_existing = item
+                            .metadata_edits
+                            .as_ref()
+                            .is_some_and(|e| e.strip_existing_metadata);
                         div()
                             .flex()
                             .flex_col()
@@ -3055,17 +3691,46 @@ impl ConverterAppView {
                                             .text_color(muted)
                                             .child("Metadata Tags & Timecode"),
                                     )
-                                    .when(has_edits, |el| {
-                                        el.child(
-                                            Button::new("insp-remux-meta")
-                                                .outline()
-                                                .xsmall()
-                                                .label("Fast Remux Tags")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.apply_fast_metadata_remux(item_id, cx);
-                                                })),
-                                        )
-                                    }),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child({
+                                                let b = Button::new("insp-strip-meta")
+                                                    .xsmall()
+                                                    .label("Strip Existing");
+                                                let b = if strip_existing {
+                                                    b.danger()
+                                                } else {
+                                                    b.ghost()
+                                                };
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_selected_metadata_edits(
+                                                        |e| {
+                                                            e.strip_existing_metadata =
+                                                                !e.strip_existing_metadata;
+                                                        },
+                                                        cx,
+                                                    );
+                                                }))
+                                            })
+                                            .when(has_edits, |el| {
+                                                el.child(
+                                                    Button::new("insp-remux-meta")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Fast Remux")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.apply_fast_metadata_remux(
+                                                                    item_id, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -3080,6 +3745,21 @@ impl ConverterAppView {
                                         div()
                                             .flex_1()
                                             .child(Input::new(&self.meta_artist_input).xsmall()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_album_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.meta_copyright_input).xsmall()),
                                     ),
                             )
                             .child(
@@ -3183,6 +3863,7 @@ impl Render for ConverterAppView {
 
         let ffmpeg_ok = self.binaries.ffmpeg.is_some();
         let ffprobe_ok = self.binaries.ffprobe.is_some();
+        let bmx_ok = self.binaries.bmxtranswrap.is_some() && self.binaries.mxf2raw.is_some();
         let mpv_ok = self.mpv_preview.read(cx).is_available();
 
         let entity = cx.entity().clone();
@@ -3193,6 +3874,7 @@ impl Render for ConverterAppView {
                 let e_select = entity.clone();
                 let e_preview = entity.clone();
                 let e_metadata = entity.clone();
+                let e_reveal = entity.clone();
                 let e_reset = entity.clone();
                 let e_remove = entity.clone();
 
@@ -3212,6 +3894,11 @@ impl Render for ConverterAppView {
                             this.metadata_view.open_for_item(id, &this.items);
                             this.active_page = ActivePage::Metadata;
                             cx.notify();
+                        });
+                    }),
+                    on_reveal: Box::new(move |id, _, cx| {
+                        e_reveal.update(cx, |this, cx| {
+                            this.reveal_output_for_item(id, cx);
                         });
                     }),
                     on_reset: Box::new(move |id, _, cx| {
@@ -3760,9 +4447,10 @@ impl Render for ConverterAppView {
                             .text_xs()
                             .text_color(theme_muted)
                             .child(format!(
-                                "ffmpeg: {}  ·  ffprobe: {}  ·  yt-dlp: {}  ·  libmpv: {}",
+                                "ffmpeg: {}  ·  ffprobe: {}  ·  bmxtools: {}  ·  yt-dlp: {}  ·  libmpv: {}",
                                 if ffmpeg_ok { "ok" } else { "missing" },
                                 if ffprobe_ok { "ok" } else { "missing" },
+                                if bmx_ok { "ok" } else { "missing" },
                                 if ytdlp_ok { "ok" } else { "missing" },
                                 if mpv_ok { "ok" } else { "missing" }
                             )),

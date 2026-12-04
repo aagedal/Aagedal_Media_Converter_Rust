@@ -1,3 +1,4 @@
+pub mod alignment;
 pub mod audio_routing;
 pub mod cinema;
 pub mod command;
@@ -15,6 +16,7 @@ pub mod subtitles;
 pub mod transcription;
 pub mod upload;
 
+pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
 pub use cinema::{
     DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfProfile,
@@ -43,16 +45,17 @@ pub use metadata::{
 pub use metadata_edit::{MetadataEdits, validate_timecode};
 pub use subtitles::{SubtitleAttachment, SubtitleBurnStyle, SubtitleMode};
 pub use transcription::{
-    TranscriptFormat, TranscriptSegment, WhisperConfig, WhisperModel, build_whisper_cpp_args,
+    TranscriptFormat, TranscriptSegment, WhisperConfig, WhisperModel, build_ffmpeg_whisper_filter,
+    build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
     format_srt, format_srt_timestamp, format_txt, format_vtt, format_vtt_timestamp, parse_srt,
 };
 pub use upload::RcloneConfig;
 pub use preset::{
     AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,
     CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile,
-    EncodingSpeed, ExportPreset, HardwareAccel, PresetOptions, ProResProfile, ProxyCodec,
-    ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit, WaveformColor,
-    WaveformResolution, WaveformStyle, parse_shell_args,
+    EncodingSpeed, ExportPreset, HardwareAccel, MxfWrapperMode, PresetOptions, ProResProfile,
+    ProxyCodec, ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit,
+    WaveformColor, WaveformResolution, WaveformStyle, parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser};
 pub use queue::{ConversionStatus, QueueItem, QueueItemId, QueueState};

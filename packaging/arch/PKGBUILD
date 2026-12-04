@@ -8,6 +8,7 @@ url="https://github.com/aagedal/Aagedal-Media-Converter"
 license=('GPL-3.0-or-later')
 depends=('ffmpeg' 'mpv' 'vulkan-icd-loader' 'wayland' 'libxkbcommon' 'fontconfig' 'openssl')
 optdepends=(
+  'bmx: BBC bmxtools (raw2bmx, bmxtranswrap, mxf2raw) for broadcast MXF / RDD 9 / AS-11 / OP-Atom wrapping'
   'yt-dlp: download web videos directly into the queue'
   'rclone: automated remote and cloud delivery uploads'
   'whisper.cpp: private local speech-to-text transcription'

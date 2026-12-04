@@ -1,7 +1,10 @@
+use crate::analytics::ffmpeg_supports_filter;
+use crate::binaries::resolve_silero_vad_model;
 use crate::converter::CancelFlag;
+use crate::wav2vec2::{align_segments_with_wav2vec2, find_local_wav2vec2_model};
 use amc_core::{
-    TranscriptFormat, TranscriptSegment, WhisperConfig, build_whisper_cpp_args, format_srt,
-    format_txt, format_vtt, parse_srt,
+    TranscriptFormat, TranscriptSegment, WhisperConfig, build_ffmpeg_whisper_filter_with_vad,
+    build_whisper_cpp_args_with_vad, format_srt, format_txt, format_vtt, parse_srt,
 };
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -22,6 +25,8 @@ pub struct TranscriptionResult {
     pub output_path: PathBuf,
     pub srt_path: PathBuf,
     pub segments: Vec<TranscriptSegment>,
+    pub vad_used: bool,
+    pub wav2vec2_aligned_words: usize,
 }
 
 #[derive(Debug, Error)]
@@ -32,10 +37,17 @@ pub enum TranscriptionError {
     Cancelled,
     #[error("Whisper GGML model file not found. Select a .bin model file (e.g. ggml-base.bin).")]
     MissingModel,
+    #[error("Neither Whisper CLI nor FFmpeg built-in af_whisper filter is available.")]
+    MissingBackend,
     #[error("FFmpeg audio extraction failed: {0}")]
     AudioExtractFailed(String),
     #[error("Whisper exited with code {code:?}: {stderr}")]
     WhisperFailed { code: Option<i32>, stderr: String },
+}
+
+/// Returns true when the given FFmpeg binary includes the built-in `whisper` (`af_whisper`) filter.
+pub fn ffmpeg_supports_whisper(ffmpeg_path: &Path) -> bool {
+    ffmpeg_supports_filter(ffmpeg_path, "whisper")
 }
 
 /// Parses `whisper.cpp` progress lines like `whisper_print_progress_callback: progress = 42%`.
@@ -109,9 +121,10 @@ pub fn find_local_whisper_model(config: &WhisperConfig) -> Option<PathBuf> {
 }
 
 /// Runs Whisper speech-to-text transcription on a media file and writes SRT (plus VTT/TXT if requested).
+/// Uses external `whisper_path` if provided, or falls back automatically to FFmpeg's built-in `af_whisper` filter.
 pub fn run_transcription<F>(
     ffmpeg_path: &Path,
-    whisper_path: &Path,
+    whisper_path: Option<&Path>,
     input: &Path,
     output_dir: &Path,
     config: &WhisperConfig,
@@ -127,148 +140,262 @@ where
 
     std::fs::create_dir_all(output_dir)?;
 
-    let bin_name = whisper_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_python_whisper = bin_name == "whisper";
-
-    let model_path = if is_python_whisper {
-        None
-    } else {
-        Some(find_local_whisper_model(config).ok_or(TranscriptionError::MissingModel)?)
-    };
-
-    on_progress(WhisperProgress {
-        fraction: 0.05,
-        stage: "Extracting 16 kHz mono audio…".to_string(),
-    });
-
-    let tmp_dir = tempfile::tempdir()?;
-    let wav_path = tmp_dir.path().join("whisper_input.wav");
-    extract_whisper_wav(ffmpeg_path, input, &wav_path, cancel.clone())?;
-
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("transcript");
-    let out_prefix = output_dir.join(stem);
     let srt_path = output_dir.join(format!("{stem}.srt"));
-
-    let args: Vec<String> = if is_python_whisper {
-        let mut a = vec![
-            wav_path.to_string_lossy().into_owned(),
-            "--model".into(),
-            config.model.openai_name().into(),
-            "--output_dir".into(),
-            output_dir.to_string_lossy().into_owned(),
-            "--output_format".into(),
-            "srt".into(),
-        ];
-        if config.language != "auto" && !config.language.trim().is_empty() {
-            a.extend(["--language".into(), config.language.trim().to_string()]);
-        }
-        if config.translate_to_english {
-            a.extend(["--task".into(), "translate".into()]);
-        }
-        a
+    let vad_model = if config.vad_enabled {
+        resolve_silero_vad_model(config.vad_model_path.as_deref())
     } else {
-        build_whisper_cpp_args(
-            &wav_path,
-            &out_prefix,
-            config,
-            model_path.as_deref().expect("checked above"),
-        )
+        None
     };
+    let vad_used = vad_model.is_some();
 
-    on_progress(WhisperProgress {
-        fraction: 0.12,
-        stage: format!("Running Whisper ({})…", config.model.label()),
-    });
+    if let Some(whisper_bin) = whisper_path {
+        let bin_name = whisper_bin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_python_whisper = bin_name == "whisper";
 
-    let mut child = Command::new(whisper_path)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        let model_path = if is_python_whisper {
+            None
+        } else {
+            Some(find_local_whisper_model(config).ok_or(TranscriptionError::MissingModel)?)
+        };
 
-    let child_id = child.id();
-    let cancel_watch = Arc::clone(&cancel);
-    let finished = Arc::new(AtomicBool::new(false));
-    let finished_watch = Arc::clone(&finished);
-
-    let watchdog = thread::spawn(move || {
-        while !finished_watch.load(Ordering::Relaxed) {
-            if cancel_watch.load(Ordering::Relaxed) {
-                terminate_pid(child_id);
-                break;
-            }
-            thread::sleep(std::time::Duration::from_millis(60));
-        }
-    });
-
-    let stdout = child.stdout.take();
-    let stdout_handle = thread::spawn(move || {
-        let mut lines = Vec::new();
-        if let Some(out) = stdout {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                lines.push(line);
-            }
-        }
-        lines
-    });
-
-    let mut stderr_tail = Vec::new();
-    if let Some(err) = child.stderr.take() {
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
-            if let Some(p) = parse_whisper_progress_line(&line) {
-                on_progress(WhisperProgress {
-                    fraction: 0.12 + p * 0.85,
-                    stage: format!("Transcribing ({:.0}%)…", p * 100.0),
-                });
-            }
-            if stderr_tail.len() >= 12 {
-                stderr_tail.remove(0);
-            }
-            stderr_tail.push(line);
-        }
-    }
-
-    let status = child.wait()?;
-    finished.store(true, Ordering::Relaxed);
-    let _ = watchdog.join();
-    let _ = stdout_handle.join();
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(TranscriptionError::Cancelled);
-    }
-
-    if !status.success() {
-        return Err(TranscriptionError::WhisperFailed {
-            code: status.code(),
-            stderr: stderr_tail.join("\n"),
+        on_progress(WhisperProgress {
+            fraction: 0.05,
+            stage: "Extracting 16 kHz mono audio…".to_string(),
         });
-    }
 
-    // Python whisper writes `<wav_stem>.srt`; normalize to `<input_stem>.srt`
-    let py_srt = output_dir.join("whisper_input.srt");
-    if is_python_whisper && py_srt.is_file() && !srt_path.is_file() {
-        let _ = std::fs::rename(&py_srt, &srt_path);
+        let tmp_dir = tempfile::tempdir()?;
+        let wav_path = tmp_dir.path().join("whisper_input.wav");
+        extract_whisper_wav(ffmpeg_path, input, &wav_path, cancel.clone())?;
+
+        let out_prefix = output_dir.join(stem);
+        let args: Vec<String> = if is_python_whisper {
+            let mut a = vec![
+                wav_path.to_string_lossy().into_owned(),
+                "--model".into(),
+                config.model.openai_name().into(),
+                "--output_dir".into(),
+                output_dir.to_string_lossy().into_owned(),
+                "--output_format".into(),
+                "srt".into(),
+            ];
+            if config.language != "auto" && !config.language.trim().is_empty() {
+                a.extend(["--language".into(), config.language.trim().to_string()]);
+            }
+            if config.translate_to_english {
+                a.extend(["--task".into(), "translate".into()]);
+            }
+            a
+        } else {
+            build_whisper_cpp_args_with_vad(
+                &wav_path,
+                &out_prefix,
+                config,
+                model_path.as_deref().expect("checked above"),
+                vad_model.as_deref(),
+            )
+        };
+
+        on_progress(WhisperProgress {
+            fraction: 0.12,
+            stage: format!("Running Whisper CLI ({})…", config.model.label()),
+        });
+
+        let mut child = Command::new(whisper_bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let child_id = child.id();
+        let cancel_watch = Arc::clone(&cancel);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_watch = Arc::clone(&finished);
+
+        let watchdog = thread::spawn(move || {
+            while !finished_watch.load(Ordering::Relaxed) {
+                if cancel_watch.load(Ordering::Relaxed) {
+                    terminate_pid(child_id);
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(60));
+            }
+        });
+
+        let stdout = child.stdout.take();
+        let stdout_handle = thread::spawn(move || {
+            let mut lines = Vec::new();
+            if let Some(out) = stdout {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    lines.push(line);
+                }
+            }
+            lines
+        });
+
+        let mut stderr_tail = Vec::new();
+        if let Some(err) = child.stderr.take() {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Some(p) = parse_whisper_progress_line(&line) {
+                    on_progress(WhisperProgress {
+                        fraction: 0.12 + p * 0.85,
+                        stage: format!("Transcribing ({:.0}%)…", p * 100.0),
+                    });
+                }
+                if stderr_tail.len() >= 12 {
+                    stderr_tail.remove(0);
+                }
+                stderr_tail.push(line);
+            }
+        }
+
+        let status = child.wait()?;
+        finished.store(true, Ordering::Relaxed);
+        let _ = watchdog.join();
+        let _ = stdout_handle.join();
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TranscriptionError::Cancelled);
+        }
+
+        if !status.success() {
+            return Err(TranscriptionError::WhisperFailed {
+                code: status.code(),
+                stderr: stderr_tail.join("\n"),
+            });
+        }
+
+        // Python whisper writes `<wav_stem>.srt`; normalize to `<input_stem>.srt`
+        let py_srt = output_dir.join("whisper_input.srt");
+        if is_python_whisper && py_srt.is_file() && !srt_path.is_file() {
+            let _ = std::fs::rename(&py_srt, &srt_path);
+        }
+    } else if ffmpeg_supports_whisper(ffmpeg_path) {
+        let model_path = find_local_whisper_model(config).ok_or(TranscriptionError::MissingModel)?;
+        let filter = build_ffmpeg_whisper_filter_with_vad(
+            &model_path,
+            &srt_path,
+            config,
+            vad_model.as_deref(),
+        );
+
+        on_progress(WhisperProgress {
+            fraction: 0.10,
+            stage: format!(
+                "Transcribing via FFmpeg built-in whisper ({}{})…",
+                config.model.label(),
+                if vad_used { " + Silero VAD" } else { "" }
+            ),
+        });
+
+        let mut child = Command::new(ffmpeg_path)
+            .args([
+                "-hide_banner",
+                "-y",
+                "-nostdin",
+                "-i",
+            ])
+            .arg(input)
+            .args(["-vn", "-af", &filter, "-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let child_id = child.id();
+        let cancel_watch = Arc::clone(&cancel);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_watch = Arc::clone(&finished);
+
+        let watchdog = thread::spawn(move || {
+            while !finished_watch.load(Ordering::Relaxed) {
+                if cancel_watch.load(Ordering::Relaxed) {
+                    terminate_pid(child_id);
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(60));
+            }
+        });
+
+        let mut stderr_tail = Vec::new();
+        if let Some(err) = child.stderr.take() {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Some(p) = parse_whisper_progress_line(&line) {
+                    on_progress(WhisperProgress {
+                        fraction: 0.10 + p * 0.85,
+                        stage: format!("Transcribing via FFmpeg ({:.0}%)…", p * 100.0),
+                    });
+                }
+                if stderr_tail.len() >= 12 {
+                    stderr_tail.remove(0);
+                }
+                stderr_tail.push(line);
+            }
+        }
+
+        let status = child.wait()?;
+        finished.store(true, Ordering::Relaxed);
+        let _ = watchdog.join();
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TranscriptionError::Cancelled);
+        }
+        if !status.success() {
+            return Err(TranscriptionError::WhisperFailed {
+                code: status.code(),
+                stderr: stderr_tail.join("\n"),
+            });
+        }
+    } else {
+        return Err(TranscriptionError::MissingBackend);
     }
 
     let raw_srt = std::fs::read_to_string(&srt_path).unwrap_or_default();
-    let segments = parse_srt(&raw_srt);
+    let mut segments = parse_srt(&raw_srt);
 
-    // Ensure normalized SRT exists and also write requested target format (VTT / TXT)
-    let output_path = match config.format {
-        TranscriptFormat::Srt => {
-            if !segments.is_empty() {
-                let _ = std::fs::write(&srt_path, format_srt(&segments));
+    // Optional post-transcription wav2vec2 CTC forced alignment for word-level timestamps
+    let mut wav2vec2_aligned_words = 0usize;
+    if config.wav2vec2_enabled
+        && !segments.is_empty()
+        && let Some(w2v_dir) = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref())
+    {
+        match align_segments_with_wav2vec2(
+            ffmpeg_path,
+            &w2v_dir,
+            input,
+            &mut segments,
+            cancel.clone(),
+            |frac, stage| {
+                on_progress(WhisperProgress {
+                    fraction: 0.85 + frac * 0.14,
+                    stage,
+                });
+            },
+        ) {
+            Ok(n) => wav2vec2_aligned_words = n,
+            Err(crate::wav2vec2::Wav2Vec2Error::Cancelled) => {
+                return Err(TranscriptionError::Cancelled);
             }
-            srt_path.clone()
+            Err(_) => {
+                // Keep Whisper timestamps if wav2vec2 alignment fails on an unsupported model/audio
+            }
         }
+    }
+
+    // Always write normalized SRT (with refined boundaries when aligned) and target format (VTT / TXT)
+    if !segments.is_empty() {
+        let _ = std::fs::write(&srt_path, format_srt(&segments));
+    }
+    let output_path = match config.format {
+        TranscriptFormat::Srt => srt_path.clone(),
         TranscriptFormat::Vtt => {
             let p = output_dir.join(format!("{stem}.vtt"));
             std::fs::write(&p, format_vtt(&segments))?;
@@ -283,13 +410,23 @@ where
 
     on_progress(WhisperProgress {
         fraction: 1.0,
-        stage: format!("Done ({} segments)", segments.len()),
+        stage: if wav2vec2_aligned_words > 0 {
+            format!(
+                "Done ({} segments, {} words aligned)",
+                segments.len(),
+                wav2vec2_aligned_words
+            )
+        } else {
+            format!("Done ({} segments)", segments.len())
+        },
     });
 
     Ok(TranscriptionResult {
         output_path,
         srt_path,
         segments,
+        vad_used,
+        wav2vec2_aligned_words,
     })
 }
 

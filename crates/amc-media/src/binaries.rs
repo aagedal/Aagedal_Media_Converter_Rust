@@ -2,19 +2,24 @@ use amc_core::AppSettings;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Resolves external media tool binaries (ffmpeg, ffprobe, mpv, yt-dlp, whisper, rclone) using:
+/// Resolves external media tool binaries (ffmpeg, ffprobe, mpv, bmxtools, yt-dlp, whisper, rclone) using:
 /// 1. Explicit user setting override
-/// 2. Explicit environment override (`AMC_FFMPEG_PATH`, `AMC_FFPROBE_PATH`, etc.)
-/// 3. Sibling `bin/` directory next to the running executable (for future bundled releases)
-/// 4. System `PATH`
+/// 2. Explicit environment override (`AMC_FFMPEG_PATH`, `AMC_BMXTRANSWRAP_PATH`, etc.)
+/// 3. Sibling `bin/` directory next to the running executable (bundled releases)
+/// 4. Local repo media-build dist dir when running from `target/{debug,release}`
+/// 5. System `PATH`
 #[derive(Debug, Clone)]
 pub struct MediaBinaries {
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
     pub mpv: Option<PathBuf>,
+    pub raw2bmx: Option<PathBuf>,
+    pub bmxtranswrap: Option<PathBuf>,
+    pub mxf2raw: Option<PathBuf>,
     pub yt_dlp: Option<PathBuf>,
     pub whisper: Option<PathBuf>,
     pub rclone: Option<PathBuf>,
+    pub silero_vad: Option<PathBuf>,
 }
 
 impl MediaBinaries {
@@ -34,7 +39,26 @@ impl MediaBinaries {
                 "AMC_FFPROBE_PATH",
                 settings.ffprobe_path_override.as_deref(),
             ),
-            mpv: resolve_binary("mpv", "AMC_MPV_PATH", None),
+            mpv: resolve_binary(
+                "mpv",
+                "AMC_MPV_PATH",
+                settings.mpv_path_override.as_deref(),
+            ),
+            raw2bmx: resolve_binary(
+                "raw2bmx",
+                "AMC_RAW2BMX_PATH",
+                settings.raw2bmx_path_override.as_deref(),
+            ),
+            bmxtranswrap: resolve_binary(
+                "bmxtranswrap",
+                "AMC_BMXTRANSWRAP_PATH",
+                settings.bmxtranswrap_path_override.as_deref(),
+            ),
+            mxf2raw: resolve_binary(
+                "mxf2raw",
+                "AMC_MXF2RAW_PATH",
+                settings.mxf2raw_path_override.as_deref(),
+            ),
             yt_dlp: resolve_binary(
                 "yt-dlp",
                 "AMC_YTDLP_PATH",
@@ -50,6 +74,7 @@ impl MediaBinaries {
                 "AMC_RCLONE_PATH",
                 settings.rclone_path_override.as_deref(),
             ),
+            silero_vad: resolve_silero_vad_model(settings.silero_vad_model_override.as_deref()),
         }
     }
 
@@ -62,6 +87,9 @@ impl MediaBinaries {
             ffmpeg: resolve_binary("ffmpeg", "AMC_FFMPEG_PATH", ffmpeg_override),
             ffprobe: resolve_binary("ffprobe", "AMC_FFPROBE_PATH", ffprobe_override),
             mpv: resolve_binary("mpv", "AMC_MPV_PATH", None),
+            raw2bmx: resolve_binary("raw2bmx", "AMC_RAW2BMX_PATH", None),
+            bmxtranswrap: resolve_binary("bmxtranswrap", "AMC_BMXTRANSWRAP_PATH", None),
+            mxf2raw: resolve_binary("mxf2raw", "AMC_MXF2RAW_PATH", None),
             yt_dlp: resolve_binary("yt-dlp", "AMC_YTDLP_PATH", ytdlp_override),
             whisper: resolve_first_binary(
                 &["whisper-cli", "whisper-cpp", "whisper"],
@@ -69,17 +97,30 @@ impl MediaBinaries {
                 None,
             ),
             rclone: resolve_binary("rclone", "AMC_RCLONE_PATH", None),
+            silero_vad: resolve_silero_vad_model(None),
         }
+    }
+
+    pub fn has_bmxtools(&self) -> bool {
+        self.raw2bmx.is_some() || self.bmxtranswrap.is_some() || self.mxf2raw.is_some()
     }
 }
 
 pub fn probe_tool_version(binary: &Path, flag: &str) -> Option<String> {
     let out = Command::new(binary).arg(flag).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .next()
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = stdout
+        .lines()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .find(|s| !s.is_empty())
+    {
+        return Some(line.to_string());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
         .map(str::to_string)
 }
 
@@ -97,6 +138,95 @@ fn resolve_first_binary(
     None
 }
 
+fn dev_media_build_dist_dir(exe: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let arch = std::env::consts::ARCH;
+        for ancestor in exe.ancestors() {
+            let candidate = ancestor
+                .join("packaging")
+                .join("linux")
+                .join("media-build")
+                .join("dist")
+                .join(arch);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+/// Resolves the bundled or user-configured Silero VAD GGML model (`ggml-silero-v6.2.0.bin`).
+pub fn resolve_silero_vad_model(user_override: Option<&Path>) -> Option<PathBuf> {
+    const NAMES: &[&str] = &[
+        "ggml-silero-v6.2.0.bin",
+        "ggml-silero-v5.1.2.bin",
+        "silero-vad.bin",
+    ];
+
+    if let Some(p) = user_override
+        && p.is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+
+    if let Ok(explicit) = std::env::var("AMC_SILERO_VAD_PATH") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for base in [
+                dir.join("models"),
+                dir.join("..").join("models"),
+                dir.join("..").join("Resources").join("models"),
+            ] {
+                for name in NAMES {
+                    let cand = base.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some(dist) = dev_media_build_dist_dir(&exe) {
+            let models = dist.join("models");
+            for name in NAMES {
+                let cand = models.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
+        for base in [
+            home.join(".local/share/whisper"),
+            home.join(".cache/whisper"),
+            home.join("Models"),
+        ] {
+            for name in NAMES {
+                let cand = base.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn resolve_binary(name: &str, env_var: &str, user_override: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = user_override
         && p.is_file()
@@ -111,10 +241,20 @@ fn resolve_binary(name: &str, env_var: &str, user_override: Option<&Path>) -> Op
         }
     }
 
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for candidate in [dir.join("bin").join(name), dir.join(name)] {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("bin").join(name),
+                dir.join(name),
+                dir.join("..").join("bin").join(name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Some(dist) = dev_media_build_dist_dir(&exe) {
+            let candidate = dist.join("bin").join(name);
             if candidate.is_file() {
                 return Some(candidate);
             }
