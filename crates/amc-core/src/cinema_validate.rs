@@ -1,0 +1,803 @@
+use crate::cinema::sha1_base64;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Finding severity mirroring Swift `DCPValidationIssue.Severity` / libdcp `VerificationNote`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum DcpValidationSeverity {
+    Error,
+    Warning,
+    Bv21,
+    Info,
+}
+
+impl DcpValidationSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warning => "Warning",
+            Self::Bv21 => "Bv2.1",
+            Self::Info => "Info",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcpValidationIssue {
+    pub severity: DcpValidationSeverity,
+    pub code: String,
+    pub message: String,
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcpCompositionSummary {
+    pub id: String,
+    pub title: String,
+    pub content_kind: String,
+    pub standard: String,
+    pub reel_count: usize,
+    pub duration_frames: u64,
+    pub edit_rate: String,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcpValidationReport {
+    pub directory: PathBuf,
+    pub issues: Vec<DcpValidationIssue>,
+    pub compositions: Vec<DcpCompositionSummary>,
+    pub assets_checked: usize,
+    pub hashes_verified: usize,
+}
+
+impl DcpValidationReport {
+    pub fn count(&self, severity: DcpValidationSeverity) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == severity)
+            .count()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.count(DcpValidationSeverity::Error) == 0
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "Errors: {} · Warnings: {} · Bv2.1: {} · Assets: {} (SHA-1 verified: {})",
+            self.count(DcpValidationSeverity::Error),
+            self.count(DcpValidationSeverity::Warning),
+            self.count(DcpValidationSeverity::Bv21),
+            self.assets_checked,
+            self.hashes_verified
+        )
+    }
+
+    pub fn to_plain_text(&self) -> String {
+        let mut lines = vec![
+            format!("DCP Validation: {}", self.directory.display()),
+            self.summary_line(),
+            String::new(),
+        ];
+        for cpl in &self.compositions {
+            lines.push(format!(
+                "CPL {} [{}, {}] — {} reel(s), {} frames @ {}{}",
+                cpl.title,
+                cpl.standard,
+                cpl.content_kind,
+                cpl.reel_count,
+                cpl.duration_frames,
+                cpl.edit_rate,
+                if cpl.encrypted { " [ENCRYPTED]" } else { "" }
+            ));
+        }
+        if !self.compositions.is_empty() {
+            lines.push(String::new());
+        }
+        let mut sorted = self.issues.clone();
+        sorted.sort_by_key(|i| i.severity);
+        for issue in sorted {
+            let file_suffix = issue
+                .file
+                .as_deref()
+                .map(|f| format!(" ({f})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "[{}] {}: {}{}",
+                issue.severity.label(),
+                issue.code,
+                issue.message,
+                file_suffix
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Validates a SMPTE / Interop DCP package directory natively in pure Rust
+/// (ported from Swift `DCPValidator.swift`).
+pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationReport {
+    let mut report = DcpValidationReport {
+        directory: dir.to_path_buf(),
+        issues: Vec::new(),
+        compositions: Vec::new(),
+        assets_checked: 0,
+        hashes_verified: 0,
+    };
+
+    if !dir.is_dir() {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Error,
+            code: "MISSING_DIRECTORY".into(),
+            message: "Target DCP path is not a directory.".into(),
+            file: None,
+        });
+        return report;
+    }
+
+    // 1. Check VOLINDEX
+    let volindex = find_case_insensitive_file(dir, &["VOLINDEX.xml", "VOLINDEX"]);
+    if volindex.is_none() {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Warning,
+            code: "MISSING_VOLINDEX".into(),
+            message: "VOLINDEX.xml (or VOLINDEX) not found in DCP root.".into(),
+            file: None,
+        });
+    }
+
+    // 2. Check ASSETMAP
+    let Some(assetmap_path) = find_case_insensitive_file(dir, &["ASSETMAP.xml", "ASSETMAP"]) else {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Error,
+            code: "MISSING_ASSETMAP".into(),
+            message: "ASSETMAP.xml (or ASSETMAP) is missing — not a valid DCP.".into(),
+            file: None,
+        });
+        return report;
+    };
+
+    let Ok(assetmap_xml) = fs::read_to_string(&assetmap_path) else {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Error,
+            code: "UNREADABLE_ASSETMAP".into(),
+            message: "Unable to read ASSETMAP XML.".into(),
+            file: assetmap_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned()),
+        });
+        return report;
+    };
+
+    let is_smpte = assetmap_xml.contains("smpte-ra.org/schemas/429-9");
+    let standard = if is_smpte { "SMPTE" } else { "Interop" };
+    if !is_smpte {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Bv21,
+            code: "INTEROP_DCP".into(),
+            message: "Package uses legacy Interop namespace rather than SMPTE 429-9 (Bv2.1)."
+                .into(),
+            file: Some("ASSETMAP.xml".into()),
+        });
+    }
+
+    let asset_blocks = extract_tag_blocks(&assetmap_xml, "Asset");
+    if asset_blocks.is_empty() {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Error,
+            code: "EMPTY_ASSETMAP".into(),
+            message: "ASSETMAP contains no <Asset> entries.".into(),
+            file: Some("ASSETMAP.xml".into()),
+        });
+        return report;
+    }
+
+    let mut id_to_path: HashMap<String, PathBuf> = HashMap::new();
+    let mut pkl_paths: Vec<PathBuf> = Vec::new();
+    let mut cpl_paths: Vec<PathBuf> = Vec::new();
+
+    for block in &asset_blocks {
+        let id = extract_tag_text(block, "Id").unwrap_or_default();
+        let rel_path = extract_tag_text(block, "Path").unwrap_or_default();
+        let declared_len = extract_tag_text(block, "Length")
+            .and_then(|s| s.parse::<u64>().ok());
+        let is_pkl = extract_tag_text(block, "PackingList")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+        if id.is_empty() || rel_path.is_empty() {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "MALFORMED_ASSET_ENTRY".into(),
+                message: "Asset entry in ASSETMAP is missing <Id> or <Path>.".into(),
+                file: Some("ASSETMAP.xml".into()),
+            });
+            continue;
+        }
+
+        let full_path = dir.join(&rel_path);
+        report.assets_checked += 1;
+        if !full_path.is_file() {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "MISSING_ASSET_FILE".into(),
+                message: format!("Referenced asset file does not exist: {rel_path}"),
+                file: Some(rel_path.clone()),
+            });
+            continue;
+        }
+
+        if let (Some(expected), Ok(meta)) = (declared_len, fs::metadata(&full_path))
+            && meta.len() != expected
+        {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "ASSET_SIZE_MISMATCH".into(),
+                message: format!(
+                    "File size ({} B) does not match ASSETMAP <Length> ({} B).",
+                    meta.len(),
+                    expected
+                ),
+                file: Some(rel_path.clone()),
+            });
+        }
+
+        id_to_path.insert(id, full_path.clone());
+        if is_pkl {
+            pkl_paths.push(full_path);
+        } else if rel_path.to_ascii_lowercase().ends_with(".xml")
+            && fs::read_to_string(&full_path)
+                .is_ok_and(|txt| txt.contains("CompositionPlaylist"))
+        {
+            cpl_paths.push(full_path);
+        }
+    }
+
+    // 3. Validate PKLs (asset presence, sizes, and optional SHA-1 hashes)
+    if pkl_paths.is_empty() {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Error,
+            code: "MISSING_PKL".into(),
+            message: "No Packing List (<PackingList>true</PackingList>) referenced in ASSETMAP."
+                .into(),
+            file: None,
+        });
+    }
+
+    for pkl_path in &pkl_paths {
+        let pkl_name = pkl_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "PKL.xml".into());
+        let Ok(pkl_xml) = fs::read_to_string(pkl_path) else {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "UNREADABLE_PKL".into(),
+                message: "Could not read Packing List XML.".into(),
+                file: Some(pkl_name),
+            });
+            continue;
+        };
+
+        for block in extract_tag_blocks(&pkl_xml, "Asset") {
+            let id = extract_tag_text(&block, "Id").unwrap_or_default();
+            let expected_hash = extract_tag_text(&block, "Hash");
+            let expected_size = extract_tag_text(&block, "Size")
+                .and_then(|s| s.parse::<u64>().ok());
+
+            let Some(asset_path) = id_to_path.get(&id) else {
+                report.issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Error,
+                    code: "PKL_ASSET_NOT_IN_ASSETMAP".into(),
+                    message: format!("PKL references asset {id} missing from ASSETMAP."),
+                    file: Some(pkl_name.clone()),
+                });
+                continue;
+            };
+            let asset_name = asset_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            if let (Some(sz), Ok(meta)) = (expected_size, fs::metadata(asset_path))
+                && meta.len() != sz
+            {
+                report.issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Error,
+                    code: "INCORRECT_ASSET_SIZE".into(),
+                    message: format!(
+                        "Actual size ({} B) differs from PKL <Size> ({} B).",
+                        meta.len(),
+                        sz
+                    ),
+                    file: Some(asset_name.clone()),
+                });
+            }
+
+            if verify_hashes && let Some(expected_b64) = expected_hash {
+                match fs::read(asset_path) {
+                    Ok(bytes) => {
+                        let actual_b64 = sha1_base64(&bytes);
+                        report.hashes_verified += 1;
+                        if actual_b64 != expected_b64.trim() {
+                            report.issues.push(DcpValidationIssue {
+                                severity: DcpValidationSeverity::Error,
+                                code: "INCORRECT_ASSET_HASH".into(),
+                                message: format!(
+                                    "SHA-1 mismatch (expected {}, got {}).",
+                                    expected_b64.trim(),
+                                    actual_b64
+                                ),
+                                file: Some(asset_name),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        report.issues.push(DcpValidationIssue {
+                            severity: DcpValidationSeverity::Error,
+                            code: "ASSET_READ_ERROR".into(),
+                            message: format!("Could not read asset for SHA-1 check: {err}"),
+                            file: Some(asset_name),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Parse CPLs
+    if cpl_paths.is_empty() {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Error,
+            code: "MISSING_CPL".into(),
+            message: "No Composition Playlist (CPL) XML found in DCP.".into(),
+            file: None,
+        });
+    }
+
+    for cpl_path in &cpl_paths {
+        let cpl_name = cpl_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "CPL.xml".into());
+        let Ok(cpl_xml) = fs::read_to_string(cpl_path) else {
+            continue;
+        };
+        let id = extract_tag_text(&cpl_xml, "Id").unwrap_or_else(|| cpl_name.clone());
+        let title = extract_tag_text(&cpl_xml, "ContentTitleText")
+            .unwrap_or_else(|| cpl_name.clone());
+        let content_kind =
+            extract_tag_text(&cpl_xml, "ContentKind").unwrap_or_else(|| "feature".into());
+        let reels = extract_tag_blocks(&cpl_xml, "Reel");
+        let edit_rate = extract_tag_text(&cpl_xml, "EditRate").unwrap_or_else(|| "24 1".into());
+        let encrypted = cpl_xml.contains("<KeyId>");
+
+        let mut total_frames = 0u64;
+        for reel in &reels {
+            // Check MainPicture or first Duration in each reel
+            if let Some(dur) = extract_tag_text(reel, "Duration")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                total_frames = total_frames.saturating_add(dur);
+            }
+            for tag in ["MainPicture", "MainSound", "MainSubtitle"] {
+                for track in extract_tag_blocks(reel, tag) {
+                    if let Some(tid) = extract_tag_text(&track, "Id")
+                        && !id_to_path.contains_key(&tid)
+                    {
+                        report.issues.push(DcpValidationIssue {
+                            severity: DcpValidationSeverity::Error,
+                            code: "MISSING_REEL_ASSET".into(),
+                            message: format!("CPL {tag} references unknown asset ID {tid}."),
+                            file: Some(cpl_name.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        if reels.is_empty() {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "EMPTY_CPL".into(),
+                message: "CPL contains zero <Reel> elements.".into(),
+                file: Some(cpl_name.clone()),
+            });
+        }
+        if !matches!(edit_rate.as_str(), "24 1" | "25 1" | "30 1" | "48 1" | "50 1" | "60 1") {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Bv21,
+                code: "NON_STANDARD_EDIT_RATE".into(),
+                message: format!("EditRate '{edit_rate}' is outside standard SMPTE Bv2.1 rates."),
+                file: Some(cpl_name.clone()),
+            });
+        }
+
+        report.compositions.push(DcpCompositionSummary {
+            id,
+            title,
+            content_kind,
+            standard: standard.into(),
+            reel_count: reels.len(),
+            duration_frames: total_frames,
+            edit_rate,
+            encrypted,
+        });
+    }
+
+    if report.issues.is_empty() {
+        report.issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Info,
+            code: "VALID_DCP".into(),
+            message: "All structural, size, and integrity checks passed.".into(),
+            file: None,
+        });
+    }
+
+    report
+}
+
+/// Summary of an imported IMF package (ported from Swift `IMFPackageParser.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImfTrackSummary {
+    pub kind: String,
+    pub track_file_id: String,
+    pub file_path: PathBuf,
+    pub duration_frames: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImfPackageSummary {
+    pub directory: PathBuf,
+    pub title: String,
+    pub edit_rate: String,
+    pub cpl_path: PathBuf,
+    pub tracks: Vec<ImfTrackSummary>,
+    pub essence_files: Vec<PathBuf>,
+}
+
+/// Parses an IMF package directory (`ASSETMAP.xml` + `CPL*.xml`) and resolves MXF essence files.
+pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
+    if !dir.is_dir() {
+        return Err("IMF path is not a directory".into());
+    }
+    let assetmap_path = find_case_insensitive_file(dir, &["ASSETMAP.xml", "ASSETMAP"])
+        .ok_or_else(|| "ASSETMAP.xml not found in IMF directory".to_string())?;
+    let assetmap_xml = fs::read_to_string(&assetmap_path)
+        .map_err(|e| format!("Failed to read ASSETMAP.xml: {e}"))?;
+
+    let mut id_to_path: HashMap<String, PathBuf> = HashMap::new();
+    let mut cpl_path: Option<PathBuf> = None;
+
+    for block in extract_tag_blocks(&assetmap_xml, "Asset") {
+        let Some(id) = extract_tag_text(&block, "Id") else {
+            continue;
+        };
+        let Some(rel) = extract_tag_text(&block, "Path") else {
+            continue;
+        };
+        let full = dir.join(&rel);
+        if full.is_file() {
+            if cpl_path.is_none()
+                && rel.to_ascii_lowercase().ends_with(".xml")
+                && fs::read_to_string(&full)
+                    .is_ok_and(|t| t.contains("CompositionPlaylist"))
+            {
+                cpl_path = Some(full.clone());
+            }
+            id_to_path.insert(id, full);
+        }
+    }
+
+    let cpl_path = cpl_path.ok_or_else(|| "No IMF CompositionPlaylist XML found".to_string())?;
+    let cpl_xml = fs::read_to_string(&cpl_path)
+        .map_err(|e| format!("Failed to read CPL XML: {e}"))?;
+
+    let title = extract_tag_text(&cpl_xml, "ContentTitle")
+        .or_else(|| extract_tag_text(&cpl_xml, "ContentTitleText"))
+        .unwrap_or_else(|| {
+            dir.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "IMF Package".into())
+        });
+    let edit_rate = extract_tag_text(&cpl_xml, "EditRate").unwrap_or_else(|| "24 1".into());
+
+    let mut tracks = Vec::new();
+    let mut essence_files = Vec::new();
+
+    for (tag, kind) in [
+        ("MainImageSequence", "Video"),
+        ("MainAudioSequence", "Audio"),
+        ("SubtitlesSequence", "Subtitles"),
+        ("MainPicture", "Video"),
+        ("MainSound", "Audio"),
+    ] {
+        for seq in extract_tag_blocks(&cpl_xml, tag) {
+            for res in extract_tag_blocks(&seq, "Resource") {
+                let tid = extract_tag_text(&res, "TrackFileId")
+                    .or_else(|| extract_tag_text(&res, "Id"));
+                if let Some(tid) = tid
+                    && let Some(path) = id_to_path.get(&tid)
+                {
+                    let dur = extract_tag_text(&res, "SourceDuration")
+                        .or_else(|| extract_tag_text(&res, "IntrinsicDuration"))
+                        .and_then(|s| s.parse::<u64>().ok());
+                    if !essence_files.contains(path) {
+                        essence_files.push(path.clone());
+                    }
+                    tracks.push(ImfTrackSummary {
+                        kind: kind.into(),
+                        track_file_id: tid,
+                        file_path: path.clone(),
+                        duration_frames: dur,
+                    });
+                }
+            }
+            if let Some(tid) = extract_tag_text(&seq, "Id")
+                && let Some(path) = id_to_path.get(&tid)
+                && !essence_files.contains(path)
+            {
+                essence_files.push(path.clone());
+                tracks.push(ImfTrackSummary {
+                    kind: kind.into(),
+                    track_file_id: tid,
+                    file_path: path.clone(),
+                    duration_frames: extract_tag_text(&seq, "Duration")
+                        .and_then(|s| s.parse::<u64>().ok()),
+                });
+            }
+        }
+    }
+
+    // Fallback: include any .mxf files mapped in ASSETMAP if sequences used prefixed tags.
+    if essence_files.is_empty() {
+        for (id, path) in &id_to_path {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
+            {
+                essence_files.push(path.clone());
+                tracks.push(ImfTrackSummary {
+                    kind: "Essence".into(),
+                    track_file_id: id.clone(),
+                    file_path: path.clone(),
+                    duration_frames: None,
+                });
+            }
+        }
+        essence_files.sort();
+    }
+
+    Ok(ImfPackageSummary {
+        directory: dir.to_path_buf(),
+        title,
+        edit_rate,
+        cpl_path,
+        tracks,
+        essence_files,
+    })
+}
+
+fn find_case_insensitive_file(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if names.iter().any(|n| fname.eq_ignore_ascii_case(n)) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Extracts text inside the first `<Tag>` or `<prefix:Tag>` element.
+fn extract_tag_text(xml: &str, local_name: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while let Some(open_rel) = xml[cursor..].find('<') {
+        let open = cursor + open_rel;
+        let rest = &xml[open + 1..];
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let header = &rest[..gt_rel];
+        if !header.starts_with('/') && !header.starts_with('?') && !header.starts_with('!') {
+            let tag_token = header
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            let tag_local = tag_token.rsplit(':').next().unwrap_or(tag_token);
+            if tag_local == local_name && !header.ends_with('/') {
+                let content_start = open + 1 + gt_rel + 1;
+                let close_full = format!("</{tag_token}>");
+                if let Some(close_rel) = xml[content_start..].find(&close_full) {
+                    return Some(xml[content_start..content_start + close_rel].trim().to_string());
+                }
+            }
+        }
+        cursor = open + 1 + gt_rel + 1;
+    }
+    None
+}
+
+/// Extracts inner XML for every `<Tag>...</Tag>` (including namespace-prefixed tags).
+fn extract_tag_blocks(xml: &str, local_name: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open_rel) = xml[cursor..].find('<') {
+        let open = cursor + open_rel;
+        let rest = &xml[open + 1..];
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let header = &rest[..gt_rel];
+        let next_pos = open + 1 + gt_rel + 1;
+        if !header.starts_with('/')
+            && !header.starts_with('?')
+            && !header.starts_with('!')
+            && !header.ends_with('/')
+        {
+            let tag_token = header
+                .split(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            let tag_local = tag_token.rsplit(':').next().unwrap_or(tag_token);
+            if tag_local == local_name {
+                let close_full = format!("</{tag_token}>");
+                if let Some(close_rel) = xml[next_pos..].find(&close_full) {
+                    blocks.push(xml[next_pos..next_pos + close_rel].to_string());
+                    cursor = next_pos + close_rel + close_full.len();
+                    continue;
+                }
+            }
+        }
+        cursor = next_pos;
+    }
+    blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cinema::{
+        SmptePackageAsset, build_assetmap_xml, build_cpl_xml, build_pkl_xml, build_volindex_xml,
+    };
+    use uuid::Uuid;
+
+    #[test]
+    fn validates_synthetic_smpte_dcp_and_detects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let pic_bytes = b"synthetic-j2k-picture-mxf";
+        let snd_bytes = b"synthetic-pcm-sound-mxf";
+        fs::write(dir.path().join("picture.mxf"), pic_bytes).unwrap();
+        fs::write(dir.path().join("sound.mxf"), snd_bytes).unwrap();
+
+        let pic_asset = SmptePackageAsset {
+            uuid: Uuid::new_v4(),
+            filename: "picture.mxf".into(),
+            size_bytes: pic_bytes.len() as u64,
+            sha1_b64: sha1_base64(pic_bytes),
+            mime_type: "application/mxf".into(),
+            is_packing_list: false,
+        };
+        let snd_asset = SmptePackageAsset {
+            uuid: Uuid::new_v4(),
+            filename: "sound.mxf".into(),
+            size_bytes: snd_bytes.len() as u64,
+            sha1_b64: sha1_base64(snd_bytes),
+            mime_type: "application/mxf".into(),
+            is_packing_list: false,
+        };
+        let cpl_uuid = Uuid::new_v4();
+        let cpl_xml = build_cpl_xml(
+            cpl_uuid,
+            "TEST_FILM_FTR",
+            24,
+            240,
+            pic_asset.uuid,
+            Some(snd_asset.uuid),
+        );
+        fs::write(dir.path().join("CPL.xml"), &cpl_xml).unwrap();
+        let cpl_asset = SmptePackageAsset {
+            uuid: cpl_uuid,
+            filename: "CPL.xml".into(),
+            size_bytes: cpl_xml.len() as u64,
+            sha1_b64: sha1_base64(cpl_xml.as_bytes()),
+            mime_type: "text/xml".into(),
+            is_packing_list: false,
+        };
+        let pkl_uuid = Uuid::new_v4();
+        let pkl_xml = build_pkl_xml(
+            pkl_uuid,
+            "TEST_FILM_FTR",
+            &[pic_asset.clone(), snd_asset.clone(), cpl_asset.clone()],
+        );
+        fs::write(dir.path().join("PKL.xml"), &pkl_xml).unwrap();
+        let pkl_asset = SmptePackageAsset {
+            uuid: pkl_uuid,
+            filename: "PKL.xml".into(),
+            size_bytes: pkl_xml.len() as u64,
+            sha1_b64: sha1_base64(pkl_xml.as_bytes()),
+            mime_type: "text/xml".into(),
+            is_packing_list: true,
+        };
+        fs::write(dir.path().join("VOLINDEX.xml"), build_volindex_xml()).unwrap();
+        let amap = build_assetmap_xml(
+            Uuid::new_v4(),
+            &[pic_asset, snd_asset, cpl_asset, pkl_asset],
+        );
+        fs::write(dir.path().join("ASSETMAP.xml"), amap).unwrap();
+
+        let report = validate_dcp_directory(dir.path(), true);
+        assert!(report.is_valid(), "{}", report.to_plain_text());
+        assert_eq!(report.compositions.len(), 1);
+        assert_eq!(report.compositions[0].title, "TEST_FILM_FTR");
+        assert_eq!(report.hashes_verified, 3);
+
+        // Tamper with picture.mxf and re-verify
+        fs::write(dir.path().join("picture.mxf"), b"CORRUPTED-j2k-picture-mxf").unwrap();
+        let bad = validate_dcp_directory(dir.path(), true);
+        assert!(!bad.is_valid());
+        assert!(bad.issues.iter().any(|i| i.code == "INCORRECT_ASSET_HASH"));
+    }
+
+    #[test]
+    fn parses_imf_package_and_resolves_essence_mxf() {
+        let dir = tempfile::tempdir().unwrap();
+        let pic = b"mxf-video";
+        fs::write(dir.path().join("video.mxf"), pic).unwrap();
+        let pic_asset = SmptePackageAsset {
+            uuid: Uuid::new_v4(),
+            filename: "video.mxf".into(),
+            size_bytes: pic.len() as u64,
+            sha1_b64: sha1_base64(pic),
+            mime_type: "application/mxf".into(),
+            is_packing_list: false,
+        };
+        let cpl_uuid = Uuid::new_v4();
+        let cpl_xml = build_cpl_xml(cpl_uuid, "MY_IMF_SHOW", 25, 500, pic_asset.uuid, None);
+        fs::write(dir.path().join("CPL.xml"), &cpl_xml).unwrap();
+        let cpl_asset = SmptePackageAsset {
+            uuid: cpl_uuid,
+            filename: "CPL.xml".into(),
+            size_bytes: cpl_xml.len() as u64,
+            sha1_b64: sha1_base64(cpl_xml.as_bytes()),
+            mime_type: "text/xml".into(),
+            is_packing_list: false,
+        };
+        let pkl_uuid = Uuid::new_v4();
+        let pkl_xml = build_pkl_xml(pkl_uuid, "MY_IMF_SHOW", &[pic_asset.clone(), cpl_asset.clone()]);
+        fs::write(dir.path().join("PKL.xml"), &pkl_xml).unwrap();
+        let pkl_asset = SmptePackageAsset {
+            uuid: pkl_uuid,
+            filename: "PKL.xml".into(),
+            size_bytes: pkl_xml.len() as u64,
+            sha1_b64: sha1_base64(pkl_xml.as_bytes()),
+            mime_type: "text/xml".into(),
+            is_packing_list: true,
+        };
+        fs::write(
+            dir.path().join("ASSETMAP.xml"),
+            build_assetmap_xml(Uuid::new_v4(), &[pic_asset, cpl_asset, pkl_asset]),
+        )
+        .unwrap();
+
+        let imf = parse_imf_package(dir.path()).unwrap();
+        assert_eq!(imf.title, "MY_IMF_SHOW");
+        assert_eq!(imf.essence_files.len(), 1);
+        assert!(imf.essence_files[0].ends_with("video.mxf"));
+    }
+}

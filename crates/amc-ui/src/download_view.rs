@@ -1,5 +1,5 @@
-use amc_core::YtDlpQuality;
-use amc_media::{CancelFlag, MediaBinaries, YtDlpError, run_download};
+use amc_core::{YtDlpCookieSource, YtDlpQuality};
+use amc_media::{CancelFlag, MediaBinaries, YtDlpError, run_download_with_cookies};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
@@ -55,6 +55,7 @@ pub enum DownloadEvent {
     EnqueueFile(PathBuf),
     SettingsChanged {
         quality: YtDlpQuality,
+        cookie_source: YtDlpCookieSource,
         auto_enqueue: bool,
         download_dir: PathBuf,
     },
@@ -65,6 +66,7 @@ pub struct DownloadView {
     binaries: MediaBinaries,
     download_dir: PathBuf,
     quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
     auto_enqueue: bool,
     url_input: Entity<InputState>,
     jobs: Vec<DownloadJob>,
@@ -89,6 +91,7 @@ impl DownloadView {
         binaries: MediaBinaries,
         download_dir: PathBuf,
         quality: YtDlpQuality,
+        cookie_source: YtDlpCookieSource,
         auto_enqueue: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -108,6 +111,7 @@ impl DownloadView {
             binaries,
             download_dir,
             quality,
+            cookie_source,
             auto_enqueue,
             url_input,
             jobs: Vec::new(),
@@ -128,12 +132,14 @@ impl DownloadView {
         binaries: MediaBinaries,
         download_dir: PathBuf,
         quality: YtDlpQuality,
+        cookie_source: YtDlpCookieSource,
         auto_enqueue: bool,
         cx: &mut Context<Self>,
     ) {
         self.binaries = binaries;
         self.download_dir = download_dir;
         self.quality = quality;
+        self.cookie_source = cookie_source;
         self.auto_enqueue = auto_enqueue;
         cx.notify();
     }
@@ -141,6 +147,7 @@ impl DownloadView {
     fn emit_settings(&self, cx: &mut Context<Self>) {
         cx.emit(DownloadEvent::SettingsChanged {
             quality: self.quality,
+            cookie_source: self.cookie_source,
             auto_enqueue: self.auto_enqueue,
             download_dir: self.download_dir.clone(),
         });
@@ -210,6 +217,7 @@ impl DownloadView {
         let job_id = Uuid::new_v4();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let quality = self.quality;
+        let cookie_source = self.cookie_source;
         let download_dir = self.download_dir.clone();
         let ffmpeg_path = self.binaries.ffmpeg.clone();
 
@@ -237,12 +245,13 @@ impl DownloadView {
             let worker_url = url.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_download(
+                run_download_with_cookies(
                     &ytdlp_path,
                     ffmpeg_path.as_deref(),
                     &worker_url,
                     &download_dir,
                     quality,
+                    cookie_source,
                     worker_cancel,
                     |prog| {
                         let _ = tx.send(prog);
@@ -597,6 +606,29 @@ impl Render for DownloadView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.quality = q;
+                                    this.emit_settings(cx);
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().text_xs().text_color(muted).child("Browser Cookies:"))
+                            .children(YtDlpCookieSource::ALL.iter().copied().map(|src| {
+                                let b = Button::new(SharedString::from(format!("dlck-{src:?}")))
+                                    .xsmall()
+                                    .label(src.label());
+                                let b = if self.cookie_source == src {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cookie_source = src;
                                     this.emit_settings(cx);
                                     cx.notify();
                                 }))

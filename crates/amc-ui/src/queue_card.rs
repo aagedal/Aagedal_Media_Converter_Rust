@@ -259,6 +259,16 @@ pub fn render_queue_card(
         .as_ref()
         .filter(|c| !c.is_full_frame())
         .map(|c| format!("Crop {}", c.short_label()));
+    let adj_badge = item
+        .adjustments
+        .as_ref()
+        .and_then(|a| a.short_badge());
+    let comment_badge = item
+        .comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Note: {}", s.chars().take(24).collect::<String>()));
     let preset_override_badge = item
         .preset_override
         .map(|p| format!("Override: {}", p.resolved_display_name(options)));
@@ -463,6 +473,30 @@ pub fn render_queue_card(
                                             .bg(rgba(0xa855f733))
                                             .text_xs()
                                             .text_color(rgb(0xd8b4fe))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(adj_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x10b98133))
+                                            .text_xs()
+                                            .text_color(rgb(0x6ee7b7))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(comment_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x64748b33))
+                                            .text_xs()
+                                            .text_color(rgb(0xcbd5e1))
                                             .child(label),
                                     )
                                 })

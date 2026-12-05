@@ -1,10 +1,13 @@
 use amc_core::{
+    AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, CombinedAnalyticsReport,
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QueueItemId, SilenceInterval,
-    VideoQualityMetrics, format_duration, suggest_non_silent_trim,
+    VideoEventKind, VideoEventReport, VideoQualityMetrics, format_bitrate, format_duration,
+    suggest_non_silent_trim,
 };
 use amc_media::{
-    AnalyticsError, CancelFlag, MediaBinaries, analyze_loudness, detect_silence,
-    ffmpeg_supports_filter, measure_video_quality,
+    AnalyticsError, CancelFlag, MediaBinaries, analyze_audio_peaks, analyze_audio_phase,
+    analyze_bitrate, analyze_loudness, detect_silence, detect_video_events, ffmpeg_supports_filter,
+    measure_video_quality,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -59,6 +62,12 @@ pub struct AnalyticsView {
     include_vmaf: bool,
     quality_result: Option<VideoQualityMetrics>,
 
+    // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
+    bitrate_result: Option<BitrateAnalysisReport>,
+    audio_peak_result: Option<AudioPeakReport>,
+    audio_phase_result: Option<AudioPhaseReport>,
+    video_events_result: Option<VideoEventReport>,
+
     // Execution state
     is_running: bool,
     running_label: String,
@@ -98,6 +107,10 @@ impl AnalyticsView {
             quality_dist_override: None,
             include_vmaf: false,
             quality_result: None,
+            bitrate_result: None,
+            audio_peak_result: None,
+            audio_phase_result: None,
+            video_events_result: None,
             is_running: false,
             running_label: String::new(),
             cancel_flag: None,
@@ -156,6 +169,10 @@ impl AnalyticsView {
         self.loudness_result = None;
         self.silence_results = None;
         self.quality_result = None;
+        self.bitrate_result = None;
+        self.audio_peak_result = None;
+        self.audio_phase_result = None;
+        self.video_events_result = None;
         self.notice = None;
     }
 
@@ -406,6 +423,251 @@ impl AnalyticsView {
         .detach();
     }
 
+    fn run_bitrate_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            self.notice = Some("ffprobe binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_file_path() else {
+            self.notice = Some("Select a clip or choose a file to analyze.".into());
+            cx.notify();
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
+        self.is_running = true;
+        self.running_label = "Analyzing packet bitrate & GOP structure…".into();
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { analyze_bitrate(&ffprobe, &path, 1.0, cancel) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        view.bitrate_result = Some(report);
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Bitrate analysis cancelled.".into());
+                    }
+                    Err(err) => view.notice = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_audio_peak_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_file_path() else {
+            self.notice = Some("Select a clip or choose a file to analyze.".into());
+            cx.notify();
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
+        self.is_running = true;
+        self.running_label = "Scanning audio peaks & clipping…".into();
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { analyze_audio_peaks(&ffmpeg, &path, -0.5, cancel) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        view.audio_peak_result = Some(report);
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Audio peak scan cancelled.".into());
+                    }
+                    Err(err) => view.notice = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_audio_phase_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_file_path() else {
+            self.notice = Some("Select a clip or choose a file to analyze.".into());
+            cx.notify();
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
+        self.is_running = true;
+        self.running_label = "Measuring stereo phase correlation…".into();
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { analyze_audio_phase(&ffmpeg, &path, 0.0, cancel) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        view.audio_phase_result = Some(report);
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Phase analysis cancelled.".into());
+                    }
+                    Err(err) => view.notice = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_video_events_scan(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_file_path() else {
+            self.notice = Some("Select a clip or choose a file to scan.".into());
+            cx.notify();
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
+        self.is_running = true;
+        self.running_label = "Detecting black frames, freezes & scene cuts…".into();
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { detect_video_events(&ffmpeg, &path, 0.25, 1.0, 12.0, cancel) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_running = false;
+                view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        view.video_events_result = Some(report);
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Video event scan cancelled.".into());
+                    }
+                    Err(err) => view.notice = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn build_combined_report(&self) -> CombinedAnalyticsReport {
+        let file_name = self
+            .active_file_path()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "Untitled".into());
+        CombinedAnalyticsReport {
+            file_name,
+            loudness: self.loudness_result.clone(),
+            silence: self.silence_results.clone(),
+            quality: self.quality_result.clone(),
+            bitrate: self.bitrate_result.clone(),
+            audio_peak: self.audio_peak_result.clone(),
+            audio_phase: self.audio_phase_result.clone(),
+            video_events: self.video_events_result.clone(),
+        }
+    }
+
+    fn save_text_export(&mut self, default_name: String, contents: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .save_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let res = std::fs::write(&path, contents);
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(match res {
+                        Ok(()) => format!("Exported analytics to {}", path.display()),
+                        Err(e) => format!("Export failed: {e}"),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn metric_tile(
         &self,
         label: &'static str,
@@ -509,7 +771,7 @@ impl Render for AnalyticsView {
                                     .text_xs()
                                     .text_color(theme_muted)
                                     .child(format!(
-                                        "Active clip: {active_name}  ·  EBU R128 LUFS, True Peak, Silence Detection, PSNR / SSIM / VMAF"
+                                        "Active clip: {active_name}  ·  LUFS, Silence, Bitrate, Audio Peak/Phase, Video Events, PSNR / SSIM / VMAF"
                                     )),
                             ),
                     )
@@ -518,6 +780,36 @@ impl Render for AnalyticsView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .when(self.build_combined_report().has_any(), |el| {
+                                el.child(
+                                    Button::new("an-export-json")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Export JSON")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let r = this.build_combined_report();
+                                            this.save_text_export(
+                                                "analytics_report.json".into(),
+                                                r.to_json(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("an-export-md")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Export Report")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let r = this.build_combined_report();
+                                            this.save_text_export(
+                                                "analytics_report.md".into(),
+                                                r.to_markdown(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             .when(self.is_running, |el| {
                                 el.child(
                                     div()
@@ -1295,6 +1587,391 @@ impl Render for AnalyticsView {
                                             cx,
                                         )),
                                 )
+                            }),
+                    )
+                    // 4. Bitrate Profile & GOP Analysis
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(10.0))
+                            .bg(rgb(0x1b1e26))
+                            .border_1()
+                            .border_color(theme_border)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Bitrate Profile & GOP Structure"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Per-second video packet bitrate distribution, peaks, and keyframe cadence."),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("an-run-bitrate")
+                                            .primary()
+                                            .small()
+                                            .disabled(self.is_running || active_path.is_none())
+                                            .label("Analyze Bitrate")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_bitrate_analysis(cx);
+                                            })),
+                                    ),
+                            )
+                            .when_some(self.bitrate_result.clone(), |el, br| {
+                                let peak_ref = br.max_bps.max(1) as f32;
+                                let bar_count = br.buckets.len().min(96);
+                                let step = (br.buckets.len() as f32 / bar_count.max(1) as f32).max(1.0);
+                                let bars: Vec<f32> = (0..bar_count)
+                                    .map(|i| {
+                                        let idx = ((i as f32 * step).floor() as usize)
+                                            .min(br.buckets.len().saturating_sub(1));
+                                        (br.buckets[idx].bitrate_bps as f32 / peak_ref).clamp(0.06, 1.0)
+                                    })
+                                    .collect();
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(self.metric_tile(
+                                            "Average Bitrate",
+                                            format_bitrate(br.average_bps),
+                                            format!("{} packets", br.total_packets),
+                                            Some(rgb(0x93c5fd)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "Peak 1s Window",
+                                            format_bitrate(br.max_bps),
+                                            format!("Min {}", format_bitrate(br.min_bps)),
+                                            Some(rgb(0xfbbf24)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "Keyframes / GOP",
+                                            format!("{} I-frames", br.total_keyframes),
+                                            br.average_gop_secs
+                                                .map(|g| format!("Avg GOP {g:.2}s"))
+                                                .unwrap_or_else(|| "Single GOP".into()),
+                                            Some(rgb(0x86efac)),
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(64.0))
+                                        .px_2()
+                                        .py_2()
+                                        .rounded(px(6.0))
+                                        .bg(rgb(0x111318))
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(2.0))
+                                        .children(bars.into_iter().map(|h| {
+                                            div()
+                                                .flex_1()
+                                                .h(relative(h))
+                                                .rounded(px(2.0))
+                                                .bg(rgb(0x3b82f6))
+                                        })),
+                                )
+                            }),
+                    )
+                    // 5. Audio Peak/Clipping & Stereo Phase Correlation
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(300.0))
+                                    .p_4()
+                                    .rounded(px(10.0))
+                                    .bg(rgb(0x1b1e26))
+                                    .border_1()
+                                    .border_color(theme_border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Audio Peak & Clipping"),
+                                            )
+                                            .child(
+                                                Button::new("an-run-peak")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .label("Scan Peaks")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_audio_peak_analysis(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .when_some(self.audio_peak_result.clone(), |el, p| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(self.metric_tile(
+                                                    "Max Peak",
+                                                    format!("{:.2} dBFS", p.max_peak_dbfs),
+                                                    format!("Mean RMS {:.2} dBFS", p.mean_rms_dbfs),
+                                                    Some(if p.clipped_windows > 0 {
+                                                        rgb(0xf87171)
+                                                    } else {
+                                                        rgb(0x4ade80)
+                                                    }),
+                                                    cx,
+                                                ))
+                                                .child(self.metric_tile(
+                                                    "Clipped Windows",
+                                                    format!("{}", p.clipped_windows),
+                                                    format!(
+                                                        "Threshold >= {:.1} dBFS ({} samples)",
+                                                        p.clip_threshold_dbfs,
+                                                        p.samples.len()
+                                                    ),
+                                                    Some(if p.clipped_windows > 0 {
+                                                        rgb(0xf87171)
+                                                    } else {
+                                                        rgb(0x86efac)
+                                                    }),
+                                                    cx,
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(300.0))
+                                    .p_4()
+                                    .rounded(px(10.0))
+                                    .bg(rgb(0x1b1e26))
+                                    .border_1()
+                                    .border_color(theme_border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Stereo Phase Correlation"),
+                                            )
+                                            .child(
+                                                Button::new("an-run-phase")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .label("Measure Phase")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_audio_phase_analysis(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .when_some(self.audio_phase_result.clone(), |el, ph| {
+                                        let bad = ph.out_of_phase_percent > 1.0;
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(self.metric_tile(
+                                                    "Average Phase",
+                                                    format!("{:+.3}", ph.average_phase),
+                                                    format!("Min {:+.3} · Max {:+.3}", ph.min_phase, ph.max_phase),
+                                                    Some(if bad { rgb(0xfbbf24) } else { rgb(0x4ade80) }),
+                                                    cx,
+                                                ))
+                                                .child(self.metric_tile(
+                                                    "Out of Phase",
+                                                    format!("{:.1}%", ph.out_of_phase_percent),
+                                                    format!("{} warning interval(s)", ph.out_of_phase_intervals.len()),
+                                                    Some(if bad { rgb(0xf87171) } else { rgb(0x86efac) }),
+                                                    cx,
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // 6. Video Event Detection (Black / Freeze / Scene Cuts)
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(10.0))
+                            .bg(rgb(0x1b1e26))
+                            .border_1()
+                            .border_color(theme_border)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Video Event Detection (Black, Freeze & Scene Cuts)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Detects black frames, frozen video, and shot changes with EDL/CSV marker export."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when_some(self.video_events_result.clone(), |el, ev| {
+                                                let ev_edl = ev.clone();
+                                                let ev_csv = ev;
+                                                el.child(
+                                                    Button::new("an-ev-edl")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Export EDL")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            let txt = ev_edl.export_edl("VIDEO_EVENTS", 25.0);
+                                                            this.save_text_export(
+                                                                "video_events.edl".into(),
+                                                                txt,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("an-ev-csv")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Export CSV")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            let txt = ev_csv.export_csv(25.0);
+                                                            this.save_text_export(
+                                                                "video_events.csv".into(),
+                                                                txt,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("an-run-events")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .label("Scan Video Events")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_video_events_scan(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .when_some(self.video_events_result.clone(), |el, ev| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(self.metric_tile(
+                                            "Black Frames",
+                                            format!("{}", ev.count_kind(VideoEventKind::BlackFrame)),
+                                            "blackdetect >= 0.25s".into(),
+                                            Some(rgb(0xf87171)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "Freeze Frames",
+                                            format!("{}", ev.count_kind(VideoEventKind::FreezeFrame)),
+                                            "freezedetect >= 1.0s".into(),
+                                            Some(rgb(0xfbbf24)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "Scene Cuts",
+                                            format!("{}", ev.count_kind(VideoEventKind::SceneCut)),
+                                            "scdet threshold 12.0".into(),
+                                            Some(rgb(0x60a5fa)),
+                                            cx,
+                                        )),
+                                )
+                                .when(!ev.events.is_empty(), |el2| {
+                                    el2.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .children(ev.events.iter().take(25).map(|e| {
+                                                let span = e
+                                                    .end_secs
+                                                    .map(|end| {
+                                                        format!(
+                                                            "{} → {} ({:.2}s)",
+                                                            format_duration(e.start_secs),
+                                                            format_duration(end),
+                                                            e.duration_secs()
+                                                        )
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        format_duration(e.start_secs)
+                                                    });
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child(format!(
+                                                        "[{}] {}",
+                                                        e.kind.label(),
+                                                        span
+                                                    ))
+                                            })),
+                                    )
+                                })
                             }),
                     ),
             )

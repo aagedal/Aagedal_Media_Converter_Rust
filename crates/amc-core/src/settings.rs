@@ -1,5 +1,6 @@
 use crate::capture::CaptureSettings;
 use crate::filename::DEFAULT_FILENAME_TEMPLATE;
+use crate::metadata_edit::MetadataSidecarFormat;
 use crate::preset::{ExportPreset, PresetOptions};
 use crate::transcription::{TranscriptFormat, WhisperModel};
 use crate::upload::RcloneConfig;
@@ -7,6 +8,82 @@ use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+
+/// Browser cookie source for `yt-dlp --cookies-from-browser` (Swift `YTDLPCookieSource.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum YtDlpCookieSource {
+    #[default]
+    None,
+    Firefox,
+    Chrome,
+    Chromium,
+    Brave,
+    Edge,
+    Safari,
+}
+
+impl YtDlpCookieSource {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Firefox,
+        Self::Chrome,
+        Self::Chromium,
+        Self::Brave,
+        Self::Edge,
+        Self::Safari,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Firefox => "Firefox",
+            Self::Chrome => "Chrome",
+            Self::Chromium => "Chromium",
+            Self::Brave => "Brave",
+            Self::Edge => "Edge",
+            Self::Safari => "Safari",
+        }
+    }
+
+    pub fn ytdlp_arg(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Firefox => Some("firefox"),
+            Self::Chrome => Some("chrome"),
+            Self::Chromium => Some("chromium"),
+            Self::Brave => Some("brave"),
+            Self::Edge => Some("edge"),
+            Self::Safari => Some("safari"),
+        }
+    }
+}
+
+/// Post-conversion automation settings (Swift `PostConversionSettings.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostConversionSettings {
+    #[serde(default)]
+    pub open_output_folder_on_complete: bool,
+    #[serde(default)]
+    pub generate_metadata_sidecar: bool,
+    #[serde(default)]
+    pub sidecar_format: MetadataSidecarFormat,
+    #[serde(default = "default_true")]
+    pub record_encode_history: bool,
+    #[serde(default = "default_true")]
+    pub auto_save_session: bool,
+}
+
+impl Default for PostConversionSettings {
+    fn default() -> Self {
+        Self {
+            open_output_folder_on_complete: false,
+            generate_metadata_sidecar: false,
+            sidecar_format: MetadataSidecarFormat::Json,
+            record_encode_history: true,
+            auto_save_session: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum YtDlpQuality {
@@ -59,6 +136,8 @@ pub struct AppSettings {
     pub watch_folder_auto_convert: bool,
     #[serde(default)]
     pub ytdlp_quality: YtDlpQuality,
+    #[serde(default)]
+    pub ytdlp_cookie_source: YtDlpCookieSource,
     #[serde(default = "default_true")]
     pub ytdlp_auto_enqueue: bool,
     #[serde(default)]
@@ -103,6 +182,8 @@ pub struct AppSettings {
     pub rclone: RcloneConfig,
     #[serde(default)]
     pub capture: CaptureSettings,
+    #[serde(default)]
+    pub post_conversion: PostConversionSettings,
 }
 
 fn default_true() -> bool {
@@ -134,6 +215,7 @@ impl Default for AppSettings {
             watch_folder_enabled: false,
             watch_folder_auto_convert: true,
             ytdlp_quality: YtDlpQuality::Best,
+            ytdlp_cookie_source: YtDlpCookieSource::None,
             ytdlp_auto_enqueue: true,
             ffmpeg_path_override: None,
             ffprobe_path_override: None,
@@ -156,6 +238,7 @@ impl Default for AppSettings {
             rclone_path_override: None,
             rclone: RcloneConfig::default(),
             capture: CaptureSettings::default(),
+            post_conversion: PostConversionSettings::default(),
         }
     }
 }

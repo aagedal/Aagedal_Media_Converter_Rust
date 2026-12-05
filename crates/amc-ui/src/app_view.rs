@@ -4,6 +4,7 @@ use crate::capture_view::{CaptureEvent, CaptureView};
 use crate::download_view::{DownloadEvent, DownloadView};
 use crate::fullscreen_player::FullscreenPlayerView;
 use crate::group_card::{GroupCardCallbacks, render_group_card};
+use crate::history_view::{HistoryEvent, HistoryView};
 use crate::merge_view::{MergeEvent, MergeView};
 use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
@@ -16,14 +17,16 @@ use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
-    ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodingGroup,
-    EncodingGroupId, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, GroupSortMode,
-    HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile, LoudnessConfig, LoudnessTarget,
-    MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, ProResProfile, ProxyCodec,
+    ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodeHistoryEntry,
+    EncodeHistoryStore, EncodeOutcome, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
+    FfmpegCommandBuilder, GroupSortMode, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
+    LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
+    MergeCompatibility, MetadataEdits, MxfWrapperMode, ProResProfile, ProxyCodec,
     ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
-    SubtitleAttachment, SubtitleMode, TrimPlan, TvFramerateMode, TvResolutionLimit, WaveformColor,
-    WaveformResolution, WaveformStyle, WhisperConfig, detect_image_sequence, format_bytes,
-    format_duration, is_camera_card_directory, validate_timecode,
+    SubtitleAttachment, SubtitleMode, TrimPlan, TvFramerateMode, TvResolutionLimit, VideoRotation,
+    WaveformColor, WaveformResolution, WaveformStyle, WhisperConfig, detect_image_sequence,
+    format_bytes, format_duration, is_camera_card_directory, now_utc_secs, render_metadata_sidecar,
+    sidecar_path_for, validate_timecode,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
@@ -56,6 +59,7 @@ enum ActivePage {
     Upload,
     Metadata,
     Downloads,
+    History,
     Settings,
 }
 
@@ -84,6 +88,9 @@ pub struct ConverterAppView {
     upload_view: Entity<UploadView>,
     settings_view: Entity<SettingsView>,
     download_view: Entity<DownloadView>,
+    history_view: Entity<HistoryView>,
+    encode_history: EncodeHistoryStore,
+    last_session: Option<LastSessionSnapshot>,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
     watch_ingested_count: usize,
     _watch_task: Option<Task<()>>,
@@ -155,10 +162,16 @@ impl ConverterAppView {
                 binaries.clone(),
                 settings.download_dir.clone(),
                 settings.ytdlp_quality,
+                settings.ytdlp_cookie_source,
                 settings.ytdlp_auto_enqueue,
                 window,
                 cx,
             )
+        });
+        let encode_history = EncodeHistoryStore::load();
+        let last_session = LastSessionSnapshot::load();
+        let history_view = cx.new(|cx| {
+            HistoryView::new(encode_history.clone(), last_session.clone(), window, cx)
         });
         let output_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
@@ -564,10 +577,12 @@ impl ConverterAppView {
                 }
                 DownloadEvent::SettingsChanged {
                     quality,
+                    cookie_source,
                     auto_enqueue,
                     download_dir,
                 } => {
                     this.settings.ytdlp_quality = *quality;
+                    this.settings.ytdlp_cookie_source = *cookie_source;
                     this.settings.ytdlp_auto_enqueue = *auto_enqueue;
                     this.settings.download_dir = download_dir.clone();
                     let _ = this.settings.save();
@@ -682,6 +697,39 @@ impl ConverterAppView {
                 );
             });
 
+        let history_sub = cx.subscribe(&history_view, |this, _, event: &HistoryEvent, cx| {
+            match event {
+                HistoryEvent::RequeueFiles(paths) => {
+                    this.enqueue_paths(paths.clone(), cx);
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                HistoryEvent::RestoreSession(snap) => {
+                    this.restore_last_session(snap.clone(), cx);
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                HistoryEvent::RevealPath(path) => {
+                    Self::reveal_path_on_disk(path);
+                }
+                HistoryEvent::RemoveEntry(id) => {
+                    if this.encode_history.remove(*id) {
+                        let _ = this.encode_history.save();
+                        this.sync_history_view(cx);
+                    }
+                }
+                HistoryEvent::ClearHistory => {
+                    this.encode_history.clear();
+                    let _ = this.encode_history.save();
+                    this.sync_history_view(cx);
+                }
+                HistoryEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            }
+        });
+
         let mut scanner = WatchFolderScanner::new();
         if settings.watch_folder_enabled
             && let Some(dir) = settings.watch_folder_path.as_deref()
@@ -714,6 +762,9 @@ impl ConverterAppView {
             upload_view,
             settings_view,
             download_view,
+            history_view,
+            encode_history,
+            last_session,
             watch_scanner: Arc::new(Mutex::new(scanner)),
             watch_ingested_count: 0,
             _watch_task: None,
@@ -738,6 +789,7 @@ impl ConverterAppView {
                 transcription_sub,
                 upload_sub,
                 download_sub,
+                history_sub,
                 input_sub,
                 group_name_sub,
                 meta_title_sub,
@@ -912,8 +964,9 @@ impl ConverterAppView {
             wav2vec2_enabled: self.settings.wav2vec2_enabled,
             wav2vec2_model_dir: self.settings.wav2vec2_model_dir.clone(),
         };
+        let cookie_src = self.settings.ytdlp_cookie_source;
         self.download_view.update(cx, |dv, cx| {
-            dv.sync_config(bins.clone(), dl_dir, q, auto, cx);
+            dv.sync_config(bins.clone(), dl_dir, q, cookie_src, auto, cx);
         });
         self.merge_view.update(cx, |mv, cx| {
             mv.sync_config(bins.clone(), out_dir.clone(), preset_opts, cx);
@@ -999,12 +1052,75 @@ impl ConverterAppView {
         let Some(sel_id) = self.selected_item_id else {
             return;
         };
-        if let Some(item) = self.items.iter_mut().find(|i| i.id == sel_id) {
+        if let Some(item) = self.find_item_mut(sel_id) {
             let mut edits = item.metadata_edits.clone().unwrap_or_default();
             f(&mut edits);
+            item.comment = edits.comment.clone();
             item.metadata_edits = if edits.is_empty() { None } else { Some(edits) };
             cx.notify();
         }
+    }
+
+    fn update_selected_adjustments(
+        &mut self,
+        f: impl FnOnce(&mut MediaAdjustments),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sel_id) = self.selected_item_id else {
+            return;
+        };
+        if let Some(item) = self.find_item_mut(sel_id) {
+            let mut adj = item.adjustments.clone().unwrap_or_default();
+            f(&mut adj);
+            item.adjustments = if adj.is_active() { Some(adj) } else { None };
+            self.persist_last_session();
+            cx.notify();
+        }
+    }
+
+    fn persist_last_session(&mut self) {
+        if !self.settings.post_conversion.auto_save_session || self.items.is_empty() {
+            return;
+        }
+        let snap = LastSessionSnapshot::from_queue(self.selected_preset, &self.items);
+        let _ = snap.save();
+        self.last_session = Some(snap);
+    }
+
+    fn sync_history_view(&mut self, cx: &mut Context<Self>) {
+        let store = self.encode_history.clone();
+        let snap = self.last_session.clone();
+        self.history_view.update(cx, |hv, cx| {
+            hv.sync_data(store, snap, cx);
+        });
+    }
+
+    fn restore_last_session(&mut self, snap: LastSessionSnapshot, cx: &mut Context<Self>) {
+        if let Some(p) = snap.selected_preset {
+            self.selected_preset = p;
+        }
+        let existing = snap.existing_items();
+        let mut added_ids = Vec::new();
+        for saved in existing {
+            if self.items.iter().any(|i| i.source_path == saved.source_path) {
+                continue;
+            }
+            let item = saved.into_queue_item();
+            let id = item.id;
+            self.items.push(item);
+            added_ids.push(id);
+        }
+        if self.selected_item_id.is_none() {
+            self.selected_item_id = added_ids.first().copied();
+        }
+        for id in &added_ids {
+            self.spawn_probe_and_thumbnail(*id, cx);
+        }
+        self.status_notice = Some(format!(
+            "Restored {} item(s) from last session.",
+            added_ids.len()
+        ));
+        cx.notify();
     }
 
     fn pick_subtitle_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
@@ -1197,6 +1313,7 @@ impl ConverterAppView {
             self.spawn_probe_and_thumbnail(id, cx);
         }
 
+        self.persist_last_session();
         self.status_notice = None;
         cx.notify();
     }
@@ -1936,11 +2053,14 @@ impl ConverterAppView {
                         let source_path = item.source_path.clone();
                         let trim = item.trim.clone();
                         let crop = item.crop.clone();
+                        let adjustments = item.adjustments.clone();
                         let audio_routing = item.audio_routing.clone();
                         let loudness = item.effective_loudness(&opts.loudness).clone();
                         let metadata_edits = item.metadata_edits.clone();
+                        let comment = item.comment.clone();
                         let subtitle = item.subtitle.clone();
                         let image_sequence = item.image_sequence.clone();
+                        let source_meta = item.metadata.clone();
                         let has_audio = item
                             .metadata
                             .as_ref()
@@ -1971,11 +2091,14 @@ impl ConverterAppView {
                             opts,
                             trim,
                             crop,
+                            adjustments,
                             audio_routing,
                             loudness,
                             metadata_edits,
+                            comment,
                             subtitle,
                             image_sequence,
+                            source_meta,
                             has_audio,
                             dims,
                             duration,
@@ -1993,11 +2116,14 @@ impl ConverterAppView {
                     options,
                     trim,
                     crop,
+                    adjustments,
                     audio_routing,
                     loudness,
                     metadata_edits,
+                    comment,
                     subtitle,
                     image_sequence,
+                    source_meta,
                     has_audio,
                     dims,
                     duration,
@@ -2006,6 +2132,7 @@ impl ConverterAppView {
                 else {
                     break;
                 };
+                let job_started = std::time::Instant::now();
 
                 // Optional Pass 1 loudness measurement when 2-pass normalization is enabled
                 let needs_two_pass = loudness.is_enabled()
@@ -2143,10 +2270,12 @@ impl ConverterAppView {
                         &trim,
                         &CommandExtras {
                             crop: crop.as_ref(),
+                            adjustments: adjustments.as_ref(),
                             audio_routing: audio_routing.as_ref(),
                             loudness: Some(&loudness),
                             loudness_measurement: measured_loudness.as_ref(),
                             metadata_edits: metadata_edits.as_ref(),
+                            comment: comment.as_deref(),
                             subtitle: subtitle.as_ref(),
                             image_sequence: image_sequence.as_ref(),
                         },
@@ -2271,31 +2400,80 @@ impl ConverterAppView {
 
                 let result = worker.await;
                 drop(poll_task);
+                let elapsed_secs = job_started.elapsed().as_secs_f64();
 
                 let _ = this.update(cx, |view, cx| {
                     let mut probed_output = None;
-                    if let Some(item) = view.find_item_mut(item_id) {
-                        match result {
-                            Ok(final_path) => {
+                    let input_size = std::fs::metadata(&source_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let (outcome, final_out_opt, err_msg) = match result {
+                        Ok(final_path) => {
+                            if let Some(item) = view.find_item_mut(item_id) {
                                 item.status = ConversionStatus::Done;
                                 item.progress = 1.0;
                                 item.eta_label = None;
                                 item.output_path = Some(final_path.clone());
-                                if final_path.is_file() {
-                                    probed_output = Some(final_path);
-                                }
                             }
-                            Err(ConversionError::Cancelled) => {
+                            if final_path.is_file() {
+                                probed_output = Some(final_path.clone());
+                            }
+                            if view.settings.post_conversion.generate_metadata_sidecar {
+                                let fmt = view.settings.post_conversion.sidecar_format;
+                                let sidecar_body = render_metadata_sidecar(
+                                    &source_path,
+                                    &final_path,
+                                    &preset.resolved_display_name(&options),
+                                    source_meta.as_ref(),
+                                    comment.as_deref(),
+                                    fmt,
+                                );
+                                let _ = std::fs::write(
+                                    sidecar_path_for(&final_path, fmt),
+                                    sidecar_body,
+                                );
+                            }
+                            (EncodeOutcome::Succeeded, Some(final_path), None)
+                        }
+                        Err(ConversionError::Cancelled) => {
+                            if let Some(item) = view.find_item_mut(item_id) {
                                 item.status = ConversionStatus::Cancelled;
                                 item.progress = 0.0;
                                 item.eta_label = None;
                             }
-                            Err(err) => {
+                            (EncodeOutcome::Cancelled, None, None)
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if let Some(item) = view.find_item_mut(item_id) {
                                 item.status = ConversionStatus::Failed;
-                                item.error_message = Some(err.to_string());
+                                item.error_message = Some(msg.clone());
                                 item.eta_label = None;
                             }
+                            (EncodeOutcome::Failed, None, Some(msg))
                         }
+                    };
+                    if view.settings.post_conversion.record_encode_history {
+                        let output_size = final_out_opt
+                            .as_ref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        view.encode_history.record(EncodeHistoryEntry {
+                            id: uuid::Uuid::new_v4(),
+                            timestamp_utc: now_utc_secs(),
+                            source_path: source_path.clone(),
+                            output_path: final_out_opt,
+                            preset_name: preset.resolved_display_name(&options),
+                            outcome,
+                            input_size_bytes: input_size,
+                            output_size_bytes: output_size,
+                            media_duration_secs: duration,
+                            encode_duration_secs: elapsed_secs,
+                            error_message: err_msg,
+                        });
+                        let _ = view.encode_history.save();
+                        view.sync_history_view(cx);
                     }
                     if let Some(out_path) = probed_output {
                         if (force_upload || view.settings.rclone.auto_upload_converted)
@@ -2314,8 +2492,15 @@ impl ConverterAppView {
             }
 
             let _ = this.update(cx, |view, cx| {
+                let any_done = view
+                    .items
+                    .iter()
+                    .any(|i| i.status == ConversionStatus::Done);
                 view.is_converting = false;
                 view.cancel_flag = None;
+                if any_done && view.settings.post_conversion.open_output_folder_on_complete {
+                    Self::reveal_path_on_disk(&view.settings.output_dir);
+                }
                 cx.notify();
             });
         })
@@ -3742,10 +3927,12 @@ impl ConverterAppView {
                 &item.trim,
                 &CommandExtras {
                     crop: item.crop.as_ref(),
+                    adjustments: item.adjustments.as_ref(),
                     audio_routing: item.audio_routing.as_ref(),
                     loudness: Some(item.effective_loudness(&self.settings.preset_options.loudness)),
                     loudness_measurement: None,
                     metadata_edits: item.metadata_edits.as_ref(),
+                    comment: item.comment.as_deref(),
                     subtitle: item.subtitle.as_ref(),
                     image_sequence: item.image_sequence.as_ref(),
                 },
@@ -4304,6 +4491,268 @@ impl ConverterAppView {
                                     )
                                 })
                             })
+                    })
+                    // Media Adjustments (Rotate, Flip, Deinterlace, Speed, Fades, Audio Gain & Sync)
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child({
+                        let adj = item.adjustments.clone().unwrap_or_default();
+                        let active = adj.is_active();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(muted)
+                                            .child("Picture & Sound Adjustments"),
+                                    )
+                                    .when(active, |el| {
+                                        el.child(
+                                            Button::new("adj-reset")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Reset")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_selected_adjustments(
+                                                        |a| *a = MediaAdjustments::default(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            )
+                            // Rotation & Flip & Deinterlace
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(VideoRotation::ALL.iter().copied().enumerate().map(
+                                        |(i, rot)| {
+                                            let is_sel = adj.rotation == rot;
+                                            let b = Button::new(("adj-rot", i))
+                                                .xsmall()
+                                                .label(rot.label());
+                                            let b = if is_sel { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.rotation = rot,
+                                                    cx,
+                                                );
+                                            }))
+                                        },
+                                    ))
+                                    .child({
+                                        let b = Button::new("adj-fliph").xsmall().label("Flip H");
+                                        let b = if adj.flip_horizontal { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| a.flip_horizontal = !a.flip_horizontal,
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child({
+                                        let b = Button::new("adj-flipv").xsmall().label("Flip V");
+                                        let b = if adj.flip_vertical { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| a.flip_vertical = !a.flip_vertical,
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child({
+                                        let b = Button::new("adj-deint").xsmall().label("Deinterlace");
+                                        let b = if adj.deinterlace { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| a.deinterlace = !a.deinterlace,
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                            )
+                            // Speed multiplier
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Speed:"))
+                                    .children(
+                                        [0.5f64, 0.75, 1.0, 1.25, 1.5, 2.0]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, spd)| {
+                                                let is_sel = (adj.speed - spd).abs() < 0.01;
+                                                let b = Button::new(("adj-spd", i))
+                                                    .xsmall()
+                                                    .label(format!("{spd}x"));
+                                                let b = if is_sel { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.update_selected_adjustments(
+                                                        |a| a.speed = spd,
+                                                        cx,
+                                                    );
+                                                }))
+                                            }),
+                                    ),
+                            )
+                            // Fades (Video & Audio)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Fades:"))
+                                    .child({
+                                        let on = adj.video_fade_in > 0.01;
+                                        let b = Button::new("adj-vfi").xsmall().label(if on {
+                                            format!("V-In {:.1}s", adj.video_fade_in)
+                                        } else {
+                                            "V-In Off".into()
+                                        });
+                                        let b = if on { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| {
+                                                    a.video_fade_in = match a.video_fade_in as u32 {
+                                                        0 if a.video_fade_in < 0.01 => 0.5,
+                                                        0 => 1.0,
+                                                        1 => 2.0,
+                                                        _ => 0.0,
+                                                    };
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child({
+                                        let on = adj.video_fade_out > 0.01;
+                                        let b = Button::new("adj-vfo").xsmall().label(if on {
+                                            format!("V-Out {:.1}s", adj.video_fade_out)
+                                        } else {
+                                            "V-Out Off".into()
+                                        });
+                                        let b = if on { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| {
+                                                    a.video_fade_out = match a.video_fade_out as u32 {
+                                                        0 if a.video_fade_out < 0.01 => 0.5,
+                                                        0 => 1.0,
+                                                        1 => 2.0,
+                                                        _ => 0.0,
+                                                    };
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child({
+                                        let on = adj.audio_fade_in > 0.01;
+                                        let b = Button::new("adj-afi").xsmall().label(if on {
+                                            format!("A-In {:.1}s", adj.audio_fade_in)
+                                        } else {
+                                            "A-In Off".into()
+                                        });
+                                        let b = if on { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| {
+                                                    a.audio_fade_in = match a.audio_fade_in as u32 {
+                                                        0 if a.audio_fade_in < 0.01 => 0.5,
+                                                        0 => 1.0,
+                                                        1 => 2.0,
+                                                        _ => 0.0,
+                                                    };
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child({
+                                        let on = adj.audio_fade_out > 0.01;
+                                        let b = Button::new("adj-afo").xsmall().label(if on {
+                                            format!("A-Out {:.1}s", adj.audio_fade_out)
+                                        } else {
+                                            "A-Out Off".into()
+                                        });
+                                        let b = if on { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| {
+                                                    a.audio_fade_out = match a.audio_fade_out as u32 {
+                                                        0 if a.audio_fade_out < 0.01 => 0.5,
+                                                        0 => 1.0,
+                                                        1 => 2.0,
+                                                        _ => 0.0,
+                                                    };
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                            )
+                            // Audio Gain & Sync Offset
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Gain:"))
+                                    .children([-6.0f64, -3.0, 0.0, 3.0, 6.0].into_iter().enumerate().map(
+                                        |(i, db)| {
+                                            let is_sel = (adj.audio_gain_db - db).abs() < 0.1;
+                                            let b = Button::new(("adj-gain", i))
+                                                .xsmall()
+                                                .label(if db == 0.0 {
+                                                    "0 dB".into()
+                                                } else {
+                                                    format!("{db:+.0} dB")
+                                                });
+                                            let b = if is_sel { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.audio_gain_db = db,
+                                                    cx,
+                                                );
+                                            }))
+                                        },
+                                    ))
+                                    .child(div().text_xs().text_color(muted).child("Sync:"))
+                                    .children([-200i32, -50, 0, 50, 200].into_iter().enumerate().map(
+                                        |(i, ms)| {
+                                            let is_sel = adj.audio_offset_ms == ms;
+                                            let b = Button::new(("adj-sync", i))
+                                                .xsmall()
+                                                .label(if ms == 0 {
+                                                    "0ms".into()
+                                                } else {
+                                                    format!("{ms:+}ms")
+                                                });
+                                            let b = if is_sel { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.audio_offset_ms = ms,
+                                                    cx,
+                                                );
+                                            }))
+                                        },
+                                    )),
+                            )
                     })
                     // Metadata Editor & Timecode Override
                     .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
@@ -5417,6 +5866,29 @@ impl Render for ConverterAppView {
                                 }))
                             })
                             .child({
+                                let hist_count = self.encode_history.entries.len();
+                                let lbl = if hist_count > 0 {
+                                    format!("History ({hist_count})")
+                                } else {
+                                    "History".to_string()
+                                };
+                                let btn = Button::new("history-toggle").small().label(lbl);
+                                let btn = if active_page == ActivePage::History {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::History {
+                                        this.active_page = ActivePage::Queue;
+                                    } else {
+                                        this.sync_history_view(cx);
+                                        this.active_page = ActivePage::History;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
                                 let btn = Button::new("settings-toggle").small().label("Settings");
                                 let btn = if active_page == ActivePage::Settings {
                                     btn.primary()
@@ -5569,6 +6041,9 @@ impl Render for ConverterAppView {
                     .when(active_page == ActivePage::Downloads, |el| {
                         el.child(self.download_view.clone())
                     })
+                    .when(active_page == ActivePage::History, |el| {
+                        el.child(self.history_view.clone())
+                    })
                     .when(active_page == ActivePage::Settings, |el| {
                         el.child(self.settings_view.clone())
                     })
@@ -5616,13 +6091,43 @@ impl Render for ConverterAppView {
                                                     )),
                                             )
                                             .child(
-                                                Button::new("empty-add-files")
-                                                    .primary()
-                                                    .small()
-                                                    .label("Choose Media Files…")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_add_files_dialog(cx);
-                                                    })),
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("empty-add-files")
+                                                            .primary()
+                                                            .small()
+                                                            .label("Choose Media Files…")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.open_add_files_dialog(cx);
+                                                            })),
+                                                    )
+                                                    .when_some(
+                                                        self.last_session
+                                                            .clone()
+                                                            .filter(|s| !s.existing_items().is_empty()),
+                                                        |el, snap| {
+                                                            let cnt = snap.existing_items().len();
+                                                            el.child(
+                                                                Button::new("empty-restore-session")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .label(format!(
+                                                                        "Restore Last Session ({cnt})"
+                                                                    ))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.restore_last_session(
+                                                                                snap.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
+                                                    ),
                                             ),
                                     )
                                 })

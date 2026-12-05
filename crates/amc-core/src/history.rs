@@ -1,0 +1,547 @@
+use crate::adjustments::MediaAdjustments;
+use crate::command::TrimPlan;
+use crate::crop::CropRect;
+use crate::metadata::{format_bytes, format_duration};
+use crate::preset::ExportPreset;
+use crate::queue::{ConversionStatus, QueueItem};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+/// Outcome of a recorded encode entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncodeOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl EncodeOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Succeeded => "Done",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+/// Persistent record of a completed/failed encode (ported from Swift `EncodeHistoryModels.swift`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EncodeHistoryEntry {
+    pub id: Uuid,
+    /// UTC epoch seconds when the encode finished.
+    pub timestamp_utc: u64,
+    pub source_path: PathBuf,
+    pub output_path: Option<PathBuf>,
+    pub preset_name: String,
+    pub outcome: EncodeOutcome,
+    pub input_size_bytes: u64,
+    pub output_size_bytes: u64,
+    pub media_duration_secs: Option<f64>,
+    pub encode_duration_secs: f64,
+    pub error_message: Option<String>,
+}
+
+impl EncodeHistoryEntry {
+    pub fn file_name(&self) -> String {
+        self.source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled")
+            .to_string()
+    }
+
+    /// Bytes saved (`input - output`), negative if output grew larger.
+    pub fn bytes_saved(&self) -> i64 {
+        self.input_size_bytes as i64 - self.output_size_bytes as i64
+    }
+
+    /// Compression ratio (`output / input`), `None` when input is 0 bytes.
+    pub fn size_ratio(&self) -> Option<f64> {
+        if self.input_size_bytes == 0 || self.output_size_bytes == 0 {
+            return None;
+        }
+        Some(self.output_size_bytes as f64 / self.input_size_bytes as f64)
+    }
+
+    /// Effective realtime speed factor (`media_duration / encode_duration`).
+    pub fn speed_factor(&self) -> Option<f64> {
+        let dur = self.media_duration_secs?;
+        if dur <= 0.0 || self.encode_duration_secs <= 0.01 {
+            return None;
+        }
+        Some(dur / self.encode_duration_secs)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresetStatsRow {
+    pub preset_name: String,
+    pub count: usize,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+}
+
+/// Aggregate statistics derived from encode history (ported from Swift `EncodeStatistics.swift`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EncodeStatistics {
+    pub total_jobs: usize,
+    pub succeeded_jobs: usize,
+    pub failed_jobs: usize,
+    pub cancelled_jobs: usize,
+    pub total_input_bytes: u64,
+    pub total_output_bytes: u64,
+    pub total_media_duration_secs: f64,
+    pub total_encode_duration_secs: f64,
+    pub by_preset: Vec<PresetStatsRow>,
+}
+
+impl EncodeStatistics {
+    pub fn from_entries(entries: &[EncodeHistoryEntry]) -> Self {
+        let mut stats = Self {
+            total_jobs: entries.len(),
+            ..Default::default()
+        };
+        let mut preset_map: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+
+        for entry in entries {
+            match entry.outcome {
+                EncodeOutcome::Succeeded => {
+                    stats.succeeded_jobs += 1;
+                    stats.total_input_bytes = stats
+                        .total_input_bytes
+                        .saturating_add(entry.input_size_bytes);
+                    stats.total_output_bytes = stats
+                        .total_output_bytes
+                        .saturating_add(entry.output_size_bytes);
+                    if let Some(dur) = entry.media_duration_secs {
+                        stats.total_media_duration_secs += dur.max(0.0);
+                    }
+                    stats.total_encode_duration_secs += entry.encode_duration_secs.max(0.0);
+                    let row = preset_map
+                        .entry(entry.preset_name.clone())
+                        .or_insert((0, 0, 0));
+                    row.0 += 1;
+                    row.1 = row.1.saturating_add(entry.input_size_bytes);
+                    row.2 = row.2.saturating_add(entry.output_size_bytes);
+                }
+                EncodeOutcome::Failed => stats.failed_jobs += 1,
+                EncodeOutcome::Cancelled => stats.cancelled_jobs += 1,
+            }
+        }
+
+        let mut rows: Vec<PresetStatsRow> = preset_map
+            .into_iter()
+            .map(|(preset_name, (count, input_bytes, output_bytes))| PresetStatsRow {
+                preset_name,
+                count,
+                input_bytes,
+                output_bytes,
+            })
+            .collect();
+        rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.preset_name.cmp(&b.preset_name)));
+        stats.by_preset = rows;
+        stats
+    }
+
+    pub fn net_bytes_saved(&self) -> i64 {
+        self.total_input_bytes as i64 - self.total_output_bytes as i64
+    }
+
+    pub fn savings_percent(&self) -> Option<f64> {
+        if self.total_input_bytes == 0 {
+            return None;
+        }
+        Some((self.net_bytes_saved() as f64 / self.total_input_bytes as f64) * 100.0)
+    }
+
+    pub fn average_speed_factor(&self) -> Option<f64> {
+        if self.total_media_duration_secs <= 0.0 || self.total_encode_duration_secs <= 0.01 {
+            return None;
+        }
+        Some(self.total_media_duration_secs / self.total_encode_duration_secs)
+    }
+}
+
+/// Persistent encode history store backed by a JSON file under the app data directory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EncodeHistoryStore {
+    pub entries: Vec<EncodeHistoryEntry>,
+}
+
+impl EncodeHistoryStore {
+    pub const MAX_ENTRIES: usize = 2_000;
+
+    pub fn default_path() -> Option<PathBuf> {
+        ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+            .map(|dirs| dirs.data_local_dir().join("encode_history.json"))
+    }
+
+    pub fn load() -> Self {
+        Self::default_path()
+            .and_then(|p| Self::load_from(&p).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> std::io::Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        serde_json::from_str(&raw)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = Self::default_path() else {
+            return Ok(());
+        };
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded = serde_json::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        fs::write(path, encoded)
+    }
+
+    pub fn record(&mut self, entry: EncodeHistoryEntry) {
+        self.entries.insert(0, entry);
+        if self.entries.len() > Self::MAX_ENTRIES {
+            self.entries.truncate(Self::MAX_ENTRIES);
+        }
+    }
+
+    pub fn remove(&mut self, id: Uuid) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() != before
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn statistics(&self) -> EncodeStatistics {
+        EncodeStatistics::from_entries(&self.entries)
+    }
+
+    pub fn export_json(&self) -> String {
+        let payload = serde_json::json!({
+            "statistics": self.statistics(),
+            "entries": self.entries,
+        });
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn export_csv(&self) -> String {
+        let mut out = String::from(
+            "timestamp_utc,outcome,preset,source_path,output_path,input_bytes,output_bytes,media_duration_s,encode_duration_s,speed_x,error\n",
+        );
+        for e in &self.entries {
+            let output_str = e
+                .output_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let dur = e
+                .media_duration_secs
+                .map(|d| format!("{d:.2}"))
+                .unwrap_or_default();
+            let speed = e
+                .speed_factor()
+                .map(|s| format!("{s:.2}"))
+                .unwrap_or_default();
+            let err = e.error_message.as_deref().unwrap_or("");
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{:.2},{},{}\n",
+                e.timestamp_utc,
+                e.outcome.label(),
+                csv_escape(&e.preset_name),
+                csv_escape(&e.source_path.display().to_string()),
+                csv_escape(&output_str),
+                e.input_size_bytes,
+                e.output_size_bytes,
+                dur,
+                e.encode_duration_secs,
+                speed,
+                csv_escape(err),
+            ));
+        }
+        out
+    }
+
+    pub fn export_markdown_report(&self) -> String {
+        let stats = self.statistics();
+        let mut md = String::from("# Aagedal Media Converter — Encode Statistics Report\n\n");
+        md.push_str(&format!(
+            "- **Total Encodes**: {} ({} succeeded, {} failed, {} cancelled)\n",
+            stats.total_jobs, stats.succeeded_jobs, stats.failed_jobs, stats.cancelled_jobs
+        ));
+        md.push_str(&format!(
+            "- **Total Input**: {}\n",
+            format_bytes(stats.total_input_bytes)
+        ));
+        md.push_str(&format!(
+            "- **Total Output**: {}\n",
+            format_bytes(stats.total_output_bytes)
+        ));
+        let saved = stats.net_bytes_saved();
+        let pct = stats
+            .savings_percent()
+            .map(|p| format!(" ({p:.1}%)"))
+            .unwrap_or_default();
+        if saved >= 0 {
+            md.push_str(&format!(
+                "- **Space Saved**: {}{pct}\n",
+                format_bytes(saved as u64)
+            ));
+        } else {
+            md.push_str(&format!(
+                "- **Net Size Growth**: +{}{pct}\n",
+                format_bytes((-saved) as u64)
+            ));
+        }
+        md.push_str(&format!(
+            "- **Total Media Encoded**: {}\n",
+            format_duration(stats.total_media_duration_secs)
+        ));
+        md.push_str(&format!(
+            "- **Total Encode Time**: {}\n",
+            format_duration(stats.total_encode_duration_secs)
+        ));
+        if let Some(speed) = stats.average_speed_factor() {
+            md.push_str(&format!("- **Average Speed**: {speed:.2}x realtime\n"));
+        }
+
+        if !stats.by_preset.is_empty() {
+            md.push_str("\n## Breakdown by Preset\n\n");
+            md.push_str("| Preset | Files | Input | Output |\n| --- | ---: | ---: | ---: |\n");
+            for row in &stats.by_preset {
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} |\n",
+                    row.preset_name,
+                    row.count,
+                    format_bytes(row.input_bytes),
+                    format_bytes(row.output_bytes)
+                ));
+            }
+        }
+        md
+    }
+}
+
+/// Serializable queue item snapshot for Last Session restore (ported from Swift `LastSessionStore.swift`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedQueueItem {
+    pub source_path: PathBuf,
+    pub custom_output_stem: Option<String>,
+    pub preset_override: Option<ExportPreset>,
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
+    pub crop: Option<CropRect>,
+    pub adjustments: Option<MediaAdjustments>,
+    pub comment: Option<String>,
+}
+
+impl SavedQueueItem {
+    pub fn from_queue_item(item: &QueueItem) -> Self {
+        Self {
+            source_path: item.source_path.clone(),
+            custom_output_stem: item.custom_output_stem.clone(),
+            preset_override: item.preset_override,
+            trim_start: item.trim.start,
+            trim_end: item.trim.end,
+            crop: item.crop.clone(),
+            adjustments: item.adjustments.clone(),
+            comment: item.comment.clone(),
+        }
+    }
+
+    pub fn into_queue_item(self) -> QueueItem {
+        let mut item = QueueItem::new(self.source_path);
+        item.custom_output_stem = self.custom_output_stem;
+        item.preset_override = self.preset_override;
+        item.trim = TrimPlan {
+            start: self.trim_start,
+            end: self.trim_end,
+        };
+        item.crop = self.crop;
+        item.adjustments = self.adjustments;
+        item.comment = self.comment;
+        item.status = ConversionStatus::Waiting;
+        item
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LastSessionSnapshot {
+    pub saved_at_utc: u64,
+    pub selected_preset: Option<ExportPreset>,
+    pub items: Vec<SavedQueueItem>,
+}
+
+impl LastSessionSnapshot {
+    pub fn default_path() -> Option<PathBuf> {
+        ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+            .map(|dirs| dirs.data_local_dir().join("last_session.json"))
+    }
+
+    pub fn from_queue(selected_preset: ExportPreset, items: &[QueueItem]) -> Self {
+        Self {
+            saved_at_utc: now_utc_secs(),
+            selected_preset: Some(selected_preset),
+            items: items.iter().map(SavedQueueItem::from_queue_item).collect(),
+        }
+    }
+
+    pub fn load() -> Option<Self> {
+        let path = Self::default_path()?;
+        Self::load_from(&path).ok()
+    }
+
+    pub fn load_from(path: &Path) -> std::io::Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        serde_json::from_str(&raw)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = Self::default_path() else {
+            return Ok(());
+        };
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded = serde_json::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        fs::write(path, encoded)
+    }
+
+    /// Returns only items whose source file still exists on disk.
+    pub fn existing_items(&self) -> Vec<SavedQueueItem> {
+        self.items
+            .iter()
+            .filter(|item| item.source_path.exists())
+            .cloned()
+            .collect()
+    }
+}
+
+pub fn now_utc_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Formats a UTC unix timestamp as `YYYY-MM-DD HH:MM`.
+pub fn format_utc_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hours = rem / 3600;
+    let mins = (rem % 3600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hours:02}:{mins:02}")
+}
+
+fn csv_escape(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregates_statistics_and_exports_csv_and_markdown() {
+        let mut store = EncodeHistoryStore::default();
+        store.record(EncodeHistoryEntry {
+            id: Uuid::new_v4(),
+            timestamp_utc: 1_760_000_000,
+            source_path: PathBuf::from("/media/a.mov"),
+            output_path: Some(PathBuf::from("/out/a_h264.mp4")),
+            preset_name: "H.264".into(),
+            outcome: EncodeOutcome::Succeeded,
+            input_size_bytes: 100_000_000,
+            output_size_bytes: 25_000_000,
+            media_duration_secs: Some(60.0),
+            encode_duration_secs: 15.0,
+            error_message: None,
+        });
+        store.record(EncodeHistoryEntry {
+            id: Uuid::new_v4(),
+            timestamp_utc: 1_760_000_100,
+            source_path: PathBuf::from("/media/b.mov"),
+            output_path: None,
+            preset_name: "ProRes".into(),
+            outcome: EncodeOutcome::Failed,
+            input_size_bytes: 50_000_000,
+            output_size_bytes: 0,
+            media_duration_secs: Some(30.0),
+            encode_duration_secs: 2.0,
+            error_message: Some("Disk full".into()),
+        });
+
+        let stats = store.statistics();
+        assert_eq!(stats.total_jobs, 2);
+        assert_eq!(stats.succeeded_jobs, 1);
+        assert_eq!(stats.failed_jobs, 1);
+        assert_eq!(stats.net_bytes_saved(), 75_000_000);
+        assert!((stats.savings_percent().unwrap() - 75.0).abs() < 0.01);
+        assert!((stats.average_speed_factor().unwrap() - 4.0).abs() < 0.01);
+        assert_eq!(stats.by_preset.len(), 1);
+
+        let csv = store.export_csv();
+        assert!(csv.contains("H.264"));
+        assert!(csv.contains("Disk full"));
+        let md = store.export_markdown_report();
+        assert!(md.contains("Space Saved"));
+        assert!(md.contains("4.00x realtime"));
+    }
+
+    #[test]
+    fn round_trips_last_session_snapshot_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut item = QueueItem::new(PathBuf::from("/tmp/clip.mp4"));
+        item.preset_override = Some(ExportPreset::ProRes);
+        item.trim = TrimPlan {
+            start: Some(1.5),
+            end: Some(8.0),
+        };
+        item.comment = Some("Director cut".into());
+
+        let snap = LastSessionSnapshot::from_queue(ExportPreset::H264, &[item]);
+        snap.save_to(&path).unwrap();
+        let loaded = LastSessionSnapshot::load_from(&path).unwrap();
+        assert_eq!(loaded.selected_preset, Some(ExportPreset::H264));
+        assert_eq!(loaded.items.len(), 1);
+        let restored = loaded.items[0].clone().into_queue_item();
+        assert_eq!(restored.preset_override, Some(ExportPreset::ProRes));
+        assert_eq!(restored.trim.start, Some(1.5));
+        assert_eq!(restored.comment.as_deref(), Some("Director cut"));
+    }
+}

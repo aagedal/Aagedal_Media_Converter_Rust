@@ -1,6 +1,7 @@
-use amc_core::RcloneConfig;
+use amc_core::{RcloneConfig, parse_filezilla_sitemanager_xml};
 use amc_media::{
-    CancelFlag, MediaBinaries, UploadError, list_rclone_remotes, run_rclone_upload,
+    CancelFlag, MediaBinaries, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
+    run_rclone_upload_with_sidecars,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -223,7 +224,7 @@ impl UploadView {
             let worker_cancel = cancel.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_rclone_upload(&rclone, &local_path, &cfg, worker_cancel, |p| {
+                run_rclone_upload_with_sidecars(&rclone, &local_path, &cfg, worker_cancel, |p| {
                     let _ = tx.send(p);
                 })
             });
@@ -261,11 +262,15 @@ impl UploadView {
             let _ = this.update(cx, |view, cx| {
                 if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
                     match result {
-                        Ok(final_dest) => {
+                        Ok((final_dest, sidecars)) => {
                             job.status = UploadStatus::Done;
                             job.progress = 1.0;
                             job.destination = final_dest;
-                            job.stage = "Upload complete".to_string();
+                            job.stage = if sidecars > 0 {
+                                format!("Upload complete (+{sidecars} sidecar(s))")
+                            } else {
+                                "Upload complete".to_string()
+                            };
                             job.eta = None;
                         }
                         Err(UploadError::Cancelled) => {
@@ -279,6 +284,71 @@ impl UploadView {
                             job.error = Some(err.to_string());
                             job.eta = None;
                         }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_filezilla_xml(&mut self, cx: &mut Context<Self>) {
+        let Some(rclone) = self.binaries.rclone.clone() else {
+            self.notice = Some("rclone binary not found — install rclone first.".into());
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Select FileZilla sitemanager.xml")
+                        .add_filter("XML", &["xml"])
+                        .pick_file()
+                })
+                .await;
+            let Some(xml_path) = picked else { return };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = std::fs::read_to_string(&xml_path)
+                        .map_err(|e| format!("Failed to read XML: {e}"))?;
+                    let servers = parse_filezilla_sitemanager_xml(&raw);
+                    if servers.is_empty() {
+                        return Err("No FTP/SFTP <Server> entries found in XML.".to_string());
+                    }
+                    let mut imported = Vec::new();
+                    for srv in &servers {
+                        if let Ok(name) = import_filezilla_server_to_rclone(&rclone, srv) {
+                            imported.push((name, srv.remote_dir.clone()));
+                        }
+                    }
+                    if imported.is_empty() {
+                        return Err("rclone failed to create remotes from FileZilla XML.".into());
+                    }
+                    Ok(imported)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok(imported) => {
+                        let count = imported.len();
+                        if let Some((first_name, first_dir)) = imported.first() {
+                            view.config.remote_name = first_name.clone();
+                            if let Some(dir) = first_dir {
+                                view.config.remote_path = dir.clone();
+                            }
+                            view.pending_input_sync = true;
+                            cx.emit(UploadEvent::ConfigChanged(view.config.clone()));
+                        }
+                        view.refresh_remotes(cx);
+                        view.notice = Some(format!(
+                            "Imported {count} FileZilla server(s) into rclone."
+                        ));
+                    }
+                    Err(err) => {
+                        view.notice = Some(err);
                     }
                 }
                 cx.notify();
@@ -590,6 +660,21 @@ impl Render for UploadView {
                                             ));
                                             cx.notify();
                                         }))
+                                    })
+                                    .child({
+                                        let sc = self.config.upload_sidecars;
+                                        let btn = Button::new("rc-sidecars")
+                                            .xsmall()
+                                            .label("Upload Sidecars");
+                                        let btn = if sc { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.upload_sidecars =
+                                                !this.config.upload_sidecars;
+                                            cx.emit(UploadEvent::ConfigChanged(
+                                                this.config.clone(),
+                                            ));
+                                            cx.notify();
+                                        }))
                                     }),
                             )
                             // Action buttons
@@ -597,6 +682,7 @@ impl Render for UploadView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap_2()
                                     .pt_2()
                                     .border_t_1()
@@ -609,6 +695,16 @@ impl Render for UploadView {
                                             .label("Upload Completed Queue Outputs")
                                             .on_click(cx.listener(|_, _, _, cx| {
                                                 cx.emit(UploadEvent::RequestUploadCompletedQueue);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rc-import-fz")
+                                            .outline()
+                                            .small()
+                                            .disabled(!rclone_ok)
+                                            .label("Import FileZilla XML…")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_filezilla_xml(cx);
                                             })),
                                     )
                                     .child(

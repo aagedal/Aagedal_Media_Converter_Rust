@@ -770,7 +770,7 @@ impl SettingsView {
                         .child(
                             div()
                                 .text_color(muted)
-                                .child("Tokens: {name}  {suffix}  {preset}  {resolution}  {date}"),
+                                .child("Tokens: {name}  {suffix}  {preset}  {resolution}  {date}  {comment}"),
                         )
                         .child(
                             div()
@@ -864,6 +864,115 @@ impl SettingsView {
             cx,
         );
 
+        let post = &self.settings.post_conversion;
+        let post_card = self.section_box(
+            "Post-Conversion & Session Automation",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let on = post.open_output_folder_on_complete;
+                            let b = Button::new("s-post-open")
+                                .xsmall()
+                                .label(if on {
+                                    "Open Output Folder on Finish: On"
+                                } else {
+                                    "Open Output Folder on Finish: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.open_output_folder_on_complete =
+                                    !this.settings.post_conversion.open_output_folder_on_complete;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.record_encode_history;
+                            let b = Button::new("s-post-hist")
+                                .xsmall()
+                                .label(if on {
+                                    "Record Encode History: On"
+                                } else {
+                                    "Record Encode History: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.record_encode_history =
+                                    !this.settings.post_conversion.record_encode_history;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.auto_save_session;
+                            let b = Button::new("s-post-sess")
+                                .xsmall()
+                                .label(if on {
+                                    "Auto-Save Last Session: On"
+                                } else {
+                                    "Auto-Save Last Session: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.auto_save_session =
+                                    !this.settings.post_conversion.auto_save_session;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let on = post.generate_metadata_sidecar;
+                            let b = Button::new("s-post-sidecar")
+                                .xsmall()
+                                .label(if on {
+                                    "Write Metadata Sidecar: On"
+                                } else {
+                                    "Write Metadata Sidecar: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.generate_metadata_sidecar =
+                                    !this.settings.post_conversion.generate_metadata_sidecar;
+                                this.commit(cx);
+                            }))
+                        })
+                        .when(post.generate_metadata_sidecar, |el| {
+                            let cur_fmt = post.sidecar_format;
+                            el.children(
+                                amc_core::MetadataSidecarFormat::ALL
+                                    .iter()
+                                    .copied()
+                                    .enumerate()
+                                    .map(|(i, fmt)| {
+                                        let active = cur_fmt == fmt;
+                                        let b = Button::new(("s-sidecar-fmt", i))
+                                            .xsmall()
+                                            .label(fmt.label());
+                                        let b = if active { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.post_conversion.sidecar_format = fmt;
+                                            this.commit(cx);
+                                        }))
+                                    }),
+                            )
+                        }),
+                )
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -871,6 +980,7 @@ impl SettingsView {
             .child(folders_card)
             .child(default_preset_card)
             .child(naming_card)
+            .child(post_card)
             .child(behavior_card)
             .into_any_element()
     }

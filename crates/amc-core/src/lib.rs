@@ -1,13 +1,18 @@
+pub mod adjustments;
 pub mod alignment;
+pub mod analytics;
 pub mod audio_routing;
 pub mod camera_card;
 pub mod capture;
 pub mod cinema;
+pub mod cinema_validate;
 pub mod command;
 pub mod crop;
 pub mod filename;
 pub mod group;
+pub mod history;
 pub mod loudness;
+pub mod marker_export;
 pub mod merge;
 pub mod metadata;
 pub mod metadata_edit;
@@ -19,7 +24,14 @@ pub mod subtitles;
 pub mod transcription;
 pub mod upload;
 
+pub use adjustments::{MediaAdjustments, VideoRotation, chained_atempo_filters};
 pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
+pub use analytics::{
+    AudioPeakReport, AudioPeakSample, AudioPhaseInterval, AudioPhaseReport, BitrateAnalysisReport,
+    BitrateBucket, CombinedAnalyticsReport, VideoEvent, VideoEventKind, VideoEventReport,
+    parse_audio_peak_output, parse_audio_phase_output, parse_bitrate_packets_json,
+    parse_video_events_stderr,
+};
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
 pub use camera_card::{
     CameraCardKind, CardClipEntry, CardGroupingMode, P2Clip, P2Shot, ProposedCardGroup,
@@ -37,17 +49,30 @@ pub use cinema::{
     Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
     build_volindex_xml, detect_image_sequence, sha1_base64,
 };
+pub use cinema_validate::{
+    DcpCompositionSummary, DcpValidationIssue, DcpValidationReport, DcpValidationSeverity,
+    ImfPackageSummary, ImfTrackSummary, parse_imf_package, validate_dcp_directory,
+};
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
-    resolve_output_path_with_template,
+    resolve_output_path_with_comment, resolve_output_path_with_template,
 };
 pub use crop::{CropAspectPreset, CropRect};
-pub use filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
+pub use filename::{
+    DEFAULT_FILENAME_TEMPLATE, render_filename_stem, render_filename_stem_with_comment,
+};
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
+pub use history::{
+    EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeStatistics, LastSessionSnapshot,
+    PresetStatsRow, SavedQueueItem, format_utc_timestamp, now_utc_secs,
+};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport, SilenceInterval,
     VideoQualityMetrics, parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr,
     parse_ssim_stderr, parse_vmaf_stderr, suggest_non_silent_trim,
+};
+pub use marker_export::{
+    ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
 };
 pub use merge::{
     MergeClip, MergeCompatibility, MergeMode, MergePlan, MergePlanError, MergeResolution,
@@ -63,14 +88,19 @@ pub use metadata::{
     MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate, format_bytes,
     format_duration, format_timecode,
 };
-pub use metadata_edit::{MetadataEdits, validate_timecode};
+pub use metadata_edit::{
+    MetadataEdits, MetadataSidecarFormat, render_metadata_sidecar, sidecar_path_for,
+    validate_timecode,
+};
 pub use subtitles::{SubtitleAttachment, SubtitleBurnStyle, SubtitleMode};
 pub use transcription::{
     TranscriptFormat, TranscriptSegment, WhisperConfig, WhisperModel, build_ffmpeg_whisper_filter,
     build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
     format_srt, format_srt_timestamp, format_txt, format_vtt, format_vtt_timestamp, parse_srt,
 };
-pub use upload::RcloneConfig;
+pub use upload::{
+    FileZillaServer, RcloneConfig, discover_sidecar_files, parse_filezilla_sitemanager_xml,
+};
 pub use preset::{
     AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,
     CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile,
@@ -80,4 +110,6 @@ pub use preset::{
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser};
 pub use queue::{ConversionStatus, QueueItem, QueueItemId, QueueState};
-pub use settings::{AppSettings, YtDlpQuality, default_capture_dir};
+pub use settings::{
+    AppSettings, PostConversionSettings, YtDlpCookieSource, YtDlpQuality, default_capture_dir,
+};

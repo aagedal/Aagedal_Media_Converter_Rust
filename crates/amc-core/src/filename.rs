@@ -8,12 +8,24 @@ pub const DEFAULT_FILENAME_TEMPLATE: &str = "{name}{suffix}";
 /// - `{preset}`: filename-safe preset identifier
 /// - `{resolution}`: target resolution label if known (e.g. `1080p`), else empty
 /// - `{date}`: current UTC date (`YYYY-MM-DD`)
+/// - `{comment}`: optional per-clip comment (sanitized)
 pub fn render_filename_stem(
     template: &str,
     source_stem: &str,
     suffix: &str,
     preset_tag: &str,
     resolution: Option<&str>,
+) -> String {
+    render_filename_stem_with_comment(template, source_stem, suffix, preset_tag, resolution, None)
+}
+
+pub fn render_filename_stem_with_comment(
+    template: &str,
+    source_stem: &str,
+    suffix: &str,
+    preset_tag: &str,
+    resolution: Option<&str>,
+    comment: Option<&str>,
 ) -> String {
     let tpl = if template.trim().is_empty() {
         DEFAULT_FILENAME_TEMPLATE
@@ -23,13 +35,15 @@ pub fn render_filename_stem(
 
     let date = current_utc_date();
     let res = resolution.unwrap_or("");
+    let comment_clean = comment.map(str::trim).unwrap_or("");
 
     let expanded = tpl
         .replace("{name}", source_stem)
         .replace("{suffix}", suffix)
         .replace("{preset}", preset_tag)
         .replace("{resolution}", res)
-        .replace("{date}", &date);
+        .replace("{date}", &date)
+        .replace("{comment}", comment_clean);
 
     let sanitized: String = expanded
         .chars()

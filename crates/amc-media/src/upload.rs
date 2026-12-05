@@ -1,5 +1,5 @@
 use crate::converter::CancelFlag;
-use amc_core::RcloneConfig;
+use amc_core::{FileZillaServer, RcloneConfig, discover_sidecar_files};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -189,6 +189,53 @@ where
     };
 
     Ok(final_remote)
+}
+
+/// Uploads `local_file` and, when `config.upload_sidecars` is enabled, also uploads any
+/// matching sibling sidecar files (`.srt`, `.vtt`, `.json`, `.xml`, `.md`, `.edl`, `.csv`).
+pub fn run_rclone_upload_with_sidecars<F>(
+    rclone_path: &Path,
+    local_file: &Path,
+    config: &RcloneConfig,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<(String, usize), UploadError>
+where
+    F: FnMut(RcloneProgress),
+{
+    let primary = run_rclone_upload(rclone_path, local_file, config, cancel.clone(), &mut on_progress)?;
+    let mut sidecars_uploaded = 0usize;
+    if config.upload_sidecars && local_file.is_file() {
+        for sidecar in discover_sidecar_files(local_file) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(UploadError::Cancelled);
+            }
+            let _ = run_rclone_upload(rclone_path, &sidecar, config, cancel.clone(), &mut on_progress)?;
+            sidecars_uploaded += 1;
+        }
+    }
+    Ok((primary, sidecars_uploaded))
+}
+
+/// Creates a new `rclone` remote from an imported FileZilla `sitemanager.xml` server entry.
+pub fn import_filezilla_server_to_rclone(
+    rclone_path: &Path,
+    server: &FileZillaServer,
+) -> Result<String, UploadError> {
+    let args = server.rclone_create_args();
+    let out = Command::new(rclone_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
+        return Err(UploadError::RcloneFailed {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(server.rclone_remote_name())
 }
 
 #[cfg(unix)]

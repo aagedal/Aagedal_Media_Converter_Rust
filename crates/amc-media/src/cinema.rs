@@ -564,6 +564,9 @@ mod tests {
             dcp_meta.primary_video().unwrap().oriented_dimensions(),
             Some((1998, 1080))
         );
+        let dcp_report = amc_core::validate_dcp_directory(&dcp_dir, true);
+        assert!(dcp_report.is_valid(), "{}", dcp_report.to_plain_text());
+        assert_eq!(dcp_report.hashes_verified, 3);
 
         // 3. Build SMPTE IMF RDD 45 ProRes HQ Package
         let imf_dir = dir.path().join("TestFilm_IMF");
@@ -586,5 +589,8 @@ mod tests {
         assert!(imf_dir.join("video_imf.mxf").is_file());
         assert!(imf_dir.join("audio_imf.mxf").is_file());
         assert!(imf_dir.join("ASSETMAP.xml").is_file());
+        let imf_pkg = amc_core::parse_imf_package(&imf_dir).unwrap();
+        assert_eq!(imf_pkg.title, "TestFilm_IMF");
+        assert_eq!(imf_pkg.essence_files.len(), 2);
     }
 }
