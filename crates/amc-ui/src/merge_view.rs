@@ -658,29 +658,31 @@ impl MergeView {
         cx.notify();
     }
 
-    fn export_markers(&mut self, as_edl: bool, cx: &mut Context<Self>) {
-        if self.markers.is_empty() {
-            self.notice = Some("Add at least one marker before exporting.".into());
+    fn export_markers(&mut self, fmt: amc_core::MarkerExportFormat, cx: &mut Context<Self>) {
+        if self.clips.is_empty() && self.markers.is_empty() {
+            self.notice = Some("Add clips or markers before exporting.".into());
             cx.notify();
             return;
         }
         let stem = self.resolved_stem(cx);
         let fps = self.sequence_fps();
-        let (ext, content) = if as_edl {
-            (
-                "edl",
-                StitchingTimeline::export_markers_edl(&self.markers, &stem, fps),
-            )
-        } else {
-            (
-                "csv",
-                StitchingTimeline::export_markers_csv(&self.markers, fps),
-            )
-        };
+        let content = amc_core::export_timeline_markers(
+            &self.clips,
+            &self.markers,
+            self.transition,
+            &stem,
+            fps,
+            fmt,
+        );
+        let ext = fmt.extension();
         let out = self.output_dir.join(format!("{stem}_markers.{ext}"));
         match std::fs::write(&out, content) {
             Ok(()) => {
-                self.notice = Some(format!("Exported markers → {}", out.display()));
+                self.notice = Some(format!(
+                    "Exported {} → {}",
+                    fmt.label(),
+                    out.display()
+                ));
             }
             Err(e) => {
                 self.notice = Some(format!("Failed to write markers: {e}"));
@@ -1564,23 +1566,53 @@ impl Render for MergeView {
                                                     .flex()
                                                     .items_center()
                                                     .gap_1()
-                                                    .when(!self.markers.is_empty(), |el| {
+                                                    .when(!self.clips.is_empty() || !self.markers.is_empty(), |el| {
                                                         el.child(
                                                             Button::new("tl-exp-edl")
                                                                 .ghost()
                                                                 .xsmall()
-                                                                .label("Export EDL")
+                                                                .label("EDL")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.export_markers(true, cx);
+                                                                    this.export_markers(
+                                                                        amc_core::MarkerExportFormat::Cmx3600Edl,
+                                                                        cx,
+                                                                    );
                                                                 })),
                                                         )
                                                         .child(
                                                             Button::new("tl-exp-csv")
                                                                 .ghost()
                                                                 .xsmall()
-                                                                .label("Export CSV")
+                                                                .label("CSV")
                                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.export_markers(false, cx);
+                                                                    this.export_markers(
+                                                                        amc_core::MarkerExportFormat::ResolveCsv,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("tl-exp-fcpxml")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("FCPXML")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.export_markers(
+                                                                        amc_core::MarkerExportFormat::Fcpxml,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("tl-exp-ffmeta")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Chapters")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.export_markers(
+                                                                        amc_core::MarkerExportFormat::FfmpegChapters,
+                                                                        cx,
+                                                                    );
                                                                 })),
                                                         )
                                                     })

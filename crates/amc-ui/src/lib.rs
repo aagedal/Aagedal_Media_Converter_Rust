@@ -5,6 +5,7 @@ pub mod capture_view;
 pub mod download_view;
 pub mod fullscreen_player;
 pub mod group_card;
+pub mod history_view;
 pub mod merge_view;
 pub mod metadata_view;
 pub mod mpv_preview;

@@ -402,6 +402,7 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+#[derive(Debug, Clone)]
 pub struct SmptePackageAsset {
     pub uuid: Uuid,
     pub filename: String,

@@ -1,6 +1,7 @@
+use crate::adjustments::MediaAdjustments;
 use crate::audio_routing::AudioRoutingConfig;
 use crate::cinema::ImageSequenceImport;
-use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_template};
+use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_comment};
 use crate::crop::CropRect;
 use crate::loudness::LoudnessConfig;
 use crate::metadata::MediaMetadata;
@@ -47,9 +48,11 @@ pub struct QueueItem {
     pub preset_override: Option<ExportPreset>,
     pub trim: TrimPlan,
     pub crop: Option<CropRect>,
+    pub adjustments: Option<MediaAdjustments>,
     pub audio_routing: Option<AudioRoutingConfig>,
     pub loudness_override: Option<LoudnessConfig>,
     pub metadata_edits: Option<MetadataEdits>,
+    pub comment: Option<String>,
     pub subtitle: Option<SubtitleAttachment>,
     pub image_sequence: Option<ImageSequenceImport>,
     pub metadata: Option<MediaMetadata>,
@@ -72,9 +75,11 @@ impl QueueItem {
             preset_override: None,
             trim: TrimPlan::default(),
             crop: None,
+            adjustments: None,
             audio_routing: None,
             loudness_override: None,
             metadata_edits: None,
+            comment: None,
             subtitle: None,
             image_sequence: None,
             metadata: None,
@@ -129,23 +134,27 @@ impl QueueItem {
         filename_template: &str,
         overwrite: bool,
     ) -> PathBuf {
-        resolve_output_path_with_template(
+        resolve_output_path_with_comment(
             &self.source_path,
             output_dir,
             self.effective_preset(global_preset),
             options,
             filename_template,
             self.custom_output_stem.as_deref(),
+            self.comment.as_deref(),
             overwrite,
         )
     }
 
     pub fn trimmed_duration(&self) -> f64 {
         let source_dur = self.metadata.as_ref().and_then(|m| m.duration);
-        self.trim
-            .effective_duration(source_dur)
-            .unwrap_or(1.0)
-            .max(0.01)
+        let base = self.trim.effective_duration(source_dur);
+        let adjusted = self
+            .adjustments
+            .as_ref()
+            .and_then(|a| a.adjusted_duration(base))
+            .or(base);
+        adjusted.unwrap_or(1.0).max(0.01)
     }
 
     pub fn reset(&mut self) {

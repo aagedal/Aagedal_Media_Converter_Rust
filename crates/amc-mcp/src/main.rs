@@ -1,12 +1,14 @@
 use amc_core::{
     AppSettings, CommandExtras, CropAspectPreset, CropRect, DcpConfig, ExportPreset,
-    FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget, MergeClip, MergeMode,
-    MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode, PresetOptions,
-    RcloneConfig, SubtitleAttachment, SubtitleMode, TranscriptFormat, TrimPlan, WhisperConfig,
-    WhisperModel, YtDlpQuality, resolve_output_path_with_template, suggest_non_silent_trim,
+    FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
+    MergeMode, MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode,
+    PresetOptions, RcloneConfig, SubtitleAttachment, SubtitleMode, TranscriptFormat, TrimPlan,
+    VideoRotation, WhisperConfig, WhisperModel, YtDlpQuality, parse_imf_package,
+    resolve_output_path_with_template, suggest_non_silent_trim, validate_dcp_directory,
 };
 use amc_media::{
-    MediaBinaries, align_segments_with_wav2vec2, analyze_loudness, detect_silence,
+    MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks, analyze_audio_phase,
+    analyze_bitrate, analyze_loudness, detect_silence, detect_video_events,
     ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf,
     list_rclone_remotes, measure_video_quality, probe_file, probe_file_native, probe_file_with_bmx,
     rewrap_mxf_in_place, run_conversion, run_dcp_package, run_download, run_image_sequence_export,
@@ -351,9 +353,83 @@ fn tool_definitions() -> Value {
                     "remote_name": { "type": "string" },
                     "remote_path": { "type": "string" },
                     "bandwidth_limit": { "type": "string" },
-                    "verify_checksum": { "type": "boolean" }
+                    "verify_checksum": { "type": "boolean" },
+                    "upload_sidecars": { "type": "boolean" }
                 },
                 "required": ["local_path", "remote_name"]
+            }
+        },
+        {
+            "name": "analyze_bitrate",
+            "description": "Analyze packet-level video bitrate distribution (average, min, peak 1s window) and GOP/keyframe cadence via ffprobe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "bucket_secs": { "type": "number", "description": "Time bucket size in seconds (default 1.0)." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "analyze_audio_peaks",
+            "description": "Measure windowed audio peak and RMS levels (dBFS) and count potentially clipped windows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "clip_threshold_dbfs": { "type": "number", "description": "Peak threshold for clipping warnings (default -0.5)." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "analyze_audio_phase",
+            "description": "Measure stereo phase correlation (-1.0..+1.0) and detect out-of-phase intervals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "warn_threshold": { "type": "number", "description": "Phase threshold for warnings (default 0.0)." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "detect_video_events",
+            "description": "Detect black frames, freeze frames, and scene cuts in a single FFmpeg pass.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "black_min_duration": { "type": "number" },
+                    "freeze_min_duration": { "type": "number" },
+                    "scene_threshold": { "type": "number" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "validate_dcp",
+            "description": "Validate a SMPTE or Interop DCP directory (VOLINDEX, ASSETMAP, PKL, CPL, sizes, and optional SHA-1 digest verification).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "directory": { "type": "string" },
+                    "verify_hashes": { "type": "boolean", "description": "Verify SHA-1 digests of all PKL assets (default true)." }
+                },
+                "required": ["directory"]
+            }
+        },
+        {
+            "name": "inspect_imf",
+            "description": "Parse an IMF package directory (ASSETMAP + CPL XML) and list resolved MXF essence tracks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "directory": { "type": "string" }
+                },
+                "required": ["directory"]
             }
         }
     ])
@@ -791,6 +867,45 @@ fn dispatch_tool(
                 None
             };
 
+            let rotation = match args.get("rotation").and_then(Value::as_u64) {
+                None | Some(0) => VideoRotation::None,
+                Some(90) => VideoRotation::Clockwise90,
+                Some(180) => VideoRotation::Rotate180,
+                Some(270) => VideoRotation::CounterClockwise90,
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid `rotation` `{other}` (valid: 0, 90, 180, 270)"
+                    ));
+                }
+            };
+            let adjustments_val = MediaAdjustments {
+                rotation,
+                flip_horizontal: args
+                    .get("flip_horizontal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                flip_vertical: args
+                    .get("flip_vertical")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                speed: args.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
+                deinterlace: args
+                    .get("deinterlace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                audio_gain_db: args
+                    .get("audio_gain_db")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                audio_offset_ms: args
+                    .get("audio_offset_ms")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32)
+                    .unwrap_or(0),
+                ..Default::default()
+            };
+            let adjustments_opt = adjustments_val.is_active().then_some(adjustments_val);
+
             let cmd = FfmpegCommandBuilder::build_with_extras(
                 &input_path,
                 &output_path,
@@ -799,10 +914,12 @@ fn dispatch_tool(
                 &trim,
                 &CommandExtras {
                     crop: crop.as_ref(),
+                    adjustments: adjustments_opt.as_ref(),
                     audio_routing: None,
                     loudness: Some(&loudness),
                     loudness_measurement: measured.as_ref(),
                     metadata_edits: meta_edits_opt.as_ref(),
+                    comment: args.get("comment").and_then(Value::as_str),
                     subtitle: subtitle.as_ref(),
                     image_sequence: None,
                 },
@@ -1241,10 +1358,111 @@ fn dispatch_tool(
                     .get("verify_checksum")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                upload_sidecars: args
+                    .get("upload_sidecars")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             };
             let remote = run_rclone_upload(rclone, Path::new(local_str), &cfg, cancel, |_| {})
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "status": "done", "destination": remote }))
+        }
+        "analyze_bitrate" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let ffprobe = binaries
+                .ffprobe
+                .as_deref()
+                .ok_or("ffprobe binary not found")?;
+            let bucket = args
+                .get("bucket_secs")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let report = analyze_bitrate(ffprobe, Path::new(path), bucket, cancel)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "analyze_audio_peaks" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let clip_db = args
+                .get("clip_threshold_dbfs")
+                .and_then(Value::as_f64)
+                .unwrap_or(-0.5);
+            let report = analyze_audio_peaks(ffmpeg, Path::new(path), clip_db, cancel)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "analyze_audio_phase" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let thresh = args
+                .get("warn_threshold")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let report = analyze_audio_phase(ffmpeg, Path::new(path), thresh, cancel)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "detect_video_events" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let black_d = args
+                .get("black_min_duration")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.25);
+            let freeze_d = args
+                .get("freeze_min_duration")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let sc_t = args
+                .get("scene_threshold")
+                .and_then(Value::as_f64)
+                .unwrap_or(12.0);
+            let report =
+                detect_video_events(ffmpeg, Path::new(path), black_d, freeze_d, sc_t, cancel)
+                    .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "validate_dcp" => {
+            let dir = args
+                .get("directory")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `directory`")?;
+            let verify_hashes = args
+                .get("verify_hashes")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let report = validate_dcp_directory(Path::new(dir), verify_hashes);
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "inspect_imf" => {
+            let dir = args
+                .get("directory")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `directory`")?;
+            let summary = parse_imf_package(Path::new(dir))?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown tool: {other}")),
     }
@@ -1433,5 +1651,38 @@ mod tests {
         assert_eq!(native_json["xmp"]["title"], "MCP Native XMP Title");
         assert_eq!(native_json["xmp"]["rating"], 4);
         assert_eq!(native_json["video_tracks"][0]["width"], 320);
+
+        // 8. Bitrate & Video Event analytics via MCP
+        let br_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "analyze_bitrate",
+                    "arguments": { "path": src.to_string_lossy() }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(br_resp["result"]["isError"], false);
+
+        let ev_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "detect_video_events",
+                    "arguments": { "path": src.to_string_lossy() }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(ev_resp["result"]["isError"], false);
     }
 }

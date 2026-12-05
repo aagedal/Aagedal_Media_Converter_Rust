@@ -18,7 +18,8 @@ pub mod waveform;
 pub mod ytdlp;
 
 pub use analytics::{
-    AnalyticsError, analyze_loudness, detect_silence, ffmpeg_supports_filter, measure_video_quality,
+    AnalyticsError, analyze_audio_peaks, analyze_audio_phase, analyze_bitrate, analyze_loudness,
+    detect_silence, detect_video_events, ffmpeg_supports_filter, measure_video_quality,
 };
 pub use binaries::{MediaBinaries, probe_tool_version, resolve_silero_vad_model};
 pub use bmx::{
@@ -50,7 +51,8 @@ pub use transcription::{
     run_transcription,
 };
 pub use upload::{
-    RcloneProgress, UploadError, list_rclone_remotes, parse_rclone_stats_line, run_rclone_upload,
+    RcloneProgress, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
+    parse_rclone_stats_line, run_rclone_upload, run_rclone_upload_with_sidecars,
 };
 pub use watch_folder::{WatchFolderScanner, is_supported_media_file};
 pub use wav2vec2::{
@@ -58,4 +60,7 @@ pub use wav2vec2::{
     extract_f32_mono_16k, find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
 };
 pub use waveform::{WaveformError, extract_waveform_png};
-pub use ytdlp::{YtDlpError, YtDlpProgress, build_ytdlp_args, parse_ytdlp_progress_line, run_download};
+pub use ytdlp::{
+    YtDlpError, YtDlpProgress, build_ytdlp_args, build_ytdlp_args_with_cookies,
+    parse_ytdlp_progress_line, run_download, run_download_with_cookies,
+};

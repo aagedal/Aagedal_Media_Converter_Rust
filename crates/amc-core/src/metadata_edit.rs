@@ -1,4 +1,110 @@
+use crate::metadata::{MediaMetadata, format_bitrate, format_bytes, format_duration};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Sidecar format written alongside converted output when enabled (Swift `MetadataSidecarGenerator.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MetadataSidecarFormat {
+    #[default]
+    Json,
+    Markdown,
+}
+
+impl MetadataSidecarFormat {
+    pub const ALL: &'static [Self] = &[Self::Json, Self::Markdown];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON (.metadata.json)",
+            Self::Markdown => "Markdown (.metadata.md)",
+        }
+    }
+
+    pub fn extension_suffix(self) -> &'static str {
+        match self {
+            Self::Json => "metadata.json",
+            Self::Markdown => "metadata.md",
+        }
+    }
+}
+
+/// Renders a metadata sidecar document for a media file.
+pub fn render_metadata_sidecar(
+    source_path: &Path,
+    output_path: &Path,
+    preset_name: &str,
+    metadata: Option<&MediaMetadata>,
+    comment: Option<&str>,
+    format: MetadataSidecarFormat,
+) -> String {
+    match format {
+        MetadataSidecarFormat::Json => {
+            let payload = serde_json::json!({
+                "source_path": source_path,
+                "output_path": output_path,
+                "preset": preset_name,
+                "comment": comment,
+                "metadata": metadata,
+            });
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+        }
+        MetadataSidecarFormat::Markdown => {
+            let mut md = format!(
+                "# Media Metadata Sidecar\n\n- **Source**: `{}`\n- **Output**: `{}`\n- **Preset**: {}\n",
+                source_path.display(),
+                output_path.display(),
+                preset_name
+            );
+            if let Some(c) = comment.map(str::trim).filter(|s| !s.is_empty()) {
+                md.push_str(&format!("- **Comment**: {c}\n"));
+            }
+            if let Some(m) = metadata {
+                if let Some(fmt) = &m.format_name {
+                    md.push_str(&format!("- **Container**: {fmt}\n"));
+                }
+                if let Some(dur) = m.duration {
+                    md.push_str(&format!("- **Duration**: {}\n", format_duration(dur)));
+                }
+                if let Some(sz) = m.size_bytes {
+                    md.push_str(&format!("- **File Size**: {}\n", format_bytes(sz)));
+                }
+                if let Some(br) = m.bit_rate {
+                    md.push_str(&format!("- **Bitrate**: {}\n", format_bitrate(br)));
+                }
+                if let Some(tc) = &m.timecode {
+                    md.push_str(&format!("- **Start Timecode**: {tc}\n"));
+                }
+                if let Some(v) = m.primary_video() {
+                    let dim = v
+                        .oriented_dimensions()
+                        .map(|(w, h)| format!("{w}x{h}"))
+                        .unwrap_or_else(|| "?".into());
+                    md.push_str(&format!(
+                        "- **Video**: {} ({}, {})\n",
+                        v.codec.as_deref().unwrap_or("unknown"),
+                        dim,
+                        v.pixel_format.as_deref().unwrap_or("?")
+                    ));
+                }
+                if !m.audio_streams.is_empty() {
+                    md.push_str(&format!("- **Audio Streams**: {}\n", m.audio_streams.len()));
+                }
+            }
+            md
+        }
+    }
+}
+
+/// Computes the sidecar file path for an output media file.
+pub fn sidecar_path_for(output_path: &Path, format: MetadataSidecarFormat) -> std::path::PathBuf {
+    let mut name = output_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    name.push('.');
+    name.push_str(format.extension_suffix());
+    output_path.with_file_name(name)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataEdits {

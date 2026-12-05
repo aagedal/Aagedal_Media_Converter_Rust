@@ -1,5 +1,5 @@
 use crate::converter::CancelFlag;
-use amc_core::YtDlpQuality;
+use amc_core::{YtDlpCookieSource, YtDlpQuality};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,6 +40,22 @@ pub fn build_ytdlp_args(
     quality: YtDlpQuality,
     ffmpeg_path: Option<&Path>,
 ) -> Vec<String> {
+    build_ytdlp_args_with_cookies(
+        url,
+        download_dir,
+        quality,
+        YtDlpCookieSource::None,
+        ffmpeg_path,
+    )
+}
+
+pub fn build_ytdlp_args_with_cookies(
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    ffmpeg_path: Option<&Path>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--newline".into(),
         "--no-color".into(),
@@ -54,6 +70,11 @@ pub fn build_ytdlp_args(
         "-o".into(),
         "%(title).120s [%(id)s].%(ext)s".into(),
     ];
+
+    if let Some(browser) = cookie_source.ytdlp_arg() {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.into());
+    }
 
     if let Some(ffmpeg) = ffmpeg_path
         && let Some(parent) = ffmpeg.parent()
@@ -168,6 +189,32 @@ pub fn run_download<F>(
     download_dir: &Path,
     quality: YtDlpQuality,
     cancel: CancelFlag,
+    on_progress: F,
+) -> Result<PathBuf, YtDlpError>
+where
+    F: FnMut(YtDlpProgress),
+{
+    run_download_with_cookies(
+        ytdlp_path,
+        ffmpeg_path,
+        url,
+        download_dir,
+        quality,
+        YtDlpCookieSource::None,
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_download_with_cookies<F>(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<PathBuf, YtDlpError>
 where
@@ -183,7 +230,13 @@ where
     }
 
     std::fs::create_dir_all(download_dir)?;
-    let args = build_ytdlp_args(clean_url, download_dir, quality, ffmpeg_path);
+    let args = build_ytdlp_args_with_cookies(
+        clean_url,
+        download_dir,
+        quality,
+        cookie_source,
+        ffmpeg_path,
+    );
 
     let mut child = Command::new(ytdlp_path)
         .args(&args)

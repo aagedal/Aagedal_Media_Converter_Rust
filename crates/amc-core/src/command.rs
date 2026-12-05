@@ -1,7 +1,8 @@
+use crate::adjustments::MediaAdjustments;
 use crate::audio_routing::AudioRoutingConfig;
 use crate::cinema::ImageSequenceImport;
 use crate::crop::CropRect;
-use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
+use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem_with_comment};
 use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
 use crate::metadata_edit::MetadataEdits;
 use crate::preset::{
@@ -55,10 +56,12 @@ pub struct FfmpegCommand {
 #[derive(Debug, Default, Clone)]
 pub struct CommandExtras<'a> {
     pub crop: Option<&'a CropRect>,
+    pub adjustments: Option<&'a MediaAdjustments>,
     pub audio_routing: Option<&'a AudioRoutingConfig>,
     pub loudness: Option<&'a LoudnessConfig>,
     pub loudness_measurement: Option<&'a LoudnessMeasurement>,
     pub metadata_edits: Option<&'a MetadataEdits>,
+    pub comment: Option<&'a str>,
     pub subtitle: Option<&'a SubtitleAttachment>,
     pub image_sequence: Option<&'a ImageSequenceImport>,
 }
@@ -166,10 +169,12 @@ impl FfmpegCommandBuilder {
             trim,
             &CommandExtras {
                 crop,
+                adjustments: None,
                 audio_routing,
                 loudness,
                 loudness_measurement,
                 metadata_edits: None,
+                comment: None,
                 subtitle: None,
                 image_sequence: None,
             },
@@ -227,7 +232,11 @@ impl FfmpegCommandBuilder {
         source_duration: Option<f64>,
     ) -> Result<FfmpegCommand, CommandBuildError> {
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
-        let effective_duration = trim.effective_duration(source_duration);
+        let raw_trimmed_duration = trim.effective_duration(source_duration);
+        let adjustments = extras.adjustments.filter(|a| a.is_active());
+        let effective_duration = adjustments
+            .and_then(|a| a.adjusted_duration(raw_trimmed_duration))
+            .or(raw_trimmed_duration);
         let crop = extras.crop;
         let audio_routing = extras.audio_routing;
         let loudness = extras.loudness;
@@ -315,6 +324,16 @@ impl FfmpegCommandBuilder {
             Self::inject_crop_filter(&mut args, &crop_filter);
         }
 
+        // Inject per-item video adjustments (deinterlace, rotation, flips, speed, fades)
+        if preset.supports_video_filters()
+            && let Some(adj) = adjustments
+            && adj.has_video_adjustments()
+        {
+            for vf_clause in adj.video_filters(raw_trimmed_duration) {
+                Self::append_video_filter(&mut args, &vf_clause);
+            }
+        }
+
         // Inject hard subtitle burn-in filter into `-vf`
         if preset.supports_video_filters()
             && let Some(sub) = subtitle.filter(|s| s.mode == SubtitleMode::BurnIn)
@@ -359,6 +378,23 @@ impl FfmpegCommandBuilder {
             Self::apply_audio_routing(&mut args, preset, routing);
         }
 
+        // Apply per-item audio adjustments (offset, speed atempo, gain, fade in/out)
+        if let Some(adj) = adjustments
+            && adj.has_audio_adjustments()
+            && !matches!(
+                preset,
+                ExportPreset::StreamCopy
+                    | ExportPreset::VideoLoop
+                    | ExportPreset::AnimatedStill
+                    | ExportPreset::WaveformVideo
+            )
+            && !args.iter().any(|a| a == "-an")
+        {
+            for af_clause in adj.audio_filters(raw_trimmed_duration) {
+                Self::inject_audio_filter(&mut args, &af_clause, options);
+            }
+        }
+
         // Apply EBU R128 / LUFS loudness normalization when enabled and audio is present
         if let Some(loud) = loudness
             && loud.is_enabled()
@@ -390,6 +426,18 @@ impl FfmpegCommandBuilder {
         }
         if let Some(edits) = metadata_edits {
             edits.append_ffmpeg_args(&mut args);
+        }
+        if let Some(comment) = extras
+            .comment
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && metadata_edits
+                .and_then(|e| e.comment.as_deref())
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            args.push("-metadata".into());
+            args.push(format!("comment={comment}"));
         }
 
         args.push(output.to_string_lossy().into_owned());
@@ -1311,6 +1359,30 @@ pub fn resolve_output_path_with_template(
     custom_stem: Option<&str>,
     overwrite: bool,
 ) -> PathBuf {
+    resolve_output_path_with_comment(
+        source,
+        output_dir,
+        preset,
+        options,
+        filename_template,
+        custom_stem,
+        None,
+        overwrite,
+    )
+}
+
+/// Computes the target output path using a configurable filename template including `{comment}`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_output_path_with_comment(
+    source: &Path,
+    output_dir: &Path,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    filename_template: &str,
+    custom_stem: Option<&str>,
+    comment: Option<&str>,
+    overwrite: bool,
+) -> PathBuf {
     let stem = custom_stem
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1326,12 +1398,13 @@ pub fn resolve_output_path_with_template(
                 .resolution_limit
                 .max_short_edge()
                 .map(|h| format!("{h}p"));
-            render_filename_stem(
+            render_filename_stem_with_comment(
                 filename_template,
                 base,
                 &suffix,
                 preset_tag,
                 res_label.as_deref(),
+                comment,
             )
         });
 

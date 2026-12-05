@@ -1,8 +1,9 @@
 use crate::converter::CancelFlag;
 use amc_core::{
-    LoudnessConfig, LoudnessMeasurement, SilenceInterval, TrimPlan, VideoQualityMetrics,
-    parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr, parse_ssim_stderr,
-    parse_vmaf_stderr,
+    AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, LoudnessConfig, LoudnessMeasurement,
+    SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics, parse_audio_peak_output,
+    parse_audio_phase_output, parse_bitrate_packets_json, parse_loudnorm_json, parse_psnr_stderr,
+    parse_silencedetect_stderr, parse_ssim_stderr, parse_video_events_stderr, parse_vmaf_stderr,
 };
 use std::io::Read;
 use std::path::Path;
@@ -23,6 +24,12 @@ pub enum AnalyticsError {
     NoLoudnessData,
     #[error("Could not parse video quality metrics from FFmpeg output")]
     NoQualityData,
+    #[error("Could not parse bitrate packet data from ffprobe output")]
+    NoBitrateData,
+    #[error("Could not parse audio peak/RMS statistics from FFmpeg output")]
+    NoAudioPeakData,
+    #[error("Could not parse audio phase correlation from FFmpeg output (file may be mono or have no audio)")]
+    NoAudioPhaseData,
 }
 
 /// Checks whether the given FFmpeg binary supports a named filter (e.g. `libvmaf`, `loudnorm`).
@@ -231,6 +238,176 @@ pub fn measure_video_quality(
     Ok(metrics)
 }
 
+fn run_command_stdout_and_stderr_capture(
+    binary: &Path,
+    args: &[String],
+    cancel: CancelFlag,
+) -> Result<(String, String), AnalyticsError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AnalyticsError::Cancelled);
+    }
+
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
+    let stdout_text = stdout_handle.join().unwrap_or_default();
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AnalyticsError::Cancelled);
+    }
+
+    if !status.success() {
+        let tail: String = stderr_text
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(AnalyticsError::FfmpegFailed {
+            code: status.code(),
+            stderr: tail,
+        });
+    }
+
+    Ok((stdout_text, stderr_text))
+}
+
+/// Runs video packet-level bitrate & GOP analysis via `ffprobe -show_packets`
+/// (ported from Swift `BitrateAnalysisService.swift`).
+pub fn analyze_bitrate(
+    ffprobe_path: &Path,
+    input: &Path,
+    bucket_secs: f64,
+    cancel: CancelFlag,
+) -> Result<BitrateAnalysisReport, AnalyticsError> {
+    let args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-select_streams".into(),
+        "v:0".into(),
+        "-show_packets".into(),
+        "-show_entries".into(),
+        "packet=pts_time,dts_time,size,flags".into(),
+        "-of".into(),
+        "json".into(),
+        input.to_string_lossy().into_owned(),
+    ];
+    let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffprobe_path, &args, cancel)?;
+    parse_bitrate_packets_json(&stdout, bucket_secs).ok_or(AnalyticsError::NoBitrateData)
+}
+
+/// Runs windowed audio peak & RMS analysis via FFmpeg `astats` + `ametadata`
+/// (ported from Swift `AudioPeakAnalysisService.swift`).
+pub fn analyze_audio_peaks(
+    ffmpeg_path: &Path,
+    input: &Path,
+    clip_threshold_dbfs: f64,
+    cancel: CancelFlag,
+) -> Result<AudioPeakReport, AnalyticsError> {
+    let args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-af".into(),
+        "asetnsamples=n=12000,astats=metadata=1:reset=1,ametadata=print:file=-".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel)?;
+    parse_audio_peak_output(&stdout, clip_threshold_dbfs).ok_or(AnalyticsError::NoAudioPeakData)
+}
+
+/// Runs stereo phase correlation analysis via FFmpeg `aphasemeter` + `ametadata`
+/// (ported from Swift `AudioPhaseAnalysisService.swift`).
+pub fn analyze_audio_phase(
+    ffmpeg_path: &Path,
+    input: &Path,
+    warn_threshold: f64,
+    cancel: CancelFlag,
+) -> Result<AudioPhaseReport, AnalyticsError> {
+    let args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-af".into(),
+        "asetnsamples=n=12000,aphasemeter=video=0,ametadata=print:file=-".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel)?;
+    parse_audio_phase_output(&stdout, warn_threshold).ok_or(AnalyticsError::NoAudioPhaseData)
+}
+
+/// Detects black frames, freeze frames, and scene cuts in a single FFmpeg pass
+/// (ported from Swift `VideoEventAnalysisService.swift`).
+pub fn detect_video_events(
+    ffmpeg_path: &Path,
+    input: &Path,
+    black_min_duration: f64,
+    freeze_min_duration: f64,
+    scene_threshold: f64,
+    cancel: CancelFlag,
+) -> Result<VideoEventReport, AnalyticsError> {
+    let b_dur = black_min_duration.clamp(0.05, 60.0);
+    let f_dur = freeze_min_duration.clamp(0.1, 60.0);
+    let sc_thresh = scene_threshold.clamp(1.0, 100.0);
+    let vf = format!(
+        "blackdetect=d={b_dur:.2}:pix_th=0.10,freezedetect=n=-60dB:d={f_dur:.2},scdet=t={sc_thresh:.1}"
+    );
+    let args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-vf".into(),
+        vf,
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?;
+    Ok(parse_video_events_stderr(&stderr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +517,20 @@ mod tests {
             measure_video_quality(&ffmpeg, &src, &norm_out, false, cancel.clone()).unwrap();
         assert!(quality.psnr_avg.unwrap_or(0.0) > 25.0);
         assert!(quality.ssim_all.unwrap_or(0.0) > 0.90);
+
+        // 5. Bitrate, audio peak, stereo phase, and video event analysis
+        if let Some(ffprobe) = bins.ffprobe {
+            let br = analyze_bitrate(&ffprobe, &src, 1.0, cancel.clone()).unwrap();
+            assert!(br.total_packets > 0);
+            assert!(br.average_bps > 0);
+        }
+        let peaks = analyze_audio_peaks(&ffmpeg, &src, -0.5, cancel.clone()).unwrap();
+        assert!(!peaks.samples.is_empty());
+        let phase = analyze_audio_phase(&ffmpeg, &src, 0.0, cancel.clone()).unwrap();
+        assert!(phase.sample_count > 0);
+        assert!(phase.average_phase > 0.5);
+        let events = detect_video_events(&ffmpeg, &src, 0.2, 0.5, 10.0, cancel).unwrap();
+        // testsrc2 has moving frames so no error; verify parser completed cleanly
+        let _ = events.events.len();
     }
 }
