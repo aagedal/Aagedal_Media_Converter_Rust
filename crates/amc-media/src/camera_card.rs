@@ -1,0 +1,368 @@
+use crate::binaries::MediaBinaries;
+use crate::converter::CancelFlag;
+use crate::probe::probe_file;
+use crate::watch_folder::is_supported_media_file;
+use amc_core::{
+    CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, extract_recording_timestamp,
+    group_p2_clips_into_shots, is_removable_media_path, parse_iso8601_date, parse_p2_clip_xml,
+    sorted_for_import,
+};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum CameraCardError {
+    #[error("FFmpeg binary not found")]
+    FfmpegMissing,
+    #[error("P2 shot `{0}` has no video or audio essence files")]
+    NoEssence(String),
+    #[error("P2 preparation cancelled")]
+    Cancelled,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Failed to prepare P2 shot `{name}`: {detail}")]
+    PrepareFailed { name: String, detail: String },
+}
+
+/// Directory names on camera cards that contain low-res proxies or thumbnails rather
+/// than primary full-resolution recordings.
+const PROXY_OR_THUMB_DIRS: &[&str] = &[
+    "thmbnl",
+    "thumb",
+    "thumbs",
+    "thumbnail",
+    "sub",
+    "proxy",
+    "proxies",
+    "icon",
+    "voice",
+    "meta",
+    "general",
+    "avf_info",
+    "cueup",
+];
+
+#[derive(Debug, Clone)]
+pub struct CameraCardScanResult {
+    pub root: PathBuf,
+    pub folder_name: String,
+    pub kind: CameraCardKind,
+    pub removable: bool,
+    pub p2_shots: Vec<P2Shot>,
+    pub media_files: Vec<PathBuf>,
+}
+
+impl CameraCardScanResult {
+    pub fn total_clip_count(&self) -> usize {
+        if !self.p2_shots.is_empty() {
+            self.p2_shots.len()
+        } else {
+            self.media_files.len()
+        }
+    }
+}
+
+/// Recursively scans a camera memory card or folder for recordings.
+/// Automatically detects Panasonic P2 OP-Atom cards (`CONTENTS/CLIP/*.XML`) as well
+/// as Sony XAVC/XDCAM, DCIM, and nested cinema camera folders.
+pub fn scan_camera_card(root: &Path) -> CameraCardScanResult {
+    let kind = detect_camera_card_kind(root);
+    let removable = is_removable_media_path(root);
+    let folder_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Camera Card")
+        .to_string();
+
+    if kind == CameraCardKind::PanasonicP2 {
+        let contents_dir = if root.join("CONTENTS").is_dir() {
+            root.join("CONTENTS")
+        } else {
+            root.to_path_buf()
+        };
+        let p2_shots = scan_p2_contents(&contents_dir);
+        return CameraCardScanResult {
+            root: root.to_path_buf(),
+            folder_name,
+            kind,
+            removable,
+            p2_shots,
+            media_files: Vec::new(),
+        };
+    }
+
+    let mut primary = Vec::new();
+    let mut fallback_proxies = Vec::new();
+    collect_recursive(root, false, &mut primary, &mut fallback_proxies);
+    let mut media_files = if primary.is_empty() {
+        fallback_proxies
+    } else {
+        primary
+    };
+    sorted_for_import(&mut media_files);
+
+    CameraCardScanResult {
+        root: root.to_path_buf(),
+        folder_name,
+        kind,
+        removable,
+        p2_shots: Vec::new(),
+        media_files,
+    }
+}
+
+fn scan_p2_contents(contents_dir: &Path) -> Vec<P2Shot> {
+    let clip_dir = contents_dir.join("CLIP");
+    let Ok(entries) = std::fs::read_dir(&clip_dir) else {
+        return Vec::new();
+    };
+    let mut clips = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_xml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+        if !is_xml {
+            continue;
+        }
+        if let Ok(xml) = std::fs::read_to_string(&path)
+            && let Some(clip) = parse_p2_clip_xml(&xml, contents_dir)
+            && (clip.video_path.is_some() || !clip.audio_paths.is_empty())
+        {
+            clips.push(clip);
+        }
+    }
+    group_p2_clips_into_shots(clips)
+}
+
+fn collect_recursive(
+    dir: &Path,
+    in_proxy_dir: bool,
+    primary: &mut Vec<PathBuf>,
+    fallback_proxies: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Skip hidden files and macOS AppleDouble resource forks
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let lower = name.to_ascii_lowercase();
+            let is_proxy = in_proxy_dir || PROXY_OR_THUMB_DIRS.contains(&lower.as_str());
+            collect_recursive(&path, is_proxy, primary, fallback_proxies);
+        } else if path.is_file() && is_supported_media_file(&path) {
+            if in_proxy_dir {
+                fallback_proxies.push(path);
+            } else {
+                primary.push(path);
+            }
+        }
+    }
+}
+
+/// Probes discovered clips (files or P2 shots) and builds `CardClipEntry` records
+/// ready for grouping and compatibility checking.
+pub fn probe_card_entries(
+    scan: &CameraCardScanResult,
+    binaries: &MediaBinaries,
+) -> Vec<CardClipEntry> {
+    if !scan.p2_shots.is_empty() {
+        return scan
+            .p2_shots
+            .iter()
+            .map(|shot| {
+                let first_video = shot
+                    .clips
+                    .first()
+                    .and_then(|c| c.video_path.clone())
+                    .or_else(|| shot.source_paths().into_iter().next())
+                    .unwrap_or_else(|| scan.root.clone());
+                let meta = binaries
+                    .ffprobe
+                    .as_deref()
+                    .and_then(|p| probe_file(p, &first_video).ok());
+                let (recording_day, recording_epoch_secs) = shot
+                    .clips
+                    .first()
+                    .and_then(|c| c.recording_date.as_deref())
+                    .and_then(parse_iso8601_date)
+                    .or_else(|| meta.as_ref().and_then(extract_recording_timestamp))
+                    .map(|(d, ts)| (Some(d), Some(ts)))
+                    .unwrap_or((None, None));
+                CardClipEntry {
+                    id: Uuid::new_v4(),
+                    display_name: shot.name().to_string(),
+                    source_path: first_video,
+                    p2_shot: Some(shot.clone()),
+                    metadata: meta,
+                    recording_day,
+                    recording_epoch_secs,
+                    selected: true,
+                }
+            })
+            .collect();
+    }
+
+    scan.media_files
+        .iter()
+        .map(|path| {
+            let meta = binaries
+                .ffprobe
+                .as_deref()
+                .and_then(|p| probe_file(p, path).ok());
+            let (recording_day, recording_epoch_secs) = meta
+                .as_ref()
+                .and_then(extract_recording_timestamp)
+                .map(|(d, ts)| (Some(d), Some(ts)))
+                .unwrap_or((None, None));
+            let display_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Clip")
+                .to_string();
+            CardClipEntry {
+                id: Uuid::new_v4(),
+                display_name,
+                source_path: path.clone(),
+                p2_shot: None,
+                metadata: meta,
+                recording_day,
+                recording_epoch_secs,
+                selected: true,
+            }
+        })
+        .collect()
+}
+
+/// Rewraps a Panasonic P2 OP-Atom shot (video + per-channel audio MXFs, including
+/// spanned multi-clip shots) into a single OP1a MXF using `bmxtranswrap`, with an
+/// FFmpeg Matroska stream-copy fallback when `bmxtranswrap` is unavailable or fails.
+pub fn prepare_p2_shot(
+    shot: &P2Shot,
+    cache_dir: &Path,
+    binaries: &MediaBinaries,
+    cancel: CancelFlag,
+) -> Result<PathBuf, CameraCardError> {
+    let sources = shot.source_paths();
+    if sources.is_empty() {
+        return Err(CameraCardError::NoEssence(shot.name().to_string()));
+    }
+    std::fs::create_dir_all(cache_dir)?;
+
+    let mxf_out = cache_dir.join(format!("{}.mxf", shot.cache_key()));
+    if mxf_out.is_file() && std::fs::metadata(&mxf_out).is_ok_and(|m| m.len() > 0) {
+        return Ok(mxf_out);
+    }
+    let mkv_out = cache_dir.join(format!("{}.mkv", shot.cache_key()));
+    if mkv_out.is_file() && std::fs::metadata(&mkv_out).is_ok_and(|m| m.len() > 0) {
+        return Ok(mkv_out);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CameraCardError::Cancelled);
+    }
+
+    // 1. Prefer bmxtranswrap OP1a rewrap (preserves AVC-Intra labels, field order, timecode)
+    if let Some(bmx) = binaries.bmxtranswrap.as_deref() {
+        let mut cmd = Command::new(bmx);
+        cmd.arg("-t").arg("op1a").arg("-o").arg(&mxf_out);
+        for src in &sources {
+            cmd.arg(src);
+        }
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+            && mxf_out.is_file()
+        {
+            return Ok(mxf_out);
+        }
+        let _ = std::fs::remove_file(&mxf_out);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CameraCardError::Cancelled);
+    }
+
+    // 2. Fallback: stream-copy into MKV via FFmpeg (preserves H.264/AVC-Intra field order)
+    let ffmpeg = binaries
+        .ffmpeg
+        .as_deref()
+        .ok_or(CameraCardError::FfmpegMissing)?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-y", "-nostdin"]);
+    for src in &sources {
+        cmd.arg("-i").arg(src);
+    }
+    for idx in 0..sources.len() {
+        cmd.arg("-map").arg(idx.to_string());
+    }
+    cmd.args(["-c", "copy"]).arg(&mkv_out);
+    let output = cmd.output()?;
+    if output.status.success() && mkv_out.is_file() {
+        Ok(mkv_out)
+    } else {
+        let _ = std::fs::remove_file(&mkv_out);
+        Err(CameraCardError::PrepareFailed {
+            name: shot.name().to_string(),
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_sony_xavc_card_and_skips_proxy_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip_dir = dir.path().join("PRIVATE/M4ROOT/CLIP");
+        let sub_dir = dir.path().join("PRIVATE/M4ROOT/SUB");
+        std::fs::create_dir_all(&clip_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(clip_dir.join("C0010.MP4"), b"full10").unwrap();
+        std::fs::write(clip_dir.join("C0002.MP4"), b"full2").unwrap();
+        std::fs::write(sub_dir.join("C0002S01.MP4"), b"proxy").unwrap();
+
+        let scan = scan_camera_card(dir.path());
+        assert_eq!(scan.kind, CameraCardKind::SonyXavc);
+        assert_eq!(scan.media_files.len(), 2);
+        assert!(scan.media_files[0].ends_with("C0002.MP4"));
+        assert!(scan.media_files[1].ends_with("C0010.MP4"));
+    }
+
+    #[test]
+    fn scans_panasonic_p2_card_structure() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("CONTENTS");
+        std::fs::create_dir_all(contents.join("CLIP")).unwrap();
+        std::fs::create_dir_all(contents.join("VIDEO")).unwrap();
+        std::fs::create_dir_all(contents.join("AUDIO")).unwrap();
+        std::fs::write(contents.join("VIDEO/0001AA.MXF"), b"video").unwrap();
+        std::fs::write(contents.join("AUDIO/0001AA00.MXF"), b"audio0").unwrap();
+        std::fs::write(
+            contents.join("CLIP/0001AA.XML"),
+            "<P2Main><ClipContent><ClipName>0001AA</ClipName><GlobalClipID>ID1</GlobalClipID></ClipContent></P2Main>",
+        )
+        .unwrap();
+
+        let scan = scan_camera_card(dir.path());
+        assert_eq!(scan.kind, CameraCardKind::PanasonicP2);
+        assert_eq!(scan.p2_shots.len(), 1);
+        assert_eq!(scan.p2_shots[0].name(), "0001AA");
+    }
+}

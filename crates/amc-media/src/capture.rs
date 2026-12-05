@@ -1,0 +1,607 @@
+use crate::binaries::MediaBinaries;
+use amc_core::{
+    CaptureAudioDevice, CaptureBackend, CaptureDisplay, CaptureRegion, CaptureRequest,
+};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    #[error("No screen capture backend found (install gpu-screen-recorder, wl-screenrec, wf-recorder, or ffmpeg)")]
+    NoBackendAvailable,
+    #[error("Interactive region selection requires `slurp` on Wayland")]
+    RegionPickerUnavailable,
+    #[error("Region selection cancelled")]
+    Cancelled,
+    #[error("Preview capture unavailable (install `grim` on Wayland or `ffmpeg`)")]
+    PreviewUnavailable,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Screen capture failed: {0}")]
+    ProcessFailed(String),
+}
+
+/// Discovered screen capture binaries & platform capabilities.
+#[derive(Debug, Clone, Default)]
+pub struct CaptureCapabilities {
+    pub gpu_screen_recorder: Option<PathBuf>,
+    pub wl_screenrec: Option<PathBuf>,
+    pub wf_recorder: Option<PathBuf>,
+    pub slurp: Option<PathBuf>,
+    pub grim: Option<PathBuf>,
+    pub hyprctl: Option<PathBuf>,
+    pub pactl: Option<PathBuf>,
+    pub xrandr: Option<PathBuf>,
+    pub ffmpeg: Option<PathBuf>,
+    pub is_wayland: bool,
+    pub x11_display: Option<String>,
+}
+
+impl CaptureCapabilities {
+    pub fn discover(binaries: &MediaBinaries) -> Self {
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let x11_display = std::env::var("DISPLAY").ok().filter(|d| !d.trim().is_empty());
+
+        Self {
+            gpu_screen_recorder: which::which("gpu-screen-recorder").ok(),
+            wl_screenrec: which::which("wl-screenrec").ok(),
+            wf_recorder: which::which("wf-recorder").ok(),
+            slurp: which::which("slurp").ok(),
+            grim: which::which("grim").ok(),
+            hyprctl: which::which("hyprctl").ok(),
+            pactl: which::which("pactl").ok(),
+            xrandr: which::which("xrandr").ok(),
+            ffmpeg: binaries.ffmpeg.clone(),
+            is_wayland,
+            x11_display,
+        }
+    }
+
+    pub fn available_backends(&self) -> Vec<CaptureBackend> {
+        let mut out = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            if self.ffmpeg.is_some() {
+                out.push(CaptureBackend::FfmpegAvFoundation);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.gpu_screen_recorder.is_some() {
+                out.push(CaptureBackend::GpuScreenRecorder);
+            }
+            if self.wl_screenrec.is_some() {
+                out.push(CaptureBackend::WlScreenrec);
+            }
+            if self.wf_recorder.is_some() {
+                out.push(CaptureBackend::WfRecorder);
+            }
+            if self.ffmpeg.is_some() && self.x11_display.is_some() {
+                out.push(CaptureBackend::FfmpegX11Grab);
+            }
+        }
+        out
+    }
+
+    pub fn preferred_backend(&self) -> Option<CaptureBackend> {
+        self.available_backends().into_iter().next()
+    }
+
+    pub fn can_pick_region(&self) -> bool {
+        self.slurp.is_some()
+    }
+
+    pub fn can_preview(&self) -> bool {
+        self.grim.is_some() || (self.ffmpeg.is_some() && (self.x11_display.is_some() || cfg!(target_os = "macos")))
+    }
+}
+
+/// Parses `hyprctl monitors -j` JSON output into `CaptureDisplay` entries.
+pub fn parse_hyprctl_monitors_json(raw: &str) -> Vec<CaptureDisplay> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut displays = Vec::new();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let width = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let height = item.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let x = item.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let y = item.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let refresh = item.get("refreshRate").and_then(|v| v.as_f64());
+        let focused = item.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
+        let desc = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let label = match desc {
+            Some(d) => format!("{name} — {}", d.chars().take(28).collect::<String>()),
+            None => name.to_string(),
+        };
+        displays.push(CaptureDisplay {
+            id: name.to_string(),
+            name: label,
+            width,
+            height,
+            x,
+            y,
+            refresh_hz: refresh,
+            is_primary: focused,
+        });
+    }
+    displays
+}
+
+/// Parses `gpu-screen-recorder --list-monitors` (`NAME|WxH`) output.
+pub fn parse_gsr_monitors(raw: &str) -> Vec<CaptureDisplay> {
+    let mut displays = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        let Some((name, dims)) = trimmed.split_once('|') else {
+            continue;
+        };
+        let (w, h) = dims
+            .split_once('x')
+            .and_then(|(ws, hs)| Some((ws.parse::<u32>().ok()?, hs.parse::<u32>().ok()?)))
+            .unwrap_or((0, 0));
+        displays.push(CaptureDisplay {
+            id: name.to_string(),
+            name: name.to_string(),
+            width: w,
+            height: h,
+            x: 0,
+            y: 0,
+            refresh_hz: None,
+            is_primary: idx == 0,
+        });
+    }
+    displays
+}
+
+/// Parses `pactl list short sources` output into `CaptureAudioDevice` entries.
+pub fn parse_pactl_sources(raw: &str) -> Vec<CaptureAudioDevice> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let id = cols[1].trim();
+        if id.is_empty() {
+            continue;
+        }
+        let is_monitor = id.ends_with(".monitor");
+        let label = id
+            .trim_start_matches("alsa_output.")
+            .trim_start_matches("alsa_input.")
+            .replace(".monitor", " (System Audio)")
+            .replace('_', " ");
+        out.push(CaptureAudioDevice {
+            id: id.to_string(),
+            label,
+            is_monitor,
+        });
+    }
+    out
+}
+
+/// Parses `slurp -f "%x %y %w %h"` stdout into a `CaptureRegion`.
+pub fn parse_slurp_region(raw: &str) -> Option<CaptureRegion> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let x = parts[0].parse::<i32>().ok()?;
+    let y = parts[1].parse::<i32>().ok()?;
+    let width = parts[2].parse::<u32>().ok()?;
+    let height = parts[3].parse::<u32>().ok()?;
+    let region = CaptureRegion {
+        x,
+        y,
+        width,
+        height,
+    };
+    region.is_valid().then_some(region)
+}
+
+/// Discovers available displays/monitors on the current system.
+pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDisplay> {
+    let mut displays = Vec::new();
+
+    if let Some(hyprctl) = &caps.hyprctl
+        && let Ok(out) = Command::new(hyprctl).args(["monitors", "-j"]).output()
+        && out.status.success()
+    {
+        displays = parse_hyprctl_monitors_json(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    if displays.is_empty()
+        && let Some(gsr) = &caps.gpu_screen_recorder
+        && let Ok(out) = Command::new(gsr).arg("--list-monitors").output()
+        && out.status.success()
+    {
+        displays = parse_gsr_monitors(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[cfg(target_os = "macos")]
+    if displays.is_empty()
+        && let Some(ffmpeg) = &caps.ffmpeg
+        && let Ok(out) = Command::new(ffmpeg)
+            .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+            .output()
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for line in stderr.lines() {
+            if line.contains("Capture screen")
+                && let Some(open) = line.rfind('[')
+                && let Some(close) = line[open + 1..].find(']')
+            {
+                let idx_str = &line[open + 1..open + 1 + close];
+                let name = line[open + close + 2..].trim().to_string();
+                displays.push(CaptureDisplay {
+                    id: idx_str.to_string(),
+                    name,
+                    width: 0,
+                    height: 0,
+                    x: 0,
+                    y: 0,
+                    refresh_hz: Some(60.0),
+                    is_primary: displays.is_empty(),
+                });
+            }
+        }
+    }
+
+    if displays.is_empty() {
+        displays.push(CaptureDisplay {
+            id: "focused".into(),
+            name: "Primary / Focused Display".into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            refresh_hz: Some(60.0),
+            is_primary: true,
+        });
+    }
+
+    // Also include Wayland Desktop Portal option when gpu-screen-recorder is present
+    if caps.gpu_screen_recorder.is_some()
+        && !displays.iter().any(|d| d.id == "portal")
+    {
+        displays.push(CaptureDisplay {
+            id: "portal".into(),
+            name: "Desktop Portal (Window / Monitor Picker)".into(),
+            width: 0,
+            height: 0,
+            x: 0,
+            y: 0,
+            refresh_hz: None,
+            is_primary: false,
+        });
+    }
+
+    displays
+}
+
+/// Discovers PulseAudio/PipeWire audio sources (monitors + microphones).
+pub fn discover_audio_devices(caps: &CaptureCapabilities) -> Vec<CaptureAudioDevice> {
+    if let Some(pactl) = &caps.pactl
+        && let Ok(out) = Command::new(pactl)
+            .args(["list", "short", "sources"])
+            .output()
+        && out.status.success()
+    {
+        return parse_pactl_sources(&String::from_utf8_lossy(&out.stdout));
+    }
+    Vec::new()
+}
+
+/// Launches the interactive Wayland crosshair region picker (`slurp`).
+pub fn pick_region_interactive(caps: &CaptureCapabilities) -> Result<CaptureRegion, CaptureError> {
+    let slurp = caps
+        .slurp
+        .as_deref()
+        .ok_or(CaptureError::RegionPickerUnavailable)?;
+    let out = Command::new(slurp).args(["-f", "%x %y %w %h"]).output()?;
+    if !out.status.success() {
+        return Err(CaptureError::Cancelled);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_slurp_region(&stdout).ok_or(CaptureError::Cancelled)
+}
+
+/// Captures a single PNG preview frame of the selected display or region.
+pub fn capture_preview_png(
+    caps: &CaptureCapabilities,
+    display: &CaptureDisplay,
+    region: Option<CaptureRegion>,
+) -> Result<Vec<u8>, CaptureError> {
+    if let Some(grim) = &caps.grim {
+        let mut cmd = Command::new(grim);
+        if let Some(r) = region.filter(|r| r.is_valid()) {
+            cmd.args(["-g", &r.wl_geometry()]);
+        } else if !display.id.is_empty()
+            && display.id != "focused"
+            && display.id != "portal"
+        {
+            cmd.args(["-o", &display.id]);
+        }
+        cmd.args(["-s", "0.5", "-t", "png", "-"]);
+        let out = cmd.output()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return Ok(out.stdout);
+        }
+    }
+
+    if let Some(ffmpeg) = &caps.ffmpeg
+        && let Some(x11) = &caps.x11_display
+    {
+        let (x, y, w, h) = if let Some(r) = region.filter(|r| r.is_valid()) {
+            let n = r.normalized();
+            (n.x, n.y, n.width, n.height)
+        } else {
+            (
+                display.x.max(0),
+                display.y.max(0),
+                display.width.max(640),
+                display.height.max(360),
+            )
+        };
+        let out = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "x11grab",
+                "-video_size",
+                &format!("{w}x{h}"),
+                "-i",
+                &format!("{x11}+{x},{y}"),
+                "-vframes",
+                "1",
+                "-vf",
+                "scale=960:-2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ])
+            .output()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return Ok(out.stdout);
+        }
+    }
+
+    Err(CaptureError::PreviewUnavailable)
+}
+
+/// Captures a full-resolution PNG screenshot to `output_path`.
+pub fn take_screenshot_to_file(
+    caps: &CaptureCapabilities,
+    display: &CaptureDisplay,
+    region: Option<CaptureRegion>,
+    output_path: &Path,
+) -> Result<PathBuf, CaptureError> {
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if let Some(grim) = &caps.grim {
+        let mut cmd = Command::new(grim);
+        if let Some(r) = region.filter(|r| r.is_valid()) {
+            cmd.args(["-g", &r.wl_geometry()]);
+        } else if !display.id.is_empty()
+            && display.id != "focused"
+            && display.id != "portal"
+        {
+            cmd.args(["-o", &display.id]);
+        }
+        cmd.arg(output_path);
+        let out = cmd.output()?;
+        if out.status.success() && output_path.is_file() {
+            return Ok(output_path.to_path_buf());
+        }
+        return Err(CaptureError::ProcessFailed(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+
+    let png = capture_preview_png(caps, display, region)?;
+    std::fs::write(output_path, png)?;
+    Ok(output_path.to_path_buf())
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureCompleted {
+    pub output_path: PathBuf,
+    pub duration_secs: f64,
+    pub size_bytes: u64,
+}
+
+/// Live running screen recording subprocess with graceful `SIGINT` container finalization.
+pub struct ScreenCaptureSession {
+    child: Child,
+    output_path: PathBuf,
+    started_at: Instant,
+}
+
+impl ScreenCaptureSession {
+    pub fn start(
+        caps: &CaptureCapabilities,
+        request: &CaptureRequest,
+    ) -> Result<Self, CaptureError> {
+        if let Some(parent) = request.output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let (program, args): (&Path, Vec<String>) = match request.backend {
+            CaptureBackend::GpuScreenRecorder => (
+                caps.gpu_screen_recorder
+                    .as_deref()
+                    .ok_or(CaptureError::NoBackendAvailable)?,
+                request.build_gsr_args(),
+            ),
+            CaptureBackend::WlScreenrec => (
+                caps.wl_screenrec
+                    .as_deref()
+                    .ok_or(CaptureError::NoBackendAvailable)?,
+                request.build_wl_screenrec_args(),
+            ),
+            CaptureBackend::WfRecorder => (
+                caps.wf_recorder
+                    .as_deref()
+                    .ok_or(CaptureError::NoBackendAvailable)?,
+                request.build_wf_recorder_args(),
+            ),
+            CaptureBackend::FfmpegX11Grab => {
+                let ffmpeg = caps
+                    .ffmpeg
+                    .as_deref()
+                    .ok_or(CaptureError::NoBackendAvailable)?;
+                let disp = caps.x11_display.as_deref().unwrap_or(":0");
+                (ffmpeg, request.build_x11grab_args(disp))
+            }
+            CaptureBackend::FfmpegAvFoundation => (
+                caps.ffmpeg
+                    .as_deref()
+                    .ok_or(CaptureError::NoBackendAvailable)?,
+                request.build_avfoundation_args(),
+            ),
+        };
+
+        let child = Command::new(program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        Ok(Self {
+            child,
+            output_path: request.output_path.clone(),
+            started_at: Instant::now(),
+        })
+    }
+
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
+    pub fn output_size_bytes(&self) -> u64 {
+        std::fs::metadata(&self.output_path)
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns `Ok(true)` if still recording, `Ok(false)` if the recorder exited on its own.
+    pub fn is_running(&mut self) -> Result<bool, CaptureError> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+
+    /// Gracefully stops the recording (`SIGINT` on Unix so the container header/trailer
+    /// is properly finalized) and returns the finished capture metadata.
+    pub fn stop(mut self) -> Result<CaptureCompleted, CaptureError> {
+        let elapsed = self.elapsed_secs();
+
+        if self.child.try_wait()?.is_none() {
+            #[cfg(unix)]
+            {
+                let pid = self.child.id().to_string();
+                let _ = Command::new("kill")
+                    .args(["-INT", &pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = self.child.kill();
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if self.child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if self.child.try_wait()?.is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        let mut stderr_buf = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr_buf);
+        }
+
+        let size_bytes = std::fs::metadata(&self.output_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        if size_bytes == 0 {
+            let detail = stderr_buf.trim();
+            let msg = if detail.is_empty() {
+                "Recording exited without producing a video file.".to_string()
+            } else {
+                detail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+            };
+            return Err(CaptureError::ProcessFailed(msg));
+        }
+
+        Ok(CaptureCompleted {
+            output_path: self.output_path,
+            duration_secs: elapsed,
+            size_bytes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hyprctl_monitors_gsr_pactl_and_slurp() {
+        let hypr_json = r#"[
+            {"name":"DP-1","description":"LG UltraGear 27","width":2560,"height":1440,"x":0,"y":0,"refreshRate":144.0,"focused":true},
+            {"name":"HDMI-A-1","description":"BenQ","width":1920,"height":1080,"x":2560,"y":0,"refreshRate":60.0,"focused":false}
+        ]"#;
+        let mons = parse_hyprctl_monitors_json(hypr_json);
+        assert_eq!(mons.len(), 2);
+        assert_eq!(mons[0].id, "DP-1");
+        assert_eq!(mons[0].width, 2560);
+        assert!(mons[0].is_primary);
+        assert_eq!(mons[1].x, 2560);
+
+        let gsr_mons = parse_gsr_monitors("DP-1|2560x1440\nHDMI-A-1|1920x1080\n");
+        assert_eq!(gsr_mons.len(), 2);
+        assert_eq!(gsr_mons[0].height, 1440);
+
+        let pactl = "1478\talsa_output.hdmi-stereo.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n1480\talsa_input.usb-mic\tPipeWire\ts16le 1ch 48000Hz\tIDLE\n";
+        let devs = parse_pactl_sources(pactl);
+        assert_eq!(devs.len(), 2);
+        assert!(devs[0].is_monitor);
+        assert!(!devs[1].is_monitor);
+
+        let reg = parse_slurp_region("120 80 1920 1080\n").unwrap();
+        assert_eq!(reg.gsr_geometry(), "1920x1080+120+80");
+        assert_eq!(reg.wl_geometry(), "120,80 1920x1080");
+    }
+}

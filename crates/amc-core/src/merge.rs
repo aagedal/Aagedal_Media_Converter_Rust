@@ -1,9 +1,11 @@
 use crate::command::{FfmpegCommand, TrimPlan};
+use crate::metadata::{MediaMetadata, format_timecode};
 use crate::preset::{ExportPreset, HardwareAccel, PresetOptions};
 use crate::queue::QueueItemId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum MergePlanError {
@@ -111,7 +113,7 @@ impl MergeTransition {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MergeClip {
     pub id: QueueItemId,
     pub path: PathBuf,
@@ -120,9 +122,44 @@ pub struct MergeClip {
     pub has_video: bool,
     pub has_audio: bool,
     pub dimensions: Option<(u32, u32)>,
+    pub video_codec: Option<String>,
+    pub pixel_format: Option<String>,
+    pub fps: Option<f64>,
+    pub audio_codec: Option<String>,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u32>,
+    pub start_timecode: Option<String>,
 }
 
 impl MergeClip {
+    pub fn from_metadata(
+        id: QueueItemId,
+        path: PathBuf,
+        trim: TrimPlan,
+        meta: Option<&MediaMetadata>,
+    ) -> Self {
+        let video = meta.and_then(|m| m.primary_video());
+        let audio = meta.and_then(|m| m.audio_streams.first());
+        Self {
+            id,
+            path,
+            trim,
+            source_duration: meta.and_then(|m| m.duration),
+            has_video: meta.map(|m| m.has_video()).unwrap_or(true),
+            has_audio: meta.map(|m| m.has_audio()).unwrap_or(true),
+            dimensions: video.and_then(|v| v.oriented_dimensions()),
+            video_codec: video.and_then(|v| v.codec.clone()),
+            pixel_format: video.and_then(|v| v.pixel_format.clone()),
+            fps: video
+                .and_then(|v| v.frame_rate.as_ref())
+                .map(|r| r.as_f64()),
+            audio_codec: audio.and_then(|a| a.codec.clone()),
+            audio_sample_rate: audio.and_then(|a| a.sample_rate),
+            audio_channels: audio.and_then(|a| a.channels),
+            start_timecode: meta.and_then(|m| m.timecode.clone()),
+        }
+    }
+
     pub fn file_name(&self) -> String {
         self.path
             .file_name()
@@ -131,11 +168,435 @@ impl MergeClip {
             .to_string()
     }
 
+    pub fn trim_start(&self) -> f64 {
+        self.trim.start.unwrap_or(0.0).max(0.0)
+    }
+
+    pub fn trim_end(&self) -> f64 {
+        let dur = self.source_duration.unwrap_or(1.0).max(0.05);
+        self.trim
+            .end
+            .unwrap_or(dur)
+            .clamp(self.trim_start() + 0.05, dur.max(self.trim_start() + 0.05))
+    }
+
     pub fn effective_duration(&self) -> f64 {
         self.trim
             .effective_duration(self.source_duration)
             .unwrap_or(1.0)
             .max(0.05)
+    }
+
+    pub fn is_mxf(&self) -> bool {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
+    }
+}
+
+/// Compatibility report for lossless stream-copy concatenation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCompatibility {
+    Compatible,
+    Incompatible { reasons: Vec<String> },
+    Unknown,
+}
+
+impl MergeCompatibility {
+    pub fn is_compatible(&self) -> bool {
+        matches!(self, Self::Compatible)
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Compatible => "Stream Copy Compatible".to_string(),
+            Self::Unknown => "Metadata incomplete — compatibility unverified".to_string(),
+            Self::Incompatible { reasons } => {
+                format!("Re-encode needed: {}", reasons.join("; "))
+            }
+        }
+    }
+}
+
+/// Evaluates whether a list of clips can be safely concatenated via stream copy.
+pub fn check_stream_copy_compatibility(clips: &[MergeClip]) -> MergeCompatibility {
+    if clips.is_empty() {
+        return MergeCompatibility::Unknown;
+    }
+    if clips.len() == 1 {
+        return MergeCompatibility::Compatible;
+    }
+
+    let first = &clips[0];
+    let mut reasons = Vec::new();
+    let mut missing_metadata = false;
+
+    for (idx, clip) in clips.iter().enumerate().skip(1) {
+        let clip_label = format!("clip #{} ({})", idx + 1, clip.file_name());
+        if clip.has_video != first.has_video {
+            reasons.push(format!("{clip_label} video presence differs"));
+        }
+        if clip.has_audio != first.has_audio {
+            reasons.push(format!("{clip_label} audio presence differs"));
+        }
+
+        if first.has_video && clip.has_video {
+            match (&first.video_codec, &clip.video_codec) {
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
+                    reasons.push(format!("video codec mismatch ({a} vs {b})"));
+                }
+                (None, _) | (_, None) => missing_metadata = true,
+                _ => {}
+            }
+            match (first.dimensions, clip.dimensions) {
+                (Some(a), Some(b)) if a != b => {
+                    reasons.push(format!(
+                        "resolution mismatch ({}×{} vs {}×{})",
+                        a.0, a.1, b.0, b.1
+                    ));
+                }
+                (None, _) | (_, None) => missing_metadata = true,
+                _ => {}
+            }
+            match (&first.pixel_format, &clip.pixel_format) {
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
+                    reasons.push(format!("pixel format mismatch ({a} vs {b})"));
+                }
+                _ => {}
+            }
+            match (first.fps, clip.fps) {
+                (Some(a), Some(b)) if (a - b).abs() > 0.05 => {
+                    reasons.push(format!("frame rate mismatch ({a:.2} vs {b:.2} fps)"));
+                }
+                _ => {}
+            }
+        }
+
+        if first.has_audio && clip.has_audio {
+            match (&first.audio_codec, &clip.audio_codec) {
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
+                    reasons.push(format!("audio codec mismatch ({a} vs {b})"));
+                }
+                (None, _) | (_, None) => missing_metadata = true,
+                _ => {}
+            }
+            match (first.audio_sample_rate, clip.audio_sample_rate) {
+                (Some(a), Some(b)) if a != b => {
+                    reasons.push(format!("audio sample rate mismatch ({a} Hz vs {b} Hz)"));
+                }
+                _ => {}
+            }
+            match (first.audio_channels, clip.audio_channels) {
+                (Some(a), Some(b)) if a != b => {
+                    reasons.push(format!("audio channel count mismatch ({a} ch vs {b} ch)"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    reasons.sort();
+    reasons.dedup();
+    if !reasons.is_empty() {
+        MergeCompatibility::Incompatible { reasons }
+    } else if missing_metadata {
+        MergeCompatibility::Unknown
+    } else {
+        MergeCompatibility::Compatible
+    }
+}
+
+/// Resolved playback location inside a gapless multi-clip stitching timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineLocation {
+    pub clip_index: usize,
+    pub clip_id: QueueItemId,
+    pub source_time: f64,
+    pub clip_offset: f64,
+}
+
+/// A user-placed timeline marker with sequence timestamp and optional label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineMarker {
+    pub id: Uuid,
+    pub sequence_time: f64,
+    pub label: String,
+    pub color: String,
+}
+
+impl TimelineMarker {
+    pub fn new(sequence_time: f64, label: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            sequence_time: sequence_time.max(0.0),
+            label: label.into(),
+            color: "cyan".to_string(),
+        }
+    }
+}
+
+/// Undo/redo edit stack for non-destructive timeline operations.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineEditHistory {
+    undo_stack: Vec<Vec<MergeClip>>,
+    redo_stack: Vec<Vec<MergeClip>>,
+    max_entries: usize,
+}
+
+impl TimelineEditHistory {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn push_snapshot(&mut self, clips: &[MergeClip]) {
+        if self.undo_stack.last().is_some_and(|prev| prev == clips) {
+            return;
+        }
+        self.undo_stack.push(clips.to_vec());
+        if self.undo_stack.len() > self.max_entries {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self, current: &mut Vec<MergeClip>) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(current.clone());
+        *current = prev;
+        true
+    }
+
+    pub fn redo(&mut self, current: &mut Vec<MergeClip>) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(current.clone());
+        *current = next;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+}
+
+/// Pure-Rust gapless stitching timeline operations (matching Swift's `StitchingTimeline`).
+pub struct StitchingTimeline;
+
+impl StitchingTimeline {
+    pub fn total_duration(clips: &[MergeClip]) -> f64 {
+        clips.iter().map(|c| c.effective_duration()).sum()
+    }
+
+    pub fn clip_offset(clips: &[MergeClip], index: usize) -> f64 {
+        clips
+            .iter()
+            .take(index)
+            .map(|c| c.effective_duration())
+            .sum()
+    }
+
+    pub fn location_at(clips: &[MergeClip], sequence_time: f64) -> Option<TimelineLocation> {
+        if clips.is_empty() || !sequence_time.is_finite() {
+            return None;
+        }
+        let target = sequence_time.max(0.0);
+        let mut offset = 0.0;
+        for (idx, clip) in clips.iter().enumerate() {
+            let dur = clip.effective_duration();
+            if target < offset + dur || idx == clips.len() - 1 {
+                let local = (target - offset).clamp(0.0, dur);
+                return Some(TimelineLocation {
+                    clip_index: idx,
+                    clip_id: clip.id,
+                    source_time: clip.trim_start() + local,
+                    clip_offset: offset,
+                });
+            }
+            offset += dur;
+        }
+        None
+    }
+
+    /// Splits the clip under `sequence_time` into two independently trimmed clips.
+    /// Returns the new right-hand clip's ID if split succeeded.
+    pub fn split_at(clips: &mut Vec<MergeClip>, sequence_time: f64) -> Option<QueueItemId> {
+        let loc = Self::location_at(clips, sequence_time)?;
+        let clip = &clips[loc.clip_index];
+        let start = clip.trim_start();
+        let end = clip.trim_end();
+        let fps = clip.fps.filter(|f| f.is_finite() && *f > 0.0);
+        let split_point = match fps {
+            Some(r) => (loc.source_time * r).round() / r,
+            None => loc.source_time,
+        };
+        let min_seg = fps.map(|r| (1.0 / r).max(0.05)).unwrap_or(0.05);
+        if split_point - start < min_seg || end - split_point < min_seg {
+            return None;
+        }
+
+        let mut right = clip.clone();
+        right.id = Uuid::new_v4();
+        right.trim.start = Some(split_point);
+
+        clips[loc.clip_index].trim.end = Some(split_point);
+        let right_id = right.id;
+        clips.insert(loc.clip_index + 1, right);
+        Some(right_id)
+    }
+
+    /// Ripple-trims the clip at `sequence_time`: if `trim_start` is true, moves its in-point
+    /// forward to `sequence_time`; otherwise moves its out-point back to `sequence_time`.
+    pub fn ripple_trim(
+        clips: &mut [MergeClip],
+        sequence_time: f64,
+        trim_start: bool,
+    ) -> Option<QueueItemId> {
+        let loc = Self::location_at(clips, sequence_time)?;
+        let clip = &mut clips[loc.clip_index];
+        let cur_start = clip.trim_start();
+        let cur_end = clip.trim_end();
+        let min_seg = 0.05;
+        if trim_start {
+            let new_start = loc.source_time.clamp(0.0, (cur_end - min_seg).max(0.0));
+            if (new_start - cur_start).abs() < 1e-4 {
+                return None;
+            }
+            clip.trim.start = if new_start <= 0.001 {
+                None
+            } else {
+                Some(new_start)
+            };
+        } else {
+            let src_dur = clip.source_duration.unwrap_or(cur_end).max(cur_end);
+            let new_end = loc.source_time.clamp(cur_start + min_seg, src_dur);
+            if (new_end - cur_end).abs() < 1e-4 {
+                return None;
+            }
+            clip.trim.end = if (src_dur - new_end).abs() <= 0.001 {
+                None
+            } else {
+                Some(new_end)
+            };
+        }
+        Some(clip.id)
+    }
+
+    /// Deletes a source time range `[start, end]` from a single clip, leaving independent
+    /// trimmed clips on either side if any duration remains.
+    pub fn delete_range(
+        clips: &mut Vec<MergeClip>,
+        clip_id: QueueItemId,
+        start: f64,
+        end: f64,
+    ) -> bool {
+        let Some(idx) = clips.iter().position(|c| c.id == clip_id) else {
+            return false;
+        };
+        let original = clips[idx].clone();
+        let lower = start.max(original.trim_start());
+        let upper = end.min(original.trim_end());
+        if upper - lower < 0.05 {
+            return false;
+        }
+        let mut retained = Vec::new();
+        if lower - original.trim_start() >= 0.05 {
+            let mut left = original.clone();
+            left.trim.end = Some(lower);
+            retained.push(left);
+        }
+        if original.trim_end() - upper >= 0.05 {
+            let mut right = original.clone();
+            right.id = Uuid::new_v4();
+            right.trim.start = Some(upper);
+            retained.push(right);
+        }
+        clips.splice(idx..=idx, retained);
+        true
+    }
+
+    pub fn reset_trim(clips: &mut [MergeClip], clip_id: QueueItemId) -> bool {
+        let Some(clip) = clips.iter_mut().find(|c| c.id == clip_id) else {
+            return false;
+        };
+        if clip.trim.start.is_none() && clip.trim.end.is_none() {
+            return false;
+        }
+        clip.trim = TrimPlan::default();
+        true
+    }
+
+    pub fn move_clip(clips: &mut Vec<MergeClip>, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx >= clips.len() || to_idx >= clips.len() || from_idx == to_idx {
+            return false;
+        }
+        let item = clips.remove(from_idx);
+        clips.insert(to_idx, item);
+        true
+    }
+
+    /// Exports timeline markers as CSV (`Timecode,Seconds,Label,Color`).
+    pub fn export_markers_csv(markers: &[TimelineMarker], fps: f64) -> String {
+        let mut out = String::from("Timecode,Seconds,Label,Color\n");
+        let mut sorted = markers.to_vec();
+        sorted.sort_by(|a, b| a.sequence_time.total_cmp(&b.sequence_time));
+        for m in sorted {
+            let tc = format_timecode(m.sequence_time, fps);
+            let escaped = m.label.replace('"', "\"\"");
+            out.push_str(&format!(
+                "{tc},{:.3},\"{escaped}\",{}\n",
+                m.sequence_time, m.color
+            ));
+        }
+        out
+    }
+
+    /// Exports timeline markers as a CMX 3600 EDL compatible with DaVinci Resolve / Premiere.
+    pub fn export_markers_edl(markers: &[TimelineMarker], title: &str, fps: f64) -> String {
+        let mut out = format!("TITLE: {title}\nFCM: NON-DROP FRAME\n\n");
+        let mut sorted = markers.to_vec();
+        sorted.sort_by(|a, b| a.sequence_time.total_cmp(&b.sequence_time));
+        let frame_dur = if fps.is_finite() && fps > 0.0 {
+            1.0 / fps
+        } else {
+            1.0 / 25.0
+        };
+        for (i, m) in sorted.iter().enumerate() {
+            let idx = i + 1;
+            let tc_in = format_timecode(m.sequence_time, fps);
+            let tc_out = format_timecode(m.sequence_time + frame_dur, fps);
+            let color_tag = match m.color.to_ascii_lowercase().as_str() {
+                "red" => "ResolveColorRed",
+                "green" => "ResolveColorGreen",
+                "yellow" => "ResolveColorYellow",
+                "blue" => "ResolveColorBlue",
+                _ => "ResolveColorCyan",
+            };
+            out.push_str(&format!(
+                "{idx:03}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}\n"
+            ));
+            out.push_str(&format!(
+                " |C:{color_tag} |M:{} |D:1\n\n",
+                m.label.replace(['\r', '\n'], " ")
+            ));
+        }
+        out
     }
 }
 
@@ -189,16 +650,38 @@ impl MergePlan {
         out
     }
 
+    /// Evaluates whether the clips in this plan can be merged via Stream Copy.
+    pub fn check_stream_copy_compatibility(&self) -> MergeCompatibility {
+        check_stream_copy_compatibility(&self.clips)
+    }
+
+    /// True if every clip is an MXF file and no trims are active, making native
+    /// `bmxtranswrap` OP1a concatenation possible.
+    pub fn can_use_native_mxf_merge(&self) -> bool {
+        self.mode == MergeMode::StreamCopy
+            && self.clips.len() >= 2
+            && self.clips.iter().all(|c| c.is_mxf())
+            && self
+                .clips
+                .iter()
+                .all(|c| c.trim.start.is_none() && c.trim.end.is_none())
+            && self
+                .output_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
+    }
+
     /// Builds a lossless concat-demuxer stream copy FFmpeg command.
     pub fn build_stream_copy_command(
         &self,
         concat_list_path: &Path,
     ) -> Result<FfmpegCommand, MergePlanError> {
-        if self.clips.len() < 2 {
+        if self.clips.is_empty() {
             return Err(MergePlanError::TooFewClips);
         }
 
-        let args = vec![
+        let mut args = vec![
             "-hide_banner".into(),
             "-y".into(),
             "-nostdin".into(),
@@ -212,12 +695,23 @@ impl MergePlan {
             "0".into(),
             "-i".into(),
             concat_list_path.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0".into(),
             "-c".into(),
             "copy".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-            self.output_path.to_string_lossy().into_owned(),
         ];
+
+        let ext = self
+            .output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "m4a") {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+
+        args.push(self.output_path.to_string_lossy().into_owned());
 
         Ok(FfmpegCommand {
             args,
@@ -232,11 +726,15 @@ impl MergePlan {
         &self,
         options: &PresetOptions,
     ) -> Result<FfmpegCommand, MergePlanError> {
-        if self.clips.len() < 2 {
+        if self.clips.is_empty() {
             return Err(MergePlanError::TooFewClips);
         }
 
-        let xfade = self.transition.duration_secs();
+        let xfade = if self.clips.len() >= 2 {
+            self.transition.duration_secs()
+        } else {
+            0.0
+        };
         if xfade > 0.0 {
             let shortest = self
                 .clips
@@ -582,6 +1080,13 @@ mod tests {
             has_video: true,
             has_audio: true,
             dimensions: Some((1920, 1080)),
+            video_codec: Some("h264".into()),
+            pixel_format: Some("yuv420p".into()),
+            fps: Some(25.0),
+            audio_codec: Some("aac".into()),
+            audio_sample_rate: Some(48000),
+            audio_channels: Some(2),
+            start_timecode: None,
         }
     }
 
@@ -646,5 +1151,70 @@ mod tests {
             plan.build_reencode_command(&PresetOptions::default()),
             Err(MergePlanError::CrossfadeTooLong { .. })
         ));
+    }
+
+    #[test]
+    fn stream_copy_omits_faststart_for_mkv_and_checks_compatibility() {
+        let c1 = sample_clip("a.mkv", 4.0);
+        let mut c2 = sample_clip("b.mkv", 3.0);
+        let plan = MergePlan {
+            clips: vec![c1.clone(), c2.clone()],
+            mode: MergeMode::StreamCopy,
+            resolution: MergeResolution::MatchFirst,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: PathBuf::from("/tmp/out.mkv"),
+            preset: ExportPreset::H264,
+        };
+        assert_eq!(
+            plan.check_stream_copy_compatibility(),
+            MergeCompatibility::Compatible
+        );
+        let cmd = plan
+            .build_stream_copy_command(Path::new("/tmp/concat.txt"))
+            .unwrap();
+        assert!(!cmd.args.contains(&"-movflags".to_string()));
+
+        c2.dimensions = Some((1280, 720));
+        c2.video_codec = Some("hevc".into());
+        let compat = check_stream_copy_compatibility(&[c1, c2]);
+        assert!(matches!(compat, MergeCompatibility::Incompatible { .. }));
+    }
+
+    #[test]
+    fn timeline_split_ripple_trim_delete_range_and_undo_redo() {
+        let mut clips = vec![sample_clip("a.mp4", 10.0), sample_clip("b.mp4", 6.0)];
+        let mut history = TimelineEditHistory::new(32);
+
+        history.push_snapshot(&clips);
+        let right_id = StitchingTimeline::split_at(&mut clips, 4.0).expect("should split");
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[1].id, right_id);
+        assert!((clips[0].effective_duration() - 4.0).abs() < 0.05);
+        assert!((clips[1].effective_duration() - 6.0).abs() < 0.05);
+
+        history.push_snapshot(&clips);
+        StitchingTimeline::ripple_trim(&mut clips, 5.0, true).expect("should trim in");
+        assert!((clips[1].trim_start() - 5.0).abs() < 0.05);
+        assert!((StitchingTimeline::total_duration(&clips) - 15.0).abs() < 0.05);
+
+        history.push_snapshot(&clips);
+        let third_id = clips[2].id;
+        assert!(StitchingTimeline::delete_range(&mut clips, third_id, 1.0, 3.0));
+        assert_eq!(clips.len(), 4);
+
+        assert!(history.undo(&mut clips));
+        assert_eq!(clips.len(), 3);
+        assert!(history.undo(&mut clips));
+        assert!((StitchingTimeline::total_duration(&clips) - 16.0).abs() < 0.05);
+        assert!(history.redo(&mut clips));
+        assert!((StitchingTimeline::total_duration(&clips) - 15.0).abs() < 0.05);
+
+        let markers = vec![TimelineMarker::new(4.0, "Scene B")];
+        let edl = StitchingTimeline::export_markers_edl(&markers, "Card1", 25.0);
+        assert!(edl.contains("TITLE: Card1"));
+        assert!(edl.contains("|M:Scene B"));
+        let csv = StitchingTimeline::export_markers_csv(&markers, 25.0);
+        assert!(csv.contains("00:00:04:00,4.000,\"Scene B\""));
     }
 }

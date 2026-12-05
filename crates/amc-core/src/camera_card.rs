@@ -1,0 +1,762 @@
+use crate::command::TrimPlan;
+use crate::merge::{MergeClip, MergeCompatibility, check_stream_copy_compatibility};
+use crate::metadata::MediaMetadata;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// Recognized camera memory card / media folder structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraCardKind {
+    PanasonicP2,
+    SonyXavc,
+    SonyXdcam,
+    DcimCard,
+    CinemaCard,
+    GenericFolder,
+}
+
+impl CameraCardKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PanasonicP2 => "Panasonic P2 Card (OP-Atom MXF)",
+            Self::SonyXavc => "Sony XAVC Card",
+            Self::SonyXdcam => "Sony XDCAM Card",
+            Self::DcimCard => "Camera DCIM Card",
+            Self::CinemaCard => "Cinema Camera Card",
+            Self::GenericFolder => "Media Folder",
+        }
+    }
+}
+
+/// Detects whether a directory looks like a structured camera memory card.
+pub fn detect_camera_card_kind(root: &Path) -> CameraCardKind {
+    if !root.is_dir() {
+        return CameraCardKind::GenericFolder;
+    }
+    if root.join("CONTENTS").join("CLIP").is_dir()
+        || (root.file_name().is_some_and(|n| n.eq_ignore_ascii_case("CONTENTS"))
+            && root.join("CLIP").is_dir())
+    {
+        return CameraCardKind::PanasonicP2;
+    }
+    if root.join("PRIVATE").join("M4ROOT").is_dir() || root.join("M4ROOT").is_dir() {
+        return CameraCardKind::SonyXavc;
+    }
+    if root.join("XDROOT").is_dir() || root.join("BPAV").is_dir() {
+        return CameraCardKind::SonyXdcam;
+    }
+    if root.join("DCIM").is_dir() {
+        return CameraCardKind::DcimCard;
+    }
+    if root.join("PRIVATE").join("AVCHD").is_dir()
+        || root.join("RDC").is_dir()
+        || has_cinema_extension_subfolder(root)
+    {
+        return CameraCardKind::CinemaCard;
+    }
+    CameraCardKind::GenericFolder
+}
+
+fn has_cinema_extension_subfolder(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.path().is_dir()
+            && let Some(name) = entry.file_name().to_str()
+            && (name.ends_with(".RDC") || name.ends_with(".RDM"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True if `path` is a known camera card root (used when dropping a folder onto the app).
+pub fn is_camera_card_directory(path: &Path) -> bool {
+    detect_camera_card_kind(path) != CameraCardKind::GenericFolder
+}
+
+/// Heuristic check for removable media mounts on Linux and macOS.
+pub fn is_removable_media_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/run/media/")
+        || s.starts_with("/media/")
+        || s.starts_with("/mnt/")
+        || s.starts_with("/Volumes/")
+}
+
+/// Natural case-insensitive comparison (`C0002.MP4` < `C0010.MP4`).
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut anum = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        anum.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut bnum = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        bnum.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let atrim = anum.trim_start_matches('0');
+                let btrim = bnum.trim_start_matches('0');
+                let ord = atrim
+                    .len()
+                    .cmp(&btrim.len())
+                    .then_with(|| atrim.cmp(btrim))
+                    .then_with(|| anum.len().cmp(&bnum.len()));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Sorts discovered camera card paths by parent directory first (so repeated numbered
+/// clips from separate camera folders do not interleave), then naturally by filename.
+pub fn sorted_for_import(paths: &mut [PathBuf]) {
+    paths.sort_by(|lhs, rhs| {
+        let ldir = lhs
+            .parent()
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_default();
+        let rdir = rhs
+            .parent()
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_default();
+        let dir_ord = natural_cmp(&ldir, &rdir);
+        if dir_ord != Ordering::Equal {
+            return dir_ord;
+        }
+        let lname = lhs
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let rname = rhs
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let name_ord = natural_cmp(&lname, &rname);
+        if name_ord != Ordering::Equal {
+            return name_ord;
+        }
+        lhs.as_os_str().cmp(rhs.as_os_str())
+    });
+}
+
+/// Single Panasonic P2 clip parsed from `CONTENTS/CLIP/<name>.XML`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2Clip {
+    pub name: String,
+    pub global_clip_id: String,
+    pub video_path: Option<PathBuf>,
+    pub audio_paths: Vec<PathBuf>,
+    pub start_timecode: Option<String>,
+    pub recording_date: Option<String>,
+    pub shot_id: Option<String>,
+    pub offset_in_shot: usize,
+    pub next_clip_id: Option<String>,
+}
+
+/// Logical Panasonic P2 shot (1 or more spanned P2 clips in playback order).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2Shot {
+    pub clips: Vec<P2Clip>,
+}
+
+impl P2Shot {
+    pub fn name(&self) -> &str {
+        self.clips
+            .first()
+            .map(|c| c.name.as_str())
+            .unwrap_or("P2Clip")
+    }
+
+    pub fn cache_key(&self) -> String {
+        let first_id = self
+            .clips
+            .first()
+            .map(|c| c.global_clip_id.as_str())
+            .unwrap_or("unknown");
+        let sanitized: String = first_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(40)
+            .collect();
+        format!("P2-{sanitized}-{}", self.clips.len())
+    }
+
+    pub fn source_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for c in &self.clips {
+            if let Some(v) = &c.video_path {
+                out.push(v.clone());
+            }
+            out.extend(c.audio_paths.iter().cloned());
+        }
+        out
+    }
+
+    pub fn is_spanned(&self) -> bool {
+        self.clips.len() > 1
+    }
+
+    pub fn is_missing_parts(&self) -> bool {
+        let Some(first) = self.clips.first() else {
+            return false;
+        };
+        if first.shot_id.is_none() {
+            return false;
+        }
+        if first.offset_in_shot != 0 {
+            return true;
+        }
+        for pair in self.clips.windows(2) {
+            if let Some(next_id) = &pair[0].next_clip_id
+                && next_id != &pair[1].global_clip_id
+            {
+                return true;
+            }
+        }
+        self.clips
+            .last()
+            .and_then(|c| c.next_clip_id.as_ref())
+            .is_some()
+    }
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let open_attr = format!("<{tag} ");
+    let close = format!("</{tag}>");
+    let start_pos = xml.find(&open).or_else(|| xml.find(&open_attr))?;
+    let after_tag = &xml[start_pos..];
+    let gt = after_tag.find('>')?;
+    let content = &after_tag[gt + 1..];
+    let end = content.find(&close)?;
+    let val = content[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+/// Parses a Panasonic P2 `CONTENTS/CLIP/<name>.XML` file and resolves its OP-Atom
+/// `VIDEO/<name>.MXF` and `AUDIO/<name>00.MXF`..`15.MXF` essence paths.
+pub fn parse_p2_clip_xml(xml: &str, contents_dir: &Path) -> Option<P2Clip> {
+    let clip_name = extract_xml_tag(xml, "ClipName")?.to_string();
+    let global_clip_id = extract_xml_tag(xml, "GlobalClipID")
+        .unwrap_or(&clip_name)
+        .to_string();
+    let start_timecode = extract_xml_tag(xml, "StartTimecode").map(|s| s.to_string());
+    let recording_date = extract_xml_tag(xml, "CreationDate")
+        .or_else(|| extract_xml_tag(xml, "LastUpdateDate"))
+        .map(|s| s.to_string());
+
+    // Spanned recording relation (Top = shot ID, Offset = index, Next = next GlobalClipID)
+    let mut shot_id = None;
+    let mut offset_in_shot = 0usize;
+    let mut next_clip_id = None;
+    if let Some(rel) = extract_xml_tag(xml, "Relation") {
+        if let Some(conn) = extract_xml_tag(rel, "Connection") {
+            if let Some(top) = extract_xml_tag(conn, "Top") {
+                shot_id = extract_xml_tag(top, "GlobalClipID").map(|s| s.to_string());
+            }
+            if let Some(off) = extract_xml_tag(conn, "Offset") {
+                offset_in_shot = off.parse::<usize>().unwrap_or(0);
+            }
+            if let Some(next) = extract_xml_tag(conn, "Next") {
+                next_clip_id = extract_xml_tag(next, "GlobalClipID").map(|s| s.to_string());
+            }
+        }
+        if shot_id.is_none()
+            && let Some(off) = extract_xml_tag(rel, "OffsetInShot")
+        {
+            offset_in_shot = off.parse::<usize>().unwrap_or(0);
+        }
+    }
+
+    // Resolve OP-Atom video & audio essence files under CONTENTS/VIDEO and CONTENTS/AUDIO
+    let video_dir = contents_dir.join("VIDEO");
+    let video_path = [format!("{clip_name}.MXF"), format!("{clip_name}.mxf")]
+        .into_iter()
+        .map(|f| video_dir.join(f))
+        .find(|p| p.is_file());
+
+    let audio_dir = contents_dir.join("AUDIO");
+    let mut audio_paths = Vec::new();
+    for ch in 0..16 {
+        let candidate = [
+            format!("{clip_name}{ch:02}.MXF"),
+            format!("{clip_name}{ch:02}.mxf"),
+        ]
+        .into_iter()
+        .map(|f| audio_dir.join(f))
+        .find(|p| p.is_file());
+        if let Some(p) = candidate {
+            audio_paths.push(p);
+        }
+    }
+
+    Some(P2Clip {
+        name: clip_name,
+        global_clip_id,
+        video_path,
+        audio_paths,
+        start_timecode,
+        recording_date,
+        shot_id,
+        offset_in_shot,
+        next_clip_id,
+    })
+}
+
+/// Groups individual P2 clips into logical shots (merging spanned parts in offset order).
+pub fn group_p2_clips_into_shots(clips: Vec<P2Clip>) -> Vec<P2Shot> {
+    let mut by_shot: BTreeMap<String, Vec<P2Clip>> = BTreeMap::new();
+    let mut singles: Vec<P2Shot> = Vec::new();
+
+    for clip in clips {
+        if let Some(sid) = clip.shot_id.clone() {
+            by_shot.entry(sid).or_default().push(clip);
+        } else {
+            singles.push(P2Shot { clips: vec![clip] });
+        }
+    }
+
+    let mut shots: Vec<P2Shot> = singles;
+    for (_, mut group) in by_shot {
+        group.sort_by(|a, b| {
+            a.offset_in_shot
+                .cmp(&b.offset_in_shot)
+                .then_with(|| natural_cmp(&a.name, &b.name))
+        });
+        shots.push(P2Shot { clips: group });
+    }
+
+    shots.sort_by(|a, b| natural_cmp(a.name(), b.name()));
+    shots
+}
+
+/// Grouping strategy for camera card imports (mirrors Swift's `CameraCardRecordingGrouping`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CardGroupingMode {
+    #[default]
+    SingleTimeline,
+    RecordingDay,
+    RecordingDayAndGaps,
+}
+
+impl CardGroupingMode {
+    pub const ALL: &'static [Self] = &[
+        Self::SingleTimeline,
+        Self::RecordingDay,
+        Self::RecordingDayAndGaps,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SingleTimeline => "Single Timeline",
+            Self::RecordingDay => "Split by Recording Day",
+            Self::RecordingDayAndGaps => "Split by Day & Gaps (>30m)",
+        }
+    }
+}
+
+/// A discovered clip (either standard file or P2 shot) in the Camera Card Import view.
+#[derive(Debug, Clone)]
+pub struct CardClipEntry {
+    pub id: Uuid,
+    pub display_name: String,
+    /// Direct video file path (or primary OP-Atom video path for unrewrapped P2 shots).
+    pub source_path: PathBuf,
+    pub p2_shot: Option<P2Shot>,
+    pub metadata: Option<MediaMetadata>,
+    /// Extracted `YYYY-MM-DD` recording date (from camera/XMP/container metadata).
+    pub recording_day: Option<String>,
+    /// Extracted UTC unix timestamp in seconds (used for >30m gap splitting).
+    pub recording_epoch_secs: Option<i64>,
+    pub selected: bool,
+}
+
+impl CardClipEntry {
+    pub fn to_merge_clip(&self, resolved_path: PathBuf) -> MergeClip {
+        MergeClip::from_metadata(self.id, resolved_path, TrimPlan::default(), self.metadata.as_ref())
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        self.metadata.as_ref().and_then(|m| m.duration)
+    }
+
+    pub fn format_summary(&self) -> String {
+        if let Some(meta) = &self.metadata
+            && let Some(v) = meta.video_format_summary()
+        {
+            return v;
+        }
+        if let Some(shot) = &self.p2_shot {
+            if shot.is_spanned() {
+                return format!("P2 Spanned Shot ({} parts)", shot.clips.len());
+            }
+            return "P2 OP-Atom Clip".to_string();
+        }
+        "Media Clip".to_string()
+    }
+}
+
+/// A proposed logical group of clips produced by `propose_card_groups`.
+#[derive(Debug, Clone)]
+pub struct ProposedCardGroup {
+    pub label: String,
+    pub clips: Vec<CardClipEntry>,
+    pub compatibility: MergeCompatibility,
+}
+
+impl ProposedCardGroup {
+    pub fn total_duration(&self) -> f64 {
+        self.clips
+            .iter()
+            .map(|c| c.duration().unwrap_or(0.0))
+            .sum()
+    }
+}
+
+/// Parses an ISO-8601 date/time string like `2026-04-12T14:30:05Z` or `2026-04-12 14:30:05`
+/// into `(YYYY-MM-DD, approximate_unix_seconds)`.
+pub fn parse_iso8601_date(raw: &str) -> Option<(String, i64)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return None;
+    }
+    let date_part = &trimmed[..10];
+    let mut parts = date_part.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (hour, min, sec) = if trimmed.len() >= 19 {
+        let t = &trimmed[11..19];
+        let mut tp = t.split(':');
+        let h = tp.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let m = tp.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let s = tp.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        (h.clamp(0, 23), m.clamp(0, 59), s.clamp(0, 59))
+    } else {
+        (0, 0, 0)
+    };
+
+    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec;
+
+    Some((format!("{year:04}-{month:02}-{day:02}"), secs))
+}
+
+/// Extracts recording day & timestamp from probed `MediaMetadata`.
+pub fn extract_recording_timestamp(meta: &MediaMetadata) -> Option<(String, i64)> {
+    if let Some(cam) = &meta.camera
+        && let Some(date) = &cam.creation_date
+        && let Some(parsed) = parse_iso8601_date(date)
+    {
+        return Some(parsed);
+    }
+    if let Some(xmp) = &meta.xmp
+        && let Some(date) = &xmp.create_date
+        && let Some(parsed) = parse_iso8601_date(date)
+    {
+        return Some(parsed);
+    }
+    for key in ["creation_time", "com.apple.quicktime.creationdate", "date"] {
+        if let Some(val) = meta.tags.get(key)
+            && let Some(parsed) = parse_iso8601_date(val)
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+const LONG_GAP_SECONDS: i64 = 30 * 60;
+
+/// Partitions selected camera card clips into proposed groups based on recording day,
+/// optional long gaps, and contiguous stream-copy compatibility.
+pub fn propose_card_groups(
+    clips: &[CardClipEntry],
+    mode: CardGroupingMode,
+    master_name: &str,
+) -> Vec<ProposedCardGroup> {
+    let selected: Vec<CardClipEntry> = clips.iter().filter(|c| c.selected).cloned().collect();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+
+    let base_name = {
+        let t = master_name.trim();
+        if t.is_empty() { "CameraCard" } else { t }
+    };
+
+    if mode == CardGroupingMode::SingleTimeline {
+        let merge_clips: Vec<MergeClip> = selected
+            .iter()
+            .map(|c| c.to_merge_clip(c.source_path.clone()))
+            .collect();
+        let compat = check_stream_copy_compatibility(&merge_clips);
+        return vec![ProposedCardGroup {
+            label: base_name.to_string(),
+            clips: selected,
+            compatibility: compat,
+        }];
+    }
+
+    let split_on_gaps = mode == CardGroupingMode::RecordingDayAndGaps;
+
+    // 1. Split by recording day (and optional >30 min gaps), keeping order intact
+    let mut dated_buckets: Vec<(Option<String>, Vec<CardClipEntry>)> = Vec::new();
+    for clip in selected {
+        let should_split = if let Some((prev_day, prev_clips)) = dated_buckets.last() {
+            let day_changed = *prev_day != clip.recording_day;
+            let gap_too_long = if split_on_gaps
+                && !day_changed
+                && let Some(last_clip) = prev_clips.last()
+                && let (Some(prev_ts), Some(cur_ts)) =
+                    (last_clip.recording_epoch_secs, clip.recording_epoch_secs)
+            {
+                let prev_end = prev_ts + last_clip.duration().unwrap_or(0.0).round() as i64;
+                (cur_ts - prev_end).abs() > LONG_GAP_SECONDS
+            } else {
+                false
+            };
+            day_changed || gap_too_long
+        } else {
+            true
+        };
+
+        if should_split {
+            dated_buckets.push((clip.recording_day.clone(), vec![clip]));
+        } else if let Some((_, bucket)) = dated_buckets.last_mut() {
+            bucket.push(clip);
+        }
+    }
+
+    // 2. Partition each bucket contiguously by stream-copy compatibility
+    let mut groups: Vec<ProposedCardGroup> = Vec::new();
+    let mut day_counts: HashMap<String, usize> = HashMap::new();
+
+    for (day_opt, bucket) in dated_buckets {
+        let mut current: Vec<CardClipEntry> = Vec::new();
+        for clip in bucket {
+            if current.is_empty() {
+                current.push(clip);
+                continue;
+            }
+            let mut candidate: Vec<MergeClip> = current
+                .iter()
+                .map(|c| c.to_merge_clip(c.source_path.clone()))
+                .collect();
+            candidate.push(clip.to_merge_clip(clip.source_path.clone()));
+            let compat = check_stream_copy_compatibility(&candidate);
+            if matches!(compat, MergeCompatibility::Incompatible { .. }) {
+                let flushed = std::mem::take(&mut current);
+                push_proposed_group(&mut groups, &mut day_counts, base_name, &day_opt, flushed);
+                current.push(clip);
+            } else {
+                current.push(clip);
+            }
+        }
+        if !current.is_empty() {
+            push_proposed_group(&mut groups, &mut day_counts, base_name, &day_opt, current);
+        }
+    }
+
+    groups
+}
+
+fn push_proposed_group(
+    groups: &mut Vec<ProposedCardGroup>,
+    day_counts: &mut HashMap<String, usize>,
+    base_name: &str,
+    day_opt: &Option<String>,
+    clips: Vec<CardClipEntry>,
+) {
+    let day_key = day_opt
+        .clone()
+        .unwrap_or_else(|| "Undated".to_string());
+    let count = day_counts.entry(day_key.clone()).or_insert(0);
+    *count += 1;
+    let label = if *count == 1 {
+        format!("{base_name}_{day_key}")
+    } else {
+        format!("{base_name}_{day_key}_part{}", *count)
+    };
+    let merge_clips: Vec<MergeClip> = clips
+        .iter()
+        .map(|c| c.to_merge_clip(c.source_path.clone()))
+        .collect();
+    let compatibility = check_stream_copy_compatibility(&merge_clips);
+    groups.push(ProposedCardGroup {
+        label,
+        clips,
+        compatibility,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::{AudioStream, FrameRate, VideoStream};
+
+    #[test]
+    fn sorts_camera_clips_naturally_by_directory() {
+        let mut paths = vec![
+            PathBuf::from("/card/DCIM/101/C0010.MP4"),
+            PathBuf::from("/card/DCIM/100/C0002.MP4"),
+            PathBuf::from("/card/DCIM/100/C0010.MP4"),
+            PathBuf::from("/card/DCIM/100/C0001.MP4"),
+        ];
+        sorted_for_import(&mut paths);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/card/DCIM/100/C0001.MP4"),
+                PathBuf::from("/card/DCIM/100/C0002.MP4"),
+                PathBuf::from("/card/DCIM/100/C0010.MP4"),
+                PathBuf::from("/card/DCIM/101/C0010.MP4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_p2_clip_xml_and_links_spanned_shots() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("CONTENTS");
+        std::fs::create_dir_all(contents.join("VIDEO")).unwrap();
+        std::fs::create_dir_all(contents.join("AUDIO")).unwrap();
+        std::fs::write(contents.join("VIDEO/0001AB.MXF"), b"v1").unwrap();
+        std::fs::write(contents.join("AUDIO/0001AB00.MXF"), b"a1").unwrap();
+        std::fs::write(contents.join("AUDIO/0001AB01.MXF"), b"a2").unwrap();
+        std::fs::write(contents.join("VIDEO/0002CD.MXF"), b"v2").unwrap();
+
+        let xml1 = r#"
+        <P2Main><ClipContent>
+            <ClipName>0001AB</ClipName>
+            <GlobalClipID>060A2B340101010501010D4313000000A1</GlobalClipID>
+            <StartTimecode>01:00:00:00</StartTimecode>
+            <CreationDate>2026-05-01T10:00:00+00:00</CreationDate>
+            <Relation><Connection>
+                <Top><GlobalClipID>SHOT-001</GlobalClipID></Top>
+                <Offset>0</Offset>
+                <Next><GlobalClipID>060A2B340101010501010D4313000000B2</GlobalClipID></Next>
+            </Connection></Relation>
+        </ClipContent></P2Main>"#;
+
+        let xml2 = r#"
+        <P2Main><ClipContent>
+            <ClipName>0002CD</ClipName>
+            <GlobalClipID>060A2B340101010501010D4313000000B2</GlobalClipID>
+            <Relation><Connection>
+                <Top><GlobalClipID>SHOT-001</GlobalClipID></Top>
+                <Offset>1</Offset>
+            </Connection></Relation>
+        </ClipContent></P2Main>"#;
+
+        let c1 = parse_p2_clip_xml(xml1, &contents).expect("should parse clip 1");
+        let c2 = parse_p2_clip_xml(xml2, &contents).expect("should parse clip 2");
+        assert!(c1.video_path.is_some());
+        assert_eq!(c1.audio_paths.len(), 2);
+
+        let shots = group_p2_clips_into_shots(vec![c2, c1]);
+        assert_eq!(shots.len(), 1);
+        assert!(shots[0].is_spanned());
+        assert!(!shots[0].is_missing_parts());
+        assert_eq!(shots[0].clips[0].name, "0001AB");
+        assert_eq!(shots[0].clips[1].name, "0002CD");
+    }
+
+    fn make_entry(name: &str, day: &str, ts: i64, width: u32, height: u32) -> CardClipEntry {
+        CardClipEntry {
+            id: Uuid::new_v4(),
+            display_name: name.into(),
+            source_path: PathBuf::from(format!("/card/{name}")),
+            p2_shot: None,
+            metadata: Some(MediaMetadata {
+                duration: Some(10.0),
+                video_streams: vec![VideoStream {
+                    codec: Some("h264".into()),
+                    width: Some(width),
+                    height: Some(height),
+                    pixel_format: Some("yuv420p".into()),
+                    frame_rate: FrameRate::parse("25/1"),
+                    ..Default::default()
+                }],
+                audio_streams: vec![AudioStream {
+                    codec: Some("pcm_s16le".into()),
+                    sample_rate: Some(48000),
+                    channels: Some(2),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            recording_day: Some(day.into()),
+            recording_epoch_secs: Some(ts),
+            selected: true,
+        }
+    }
+
+    #[test]
+    fn proposes_groups_by_day_gap_and_compatibility() {
+        let clips = vec![
+            make_entry("C0001.MP4", "2026-05-01", 1_777_620_000, 1920, 1080),
+            make_entry("C0002.MP4", "2026-05-01", 1_777_620_020, 1920, 1080),
+            // Resolution change on same day -> separate compatible group
+            make_entry("C0003.MP4", "2026-05-01", 1_777_620_040, 3840, 2160),
+            // Next day -> new group
+            make_entry("C0004.MP4", "2026-05-02", 1_777_706_400, 3840, 2160),
+        ];
+
+        let groups = propose_card_groups(&clips, CardGroupingMode::RecordingDay, "ShootA");
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].clips.len(), 2);
+        assert_eq!(groups[0].compatibility, MergeCompatibility::Compatible);
+        assert_eq!(groups[1].clips.len(), 1);
+        assert_eq!(groups[2].clips.len(), 1);
+    }
+}

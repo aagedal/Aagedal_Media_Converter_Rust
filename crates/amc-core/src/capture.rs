@@ -1,0 +1,903 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+/// Screen recording codec & container preset (mirrors Swift's `CapturePreset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CapturePreset {
+    /// Fragmented `.mov` HEVC 10-bit CFR — edit while recording in DaVinci Resolve / Premiere.
+    #[default]
+    HevcGrowing,
+    /// Fragmented `.mov` H.264 CFR — maximum compatibility, edit while recording.
+    AvcGrowing,
+    /// Visually lossless ProRes 4444 / high-bitrate intra `.mov`.
+    ProRes4444,
+    /// Compact hardware HEVC 10-bit VFR (best for importing after recording).
+    Hevc10BitVfr,
+    /// Hardware AV1 10-bit (compact high-efficiency archival/web capture).
+    Av110Bit,
+}
+
+impl CapturePreset {
+    pub const ALL: &'static [Self] = &[
+        Self::HevcGrowing,
+        Self::AvcGrowing,
+        Self::ProRes4444,
+        Self::Hevc10BitVfr,
+        Self::Av110Bit,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::HevcGrowing => "Growing HEVC 10-bit (Resolve/Premiere)",
+            Self::AvcGrowing => "Growing H.264 (Compatibility)",
+            Self::ProRes4444 => "ProRes 4444 (Visually Lossless)",
+            Self::Hevc10BitVfr => "HEVC 10-bit (VFR Compact)",
+            Self::Av110Bit => "AV1 10-bit (High Efficiency)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::HevcGrowing => "Growing HEVC",
+            Self::AvcGrowing => "Growing H.264",
+            Self::ProRes4444 => "ProRes 4444",
+            Self::Hevc10BitVfr => "HEVC VFR",
+            Self::Av110Bit => "AV1 10-bit",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::HevcGrowing => {
+                "Constant frame rate (CFR) fragmented .mov — can be imported & edited in DaVinci Resolve / Premiere while still recording."
+            }
+            Self::AvcGrowing => {
+                "Constant frame rate (CFR) fragmented H.264 .mov for maximum compatibility and edit-while-recording."
+            }
+            Self::ProRes4444 => {
+                "Visually lossless mastering capture (ProRes 4444 on FFmpeg/macOS, ultra-quality HEVC 10-bit on gpu-screen-recorder)."
+            }
+            Self::Hevc10BitVfr => {
+                "Variable frame rate (VFR) HEVC 10-bit — smaller files on static screens; best for importing after recording."
+            }
+            Self::Av110Bit => {
+                "Hardware AV1 10-bit in MKV/MP4 for ultra-compact crisp screen recordings."
+            }
+        }
+    }
+
+    pub fn is_growing(self) -> bool {
+        matches!(self, Self::HevcGrowing | Self::AvcGrowing)
+    }
+
+    pub fn is_cfr(self) -> bool {
+        matches!(self, Self::HevcGrowing | Self::AvcGrowing | Self::ProRes4444)
+    }
+
+    pub fn file_extension(self) -> &'static str {
+        match self {
+            Self::HevcGrowing | Self::AvcGrowing | Self::ProRes4444 | Self::Hevc10BitVfr => "mov",
+            Self::Av110Bit => "mkv",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaptureFrameRate {
+    #[default]
+    Auto,
+    Fps24,
+    Fps25,
+    Fps30,
+    Fps50,
+    Fps60,
+    Fps120,
+}
+
+impl CaptureFrameRate {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Fps24,
+        Self::Fps25,
+        Self::Fps30,
+        Self::Fps50,
+        Self::Fps60,
+        Self::Fps120,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Fps24 => "24 fps",
+            Self::Fps25 => "25 fps",
+            Self::Fps30 => "30 fps",
+            Self::Fps50 => "50 fps",
+            Self::Fps60 => "60 fps",
+            Self::Fps120 => "120 fps",
+        }
+    }
+
+    pub fn resolve_fps(self, monitor_refresh: Option<f64>) -> u32 {
+        match self {
+            Self::Auto => monitor_refresh
+                .filter(|r| r.is_finite() && *r >= 15.0)
+                .map(|r| r.round().clamp(24.0, 120.0) as u32)
+                .unwrap_or(60),
+            Self::Fps24 => 24,
+            Self::Fps25 => 25,
+            Self::Fps30 => 30,
+            Self::Fps50 => 50,
+            Self::Fps60 => 60,
+            Self::Fps120 => 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaptureQuality {
+    Medium,
+    High,
+    #[default]
+    VeryHigh,
+    Ultra,
+}
+
+impl CaptureQuality {
+    pub const ALL: &'static [Self] = &[Self::Medium, Self::High, Self::VeryHigh, Self::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::VeryHigh => "Very High",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    pub fn gsr_flag(self) -> &'static str {
+        match self {
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::VeryHigh => "very_high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub fn crf(self) -> u8 {
+        match self {
+            Self::Medium => 24,
+            Self::High => 20,
+            Self::VeryHigh => 17,
+            Self::Ultra => 14,
+        }
+    }
+}
+
+/// Recording backend available on the current OS/display server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureBackend {
+    GpuScreenRecorder,
+    WlScreenrec,
+    WfRecorder,
+    FfmpegX11Grab,
+    FfmpegAvFoundation,
+}
+
+impl CaptureBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GpuScreenRecorder => "GPU Screen Recorder (Wayland/X11)",
+            Self::WlScreenrec => "wl-screenrec (Wayland)",
+            Self::WfRecorder => "wf-recorder (Wayland)",
+            Self::FfmpegX11Grab => "FFmpeg x11grab (X11)",
+            Self::FfmpegAvFoundation => "FFmpeg AVFoundation (macOS)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureDisplay {
+    /// Backend identifier (e.g. `DP-1`, `HDMI-A-1`, `focused`, `portal`, or macOS screen index `"0"`).
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub refresh_hz: Option<f64>,
+    pub is_primary: bool,
+}
+
+impl CaptureDisplay {
+    pub fn summary(&self) -> String {
+        let mut s = self.name.clone();
+        if self.width > 0 && self.height > 0 {
+            s.push_str(&format!(" ({}×{}", self.width, self.height));
+            if let Some(hz) = self.refresh_hz {
+                s.push_str(&format!(" @ {:.0}Hz", hz));
+            }
+            s.push(')');
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureAudioDevice {
+    pub id: String,
+    pub label: String,
+    pub is_monitor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CaptureRegion {
+    pub fn is_valid(&self) -> bool {
+        self.width >= 16 && self.height >= 16
+    }
+
+    /// Even-aligned dimensions for YUV420/422 video encoders.
+    pub fn normalized(&self) -> Self {
+        Self {
+            x: self.x.max(0),
+            y: self.y.max(0),
+            width: ((self.width / 2).max(8)) * 2,
+            height: ((self.height / 2).max(8)) * 2,
+        }
+    }
+
+    /// `WxH+X+Y` format used by `gpu-screen-recorder -region`.
+    pub fn gsr_geometry(&self) -> String {
+        let n = self.normalized();
+        format!("{}x{}+{}+{}", n.width, n.height, n.x, n.y)
+    }
+
+    /// `X,Y WxH` format used by `slurp`, `grim`, `wf-recorder`, and `wl-screenrec`.
+    pub fn wl_geometry(&self) -> String {
+        let n = self.normalized();
+        format!("{},{} {}x{}", n.x, n.y, n.width, n.height)
+    }
+
+    pub fn display(&self) -> String {
+        format!("{}×{} at ({}, {})", self.width, self.height, self.x, self.y)
+    }
+}
+
+/// Persisted Screen Capture configuration inside `AppSettings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureSettings {
+    #[serde(default)]
+    pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub preset: CapturePreset,
+    #[serde(default)]
+    pub frame_rate: CaptureFrameRate,
+    #[serde(default)]
+    pub quality: CaptureQuality,
+    #[serde(default = "default_true")]
+    pub include_system_audio: bool,
+    #[serde(default)]
+    pub include_microphone: bool,
+    #[serde(default)]
+    pub microphone_device_id: Option<String>,
+    #[serde(default)]
+    pub hide_cursor: bool,
+    #[serde(default)]
+    pub region_mode: bool,
+    #[serde(default)]
+    pub region: Option<CaptureRegion>,
+    #[serde(default = "default_true")]
+    pub auto_enqueue: bool,
+    #[serde(default)]
+    pub auto_stop_seconds: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            output_dir: None,
+            preset: CapturePreset::default(),
+            frame_rate: CaptureFrameRate::default(),
+            quality: CaptureQuality::default(),
+            include_system_audio: true,
+            include_microphone: false,
+            microphone_device_id: None,
+            hide_cursor: false,
+            region_mode: false,
+            region: None,
+            auto_enqueue: true,
+            auto_stop_seconds: None,
+        }
+    }
+}
+
+/// Full capture invocation request built from UI settings + selected display.
+#[derive(Debug, Clone)]
+pub struct CaptureRequest {
+    pub backend: CaptureBackend,
+    pub display: CaptureDisplay,
+    pub settings: CaptureSettings,
+    pub output_path: PathBuf,
+    pub system_audio_source: Option<String>,
+}
+
+impl CaptureRequest {
+    pub fn resolved_fps(&self) -> u32 {
+        self.settings.frame_rate.resolve_fps(self.display.refresh_hz)
+    }
+
+    pub fn active_region(&self) -> Option<CaptureRegion> {
+        self.settings
+            .region_mode
+            .then_some(self.settings.region)
+            .flatten()
+            .filter(|r| r.is_valid())
+    }
+
+    /// Builds CLI arguments for `gpu-screen-recorder`.
+    pub fn build_gsr_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(region) = self.active_region() {
+            args.extend([
+                "-w".into(),
+                "region".into(),
+                "-region".into(),
+                region.gsr_geometry(),
+            ]);
+        } else {
+            let target = if self.display.id.is_empty() {
+                "focused"
+            } else {
+                &self.display.id
+            };
+            args.extend(["-w".into(), target.to_string()]);
+        }
+
+        let container = self.settings.preset.file_extension();
+        args.extend(["-c".into(), container.into()]);
+        args.extend(["-f".into(), self.resolved_fps().to_string()]);
+
+        let codec = match self.settings.preset {
+            CapturePreset::HevcGrowing | CapturePreset::Hevc10BitVfr => "hevc_10bit",
+            CapturePreset::AvcGrowing => "h264",
+            CapturePreset::ProRes4444 => "hevc_10bit",
+            CapturePreset::Av110Bit => "av1_10bit",
+        };
+        args.extend(["-k".into(), codec.into()]);
+
+        let quality = if self.settings.preset == CapturePreset::ProRes4444 {
+            "ultra"
+        } else {
+            self.settings.quality.gsr_flag()
+        };
+        args.extend(["-q".into(), quality.into()]);
+
+        let fm = if self.settings.preset.is_cfr() {
+            "cfr"
+        } else {
+            "vfr"
+        };
+        args.extend(["-fm".into(), fm.into()]);
+
+        args.extend([
+            "-cursor".into(),
+            if self.settings.hide_cursor {
+                "no".into()
+            } else {
+                "yes".into()
+            },
+        ]);
+
+        // Audio tracks: system audio + optional microphone (separate tracks in container)
+        if self.settings.include_system_audio {
+            let sys = self
+                .system_audio_source
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default_output");
+            args.extend(["-a".into(), sys.to_string()]);
+        }
+        if self.settings.include_microphone {
+            let mic = self
+                .settings
+                .microphone_device_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default_input");
+            args.extend(["-a".into(), mic.to_string()]);
+        }
+
+        if self.settings.preset.is_growing() {
+            args.extend([
+                "-ffmpeg-opts".into(),
+                "movflags=+frag_keyframe+empty_moov+default_base_moof".into(),
+            ]);
+        }
+
+        args.extend(["-fallback-cpu-encoding".into(), "yes".into()]);
+        args.extend(["-o".into(), self.output_path.to_string_lossy().into_owned()]);
+        args
+    }
+
+    /// Builds CLI arguments for `wl-screenrec`.
+    pub fn build_wl_screenrec_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(region) = self.active_region() {
+            args.extend(["-g".into(), region.wl_geometry()]);
+        } else if !self.display.id.is_empty()
+            && self.display.id != "focused"
+            && self.display.id != "portal"
+        {
+            args.extend(["-o".into(), self.display.id.clone()]);
+        }
+        let codec = match self.settings.preset {
+            CapturePreset::AvcGrowing => "avc",
+            _ => "hevc",
+        };
+        args.extend(["--codec".into(), codec.into()]);
+        if self.settings.include_system_audio || self.settings.include_microphone {
+            args.push("--audio".into());
+            if let Some(dev) = self
+                .settings
+                .include_microphone
+                .then_some(self.settings.microphone_device_id.as_deref())
+                .flatten()
+                .or(self.system_audio_source.as_deref())
+            {
+                args.extend(["--audio-device".into(), dev.to_string()]);
+            }
+        }
+        args.extend(["-f".into(), self.output_path.to_string_lossy().into_owned()]);
+        args
+    }
+
+    /// Builds CLI arguments for `wf-recorder`.
+    pub fn build_wf_recorder_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(region) = self.active_region() {
+            args.extend(["-g".into(), region.wl_geometry()]);
+        } else if !self.display.id.is_empty()
+            && self.display.id != "focused"
+            && self.display.id != "portal"
+        {
+            args.extend(["-o".into(), self.display.id.clone()]);
+        }
+        args.extend(["-r".into(), self.resolved_fps().to_string()]);
+        let codec = match self.settings.preset {
+            CapturePreset::AvcGrowing => "libx264",
+            CapturePreset::ProRes4444 => "prores_ks",
+            _ => "libx265",
+        };
+        args.extend(["-c".into(), codec.into()]);
+        if self.settings.include_system_audio || self.settings.include_microphone {
+            if let Some(dev) = self.system_audio_source.as_deref() {
+                args.push(format!("--audio={dev}"));
+            } else {
+                args.push("--audio".into());
+            }
+        }
+        args.extend(["-f".into(), self.output_path.to_string_lossy().into_owned()]);
+        args
+    }
+
+    /// Builds FFmpeg `x11grab` (+ PulseAudio) arguments for Linux X11 sessions.
+    pub fn build_x11grab_args(&self, x11_display: &str) -> Vec<String> {
+        let fps = self.resolved_fps();
+        let (x, y, w, h) = if let Some(r) = self.active_region() {
+            let n = r.normalized();
+            (n.x, n.y, n.width, n.height)
+        } else {
+            let w = (self.display.width / 2).max(320) * 2;
+            let h = (self.display.height / 2).max(240) * 2;
+            (self.display.x.max(0), self.display.y.max(0), w, h)
+        };
+
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-f".into(),
+            "x11grab".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-draw_mouse".into(),
+            if self.settings.hide_cursor { "0" } else { "1" }.into(),
+            "-video_size".into(),
+            format!("{w}x{h}"),
+            "-i".into(),
+            format!("{x11_display}+{x},{y}"),
+        ];
+
+        let mut has_audio = false;
+        if self.settings.include_system_audio {
+            let src = self
+                .system_audio_source
+                .as_deref()
+                .unwrap_or("default");
+            args.extend(["-f".into(), "pulse".into(), "-i".into(), src.to_string()]);
+            has_audio = true;
+        } else if self.settings.include_microphone {
+            let src = self
+                .settings
+                .microphone_device_id
+                .as_deref()
+                .unwrap_or("default");
+            args.extend(["-f".into(), "pulse".into(), "-i".into(), src.to_string()]);
+            has_audio = true;
+        }
+
+        self.append_ffmpeg_output_codec_args(&mut args, has_audio, false);
+        args
+    }
+
+    /// Builds FFmpeg `avfoundation` arguments for macOS screen capture.
+    pub fn build_avfoundation_args(&self) -> Vec<String> {
+        let fps = self.resolved_fps();
+        let screen_idx = if self.display.id.is_empty() || self.display.id == "focused" {
+            "1"
+        } else {
+            &self.display.id
+        };
+        let audio_part = if self.settings.include_microphone {
+            self.settings
+                .microphone_device_id
+                .as_deref()
+                .unwrap_or("0")
+        } else {
+            "none"
+        };
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-f".into(),
+            "avfoundation".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-capture_cursor".into(),
+            if self.settings.hide_cursor { "0" } else { "1" }.into(),
+            "-i".into(),
+            format!("{screen_idx}:{audio_part}"),
+        ];
+        if let Some(region) = self.active_region() {
+            let n = region.normalized();
+            args.extend([
+                "-vf".into(),
+                format!("crop={}:{}:{}:{}", n.width, n.height, n.x, n.y),
+            ]);
+        }
+        self.append_ffmpeg_output_codec_args(&mut args, audio_part != "none", true);
+        args
+    }
+
+    fn append_ffmpeg_output_codec_args(
+        &self,
+        args: &mut Vec<String>,
+        has_audio: bool,
+        is_macos: bool,
+    ) {
+        let crf = self.settings.quality.crf().to_string();
+        match self.settings.preset {
+            CapturePreset::ProRes4444 => {
+                args.extend([
+                    "-c:v".into(),
+                    if is_macos {
+                        "prores_videotoolbox"
+                    } else {
+                        "prores_ks"
+                    }
+                    .into(),
+                    "-profile:v".into(),
+                    "4".into(),
+                    "-pix_fmt".into(),
+                    "yuva444p10le".into(),
+                ]);
+            }
+            CapturePreset::HevcGrowing | CapturePreset::Hevc10BitVfr => {
+                if is_macos {
+                    args.extend([
+                        "-c:v".into(),
+                        "hevc_videotoolbox".into(),
+                        "-q:v".into(),
+                        "70".into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-c:v".into(),
+                        "libx265".into(),
+                        "-crf".into(),
+                        crf,
+                        "-preset".into(),
+                        "veryfast".into(),
+                    ]);
+                }
+                args.extend(["-pix_fmt".into(), "yuv420p10le".into(), "-tag:v".into(), "hvc1".into()]);
+            }
+            CapturePreset::Av110Bit => {
+                args.extend([
+                    "-c:v".into(),
+                    "libsvtav1".into(),
+                    "-crf".into(),
+                    crf,
+                    "-preset".into(),
+                    "8".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p10le".into(),
+                ]);
+            }
+            CapturePreset::AvcGrowing => {
+                if is_macos {
+                    args.extend([
+                        "-c:v".into(),
+                        "h264_videotoolbox".into(),
+                        "-q:v".into(),
+                        "70".into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-c:v".into(),
+                        "libx264".into(),
+                        "-crf".into(),
+                        crf,
+                        "-preset".into(),
+                        "veryfast".into(),
+                    ]);
+                }
+                args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+            }
+        }
+
+        if has_audio {
+            args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                "192k".into(),
+                "-ar".into(),
+                "48000".into(),
+            ]);
+        }
+
+        if self.settings.preset.is_growing() {
+            args.extend([
+                "-movflags".into(),
+                "+frag_keyframe+empty_moov+default_base_moof".into(),
+            ]);
+        } else if self.settings.preset.file_extension() == "mov" {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+
+        args.push(self.output_path.to_string_lossy().into_owned());
+    }
+}
+
+/// Generates a clean timestamped screen capture file path inside `output_dir`.
+pub fn generate_capture_output_path(output_dir: &Path, preset: CapturePreset) -> PathBuf {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, mo, d, h, mi, s) = unix_secs_to_utc_parts(secs);
+    let ext = preset.file_extension();
+    output_dir.join(format!(
+        "ScreenCapture_{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}.{ext}"
+    ))
+}
+
+/// Generates a timestamped screenshot PNG file path inside `output_dir`.
+pub fn generate_screenshot_output_path(output_dir: &Path) -> PathBuf {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, mo, d, h, mi, s) = unix_secs_to_utc_parts(secs);
+    output_dir.join(format!(
+        "Screenshot_{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}.png"
+    ))
+}
+
+fn unix_secs_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hour = (rem / 3600) as u32;
+    let min = ((rem % 3600) / 60) as u32;
+    let sec = (rem % 60) as u32;
+
+    // Howard Hinnant's civil_from_days
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, min, sec)
+}
+
+/// A scheduled future screen recording (matches Swift's `ScheduledCapture`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledCapture {
+    pub id: Uuid,
+    /// UTC unix epoch seconds when recording should start.
+    pub start_epoch_secs: u64,
+    /// Optional auto-stop duration in seconds (`None` = record until stopped).
+    pub duration_secs: Option<u64>,
+    pub label: String,
+}
+
+impl ScheduledCapture {
+    pub fn new(start_epoch_secs: u64, duration_secs: Option<u64>, label: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            start_epoch_secs,
+            duration_secs,
+            label: label.into(),
+        }
+    }
+
+    pub fn end_epoch_secs(&self) -> Option<u64> {
+        self.duration_secs
+            .map(|d| self.start_epoch_secs.saturating_add(d))
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let self_end = self.end_epoch_secs().unwrap_or(u64::MAX);
+        let other_end = other.end_epoch_secs().unwrap_or(u64::MAX);
+        self.start_epoch_secs < other_end && other.start_epoch_secs < self_end
+    }
+}
+
+/// Ordered, non-overlapping queue of scheduled screen captures.
+#[derive(Debug, Clone, Default)]
+pub struct ScheduledCaptureQueue {
+    entries: Vec<ScheduledCapture>,
+}
+
+impl ScheduledCaptureQueue {
+    pub fn entries(&self) -> &[ScheduledCapture] {
+        &self.entries
+    }
+
+    pub fn conflict(&self, candidate: &ScheduledCapture) -> Option<&ScheduledCapture> {
+        self.entries
+            .iter()
+            .find(|e| e.id != candidate.id && e.overlaps(candidate))
+    }
+
+    /// Saves or updates an entry. Returns `false` if it overlaps an existing schedule.
+    pub fn save(&mut self, entry: ScheduledCapture) -> bool {
+        if self.conflict(&entry).is_some() {
+            return false;
+        }
+        self.entries.retain(|e| e.id != entry.id);
+        self.entries.push(entry);
+        self.entries.sort_by_key(|e| e.start_epoch_secs);
+        true
+    }
+
+    pub fn remove(&mut self, id: Uuid) {
+        self.entries.retain(|e| e.id != id);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Drops expired entries and pops the next due recording if `now_epoch_secs >= start`.
+    pub fn take_due(&mut self, now_epoch_secs: u64) -> Option<ScheduledCapture> {
+        // Drop any scheduled entries whose end time has already passed
+        self.entries.retain(|e| {
+            e.end_epoch_secs()
+                .map(|end| end > now_epoch_secs)
+                .unwrap_or(true)
+        });
+        if let Some(first) = self.entries.first()
+            && first.start_epoch_secs <= now_epoch_secs
+        {
+            return Some(self.entries.remove(0));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_request(preset: CapturePreset, region: Option<CaptureRegion>) -> CaptureRequest {
+        CaptureRequest {
+            backend: CaptureBackend::GpuScreenRecorder,
+            display: CaptureDisplay {
+                id: "DP-1".into(),
+                name: "DP-1".into(),
+                width: 2560,
+                height: 1440,
+                x: 0,
+                y: 0,
+                refresh_hz: Some(120.0),
+                is_primary: true,
+            },
+            settings: CaptureSettings {
+                preset,
+                frame_rate: CaptureFrameRate::Fps60,
+                quality: CaptureQuality::VeryHigh,
+                include_system_audio: true,
+                include_microphone: true,
+                microphone_device_id: Some("mic_usb".into()),
+                hide_cursor: true,
+                region_mode: region.is_some(),
+                region,
+                ..Default::default()
+            },
+            output_path: PathBuf::from("/tmp/cap.mov"),
+            system_audio_source: Some("default_output".into()),
+        }
+    }
+
+    #[test]
+    fn builds_gsr_growing_and_region_args() {
+        let req = sample_request(
+            CapturePreset::HevcGrowing,
+            Some(CaptureRegion {
+                x: 100,
+                y: 50,
+                width: 1921,
+                height: 1081,
+            }),
+        );
+        let args = req.build_gsr_args();
+        assert!(args.windows(2).any(|w| w == ["-w", "region"]));
+        // Even-aligned normalized region
+        assert!(args.windows(2).any(|w| w == ["-region", "1920x1080+100+50"]));
+        assert!(args.windows(2).any(|w| w == ["-k", "hevc_10bit"]));
+        assert!(args.windows(2).any(|w| w == ["-fm", "cfr"]));
+        assert!(args.windows(2).any(|w| w == ["-cursor", "no"]));
+        assert!(args.windows(2).any(|w| w == ["-a", "default_output"]));
+        assert!(args.windows(2).any(|w| w == ["-a", "mic_usb"]));
+        assert!(args.iter().any(|a| a.contains("frag_keyframe")));
+    }
+
+    #[test]
+    fn builds_x11grab_and_avfoundation_args() {
+        let req = sample_request(CapturePreset::ProRes4444, None);
+        let x11 = req.build_x11grab_args(":0");
+        assert!(x11.windows(2).any(|w| w == ["-f", "x11grab"]));
+        assert!(x11.windows(2).any(|w| w == ["-video_size", "2560x1440"]));
+        assert!(x11.windows(2).any(|w| w == ["-c:v", "prores_ks"]));
+
+        let mac = req.build_avfoundation_args();
+        assert!(mac.windows(2).any(|w| w == ["-f", "avfoundation"]));
+        assert!(mac.windows(2).any(|w| w == ["-c:v", "prores_videotoolbox"]));
+    }
+
+    #[test]
+    fn scheduled_capture_queue_detects_overlaps_and_takes_due() {
+        let mut q = ScheduledCaptureQueue::default();
+        assert!(q.save(ScheduledCapture::new(1000, Some(300), "First")));
+        // Overlapping 1100..1200 rejected
+        assert!(!q.save(ScheduledCapture::new(1100, Some(100), "Overlap")));
+        // Non-overlapping 1300..1500 accepted
+        assert!(q.save(ScheduledCapture::new(1300, Some(200), "Second")));
+        assert_eq!(q.entries().len(), 2);
+
+        assert!(q.take_due(999).is_none());
+        let first = q.take_due(1005).expect("first should be due");
+        assert_eq!(first.label, "First");
+        assert_eq!(q.entries().len(), 1);
+    }
+}

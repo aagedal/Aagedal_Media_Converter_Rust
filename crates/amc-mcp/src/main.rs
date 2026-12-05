@@ -952,19 +952,12 @@ fn dispatch_tool(
                     .ffprobe
                     .as_deref()
                     .and_then(|pr| probe_file(pr, &p).ok());
-                let dims = meta
-                    .as_ref()
-                    .and_then(|m| m.primary_video())
-                    .and_then(|v| v.oriented_dimensions());
-                clips.push(MergeClip {
-                    id: Uuid::new_v4(),
-                    path: p,
-                    trim: TrimPlan::default(),
-                    source_duration: meta.as_ref().and_then(|m| m.duration),
-                    has_video: meta.as_ref().map(|m| m.has_video()).unwrap_or(true),
-                    has_audio: meta.as_ref().map(|m| m.has_audio()).unwrap_or(true),
-                    dimensions: dims,
-                });
+                clips.push(MergeClip::from_metadata(
+                    Uuid::new_v4(),
+                    p,
+                    TrimPlan::default(),
+                    meta.as_ref(),
+                ));
             }
 
             let mode = match args.get("mode").and_then(Value::as_str) {

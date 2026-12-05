@@ -1,3 +1,4 @@
+use crate::capture::CaptureSettings;
 use crate::filename::DEFAULT_FILENAME_TEMPLATE;
 use crate::preset::{ExportPreset, PresetOptions};
 use crate::transcription::{TranscriptFormat, WhisperModel};
@@ -100,6 +101,8 @@ pub struct AppSettings {
     pub rclone_path_override: Option<PathBuf>,
     #[serde(default)]
     pub rclone: RcloneConfig,
+    #[serde(default)]
+    pub capture: CaptureSettings,
 }
 
 fn default_true() -> bool {
@@ -152,6 +155,7 @@ impl Default for AppSettings {
             wav2vec2_model_dir: None,
             rclone_path_override: None,
             rclone: RcloneConfig::default(),
+            capture: CaptureSettings::default(),
         }
     }
 }
@@ -203,4 +207,14 @@ pub fn default_download_dir() -> PathBuf {
         return user_dirs.home_dir().join("Downloads");
     }
     PathBuf::from("./downloads")
+}
+
+pub fn default_capture_dir() -> PathBuf {
+    if let Some(user_dirs) = UserDirs::new() {
+        if let Some(video_dir) = user_dirs.video_dir() {
+            return video_dir.join("Aagedal Screen Captures");
+        }
+        return user_dirs.home_dir().join("Aagedal Screen Captures");
+    }
+    PathBuf::from("./captures")
 }

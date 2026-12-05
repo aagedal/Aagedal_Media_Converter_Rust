@@ -1,0 +1,1790 @@
+use crate::mpv_preview::png_bytes_to_render_image;
+use crate::queue_card::render_draggable_file_chip;
+use amc_core::{
+    CaptureAudioDevice, CaptureBackend, CaptureDisplay, CaptureFrameRate, CapturePreset,
+    CaptureQuality, CaptureRegion, CaptureRequest, CaptureSettings, ScheduledCapture,
+    ScheduledCaptureQueue, default_capture_dir, format_bytes, format_duration,
+    generate_capture_output_path, generate_screenshot_output_path,
+};
+use amc_media::{
+    CaptureCapabilities, MediaBinaries, ScreenCaptureSession, capture_preview_png,
+    discover_audio_devices, discover_capture_displays, pick_region_interactive,
+    take_screenshot_to_file,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum CaptureEvent {
+    EnqueueRecording(PathBuf),
+    OpenInTimeline(PathBuf),
+    SettingsChanged(CaptureSettings),
+    RecordingStateChanged {
+        is_recording: bool,
+        elapsed_secs: f64,
+    },
+    Close,
+}
+
+#[derive(Clone)]
+struct CompletedCaptureItem {
+    id: Uuid,
+    path: PathBuf,
+    duration_secs: Option<f64>,
+    size_bytes: u64,
+    is_screenshot: bool,
+    preview_thumb: Option<Arc<RenderImage>>,
+}
+
+const AUTO_STOP_PRESETS: &[(Option<u64>, &str)] = &[
+    (None, "Unlimited"),
+    (Some(60), "1 min"),
+    (Some(300), "5 min"),
+    (Some(900), "15 min"),
+    (Some(1800), "30 min"),
+    (Some(3600), "60 min"),
+];
+
+const SCHEDULE_DELAY_OPTIONS: &[(u64, &str)] = &[
+    (60, "In 1m"),
+    (300, "In 5m"),
+    (900, "In 15m"),
+    (1800, "In 30m"),
+];
+
+const SCHEDULE_DURATION_OPTIONS: &[(Option<u64>, &str)] = &[
+    (Some(60), "1m"),
+    (Some(300), "5m"),
+    (Some(900), "15m"),
+    (Some(1800), "30m"),
+    (None, "Until Stopped"),
+];
+
+pub struct CaptureView {
+    binaries: MediaBinaries,
+    caps: CaptureCapabilities,
+    selected_backend: Option<CaptureBackend>,
+    displays: Vec<CaptureDisplay>,
+    selected_display_idx: usize,
+    audio_devices: Vec<CaptureAudioDevice>,
+    settings: CaptureSettings,
+
+    // Preview & active recording state
+    preview_image: Option<Arc<RenderImage>>,
+    is_refreshing_preview: bool,
+    is_picking_region: bool,
+    active_session: Option<Arc<Mutex<Option<ScreenCaptureSession>>>>,
+    active_output_path: Option<PathBuf>,
+    active_auto_stop_secs: Option<u64>,
+    is_recording: bool,
+    is_stopping: bool,
+    elapsed_secs: f64,
+    live_size_bytes: u64,
+
+    // Scheduled capture queue
+    schedule_queue: ScheduledCaptureQueue,
+    schedule_delay_secs: u64,
+    schedule_duration_secs: Option<u64>,
+
+    // History of captures in this session
+    recent_captures: Vec<CompletedCaptureItem>,
+    notice: Option<String>,
+    _tick_task: Option<Task<()>>,
+}
+
+impl Drop for CaptureView {
+    fn drop(&mut self) {
+        if let Some(slot) = self.active_session.take()
+            && let Ok(mut guard) = slot.lock()
+            && let Some(session) = guard.take()
+        {
+            let _ = session.stop();
+        }
+    }
+}
+
+impl EventEmitter<CaptureEvent> for CaptureView {}
+
+impl CaptureView {
+    pub fn new(
+        binaries: MediaBinaries,
+        settings: CaptureSettings,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let caps = CaptureCapabilities::discover(&binaries);
+        let selected_backend = caps.preferred_backend();
+        let displays = discover_capture_displays(&caps);
+        let selected_display_idx = displays
+            .iter()
+            .position(|d| d.is_primary)
+            .unwrap_or(0);
+        let audio_devices = discover_audio_devices(&caps);
+
+        let mut view = Self {
+            binaries,
+            caps,
+            selected_backend,
+            displays,
+            selected_display_idx,
+            audio_devices,
+            settings,
+            preview_image: None,
+            is_refreshing_preview: false,
+            is_picking_region: false,
+            active_session: None,
+            active_output_path: None,
+            active_auto_stop_secs: None,
+            is_recording: false,
+            is_stopping: false,
+            elapsed_secs: 0.0,
+            live_size_bytes: 0,
+            schedule_queue: ScheduledCaptureQueue::default(),
+            schedule_delay_secs: 300,
+            schedule_duration_secs: Some(300),
+            recent_captures: Vec::new(),
+            notice: None,
+            _tick_task: None,
+        };
+
+        view.start_monitor_loop(cx);
+        view
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.is_recording
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.elapsed_secs
+    }
+
+    pub fn sync_config(
+        &mut self,
+        binaries: MediaBinaries,
+        settings: CaptureSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.binaries = binaries;
+        self.caps = CaptureCapabilities::discover(&self.binaries);
+        if self.selected_backend.is_none() {
+            self.selected_backend = self.caps.preferred_backend();
+        }
+        self.settings = settings;
+        cx.notify();
+    }
+
+    fn emit_settings(&self, cx: &mut Context<Self>) {
+        cx.emit(CaptureEvent::SettingsChanged(self.settings.clone()));
+    }
+
+    fn resolved_output_dir(&self) -> PathBuf {
+        self.settings
+            .output_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(default_capture_dir)
+    }
+
+    fn current_display(&self) -> CaptureDisplay {
+        self.displays
+            .get(self.selected_display_idx)
+            .cloned()
+            .unwrap_or(CaptureDisplay {
+                id: "focused".into(),
+                name: "Primary Display".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                refresh_hz: Some(60.0),
+                is_primary: true,
+            })
+    }
+
+    fn default_system_audio_source(&self) -> Option<String> {
+        if self.selected_backend == Some(CaptureBackend::GpuScreenRecorder) {
+            return Some("default_output".to_string());
+        }
+        self.audio_devices
+            .iter()
+            .find(|d| d.is_monitor)
+            .map(|d| d.id.clone())
+    }
+
+    pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let bins = self.binaries.clone();
+        cx.spawn(async move |this, cx| {
+            let (caps, displays, audio) = cx
+                .background_executor()
+                .spawn(async move {
+                    let caps = CaptureCapabilities::discover(&bins);
+                    let displays = discover_capture_displays(&caps);
+                    let audio = discover_audio_devices(&caps);
+                    (caps, displays, audio)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.caps = caps;
+                let available = view.caps.available_backends();
+                if view
+                    .selected_backend
+                    .is_none_or(|b| !available.contains(&b))
+                {
+                    view.selected_backend = view.caps.preferred_backend();
+                }
+                view.displays = displays;
+                if view.selected_display_idx >= view.displays.len() {
+                    view.selected_display_idx = view
+                        .displays
+                        .iter()
+                        .position(|d| d.is_primary)
+                        .unwrap_or(0);
+                }
+                view.audio_devices = audio;
+                view.notice = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if self.is_refreshing_preview || !self.caps.can_preview() {
+            return;
+        }
+        self.is_refreshing_preview = true;
+        let caps = self.caps.clone();
+        let display = self.current_display();
+        let region = self.settings.region_mode.then_some(self.settings.region).flatten();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    capture_preview_png(&caps, &display, region)
+                        .ok()
+                        .and_then(|png| png_bytes_to_render_image(&png))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_refreshing_preview = false;
+                if let Some(img) = res {
+                    view.preview_image = Some(img);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_region(&mut self, cx: &mut Context<Self>) {
+        if self.is_picking_region || self.is_recording {
+            return;
+        }
+        if !self.caps.can_pick_region() {
+            self.notice = Some(
+                "Interactive region selection requires `slurp` on Wayland. Use the quick region presets below instead.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.is_picking_region = true;
+        self.notice = Some("Drag on your desktop to select a capture region (Esc to cancel)…".into());
+        let caps = self.caps.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { pick_region_interactive(&caps) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_picking_region = false;
+                match result {
+                    Ok(region) => {
+                        view.settings.region_mode = true;
+                        view.settings.region = Some(region);
+                        view.notice = Some(format!("Selected region: {}", region.display()));
+                        view.emit_settings(cx);
+                        view.refresh_preview(cx);
+                    }
+                    Err(amc_media::CaptureError::Cancelled) => {
+                        view.notice = None;
+                    }
+                    Err(e) => {
+                        view.notice = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_quick_region(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
+        let disp = self.current_display();
+        let x = disp.x + ((disp.width.saturating_sub(width)) / 2) as i32;
+        let y = disp.y + ((disp.height.saturating_sub(height)) / 2) as i32;
+        let region = CaptureRegion {
+            x: x.max(0),
+            y: y.max(0),
+            width,
+            height,
+        };
+        self.settings.region_mode = true;
+        self.settings.region = Some(region);
+        self.emit_settings(cx);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    fn pick_output_folder(&mut self, cx: &mut Context<Self>) {
+        let current = self.resolved_output_dir();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Choose Screen Capture Output Folder")
+                        .set_directory(&current)
+                        .pick_folder()
+                })
+                .await;
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.settings.output_dir = Some(dir);
+                    view.emit_settings(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn take_screenshot(&mut self, cx: &mut Context<Self>) {
+        let caps = self.caps.clone();
+        let display = self.current_display();
+        let region = self.settings.region_mode.then_some(self.settings.region).flatten();
+        let out_path = generate_screenshot_output_path(&self.resolved_output_dir());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = take_screenshot_to_file(&caps, &display, region, &out_path)?;
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let thumb = std::fs::read(&path)
+                        .ok()
+                        .and_then(|bytes| png_bytes_to_render_image(&bytes));
+                    Ok::<_, amc_media::CaptureError>((path, size, thumb))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok((path, size_bytes, thumb)) => {
+                        if let Some(img) = thumb.clone() {
+                            view.preview_image = Some(img);
+                        }
+                        view.notice = Some(format!("Screenshot saved → {}", path.display()));
+                        view.recent_captures.insert(
+                            0,
+                            CompletedCaptureItem {
+                                id: Uuid::new_v4(),
+                                path,
+                                duration_secs: None,
+                                size_bytes,
+                                is_screenshot: true,
+                                preview_thumb: thumb,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_recording(&mut self, auto_stop_override: Option<u64>, cx: &mut Context<Self>) {
+        if self.is_recording || self.is_stopping {
+            return;
+        }
+        let Some(backend) = self.selected_backend else {
+            self.notice = Some(
+                "No screen capture backend detected. Install `gpu-screen-recorder`, `wl-screenrec`, `wf-recorder`, or `ffmpeg`.".into(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let out_dir = self.resolved_output_dir();
+        let output_path = generate_capture_output_path(&out_dir, self.settings.preset);
+        let request = CaptureRequest {
+            backend,
+            display: self.current_display(),
+            settings: self.settings.clone(),
+            output_path: output_path.clone(),
+            system_audio_source: self.default_system_audio_source(),
+        };
+
+        match ScreenCaptureSession::start(&self.caps, &request) {
+            Ok(session) => {
+                self.active_session = Some(Arc::new(Mutex::new(Some(session))));
+                self.active_output_path = Some(output_path);
+                self.active_auto_stop_secs =
+                    auto_stop_override.or(self.settings.auto_stop_seconds);
+                self.is_recording = true;
+                self.is_stopping = false;
+                self.elapsed_secs = 0.0;
+                self.live_size_bytes = 0;
+                self.notice = None;
+                cx.emit(CaptureEvent::RecordingStateChanged {
+                    is_recording: true,
+                    elapsed_secs: 0.0,
+                });
+                cx.notify();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if !self.is_recording || self.is_stopping {
+            return;
+        }
+        let Some(slot) = self.active_session.take() else {
+            self.is_recording = false;
+            cx.notify();
+            return;
+        };
+        self.is_stopping = true;
+        self.notice = Some("Finalizing recording container…".into());
+        let auto_enqueue = self.settings.auto_enqueue;
+        let thumb = self.preview_image.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let maybe_session = slot.lock().ok().and_then(|mut g| g.take());
+                    match maybe_session {
+                        Some(session) => session.stop(),
+                        None => Err(amc_media::CaptureError::ProcessFailed(
+                            "Recording session already ended.".into(),
+                        )),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_recording = false;
+                view.is_stopping = false;
+                view.active_output_path = None;
+                view.active_auto_stop_secs = None;
+                cx.emit(CaptureEvent::RecordingStateChanged {
+                    is_recording: false,
+                    elapsed_secs: 0.0,
+                });
+                match res {
+                    Ok(completed) => {
+                        let out_path = completed.output_path.clone();
+                        view.notice = Some(format!(
+                            "Saved {} ({}, {})",
+                            out_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("recording"),
+                            format_duration(completed.duration_secs),
+                            format_bytes(completed.size_bytes)
+                        ));
+                        view.recent_captures.insert(
+                            0,
+                            CompletedCaptureItem {
+                                id: Uuid::new_v4(),
+                                path: out_path.clone(),
+                                duration_secs: Some(completed.duration_secs),
+                                size_bytes: completed.size_bytes,
+                                is_screenshot: false,
+                                preview_thumb: thumb,
+                            },
+                        );
+                        if auto_enqueue {
+                            cx.emit(CaptureEvent::EnqueueRecording(out_path));
+                        }
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_capture(&mut self, cx: &mut Context<Self>) {
+        let now = now_epoch_secs();
+        let start = now + self.schedule_delay_secs;
+        let label = format!(
+            "{} ({})",
+            self.settings.preset.short_label(),
+            self.current_display().id
+        );
+        let entry = ScheduledCapture::new(start, self.schedule_duration_secs, label);
+        if self.schedule_queue.save(entry) {
+            self.notice = Some(format!(
+                "Scheduled recording to start in {}.",
+                format_duration(self.schedule_delay_secs as f64)
+            ));
+        } else {
+            self.notice = Some(
+                "Schedule conflict: overlaps with an existing scheduled recording.".into(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn start_monitor_loop(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+
+                let tick = this.update(cx, |view, cx| {
+                    let now = now_epoch_secs();
+                    if view.is_recording && !view.is_stopping {
+                        let poll_status = view.active_session.clone().and_then(|slot| {
+                            let mut guard = slot.lock().ok()?;
+                            let session = guard.as_mut()?;
+                            let elapsed = session.elapsed_secs();
+                            let size = session.output_size_bytes();
+                            let exited = !session.is_running().unwrap_or(false);
+                            Some((elapsed, size, exited))
+                        });
+                        if let Some((elapsed, size, exited)) = poll_status {
+                            view.elapsed_secs = elapsed;
+                            view.live_size_bytes = size;
+                            let hit_limit = view
+                                .active_auto_stop_secs
+                                .is_some_and(|limit| view.elapsed_secs >= limit as f64);
+
+                            cx.emit(CaptureEvent::RecordingStateChanged {
+                                is_recording: true,
+                                elapsed_secs: view.elapsed_secs,
+                            });
+                            cx.notify();
+
+                            if exited || hit_limit {
+                                view.stop_recording(cx);
+                            }
+                        }
+                    } else if !view.is_recording
+                        && !view.is_stopping
+                        && !view.schedule_queue.entries().is_empty()
+                    {
+                        if let Some(due) = view.schedule_queue.take_due(now) {
+                            view.start_recording(due.duration_secs, cx);
+                        } else {
+                            // Refresh countdown labels
+                            cx.notify();
+                        }
+                    }
+                });
+
+                if tick.is_err() {
+                    break;
+                }
+            }
+        });
+        self._tick_task = Some(task);
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn reveal_path_in_os(path: &std::path::Path) {
+    let target = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(target).spawn();
+    }
+}
+
+impl Render for CaptureView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_fg = cx.theme().foreground;
+        let theme_muted = cx.theme().muted_foreground;
+        let theme_border = cx.theme().border;
+
+        let backends = self.caps.available_backends();
+        let output_dir_str = self.resolved_output_dir().display().to_string();
+        let output_dir_for_open = self.resolved_output_dir();
+        let mics: Vec<CaptureAudioDevice> = self
+            .audio_devices
+            .iter()
+            .filter(|d| !d.is_monitor)
+            .cloned()
+            .collect();
+        let now = now_epoch_secs();
+        let busy = self.is_recording || self.is_stopping;
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x111216))
+            .text_color(theme_fg)
+            // ── TOP BAR ───────────────────────────────────────────────────────
+            .child(
+                div()
+                    .w_full()
+                    .px_5()
+                    .py_3()
+                    .bg(rgb(0x181a20))
+                    .border_b_1()
+                    .border_color(theme_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Screen Capture"),
+                                    )
+                                    .child({
+                                        let (bg, fg, label) = match self.selected_backend {
+                                            Some(b) => (
+                                                rgba(0x16a34a33),
+                                                rgb(0x86efac),
+                                                b.label().to_string(),
+                                            ),
+                                            None => (
+                                                rgba(0xdc262633),
+                                                rgb(0xfca5a5),
+                                                "No capture backend found".to_string(),
+                                            ),
+                                        };
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(bg)
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(label)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme_muted)
+                                    .child(self.settings.preset.detail()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("cap-refresh-devs")
+                                    .ghost()
+                                    .small()
+                                    .disabled(busy)
+                                    .label("Refresh Devices")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_devices(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cap-screenshot")
+                                    .outline()
+                                    .small()
+                                    .disabled(!self.caps.can_preview())
+                                    .label("📸 Screenshot")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.take_screenshot(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cap-close")
+                                    .ghost()
+                                    .small()
+                                    .label("Back to Queue")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(CaptureEvent::Close);
+                                    })),
+                            ),
+                    ),
+            )
+            // Notice banner
+            .when_some(self.notice.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .bg(rgba(0xca8a0428))
+                        .border_b_1()
+                        .border_color(rgba(0xca8a0455))
+                        .text_xs()
+                        .text_color(rgb(0xfde047))
+                        .child(msg),
+                )
+            })
+            // ── SCROLLABLE WORKSPACE ──────────────────────────────────────────
+            .child(
+                div()
+                    .id("capture-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    // ── PREVIEW + RECORD CONTROL BAR ──────────────────────────
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(12.0))
+                            .bg(rgb(0x1a1c23))
+                            .border_1()
+                            .border_color(if self.is_recording {
+                                rgba(0xef4444aa)
+                            } else {
+                                rgba(0xffffff16)
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                // Live Preview box
+                                div()
+                                    .w_full()
+                                    .h(px(230.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(0x0b0c10))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff14))
+                                    .overflow_hidden()
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when_some(self.preview_image.clone(), |el, img_handle| {
+                                        el.child(
+                                            img(img_handle)
+                                                .size_full()
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                    })
+                                    .when(self.preview_image.is_none(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child(format!(
+                                                            "Target: {}{}",
+                                                            self.current_display().summary(),
+                                                            self.settings
+                                                                .region_mode
+                                                                .then_some(self.settings.region)
+                                                                .flatten()
+                                                                .map(|r| format!("  ·  Region {}", r.display()))
+                                                                .unwrap_or_default()
+                                                        )),
+                                                )
+                                                .when(self.caps.can_preview(), |el| {
+                                                    el.child(
+                                                        Button::new("cap-load-preview")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .disabled(self.is_refreshing_preview)
+                                                            .label(if self.is_refreshing_preview {
+                                                                "Capturing Preview…"
+                                                            } else {
+                                                                "Capture Live Preview Snapshot"
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.refresh_preview(cx);
+                                                            })),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    // Live REC HUD pill
+                                    .when(self.is_recording, |el| {
+                                        let limit_str = self
+                                            .active_auto_stop_secs
+                                            .map(|l| format!(" / {}", format_duration(l as f64)))
+                                            .unwrap_or_default();
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top_2()
+                                                .left_2()
+                                                .px_3()
+                                                .py_1()
+                                                .rounded(px(999.0))
+                                                .bg(rgba(0xdc2626ee))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child(format!(
+                                                    "● REC  {}{limit_str}  ·  {}",
+                                                    format_duration(self.elapsed_secs),
+                                                    format_bytes(self.live_size_bytes)
+                                                )),
+                                        )
+                                    })
+                                    .when(self.is_recording && self.settings.preset.is_growing(), |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top_2()
+                                                .right_2()
+                                                .px_2()
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgba(0x000000bb))
+                                                .text_xs()
+                                                .text_color(rgb(0x86efac))
+                                                .child("Growing .mov (Edit-while-recording)"),
+                                        )
+                                    }),
+                            )
+                            // Primary action bar
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(if self.is_recording {
+                                                Button::new("cap-stop-btn")
+                                                    .danger()
+                                                    .small()
+                                                    .disabled(self.is_stopping)
+                                                    .label(if self.is_stopping {
+                                                        "Finalizing…"
+                                                    } else {
+                                                        "■ Stop Recording"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.stop_recording(cx);
+                                                    }))
+                                            } else {
+                                                Button::new("cap-start-btn")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(self.selected_backend.is_none())
+                                                    .label("● Start Recording")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_recording(None, cx);
+                                                    }))
+                                            })
+                                            .when(self.caps.can_preview(), |el| {
+                                                el.child(
+                                                    Button::new("cap-refresh-preview-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .disabled(self.is_refreshing_preview)
+                                                        .label("Refresh Preview")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.refresh_preview(cx);
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(self.is_recording, |el| {
+                                                let file_label = self
+                                                    .active_output_path
+                                                    .as_ref()
+                                                    .and_then(|p| p.file_name())
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("recording");
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0xfca5a5))
+                                                        .child(format!("Writing {file_label}")),
+                                                )
+                                            })
+                                            .when(!self.is_recording, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child(format!(
+                                                            "{} · {} · {}",
+                                                            self.settings.preset.short_label(),
+                                                            self.settings.frame_rate.label(),
+                                                            if self.settings.preset.is_cfr() {
+                                                                "CFR"
+                                                            } else {
+                                                                "VFR"
+                                                            }
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // ── SOURCE, REGION & ENCODING SETTINGS ────────────────────
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(12.0))
+                            .bg(rgb(0x1a1c23))
+                            .border_1()
+                            .border_color(rgba(0xffffff16))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            // Backend selector (when multiple installed)
+                            .when(backends.len() > 1, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(105.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("Backend:"),
+                                        )
+                                        .children(backends.into_iter().map(|b| {
+                                            let active = self.selected_backend == Some(b);
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "cback-{b:?}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label(b.label());
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_backend = Some(b);
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                            })
+                            // Display selector
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Display:"),
+                                    )
+                                    .children(self.displays.iter().enumerate().map(|(idx, d)| {
+                                        let active = self.selected_display_idx == idx
+                                            && !self.settings.region_mode;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "cdisp-{idx}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(d.summary());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_display_idx = idx;
+                                            this.settings.region_mode = false;
+                                            this.emit_settings(cx);
+                                            this.refresh_preview(cx);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            // Region capture row
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Region Capture:"),
+                                    )
+                                    .child({
+                                        let active = !self.settings.region_mode;
+                                        let btn = Button::new("creg-full")
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label("Full Display");
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.region_mode = false;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(
+                                        Button::new("creg-pick")
+                                            .outline()
+                                            .xsmall()
+                                            .disabled(busy || self.is_picking_region)
+                                            .label(if self.is_picking_region {
+                                                "Selecting…"
+                                            } else {
+                                                "✛ Select Region…"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_region(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("creg-1080")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label("1920×1080")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_quick_region(1920, 1080, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("creg-720")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label("1280×720")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_quick_region(1280, 720, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("creg-vert")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label("1080×1920")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_quick_region(1080, 1920, cx);
+                                            })),
+                                    )
+                                    .when_some(
+                                        self.settings
+                                            .region_mode
+                                            .then_some(self.settings.region)
+                                            .flatten(),
+                                        |el, r| {
+                                            el.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(0x3b82f628))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .child(r.display()),
+                                            )
+                                        },
+                                    ),
+                            )
+                            // Preset selector
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Preset:"),
+                                    )
+                                    .children(CapturePreset::ALL.iter().copied().map(|p| {
+                                        let active = self.settings.preset == p;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "cap-preset-{p:?}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(p.short_label());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.preset = p;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            // Frame Rate + Quality
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Frame Rate:"),
+                                    )
+                                    .children(CaptureFrameRate::ALL.iter().copied().map(|f| {
+                                        let active = self.settings.frame_rate == f;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "cap-fps-{f:?}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(f.label());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.frame_rate = f;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Quality:"),
+                                    )
+                                    .children(CaptureQuality::ALL.iter().copied().map(|q| {
+                                        let active = self.settings.quality == q;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "cap-qual-{q:?}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(q.label());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.quality = q;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            // Audio & Options toggles
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Audio & Cursor:"),
+                                    )
+                                    .child({
+                                        let on = self.settings.include_system_audio;
+                                        let btn = Button::new("cap-sys-audio")
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label(if on {
+                                                "☑ System Audio"
+                                            } else {
+                                                "☐ System Audio"
+                                            });
+                                        let btn = if on { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.include_system_audio =
+                                                !this.settings.include_system_audio;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child({
+                                        let on = self.settings.include_microphone;
+                                        let btn = Button::new("cap-mic")
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label(if on {
+                                                "☑ Microphone"
+                                            } else {
+                                                "☐ Microphone"
+                                            });
+                                        let btn = if on { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.include_microphone =
+                                                !this.settings.include_microphone;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child({
+                                        let on = self.settings.hide_cursor;
+                                        let btn = Button::new("cap-hide-cursor")
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label(if on {
+                                                "☑ Hide Cursor"
+                                            } else {
+                                                "☐ Hide Cursor"
+                                            });
+                                        let btn = if on { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.hide_cursor = !this.settings.hide_cursor;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child({
+                                        let on = self.settings.auto_enqueue;
+                                        let btn = Button::new("cap-auto-enqueue")
+                                            .xsmall()
+                                            .label(if on {
+                                                "☑ Auto-Add to Queue"
+                                            } else {
+                                                "☐ Auto-Add to Queue"
+                                            });
+                                        let btn = if on { btn.outline() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.auto_enqueue =
+                                                !this.settings.auto_enqueue;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
+                            // Microphone device selector when enabled
+                            .when(self.settings.include_microphone && !mics.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(105.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("Mic Device:"),
+                                        )
+                                        .child({
+                                            let active = self.settings.microphone_device_id.is_none();
+                                            let btn = Button::new("cap-mic-default")
+                                                .xsmall()
+                                                .disabled(busy)
+                                                .label("Default Input");
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.microphone_device_id = None;
+                                                this.emit_settings(cx);
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .children(mics.into_iter().enumerate().map(|(i, m)| {
+                                            let active = self.settings.microphone_device_id.as_deref()
+                                                == Some(m.id.as_str());
+                                            let dev_id = m.id.clone();
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "cap-mic-{i}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label(m.label);
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.microphone_device_id =
+                                                    Some(dev_id.clone());
+                                                this.emit_settings(cx);
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                            })
+                            // Auto-stop duration
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Auto-Stop:"),
+                                    )
+                                    .children(AUTO_STOP_PRESETS.iter().copied().map(
+                                        |(secs, label)| {
+                                            let active = self.settings.auto_stop_seconds == secs;
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "cap-stop-{label}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label(label);
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.auto_stop_seconds = secs;
+                                                this.emit_settings(cx);
+                                                cx.notify();
+                                            }))
+                                        },
+                                    )),
+                            )
+                            // Output folder row
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(rgba(0xffffff12))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(105.0))
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Output Folder:"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .truncate()
+                                                    .child(output_dir_str),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("cap-choose-dir")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .disabled(busy)
+                                                    .label("Choose Folder…")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_output_folder(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("cap-open-dir")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Open Folder")
+                                                    .on_click(move |_, _, _| {
+                                                        let _ = std::fs::create_dir_all(
+                                                            &output_dir_for_open,
+                                                        );
+                                                        reveal_path_in_os(&output_dir_for_open);
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // ── SCHEDULED CAPTURES PANEL ──────────────────────────────
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(px(12.0))
+                            .bg(rgb(0x1a1c23))
+                            .border_1()
+                            .border_color(rgba(0xffffff16))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme_muted)
+                                            .child("SCHEDULED CAPTURES"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child(format!(
+                                                "{} queued",
+                                                self.schedule_queue.entries().len()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Start:"),
+                                    )
+                                    .children(SCHEDULE_DELAY_OPTIONS.iter().copied().map(
+                                        |(secs, label)| {
+                                            let active = self.schedule_delay_secs == secs;
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "csched-d-{secs}"
+                                            )))
+                                            .xsmall()
+                                            .label(label);
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.schedule_delay_secs = secs;
+                                                cx.notify();
+                                            }))
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .ml_2()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Duration:"),
+                                    )
+                                    .children(SCHEDULE_DURATION_OPTIONS.iter().copied().map(
+                                        |(dur, label)| {
+                                            let active = self.schedule_duration_secs == dur;
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "csched-l-{label}"
+                                            )))
+                                            .xsmall()
+                                            .label(label);
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.schedule_duration_secs = dur;
+                                                cx.notify();
+                                            }))
+                                        },
+                                    ))
+                                    .child(
+                                        Button::new("csched-add")
+                                            .outline()
+                                            .xsmall()
+                                            .disabled(self.selected_backend.is_none())
+                                            .label("+ Schedule")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.schedule_capture(cx);
+                                            })),
+                                    ),
+                            )
+                            .children(self.schedule_queue.entries().iter().map(|entry| {
+                                let id = entry.id;
+                                let remaining = entry.start_epoch_secs.saturating_sub(now);
+                                let dur_label = entry
+                                    .duration_secs
+                                    .map(|d| format_duration(d as f64))
+                                    .unwrap_or_else(|| "Until stopped".to_string());
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(7.0))
+                                    .bg(rgb(0x14161c))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff10))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .child(format!(
+                                                "⏱ {}  ·  Starts in {}  ·  Length: {}",
+                                                entry.label,
+                                                format_duration(remaining as f64),
+                                                dur_label
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("csched-rm-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.schedule_queue.remove(id);
+                                                cx.notify();
+                                            })),
+                                    )
+                            })),
+                    )
+                    // ── RECENT CAPTURES LIST ──────────────────────────────────
+                    .when(!self.recent_captures.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .p_4()
+                                .rounded(px(12.0))
+                                .bg(rgb(0x1a1c23))
+                                .border_1()
+                                .border_color(rgba(0xffffff16))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme_muted)
+                                        .child(format!(
+                                            "RECENT CAPTURES ({})",
+                                            self.recent_captures.len()
+                                        )),
+                                )
+                                .children(self.recent_captures.iter().map(|item| {
+                                    let id = item.id;
+                                    let name = item
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("capture")
+                                        .to_string();
+                                    let path_drag = item.path.clone();
+                                    let path_copy = item.path.clone();
+                                    let path_reveal = item.path.clone();
+                                    let path_queue = item.path.clone();
+                                    let path_tl = item.path.clone();
+                                    let detail = match item.duration_secs {
+                                        Some(d) => format!(
+                                            "{}  ·  {}",
+                                            format_duration(d),
+                                            format_bytes(item.size_bytes)
+                                        ),
+                                        None => format!(
+                                            "Screenshot  ·  {}",
+                                            format_bytes(item.size_bytes)
+                                        ),
+                                    };
+                                    div()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(8.0))
+                                        .bg(rgb(0x14161c))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff12))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .truncate()
+                                                        .child(name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child(detail),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(render_draggable_file_chip(
+                                                    SharedString::from(format!("cap-drag-{id}")),
+                                                    path_drag,
+                                                    name,
+                                                    item.preview_thumb.clone(),
+                                                ))
+                                                .when(!item.is_screenshot, |el| {
+                                                    el.child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "cap-q-{id}"
+                                                        )))
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Add to Queue")
+                                                        .on_click(cx.listener(
+                                                            move |_, _, _, cx| {
+                                                                cx.emit(
+                                                                    CaptureEvent::EnqueueRecording(
+                                                                        path_queue.clone(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "cap-tl-{id}"
+                                                        )))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Timeline")
+                                                        .on_click(cx.listener(
+                                                            move |_, _, _, cx| {
+                                                                cx.emit(
+                                                                    CaptureEvent::OpenInTimeline(
+                                                                        path_tl.clone(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "cap-cp-{id}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Copy Path")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            let s =
+                                                                path_copy.display().to_string();
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    s.clone(),
+                                                                ),
+                                                            );
+                                                            this.notice =
+                                                                Some(format!("Copied path: {s}"));
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "cap-rev-{id}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Open Folder")
+                                                    .on_click(move |_, _, _| {
+                                                        reveal_path_in_os(&path_reveal);
+                                                    }),
+                                                ),
+                                        )
+                                })),
+                        )
+                    }),
+            )
+    }
+}

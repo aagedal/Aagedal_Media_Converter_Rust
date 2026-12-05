@@ -7,16 +7,144 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub type QueueCardAction = Box<dyn Fn(QueueItemId, &mut Window, &mut App)>;
+pub type QueueReorderAction = Box<dyn Fn(QueueItemId, QueueItemId, &mut Window, &mut App)>;
+
+/// Drag payload for dragging an encoded output file out of the app into Finder,
+/// Nautilus/Dolphin, NLEs (Premiere/Resolve), or browsers via native OS DND.
+#[derive(Clone)]
+pub struct DraggedOutputFile {
+    pub path: PathBuf,
+    pub label: String,
+    pub thumbnail: Option<Arc<RenderImage>>,
+}
+
+/// Drag payload for internal drag-to-reorder of queue cards (and dragging completed
+/// cards straight out of the window to share their encoded file).
+#[derive(Clone)]
+pub struct DraggedQueueCard {
+    pub id: QueueItemId,
+    pub label: String,
+    pub output_path: Option<PathBuf>,
+    pub thumbnail: Option<Arc<RenderImage>>,
+}
+
+struct DraggedFileGhost {
+    label: String,
+    subtitle: &'static str,
+    thumbnail: Option<Arc<RenderImage>>,
+}
+
+impl Render for DraggedFileGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .bg(rgb(0x1f2430))
+            .border_1()
+            .border_color(rgb(0x60a5fa))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(self.thumbnail.clone(), |el, thumb| {
+                el.child(
+                    div()
+                        .w(px(44.0))
+                        .h(px(26.0))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .bg(rgb(0x0f1116))
+                        .child(img(thumb).size_full().object_fit(ObjectFit::Cover)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .max_w(px(220.0))
+                            .truncate()
+                            .child(self.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child(self.subtitle),
+                    ),
+            )
+    }
+}
+
+/// Reusable draggable file chip that initiates an OS-level outbound file drag
+/// (Wayland `wl_data_device.start_drag` / macOS `NSDraggingSession`) when dragged
+/// outside the window.
+pub fn render_draggable_file_chip(
+    id: impl Into<ElementId>,
+    path: PathBuf,
+    label: String,
+    thumbnail: Option<Arc<RenderImage>>,
+) -> impl IntoElement {
+    let payload = DraggedOutputFile {
+        path,
+        label,
+        thumbnail,
+    };
+    div()
+        .id(id.into())
+        .px_2()
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .bg(rgba(0x2563eb33))
+        .border_1()
+        .border_color(rgba(0x60a5fa66))
+        .hover(|s| s.bg(rgba(0x2563eb55)).border_color(rgb(0x60a5fa)))
+        .cursor_grab()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0xbfdbfe))
+        .flex()
+        .items_center()
+        .gap_1()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_drag(payload, |drag, _, _, cx| {
+            let label = drag.label.clone();
+            let thumb = drag.thumbnail.clone();
+            cx.new(|_| DraggedFileGhost {
+                label,
+                subtitle: "Drop into file manager or editor",
+                thumbnail: thumb,
+            })
+        })
+        .external_drag_payload(|drag: &DraggedOutputFile, _, _| {
+            drag.path.exists().then(|| {
+                ExternalDragPayload::Files(FileDragPaths::new([(
+                    drag.path.clone(),
+                    drag.path.is_dir(),
+                )]))
+            })
+        })
+        .child("⠿ Drag File")
+}
 
 pub struct QueueCardCallbacks {
     pub on_select: QueueCardAction,
     pub on_preview: QueueCardAction,
     pub on_metadata: QueueCardAction,
     pub on_reveal: QueueCardAction,
+    pub on_copy_path: QueueCardAction,
+    pub on_reorder: QueueReorderAction,
     pub on_reset: QueueCardAction,
     pub on_remove: QueueCardAction,
 }
@@ -155,8 +283,28 @@ pub fn render_queue_card(
     let on_preview = callbacks.on_preview;
     let on_metadata = callbacks.on_metadata;
     let on_reveal = callbacks.on_reveal;
+    let on_copy_path = callbacks.on_copy_path;
+    let on_reorder = callbacks.on_reorder;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
+
+    let done_output = if item.status == ConversionStatus::Done {
+        item.output_path.clone()
+    } else {
+        None
+    };
+    let card_drag_payload = DraggedQueueCard {
+        id,
+        label: if done_output.is_some() {
+            out_name.clone()
+        } else {
+            source_name.clone()
+        },
+        output_path: done_output.clone(),
+        thumbnail: thumbnail.clone(),
+    };
+    let chip_thumb = thumbnail.clone();
+    let chip_out_name = out_name.clone();
 
     div()
         .id(SharedString::from(format!("queue-card-{id}")))
@@ -169,6 +317,39 @@ pub fn render_queue_card(
         .cursor_pointer()
         .on_click(move |_, window, cx| {
             on_select(id, window, cx);
+        })
+        .on_drag(card_drag_payload, |drag, _, _, cx| {
+            let label = drag.label.clone();
+            let subtitle = if drag.output_path.is_some() {
+                "Reorder queue or drag out to share file"
+            } else {
+                "Drop on another card to reorder"
+            };
+            let thumb = drag.thumbnail.clone();
+            cx.new(|_| DraggedFileGhost {
+                label,
+                subtitle,
+                thumbnail: thumb,
+            })
+        })
+        .external_drag_payload(|drag: &DraggedQueueCard, _, _| {
+            let path = drag.output_path.as_ref()?;
+            path.exists().then(|| {
+                ExternalDragPayload::Files(FileDragPaths::new([(
+                    path.clone(),
+                    path.is_dir(),
+                )]))
+            })
+        })
+        .drag_over::<DraggedQueueCard>(|style, _, _, _| {
+            style
+                .border_color(rgb(0x60a5fa))
+                .bg(rgb(0x282d3a))
+        })
+        .on_drop(move |drag: &DraggedQueueCard, window, cx| {
+            if drag.id != id {
+                on_reorder(drag.id, id, window, cx);
+            }
         })
         .flex()
         .items_center()
@@ -426,22 +607,34 @@ pub fn render_queue_card(
                                             on_metadata(id, window, cx);
                                         }),
                                 )
-                                .when(
-                                    item.status == ConversionStatus::Done
-                                        && item.output_path.is_some(),
-                                    |el| {
-                                        el.child(
-                                            Button::new(SharedString::from(format!("reveal-{id}")))
-                                                .outline()
-                                                .xsmall()
-                                                .label("Open Folder")
-                                                .on_click(move |_, window, cx| {
-                                                    cx.stop_propagation();
-                                                    on_reveal(id, window, cx);
-                                                }),
-                                        )
-                                    },
-                                )
+                                .when_some(done_output, |el, out_path| {
+                                    el.child(render_draggable_file_chip(
+                                        SharedString::from(format!("drag-out-{id}")),
+                                        out_path,
+                                        chip_out_name.clone(),
+                                        chip_thumb.clone(),
+                                    ))
+                                    .child(
+                                        Button::new(SharedString::from(format!("copy-path-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Copy Path")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_copy_path(id, window, cx);
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("reveal-{id}")))
+                                            .outline()
+                                            .xsmall()
+                                            .label("Open Folder")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_reveal(id, window, cx);
+                                            }),
+                                    )
+                                })
                                 .when(item.status.is_terminal(), |el| {
                                     el.child(
                                         Button::new(SharedString::from(format!("reset-{id}")))

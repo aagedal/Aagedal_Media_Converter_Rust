@@ -1,6 +1,8 @@
 pub mod analytics;
 pub mod binaries;
 pub mod bmx;
+pub mod camera_card;
+pub mod capture;
 pub mod cinema;
 pub mod converter;
 pub mod filmstrip;
@@ -23,10 +25,19 @@ pub use bmx::{
     BmxError, MxfInspectSummary, inspect_mxf, parse_bmx_progress_line, parse_mxf2raw_info,
     rewrap_mxf_in_place, transwrap_mxf,
 };
+pub use camera_card::{
+    CameraCardError, CameraCardScanResult, prepare_p2_shot, probe_card_entries, scan_camera_card,
+};
+pub use capture::{
+    CaptureCapabilities, CaptureCompleted, CaptureError, ScreenCaptureSession, capture_preview_png,
+    discover_audio_devices, discover_capture_displays, parse_gsr_monitors,
+    parse_hyprctl_monitors_json, parse_pactl_sources, parse_slurp_region, pick_region_interactive,
+    take_screenshot_to_file,
+};
 pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
 pub use converter::{CancelFlag, ConversionError, ConversionEvent, run_conversion};
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
-pub use merge::{MergeError, run_merge};
+pub use merge::{MergeError, run_merge, run_merge_with_bmx};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,

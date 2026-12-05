@@ -8,8 +8,8 @@ use amc_core::{
     YtDlpQuality, render_filename_stem,
 };
 use amc_media::{
-    MediaBinaries, ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model,
-    probe_tool_version,
+    CaptureCapabilities, MediaBinaries, ffmpeg_supports_filter, ffmpeg_supports_whisper,
+    find_local_wav2vec2_model, probe_tool_version,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -2547,6 +2547,32 @@ impl SettingsView {
                 version: self.versions.rclone.clone(),
                 override_target: Some(BinaryOverrideTarget::Rclone),
                 is_overridden: self.settings.rclone_path_override.is_some(),
+            },
+            {
+                let cap = CaptureCapabilities::discover(&self.binaries);
+                let backend_path = cap
+                    .gpu_screen_recorder
+                    .as_ref()
+                    .or(cap.wl_screenrec.as_ref())
+                    .or(cap.wf_recorder.as_ref())
+                    .or(cap.ffmpeg.as_ref())
+                    .map(|p| p.display().to_string());
+                let helpers = format!(
+                    "Backend: {} · Region (slurp): {} · Preview (grim): {}",
+                    cap.preferred_backend()
+                        .map(|b| b.label())
+                        .unwrap_or("None"),
+                    if cap.slurp.is_some() { "yes" } else { "no" },
+                    if cap.grim.is_some() { "yes" } else { "no" },
+                );
+                ToolRow {
+                    id: "screen_capture",
+                    name: "Screen Capture backend",
+                    path: backend_path,
+                    version: Some(helpers),
+                    override_target: None,
+                    is_overridden: false,
+                }
             },
         ];
 

@@ -1,0 +1,878 @@
+use crate::queue_card::{DraggedQueueCard, render_draggable_file_chip};
+use amc_core::{
+    ConversionStatus, EncodingGroup, EncodingGroupId, ExportPreset, MergeCompatibility,
+    PresetOptions, QueueItemId, format_bytes, format_duration,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub type GroupAction = Box<dyn Fn(EncodingGroupId, &mut Window, &mut App)>;
+pub type GroupItemAction = Rc<dyn Fn(EncodingGroupId, QueueItemId, &mut Window, &mut App)>;
+pub type GroupMoveItemAction = Rc<dyn Fn(EncodingGroupId, usize, isize, &mut Window, &mut App)>;
+pub type GroupDropCardAction = Box<dyn Fn(EncodingGroupId, QueueItemId, &mut Window, &mut App)>;
+pub type GroupDropPathsAction = Box<dyn Fn(EncodingGroupId, Vec<PathBuf>, &mut Window, &mut App)>;
+
+pub struct GroupCardCallbacks {
+    pub on_select: GroupAction,
+    pub on_toggle_expand: GroupAction,
+    pub on_toggle_concat: GroupAction,
+    pub on_toggle_sequential: GroupAction,
+    pub on_open_timeline: GroupAction,
+    pub on_add_files: GroupAction,
+    pub on_sort: GroupAction,
+    pub on_ungroup: GroupAction,
+    pub on_reveal_output: GroupAction,
+    pub on_copy_output: GroupAction,
+    pub on_reset: GroupAction,
+    pub on_remove: GroupAction,
+    pub on_drop_queue_card: GroupDropCardAction,
+    pub on_drop_external_paths: GroupDropPathsAction,
+    // Child item actions when expanded
+    pub on_child_preview: GroupItemAction,
+    pub on_child_extract: GroupItemAction,
+    pub on_child_remove: GroupItemAction,
+    pub on_child_move: GroupMoveItemAction,
+    pub on_child_reveal: GroupItemAction,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_group_card(
+    group: &EncodingGroup,
+    thumbnails: &HashMap<QueueItemId, Arc<RenderImage>>,
+    is_selected: bool,
+    output_dir: &Path,
+    global_preset: ExportPreset,
+    options: &PresetOptions,
+    overwrite: bool,
+    callbacks: GroupCardCallbacks,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let gid = group.id;
+    let status = group.effective_status();
+    let progress_pct = (group.effective_progress() * 100.0).clamp(0.0, 100.0) as f32;
+    let clip_count = group.items.len();
+
+    let (badge_bg, badge_fg) = match status {
+        ConversionStatus::Waiting => (rgba(0x3f3f46aa), rgb(0xd4d4d8)),
+        ConversionStatus::Converting => (rgba(0x2563eb44), rgb(0x93c5fd)),
+        ConversionStatus::Done => (rgba(0x16a34a44), rgb(0x86efac)),
+        ConversionStatus::Failed => (rgba(0xdc262644), rgb(0xfca5a5)),
+        ConversionStatus::Cancelled => (rgba(0xca8a0444), rgb(0xfde047)),
+    };
+
+    let expected_out = group.output_path.clone().unwrap_or_else(|| {
+        group.resolved_concat_output_path(output_dir, global_preset, options, overwrite)
+    });
+    let out_label = if group.concat_enabled {
+        expected_out
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("merged")
+            .to_string()
+    } else if group.sequential_naming_enabled {
+        format!("{}_001..{:03}", group.sanitized_name(), clip_count.max(1))
+    } else {
+        format!("{clip_count} individual file(s)")
+    };
+
+    let mut info_parts = vec![format!("{clip_count} clip(s)")];
+    let total_dur = group.total_duration();
+    if total_dur > 0.0 {
+        info_parts.push(format_duration(total_dur));
+    }
+    let total_size = group.total_size_bytes();
+    if total_size > 0 {
+        info_parts.push(format_bytes(total_size));
+    }
+    info_parts.push(
+        group
+            .effective_preset(global_preset)
+            .resolved_display_name(options),
+    );
+    let info_line = info_parts.join("  •  ");
+
+    let mut progress_meta = Vec::new();
+    if let Some(s) = &group.speed_label {
+        progress_meta.push(s.clone());
+    }
+    if let Some(e) = &group.eta_label {
+        progress_meta.push(e.clone());
+    }
+    let progress_caption = if let Some(err) = &group.error_message {
+        err.clone()
+    } else if status == ConversionStatus::Converting && !progress_meta.is_empty() {
+        format!("{progress_pct:.0}%  •  {}", progress_meta.join(" · "))
+    } else if status == ConversionStatus::Converting {
+        format!("{progress_pct:.0}%")
+    } else if status == ConversionStatus::Done {
+        if group.concat_enabled {
+            "Merged".to_string()
+        } else {
+            "All clips done".to_string()
+        }
+    } else if group.concat_enabled {
+        "Merge Group".to_string()
+    } else {
+        "Batch Group".to_string()
+    };
+
+    let compat = if group.concat_enabled && clip_count >= 2 {
+        Some(group.merge_compatibility())
+    } else {
+        None
+    };
+
+    let stacked_thumbs: Vec<Arc<RenderImage>> = group
+        .items
+        .iter()
+        .filter_map(|i| thumbnails.get(&i.id).cloned())
+        .take(3)
+        .collect();
+    let front_thumb = stacked_thumbs.first().cloned();
+    let done_output = if group.concat_enabled && status == ConversionStatus::Done {
+        group.output_path.clone()
+    } else {
+        None
+    };
+    let done_out_name = done_output
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("merged")
+        .to_string();
+
+    let card_bg = if is_selected {
+        rgb(0x23293a)
+    } else {
+        rgb(0x1b1f29)
+    };
+    let card_border: Hsla = if is_selected {
+        theme.primary
+    } else {
+        rgba(0x60a5fa44).into()
+    };
+
+    let on_select = callbacks.on_select;
+    let on_toggle_expand = callbacks.on_toggle_expand;
+    let on_toggle_concat = callbacks.on_toggle_concat;
+    let on_toggle_sequential = callbacks.on_toggle_sequential;
+    let on_open_timeline = callbacks.on_open_timeline;
+    let on_add_files = callbacks.on_add_files;
+    let on_sort = callbacks.on_sort;
+    let on_ungroup = callbacks.on_ungroup;
+    let on_reveal_output = callbacks.on_reveal_output;
+    let on_copy_output = callbacks.on_copy_output;
+    let on_reset = callbacks.on_reset;
+    let on_remove = callbacks.on_remove;
+    let on_drop_queue_card = callbacks.on_drop_queue_card;
+    let on_drop_external_paths = callbacks.on_drop_external_paths;
+    let on_child_preview = callbacks.on_child_preview;
+    let on_child_extract = callbacks.on_child_extract;
+    let on_child_remove = callbacks.on_child_remove;
+    let on_child_move = callbacks.on_child_move;
+    let on_child_reveal = callbacks.on_child_reveal;
+
+    let is_busy = status == ConversionStatus::Converting;
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        // ── GROUP HEADER CARD ─────────────────────────────────────────────────
+        .child(
+            div()
+                .id(SharedString::from(format!("group-card-{gid}")))
+                .w_full()
+                .p_3()
+                .rounded(px(10.0))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    on_select(gid, window, cx);
+                })
+                .drag_over::<DraggedQueueCard>(|style, _, _, _| {
+                    style
+                        .border_color(rgb(0x38bdf8))
+                        .bg(rgb(0x1e2e44))
+                })
+                .on_drop(move |drag: &DraggedQueueCard, window, cx| {
+                    on_drop_queue_card(gid, drag.id, window, cx);
+                })
+                .on_drop(move |paths: &ExternalPaths, window, cx| {
+                    on_drop_external_paths(gid, paths.paths().to_vec(), window, cx);
+                })
+                .flex()
+                .items_center()
+                .gap_3()
+                // Left: Stacked thumbnail pile + clip count badge
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .h(px(68.0))
+                        .flex_shrink_0()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        // Back card shadow layer
+                        .when(stacked_thumbs.len() >= 3, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .left(px(8.0))
+                                    .w(px(104.0))
+                                    .h(px(58.0))
+                                    .rounded(px(5.0))
+                                    .overflow_hidden()
+                                    .bg(rgb(0x181b22))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff22))
+                                    .child(
+                                        img(stacked_thumbs[2].clone())
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                            )
+                        })
+                        // Middle card layer
+                        .when(stacked_thumbs.len() >= 2, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(4.0))
+                                    .left(px(4.0))
+                                    .w(px(108.0))
+                                    .h(px(60.0))
+                                    .rounded(px(5.0))
+                                    .overflow_hidden()
+                                    .bg(rgb(0x14171e))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff28))
+                                    .child(
+                                        img(stacked_thumbs[1].clone())
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                            )
+                        })
+                        // Front primary thumbnail
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(0.0))
+                                .left(px(0.0))
+                                .w(px(112.0))
+                                .h(px(60.0))
+                                .rounded(px(6.0))
+                                .overflow_hidden()
+                                .bg(rgb(0x111216))
+                                .border_1()
+                                .border_color(rgba(0x60a5fa55))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(front_thumb.clone(), |el, thumb| {
+                                    el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
+                                })
+                                .when(front_thumb.is_none(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x93c5fd))
+                                            .child("GROUP"),
+                                    )
+                                }),
+                        )
+                        // Clip count pill badge
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(3.0))
+                                .right(px(10.0))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0x000000cc))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(format!("{clip_count}")),
+                        ),
+                )
+                // Right: 3-row content stack
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        // Row 1: expand chevron + name -> output + pills
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .overflow_hidden()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "grp-exp-{gid}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if group.is_expanded { "▾" } else { "▸" })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_expand(gid, window, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(group.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("→"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(0x93c5fd))
+                                                .truncate()
+                                                .child(out_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(if group.concat_enabled {
+                                                    rgba(0x3b82f633)
+                                                } else {
+                                                    rgba(0x71717a33)
+                                                })
+                                                .text_xs()
+                                                .text_color(if group.concat_enabled {
+                                                    rgb(0x93c5fd)
+                                                } else {
+                                                    rgb(0xd4d4d8)
+                                                })
+                                                .child(if group.concat_enabled {
+                                                    "⇄ Merge"
+                                                } else {
+                                                    "☰ Per-Clip"
+                                                }),
+                                        )
+                                        .when_some(compat, |el, c| {
+                                            let (bg, fg, lbl) = match c {
+                                                MergeCompatibility::Compatible => (
+                                                    rgba(0x16a34a33),
+                                                    rgb(0x86efac),
+                                                    "Stream Copy OK",
+                                                ),
+                                                MergeCompatibility::Incompatible { .. } => (
+                                                    rgba(0xd9770633),
+                                                    rgb(0xfcd34d),
+                                                    "Re-encode",
+                                                ),
+                                                MergeCompatibility::Unknown => (
+                                                    rgba(0x3f3f4655),
+                                                    rgb(0xd4d4d8),
+                                                    "Checking…",
+                                                ),
+                                            };
+                                            el.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(bg)
+                                                    .text_xs()
+                                                    .text_color(fg)
+                                                    .child(lbl),
+                                            )
+                                        })
+                                        .when(
+                                            !group.concat_enabled
+                                                && group.sequential_naming_enabled,
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(2.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(rgba(0x8b5cf633))
+                                                        .text_xs()
+                                                        .text_color(rgb(0xc4b5fd))
+                                                        .child("#001"),
+                                                )
+                                            },
+                                        )
+                                        .when(group.upload_enabled, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgba(0x06b6d433))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x67e8f9))
+                                                    .child("☁ Upload"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(badge_bg)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(badge_fg)
+                                                .child(status.label()),
+                                        ),
+                                ),
+                        )
+                        // Row 2: Progress bar + caption
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div().flex_1().child(
+                                        Progress::new(SharedString::from(format!(
+                                            "grp-prog-{gid}"
+                                        )))
+                                        .value(progress_pct),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if status == ConversionStatus::Failed {
+                                            Hsla::from(rgb(0xfca5a5))
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .max_w(px(240.0))
+                                        .truncate()
+                                        .child(progress_caption),
+                                ),
+                        )
+                        // Row 3: Summary info + group controls
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(info_line),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "grp-concat-{gid}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if group.concat_enabled {
+                                                "Mode: Merge"
+                                            } else {
+                                                "Mode: Per-Clip"
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_concat(gid, window, cx);
+                                            }),
+                                        )
+                                        .when(!group.concat_enabled, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-seq-{gid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(if group.sequential_naming_enabled {
+                                                    "☑ #001"
+                                                } else {
+                                                    "☐ #001"
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_toggle_sequential(gid, window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "grp-tl-{gid}"
+                                            )))
+                                            .outline()
+                                            .xsmall()
+                                            .label("Timeline")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_open_timeline(gid, window, cx);
+                                            }),
+                                        )
+                                        .when(!is_busy, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-add-{gid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("+ Add")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_add_files(gid, window, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-sort-{gid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Sort")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_sort(gid, window, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-ungroup-{gid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Ungroup")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_ungroup(gid, window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .when_some(done_output, |el, out_path| {
+                                            el.child(render_draggable_file_chip(
+                                                SharedString::from(format!("grp-drag-{gid}")),
+                                                out_path,
+                                                done_out_name.clone(),
+                                                front_thumb.clone(),
+                                            ))
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-cp-{gid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Copy Path")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_copy_output(gid, window, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-rev-{gid}"
+                                                )))
+                                                .outline()
+                                                .xsmall()
+                                                .label("Open Folder")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_reveal_output(gid, window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .when(status.is_terminal(), |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-reset-{gid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_reset(gid, window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .when(!is_busy, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-rm-{gid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Remove")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_remove(gid, window, cx);
+                                                }),
+                                            )
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        // ── EXPANDED CHILD CLIPS ──────────────────────────────────────────────
+        .when(group.is_expanded, |el| {
+            let total = group.items.len();
+            el.child(
+                div()
+                    .w_full()
+                    .pl_6()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(group.items.iter().enumerate().map(|(idx, child)| {
+                        let cid = child.id;
+                        let thumb = thumbnails.get(&cid).cloned();
+                        let on_prev = on_child_preview.clone();
+                        let on_ext = on_child_extract.clone();
+                        let on_rm = on_child_remove.clone();
+                        let on_mv = on_child_move.clone();
+                        let on_rev = on_child_reveal.clone();
+
+                        let mut parts = Vec::new();
+                        if let Some(meta) = &child.metadata {
+                            if let Some(d) = meta.duration {
+                                parts.push(format_duration(d));
+                            }
+                            if let Some(v) = meta.video_format_summary() {
+                                parts.push(v);
+                            }
+                        } else if !child.metadata_loaded {
+                            parts.push("Probing…".to_string());
+                        }
+                        if let Some(stem) = &child.custom_output_stem {
+                            parts.push(format!("→ {stem}"));
+                        }
+                        if child.trim.start.is_some() || child.trim.end.is_some() {
+                            parts.push(format!(
+                                "Trim {}–{}",
+                                format_duration(child.trim.start.unwrap_or(0.0)),
+                                child
+                                    .trim
+                                    .end
+                                    .map(format_duration)
+                                    .unwrap_or_else(|| "End".to_string())
+                            ));
+                        }
+
+                        let child_done_out = if !group.concat_enabled
+                            && child.status == ConversionStatus::Done
+                        {
+                            child.output_path.clone()
+                        } else {
+                            None
+                        };
+                        let child_out_name = child_done_out
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("output")
+                            .to_string();
+
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.0))
+                            .bg(rgb(0x16181f))
+                            .border_1()
+                            .border_color(rgba(0xffffff12))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(56.0))
+                                            .h(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.0))
+                                            .overflow_hidden()
+                                            .bg(rgb(0x0f1116))
+                                            .when_some(thumb.clone(), |el, t| {
+                                                el.child(
+                                                    img(t)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "#{:<2} {}",
+                                                        idx + 1,
+                                                        child.file_name()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(parts.join("  ·  ")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(child_done_out, |el, out_path| {
+                                        let on_rev_c = on_rev.clone();
+                                        el.child(render_draggable_file_chip(
+                                            SharedString::from(format!("gchild-drag-{cid}")),
+                                            out_path,
+                                            child_out_name.clone(),
+                                            thumb.clone(),
+                                        ))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "gchild-rev-{cid}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Folder")
+                                            .on_click(move |_, window, cx| {
+                                                on_rev_c(gid, cid, window, cx);
+                                            }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "gchild-prev-{cid}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Preview")
+                                        .on_click(move |_, window, cx| {
+                                            on_prev(gid, cid, window, cx);
+                                        }),
+                                    )
+                                    .when(!is_busy, |el| {
+                                        let on_mv_up = on_mv.clone();
+                                        let on_mv_dn = on_mv.clone();
+                                        el.when(idx > 0, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "gchild-up-{cid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("↑")
+                                                .on_click(move |_, window, cx| {
+                                                    on_mv_up(gid, idx, -1, window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .when(idx + 1 < total, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "gchild-dn-{cid}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("↓")
+                                                .on_click(move |_, window, cx| {
+                                                    on_mv_dn(gid, idx, 1, window, cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "gchild-ext-{cid}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Extract")
+                                            .on_click(move |_, window, cx| {
+                                                on_ext(gid, cid, window, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "gchild-rm-{cid}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("✕")
+                                            .on_click(move |_, window, cx| {
+                                                on_rm(gid, cid, window, cx);
+                                            }),
+                                        )
+                                    }),
+                            )
+                    })),
+            )
+        })
+}
