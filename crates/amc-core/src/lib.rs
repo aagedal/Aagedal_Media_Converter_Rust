@@ -8,6 +8,7 @@ pub mod cinema;
 pub mod cinema_validate;
 pub mod command;
 pub mod crop;
+pub mod downloads;
 pub mod filename;
 pub mod group;
 pub mod history;
@@ -19,7 +20,9 @@ pub mod metadata_edit;
 pub mod preset;
 pub mod progress;
 pub mod queue;
+pub mod screenshot;
 pub mod settings;
+pub mod subtitle_ocr;
 pub mod subtitles;
 pub mod transcription;
 pub mod upload;
@@ -55,9 +58,13 @@ pub use cinema_validate::{
 };
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
-    resolve_output_path_with_comment, resolve_output_path_with_template,
+    resolve_output_path_with_comment, resolve_output_path_with_template, shell_quote_arg,
 };
 pub use crop::{CropAspectPreset, CropRect};
+pub use downloads::{
+    DOWNLOAD_HISTORY_MAX_ITEMS, DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem,
+    ScheduledDownloadQueue,
+};
 pub use filename::{
     DEFAULT_FILENAME_TEMPLATE, render_filename_stem, render_filename_stem_with_comment,
 };
@@ -110,6 +117,14 @@ pub use preset::{
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser};
 pub use queue::{ConversionStatus, QueueItem, QueueItemId, QueueState};
+pub use screenshot::{
+    AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, ScreenshotAlphaHandling, ScreenshotFormat,
+    ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
+};
 pub use settings::{
     AppSettings, PostConversionSettings, YtDlpCookieSource, YtDlpQuality, default_capture_dir,
+};
+pub use subtitle_ocr::{
+    BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,
+    SubtitleOcrParseError, cleanup_ocr_text, parse_pgs_sup, parse_vobsub_idx_sub,
 };

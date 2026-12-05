@@ -1,6 +1,14 @@
-use crate::mpv_preview::{mpv_frame_to_render_image, png_bytes_to_render_image};
-use amc_core::{QueueItemId, TrimPlan, format_duration, format_timecode};
-use amc_media::{MpvPlayer, MpvState, extract_filmstrip_png, extract_waveform_png};
+use crate::mpv_preview::{
+    mpv_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
+};
+use amc_core::{
+    AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, QueueItemId, ScreenshotSettings, TrimPlan,
+    format_duration, format_timecode,
+};
+use amc_media::{
+    MpvPlayer, MpvState, capture_frame_screenshot, extract_audio_meter_track,
+    extract_filmstrip_png, extract_waveform_png,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -16,6 +24,10 @@ pub type TrimSyncCallback = Arc<dyn Fn(QueueItemId, TrimPlan) + Send + Sync>;
 pub struct FullscreenPlayerView {
     focus_handle: FocusHandle,
     item_id: QueueItemId,
+    path: PathBuf,
+    ffmpeg_path: Option<PathBuf>,
+    output_dir: PathBuf,
+    screenshot_settings: ScreenshotSettings,
     title: String,
     source_fps: f64,
     player: Option<Arc<Mutex<MpvPlayer>>>,
@@ -23,6 +35,10 @@ pub struct FullscreenPlayerView {
     current_frame: Option<Arc<RenderImage>>,
     filmstrip: Option<Arc<RenderImage>>,
     waveform: Option<Arc<RenderImage>>,
+    audio_meter: Option<AudioMeterTrack>,
+    peak_hold_l_db: f32,
+    peak_hold_r_db: f32,
+    notice: Option<String>,
     state: MpvState,
     trim: TrimPlan,
     show_hud: bool,
@@ -76,6 +92,13 @@ impl FullscreenPlayerView {
         let mut view = Self {
             focus_handle,
             item_id,
+            path: path.clone(),
+            ffmpeg_path: ffmpeg_path.clone(),
+            output_dir: path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".")),
+            screenshot_settings: ScreenshotSettings::default(),
             title,
             source_fps,
             player,
@@ -83,6 +106,10 @@ impl FullscreenPlayerView {
             current_frame: None,
             filmstrip: None,
             waveform: None,
+            audio_meter: None,
+            peak_hold_l_db: METER_FLOOR_DB,
+            peak_hold_r_db: METER_FLOOR_DB,
+            notice: None,
             state: initial_state,
             trim,
             show_hud: true,
@@ -116,11 +143,13 @@ impl FullscreenPlayerView {
             })
             .detach();
 
+            let clip_for_wave = path.clone();
+            let ff_for_wave = ffmpeg.clone();
             cx.spawn(async move |this, cx| {
                 let wave = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_waveform_png(&ffmpeg, &path, 1280, 64)
+                        extract_waveform_png(&ff_for_wave, &clip_for_wave, 1280, 64)
                             .ok()
                             .and_then(|png| png_bytes_to_render_image(&png))
                     })
@@ -128,6 +157,20 @@ impl FullscreenPlayerView {
                 if let Some(img) = wave {
                     let _ = this.update(cx, |view, cx| {
                         view.waveform = Some(img);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+
+            cx.spawn(async move |this, cx| {
+                let track = cx
+                    .background_executor()
+                    .spawn(async move { extract_audio_meter_track(&ffmpeg, &path, 50).ok() })
+                    .await;
+                if let Some(meter) = track {
+                    let _ = this.update(cx, |view, cx| {
+                        view.audio_meter = Some(meter);
                         cx.notify();
                     });
                 }
@@ -179,6 +222,17 @@ impl FullscreenPlayerView {
                         || view.state.reverse != state.reverse
                         || (view.state.duration - state.duration).abs() > 0.05;
                     view.state = state;
+                    if let Some(meter) = &view.audio_meter {
+                        let sample = if !view.state.paused {
+                            meter.sample_at(view.state.position).unwrap_or_default()
+                        } else {
+                            AudioMeterSample::default()
+                        };
+                        view.peak_hold_l_db =
+                            (view.peak_hold_l_db - 0.6).max(sample.left_peak_db).max(METER_FLOOR_DB);
+                        view.peak_hold_r_db =
+                            (view.peak_hold_r_db - 0.6).max(sample.right_peak_db).max(METER_FLOOR_DB);
+                    }
                     if let Some(img) = frame {
                         view.current_frame = Some(img);
                         cx.notify();
@@ -282,6 +336,57 @@ impl FullscreenPlayerView {
         self.apply_trim(TrimPlan::default(), cx);
     }
 
+    pub fn with_screenshot_config(
+        mut self,
+        output_dir: PathBuf,
+        settings: ScreenshotSettings,
+    ) -> Self {
+        self.output_dir = output_dir;
+        self.screenshot_settings = settings;
+        self
+    }
+
+    fn take_screenshot(&mut self, cx: &mut Context<Self>) {
+        let Some(ffmpeg) = self.ffmpeg_path.clone() else {
+            self.notice = Some("ffmpeg unavailable for frame capture.".into());
+            cx.notify();
+            return;
+        };
+        let input = self.path.clone();
+        let ts = self.state.position.max(0.0);
+        let out_dir = self.output_dir.clone();
+        let settings = self.screenshot_settings.clone();
+        self.notice = Some("Capturing still frame…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    capture_frame_screenshot(
+                        &ffmpeg, &input, ts, None, None, None, 8, false, &settings, &out_dir,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(saved) => {
+                        let name = saved
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("still.png");
+                        view.notice = Some(format!("Saved still: {name}"));
+                    }
+                    Err(e) => {
+                        view.notice = Some(format!("Still capture failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -314,6 +419,7 @@ impl FullscreenPlayerView {
             }
             "i" => self.set_trim_in(cx),
             "o" => self.set_trim_out(cx),
+            "s" => self.take_screenshot(cx),
             "h" => {
                 self.show_hud = !self.show_hud;
                 cx.notify();
@@ -360,6 +466,21 @@ impl Render for FullscreenPlayerView {
 
         let bounds_paint = self.timeline_bounds.clone();
         let bounds_click = self.timeline_bounds.clone();
+        let live_meter = self.audio_meter.as_ref().map(|meter| {
+            let sample = if !self.state.paused {
+                meter.sample_at(self.state.position).unwrap_or_default()
+            } else {
+                AudioMeterSample::default()
+            };
+            render_stereo_audio_meter(
+                sample,
+                self.peak_hold_l_db,
+                self.peak_hold_r_db,
+                theme.mono_font_family.clone(),
+                rgba(0xffffff18).into(),
+                theme.muted_foreground,
+            )
+        });
 
         div()
             .size_full()
@@ -404,6 +525,23 @@ impl Render for FullscreenPlayerView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .when_some(self.notice.clone(), |el, note| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Hsla::from(rgb(0x38bdf8)))
+                                        .child(note),
+                                )
+                            })
+                            .child(
+                                Button::new("fs-snapshot")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Snapshot [S]")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.take_screenshot(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("fs-hud-toggle")
                                     .ghost()
@@ -516,6 +654,7 @@ impl Render for FullscreenPlayerView {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when_some(live_meter, |el, meter| el.child(meter))
                     // Scrubbing timeline
                     .child(
                         div()

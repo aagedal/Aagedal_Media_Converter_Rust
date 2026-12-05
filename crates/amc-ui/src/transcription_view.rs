@@ -1,11 +1,12 @@
 use amc_core::{
-    QueueItemId, TranscriptFormat, TranscriptSegment, WhisperConfig, WhisperModel, format_duration,
-    format_txt, format_vtt,
+    BitmapSubtitleTrack, QueueItemId, SubtitleOcrConfig, TranscriptFormat, TranscriptSegment,
+    WhisperConfig, WhisperModel, format_duration, format_txt, format_vtt,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, TranscriptionError, align_segments_with_wav2vec2,
+    CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError, align_segments_with_wav2vec2,
     ffmpeg_supports_whisper, find_local_wav2vec2_model, find_local_whisper_model,
-    resolve_silero_vad_model, run_transcription,
+    list_bitmap_subtitle_tracks, resolve_silero_vad_model, run_bitmap_subtitle_ocr,
+    run_transcription,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -46,7 +47,23 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("ja", "Japanese"),
 ];
 
+const OCR_LANGUAGES: &[(&str, &str)] = &[
+    ("eng", "English"),
+    ("nor", "Norwegian"),
+    ("deu", "German"),
+    ("fra", "French"),
+    ("spa", "Spanish"),
+    ("jpn", "Japanese"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtitleToolMode {
+    Whisper,
+    BitmapOcr,
+}
+
 pub struct TranscriptionView {
+    mode: SubtitleToolMode,
     binaries: MediaBinaries,
     ffmpeg_whisper_ok: bool,
     output_dir: PathBuf,
@@ -54,6 +71,9 @@ pub struct TranscriptionView {
     selected_item_id: Option<QueueItemId>,
     custom_file_path: Option<PathBuf>,
     config: WhisperConfig,
+    ocr_language: String,
+    bitmap_tracks: Vec<BitmapSubtitleTrack>,
+    selected_bitmap_track: Option<usize>,
     cached_model_path: Option<PathBuf>,
     cached_vad_path: Option<PathBuf>,
     cached_w2v_dir: Option<PathBuf>,
@@ -95,6 +115,7 @@ impl TranscriptionView {
         let cached_vad_path = resolve_silero_vad_model(config.vad_model_path.as_deref());
         let cached_w2v_dir = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref());
         Self {
+            mode: SubtitleToolMode::Whisper,
             binaries,
             ffmpeg_whisper_ok,
             output_dir,
@@ -102,6 +123,9 @@ impl TranscriptionView {
             selected_item_id: None,
             custom_file_path: None,
             config,
+            ocr_language: "eng".to_string(),
+            bitmap_tracks: Vec::new(),
+            selected_bitmap_track: None,
             cached_model_path,
             cached_vad_path,
             cached_w2v_dir,
@@ -132,6 +156,162 @@ impl TranscriptionView {
         self.notice = None;
     }
 
+    fn scan_bitmap_tracks(&mut self, cx: &mut Context<Self>) {
+        self.bitmap_tracks.clear();
+        self.selected_bitmap_track = None;
+        let Some(input) = self.active_file() else {
+            return;
+        };
+        let ext = input
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "sup" || ext == "idx" {
+            return;
+        }
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            return;
+        };
+        let scan_gen = self.generation;
+        cx.spawn(async move |this, cx| {
+            let tracks = cx
+                .background_executor()
+                .spawn(async move { list_bitmap_subtitle_tracks(&ffprobe, &input).unwrap_or_default() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation == scan_gen {
+                    view.selected_bitmap_track = tracks.first().map(|t| t.subtitle_index);
+                    view.bitmap_tracks = tracks;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_bitmap_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(input) = self.active_file() else {
+            self.notice = Some("Select a queue clip or choose a .sup / .idx / .mkv file first.".into());
+            cx.notify();
+            return;
+        };
+        let Some(tesseract) = self.binaries.tesseract.clone() else {
+            self.notice = Some(
+                "Tesseract OCR binary not found on PATH (or configure it in Settings -> Tools)."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("subtitles");
+        let output_srt = self.output_dir.join(format!("{stem}.ocr.srt"));
+        let ffmpeg = self.binaries.ffmpeg.clone();
+        let ffprobe = self.binaries.ffprobe.clone();
+        let track_idx = self.selected_bitmap_track;
+        let ocr_cfg = SubtitleOcrConfig {
+            language: self.ocr_language.clone(),
+            trim_start: None,
+            trim_end: None,
+        };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel_flag.clone());
+        self.is_running = true;
+        self.progress = 0.02;
+        self.stage = "Starting Tesseract bitmap subtitle OCR…".into();
+        self.notice = None;
+        self.generation = self.generation.wrapping_add(1);
+        let run_gen = self.generation;
+        cx.notify();
+
+        let (tx, rx) = mpsc::channel();
+        let source_for_result = input.clone();
+        cx.spawn(async move |this, cx| {
+            let worker = cx.background_executor().spawn(async move {
+                run_bitmap_subtitle_ocr(
+                    ffmpeg.as_deref(),
+                    ffprobe.as_deref(),
+                    &tesseract,
+                    &input,
+                    track_idx,
+                    &ocr_cfg,
+                    &output_srt,
+                    cancel_flag,
+                    |prog| {
+                        let _ = tx.send(prog);
+                    },
+                )
+            });
+
+            let poll_this = this.clone();
+            let poll_task = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let mut latest = None;
+                    while let Ok(p) = rx.try_recv() {
+                        latest = Some(p);
+                    }
+                    if let Some(p) = latest {
+                        let ok = poll_this.update(cx, |view, cx| {
+                            if view.generation == run_gen {
+                                view.progress = p.fraction;
+                                view.stage = p.stage;
+                                cx.notify();
+                            }
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let result = worker.await;
+            drop(poll_task);
+
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != run_gen {
+                    return;
+                }
+                view.is_running = false;
+                view.cancel_flag = None;
+                match result {
+                    Ok(res) => {
+                        view.progress = 1.0;
+                        view.stage = format!(
+                            "OCR complete: {} cues from {} {} bitmaps",
+                            res.segments.len(),
+                            res.total_bitmap_frames,
+                            res.format.label()
+                        );
+                        view.segments = res.segments;
+                        view.last_srt_path = Some(res.srt_path.clone());
+                        view.last_output_path = Some(res.srt_path);
+                        view.result_source_path = Some(source_for_result);
+                    }
+                    Err(SubtitleOcrError::Cancelled) => {
+                        view.notice = Some("Bitmap subtitle OCR cancelled.".into());
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn sync_settings(
         &mut self,
         binaries: MediaBinaries,
@@ -151,6 +331,7 @@ impl TranscriptionView {
         self.output_dir = output_dir;
         self.config = config;
         self.refresh_model_cache();
+        self.scan_bitmap_tracks(cx);
         cx.notify();
     }
 
@@ -195,6 +376,7 @@ impl TranscriptionView {
             }
         }
         self.refresh_model_cache();
+        self.scan_bitmap_tracks(cx);
         cx.notify();
     }
 
@@ -218,6 +400,7 @@ impl TranscriptionView {
                     view.selected_item_id = None;
                     view.generation = view.generation.wrapping_add(1);
                     view.clear_transcript_results();
+                    view.scan_bitmap_tracks(cx);
                     cx.notify();
                 });
             }
@@ -592,15 +775,32 @@ impl Render for TranscriptionView {
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Whisper Local Speech-to-Text Transcription"),
+                                    .child(match self.mode {
+                                        SubtitleToolMode::Whisper => {
+                                            "Whisper Local Speech-to-Text Transcription"
+                                        }
+                                        SubtitleToolMode::BitmapOcr => {
+                                            "Bitmap Subtitle OCR (Blu-ray PGS & DVD VOBSUB → SRT)"
+                                        }
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme_muted)
-                                    .child(format!(
-                                        "Active clip: {active_name}  ·  Binary: {whisper_label}"
-                                    )),
+                                    .child(match self.mode {
+                                        SubtitleToolMode::Whisper => format!(
+                                            "Active clip: {active_name}  ·  Binary: {whisper_label}"
+                                        ),
+                                        SubtitleToolMode::BitmapOcr => format!(
+                                            "Active file: {active_name}  ·  Tesseract: {}",
+                                            self.binaries
+                                                .tesseract
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| "Not found on PATH".into())
+                                        ),
+                                    }),
                             ),
                     )
                     .child(
@@ -608,6 +808,37 @@ impl Render for TranscriptionView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child({
+                                let b = Button::new("tr-mode-whisper")
+                                    .xsmall()
+                                    .disabled(self.is_running)
+                                    .label("Speech (Whisper)");
+                                let b = if self.mode == SubtitleToolMode::Whisper {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.mode = SubtitleToolMode::Whisper;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let b = Button::new("tr-mode-ocr")
+                                    .xsmall()
+                                    .disabled(self.is_running)
+                                    .label("Bitmap OCR (PGS/VOBSUB)");
+                                let b = if self.mode == SubtitleToolMode::BitmapOcr {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.mode = SubtitleToolMode::BitmapOcr;
+                                    this.scan_bitmap_tracks(cx);
+                                    cx.notify();
+                                }))
+                            })
                             .child(
                                 Button::new("tr-pick-file")
                                     .outline()
@@ -665,6 +896,7 @@ impl Render for TranscriptionView {
                                     this.custom_file_path = None;
                                     this.generation = this.generation.wrapping_add(1);
                                     this.clear_transcript_results();
+                                    this.scan_bitmap_tracks(cx);
                                 }
                                 cx.notify();
                             }))
@@ -696,8 +928,175 @@ impl Render for TranscriptionView {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    // Settings card
-                    .child(
+                    // Bitmap OCR settings card (when in Bitmap OCR mode)
+                    .when(self.mode == SubtitleToolMode::BitmapOcr, |el| {
+                        let tesseract_ok = self.binaries.tesseract.is_some();
+                        let ext = active_path
+                            .as_ref()
+                            .and_then(|p| p.extension())
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let is_standalone = ext == "sup" || ext == "idx";
+                        el.child(
+                            div()
+                                .w_full()
+                                .p_4()
+                                .rounded(px(12.0))
+                                .bg(rgb(0x1a1c23))
+                                .border_1()
+                                .border_color(rgba(0xffffff16))
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w(px(105.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("OCR Language:"),
+                                        )
+                                        .children(OCR_LANGUAGES.iter().copied().map(|(code, label)| {
+                                            let active = self.ocr_language == code;
+                                            let b = Button::new(SharedString::from(format!(
+                                                "ocr-lang-{code}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(self.is_running)
+                                            .label(label);
+                                            let b = if active { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ocr_language = code.to_string();
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w(px(105.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("Bitmap Track:"),
+                                        )
+                                        .when(is_standalone, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x86efac))
+                                                    .child(format!(
+                                                        "Standalone .{ext} subtitle file ready"
+                                                    )),
+                                            )
+                                        })
+                                        .when(!is_standalone && self.bitmap_tracks.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("No embedded PGS/VOBSUB tracks found (choose a Blu-ray/DVD MKV or standalone .sup / .idx file)"),
+                                            )
+                                        })
+                                        .when(!is_standalone && !self.bitmap_tracks.is_empty(), |row| {
+                                            row.children(self.bitmap_tracks.iter().map(|t| {
+                                                let sidx = t.subtitle_index;
+                                                let active = self.selected_bitmap_track == Some(sidx);
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "ocr-trk-{sidx}"
+                                                )))
+                                                .xsmall()
+                                                .disabled(self.is_running)
+                                                .label(t.display_label());
+                                                let b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_bitmap_track = Some(sidx);
+                                                    cx.notify();
+                                                }))
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("ocr-start")
+                                                .primary()
+                                                .small()
+                                                .disabled(
+                                                    self.is_running
+                                                        || !tesseract_ok
+                                                        || active_path.is_none()
+                                                        || (!is_standalone
+                                                            && self.bitmap_tracks.is_empty()),
+                                                )
+                                                .label("Run Bitmap Subtitle OCR → SRT")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_bitmap_ocr(cx);
+                                                })),
+                                        )
+                                        .when(self.is_running, |row| {
+                                            row.child(
+                                                Button::new("ocr-cancel")
+                                                    .danger()
+                                                    .small()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_transcription(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .when(can_attach, |row| {
+                                            let id = selected_id.unwrap();
+                                            let srt = self.last_srt_path.clone().unwrap();
+                                            row.child(
+                                                Button::new("ocr-attach")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Attach SRT to Queue Item")
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(TranscriptionEvent::AttachSubtitle {
+                                                            item_id: id,
+                                                            srt_path: srt.clone(),
+                                                        });
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .when(self.is_running || self.progress > 0.0, |card| {
+                                    card.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child(self.stage.clone()),
+                                            )
+                                            .child(Progress::new("ocr-progress").value(
+                                                (self.progress * 100.0).clamp(0.0, 100.0) as f32,
+                                            )),
+                                    )
+                                }),
+                        )
+                    })
+                    // Settings card (Whisper mode)
+                    .when(self.mode == SubtitleToolMode::Whisper, |el| {
+                        el.child(
                         div()
                             .w_full()
                             .p_4()
@@ -1020,7 +1419,8 @@ impl Render for TranscriptionView {
                                         ),
                                 )
                             }),
-                    )
+                        )
+                    })
                     // Results card
                     .when(!self.segments.is_empty() || self.last_output_path.is_some(), |el| {
                         let out_lbl = self

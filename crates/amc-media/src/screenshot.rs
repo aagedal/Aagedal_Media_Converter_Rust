@@ -1,0 +1,214 @@
+use amc_core::{
+    AudioMeterTrack, CropRect, MediaAdjustments, ScreenshotFormat, ScreenshotSettings,
+    generate_frame_screenshot_path,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ScreenshotError {
+    #[error("Failed to spawn ffmpeg: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("FFmpeg frame capture failed: {0}")]
+    CaptureFailed(String),
+    #[error("Audio meter extraction returned no audio")]
+    NoAudio,
+}
+
+/// Captures a full-resolution still image at `timestamp_secs` using FFmpeg,
+/// honoring active crop and picture adjustments and choosing the configured bit-depth format.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_frame_screenshot(
+    ffmpeg_path: &Path,
+    input: &Path,
+    timestamp_secs: f64,
+    source_dimensions: Option<(u32, u32)>,
+    crop: Option<&CropRect>,
+    adjustments: Option<&MediaAdjustments>,
+    bit_depth: u8,
+    has_alpha: bool,
+    settings: &ScreenshotSettings,
+    output_dir: &Path,
+) -> Result<PathBuf, ScreenshotError> {
+    fs::create_dir_all(output_dir)?;
+
+    let preferred_format = settings.resolve_format(bit_depth, has_alpha);
+    let mut vf_parts: Vec<String> = Vec::new();
+    if let Some(c) = crop
+        && let Some(filter) = c.to_ffmpeg_filter(source_dimensions)
+    {
+        vf_parts.push(filter);
+    }
+    if let Some(adj) = adjustments {
+        // Apply still-frame visual adjustments (deinterlace, rotation, flip)
+        if adj.deinterlace {
+            vf_parts.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".into());
+        }
+        if let Some(rot) = adj.rotation.ffmpeg_filter() {
+            vf_parts.push(rot.into());
+        }
+        if adj.flip_horizontal {
+            vf_parts.push("hflip".into());
+        }
+        if adj.flip_vertical {
+            vf_parts.push("vflip".into());
+        }
+    }
+
+    let run_with_format = |fmt: ScreenshotFormat| -> Result<PathBuf, ScreenshotError> {
+        let out_path = generate_frame_screenshot_path(output_dir, input, timestamp_secs, fmt);
+        let mut cmd = Command::new(ffmpeg_path);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+        let ts = timestamp_secs.max(0.0);
+        if ts > 0.001 {
+            cmd.args(["-ss", &format!("{ts:.3}")]);
+        }
+        cmd.arg("-i").arg(input);
+        if !vf_parts.is_empty() {
+            cmd.args(["-vf", &vf_parts.join(",")]);
+        }
+        cmd.args(["-frames:v", "1"]);
+        cmd.args(fmt.ffmpeg_encoder_args());
+        cmd.arg(&out_path);
+        cmd.stdin(Stdio::null());
+
+        let out = cmd.output()?;
+        if !out.status.success() || !out_path.is_file() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(ScreenshotError::CaptureFailed(if err.is_empty() {
+                format!("ffmpeg exited with {}", out.status)
+            } else {
+                err
+            }));
+        }
+        Ok(out_path)
+    };
+
+    match run_with_format(preferred_format) {
+        Ok(path) => Ok(path),
+        Err(_) if preferred_format != ScreenshotFormat::Png => {
+            // Gracefully fall back to PNG if an optional encoder (e.g. libjxl / libaom-av1) is missing.
+            run_with_format(ScreenshotFormat::Png)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Extracts a lightweight stereo 50ms-bucketed dBFS RMS/Peak track for playhead-synchronized
+/// live VU metering in `MpvPreviewView` and `FullscreenPlayerView`.
+pub fn extract_audio_meter_track(
+    ffmpeg_path: &Path,
+    input: &Path,
+    bucket_ms: u32,
+) -> Result<AudioMeterTrack, ScreenshotError> {
+    const SAMPLE_RATE: u32 = 8000;
+    let out = Command::new(ffmpeg_path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-i",
+        ])
+        .arg(input)
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-t",
+            "14400", // Cap at 4 hours to bound memory
+            "-ac",
+            "2",
+            "-ar",
+            &SAMPLE_RATE.to_string(),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+
+    if out.stdout.is_empty() {
+        return Err(ScreenshotError::NoAudio);
+    }
+    let track = AudioMeterTrack::from_stereo_s16le_pcm(&out.stdout, SAMPLE_RATE, bucket_ms);
+    if track.is_empty() {
+        return Err(ScreenshotError::NoAudio);
+    }
+    Ok(track)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binaries::MediaBinaries;
+
+    #[test]
+    fn captures_still_screenshot_and_extracts_audio_meter_track() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("sample.mp4");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.5:size=320x240:rate=25",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let still = capture_frame_screenshot(
+            &ffmpeg,
+            &clip,
+            0.5,
+            Some((320, 240)),
+            None,
+            None,
+            8,
+            false,
+            &ScreenshotSettings::default(),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(still.is_file());
+        let png = fs::read(&still).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+
+        let meter = extract_audio_meter_track(&ffmpeg, &clip, 50).unwrap();
+        assert!(meter.samples.len() >= 25);
+        let sample = meter.sample_at(0.5).unwrap();
+        assert!(
+            sample.left_peak_db > -30.0 && sample.left_peak_db <= 0.0,
+            "unexpected left_peak_db: {}",
+            sample.left_peak_db
+        );
+        assert!(
+            sample.right_peak_db > -30.0 && sample.right_peak_db <= 0.0,
+            "unexpected right_peak_db: {}",
+            sample.right_peak_db
+        );
+    }
+}

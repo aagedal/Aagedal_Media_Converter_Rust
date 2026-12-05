@@ -2,6 +2,7 @@ use crate::capture::CaptureSettings;
 use crate::filename::DEFAULT_FILENAME_TEMPLATE;
 use crate::metadata_edit::MetadataSidecarFormat;
 use crate::preset::{ExportPreset, PresetOptions};
+use crate::screenshot::ScreenshotSettings;
 use crate::transcription::{TranscriptFormat, WhisperModel};
 use crate::upload::RcloneConfig;
 use directories::{ProjectDirs, UserDirs};
@@ -71,6 +72,12 @@ pub struct PostConversionSettings {
     pub record_encode_history: bool,
     #[serde(default = "default_true")]
     pub auto_save_session: bool,
+    #[serde(default = "default_true")]
+    pub prevent_sleep_during_conversion: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    #[serde(default)]
+    pub auto_clear_completed: bool,
 }
 
 impl Default for PostConversionSettings {
@@ -81,6 +88,9 @@ impl Default for PostConversionSettings {
             sidecar_format: MetadataSidecarFormat::Json,
             record_encode_history: true,
             auto_save_session: true,
+            prevent_sleep_during_conversion: true,
+            notify_on_complete: true,
+            auto_clear_completed: false,
         }
     }
 }
@@ -179,15 +189,25 @@ pub struct AppSettings {
     #[serde(default)]
     pub rclone_path_override: Option<PathBuf>,
     #[serde(default)]
+    pub tesseract_path_override: Option<PathBuf>,
+    #[serde(default = "default_ocr_language")]
+    pub ocr_language: String,
+    #[serde(default)]
     pub rclone: RcloneConfig,
     #[serde(default)]
     pub capture: CaptureSettings,
+    #[serde(default)]
+    pub screenshot: ScreenshotSettings,
     #[serde(default)]
     pub post_conversion: PostConversionSettings,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ocr_language() -> String {
+    "eng".to_string()
 }
 
 fn default_whisper_language() -> String {
@@ -236,8 +256,11 @@ impl Default for AppSettings {
             wav2vec2_enabled: false,
             wav2vec2_model_dir: None,
             rclone_path_override: None,
+            tesseract_path_override: None,
+            ocr_language: default_ocr_language(),
             rclone: RcloneConfig::default(),
             capture: CaptureSettings::default(),
+            screenshot: ScreenshotSettings::default(),
             post_conversion: PostConversionSettings::default(),
         }
     }

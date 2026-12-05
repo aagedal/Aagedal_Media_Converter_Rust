@@ -19,6 +19,7 @@ pub struct MediaBinaries {
     pub yt_dlp: Option<PathBuf>,
     pub whisper: Option<PathBuf>,
     pub rclone: Option<PathBuf>,
+    pub tesseract: Option<PathBuf>,
     pub silero_vad: Option<PathBuf>,
 }
 
@@ -74,6 +75,11 @@ impl MediaBinaries {
                 "AMC_RCLONE_PATH",
                 settings.rclone_path_override.as_deref(),
             ),
+            tesseract: resolve_binary(
+                "tesseract",
+                "AMC_TESSERACT_PATH",
+                settings.tesseract_path_override.as_deref(),
+            ),
             silero_vad: resolve_silero_vad_model(settings.silero_vad_model_override.as_deref()),
         }
     }
@@ -97,6 +103,7 @@ impl MediaBinaries {
                 None,
             ),
             rclone: resolve_binary("rclone", "AMC_RCLONE_PATH", None),
+            tesseract: resolve_binary("tesseract", "AMC_TESSERACT_PATH", None),
             silero_vad: resolve_silero_vad_model(None),
         }
     }
