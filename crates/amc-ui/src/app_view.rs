@@ -1,6 +1,9 @@
 use crate::analytics_view::{AnalyticsEvent, AnalyticsItemOption, AnalyticsView};
+use crate::camera_card_view::{CameraCardEvent, CameraCardImportView};
+use crate::capture_view::{CaptureEvent, CaptureView};
 use crate::download_view::{DownloadEvent, DownloadView};
 use crate::fullscreen_player::FullscreenPlayerView;
+use crate::group_card::{GroupCardCallbacks, render_group_card};
 use crate::merge_view::{MergeEvent, MergeView};
 use crate::metadata_view::{
     MetadataViewState, MetadataViewerCallbacks, render_metadata_viewer,
@@ -13,18 +16,20 @@ use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
-    ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodingSpeed,
-    ExportPreset, FfmpegCommandBuilder, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
-    LoudnessConfig, LoudnessTarget, MergeClip, MetadataEdits, MxfWrapperMode, ProResProfile,
-    ProxyCodec, ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
+    ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodingGroup,
+    EncodingGroupId, EncodingSpeed, ExportPreset, FfmpegCommandBuilder, GroupSortMode,
+    HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile, LoudnessConfig, LoudnessTarget,
+    MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, ProResProfile, ProxyCodec,
+    ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
     SubtitleAttachment, SubtitleMode, TrimPlan, TvFramerateMode, TvResolutionLimit, WaveformColor,
     WaveformResolution, WaveformStyle, WhisperConfig, detect_image_sequence, format_bytes,
-    format_duration, validate_timecode,
+    format_duration, is_camera_card_directory, validate_timecode,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
-    extract_thumbnail_png, is_supported_media_file, probe_file_with_bmx, rewrap_mxf_in_place,
-    run_conversion, run_dcp_package, run_image_sequence_export, run_imf_package,
+    extract_thumbnail_png, is_supported_media_file, probe_file, probe_file_with_bmx,
+    rewrap_mxf_in_place, run_conversion, run_dcp_package, run_image_sequence_export,
+    run_imf_package, run_merge_with_bmx,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -34,6 +39,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -42,6 +48,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Queue,
+    CameraCard,
+    Capture,
     Merge,
     Analytics,
     Transcribe,
@@ -56,8 +64,10 @@ pub struct ConverterAppView {
     settings: AppSettings,
     selected_preset: ExportPreset,
     items: Vec<QueueItem>,
+    groups: Vec<EncodingGroup>,
     thumbnails: HashMap<QueueItemId, Arc<RenderImage>>,
     selected_item_id: Option<QueueItemId>,
+    selected_group_id: Option<EncodingGroupId>,
     is_converting: bool,
     cancel_flag: Option<CancelFlag>,
     active_page: ActivePage,
@@ -66,6 +76,8 @@ pub struct ConverterAppView {
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
     metadata_view: MetadataViewState,
+    camera_card_view: Entity<CameraCardImportView>,
+    capture_view: Entity<CaptureView>,
     analytics_view: Entity<AnalyticsView>,
     merge_view: Entity<MergeView>,
     transcription_view: Entity<TranscriptionView>,
@@ -78,6 +90,7 @@ pub struct ConverterAppView {
     status_notice: Option<String>,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
+    group_name_input: Entity<InputState>,
     meta_title_input: Entity<InputState>,
     meta_artist_input: Entity<InputState>,
     meta_album_input: Entity<InputState>,
@@ -99,6 +112,10 @@ impl ConverterAppView {
             SettingsView::new(settings.clone(), binaries.clone(), libmpv_ok, window, cx)
         });
         let analytics_view = cx.new(|cx| AnalyticsView::new(binaries.clone(), cx));
+        let camera_card_view =
+            cx.new(|cx| CameraCardImportView::new(binaries.clone(), window, cx));
+        let capture_view =
+            cx.new(|cx| CaptureView::new(binaries.clone(), settings.capture.clone(), cx));
         let merge_view = cx.new(|cx| {
             MergeView::new(
                 binaries.clone(),
@@ -145,6 +162,8 @@ impl ConverterAppView {
         });
         let output_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
+        let group_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Group master name…"));
         let meta_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title tag…"));
         let meta_artist_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Artist / Author…"));
@@ -159,13 +178,13 @@ impl ConverterAppView {
         let mpv_sub = cx.subscribe(&mpv_preview, |this, _, event: &MpvPreviewEvent, cx| {
             match event {
                 MpvPreviewEvent::TrimChanged { item_id, trim } => {
-                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                    if let Some(item) = this.find_item_mut(*item_id) {
                         item.trim = trim.clone();
                         cx.notify();
                     }
                 }
                 MpvPreviewEvent::CropChanged { item_id, crop } => {
-                    if let Some(item) = this.items.iter_mut().find(|i| i.id == *item_id) {
+                    if let Some(item) = this.find_item_mut(*item_id) {
                         item.crop = crop.clone();
                         cx.notify();
                     }
@@ -246,6 +265,58 @@ impl ConverterAppView {
             MergeEvent::RequestSyncFromQueue => {
                 this.sync_merge_clips_from_queue(cx);
             }
+            MergeEvent::RequestOpenCameraCard => {
+                let bins = this.binaries.clone();
+                this.camera_card_view.update(cx, |cv, cx| {
+                    cv.sync_binaries(bins, cx);
+                });
+                this.active_page = ActivePage::CameraCard;
+                cx.notify();
+            }
+            MergeEvent::SaveGroupEdits {
+                group_id,
+                clips,
+                master_name,
+            } => {
+                if let Some(group) = this.groups.iter_mut().find(|g| g.id == *group_id) {
+                    let old_items = std::mem::take(&mut group.items);
+                    let mut rebuilt = Vec::with_capacity(clips.len());
+                    for mc in clips {
+                        let mut item = old_items
+                            .iter()
+                            .find(|i| i.id == mc.id)
+                            .or_else(|| old_items.iter().find(|i| i.source_path == mc.path))
+                            .cloned()
+                            .unwrap_or_else(|| QueueItem::new(mc.path.clone()));
+                        item.id = mc.id;
+                        item.trim = mc.trim.clone();
+                        item.reset();
+                        rebuilt.push(item);
+                    }
+                    group.items = rebuilt;
+                    if !master_name.trim().is_empty() {
+                        group.name = master_name.clone();
+                    }
+                    group.normalize_sequential_naming();
+                    group.reset();
+                    let new_ids: Vec<QueueItemId> = group
+                        .items
+                        .iter()
+                        .filter(|i| !i.metadata_loaded)
+                        .map(|i| i.id)
+                        .collect();
+                    this.status_notice = Some(format!(
+                        "Updated group \"{}\" ({} clips).",
+                        group.name,
+                        group.items.len()
+                    ));
+                    for id in new_ids {
+                        this.spawn_probe_and_thumbnail(id, cx);
+                    }
+                }
+                this.active_page = ActivePage::Queue;
+                cx.notify();
+            }
             MergeEvent::Completed(path) => {
                 this.status_notice = Some(format!(
                     "Merged clip saved: {}",
@@ -265,6 +336,148 @@ impl ConverterAppView {
                 cx.notify();
             }
         });
+
+        let camera_card_sub = cx.subscribe_in(
+            &camera_card_view,
+            window,
+            |this, _, event: &CameraCardEvent, window, cx| match event {
+                CameraCardEvent::OpenInTimeline {
+                    clips,
+                    master_name,
+                    preset,
+                    preferred_mode,
+                } => {
+                    let bins = this.binaries.clone();
+                    let out_dir = this.settings.output_dir.clone();
+                    let opts = this.settings.preset_options.clone();
+                    let clips = clips.clone();
+                    let master_name = master_name.clone();
+                    let preset = *preset;
+                    let preferred_mode = *preferred_mode;
+                    this.merge_view.update(cx, |mv, cx| {
+                        mv.sync_config(bins, out_dir, opts, cx);
+                        mv.load_from_camera_card(
+                            clips,
+                            master_name,
+                            preset,
+                            preferred_mode,
+                            window,
+                            cx,
+                        );
+                    });
+                    this.active_page = ActivePage::Merge;
+                    cx.notify();
+                }
+                CameraCardEvent::ImportAsGroups {
+                    groups: incoming,
+                    preset,
+                    concat_enabled,
+                } => {
+                    let count = incoming.len();
+                    let mut first_gid = None;
+                    let mut probe_ids = Vec::new();
+                    for (name, paths) in incoming {
+                        let items: Vec<QueueItem> =
+                            paths.iter().cloned().map(QueueItem::new).collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        for it in &items {
+                            probe_ids.push(it.id);
+                        }
+                        let mut grp = EncodingGroup::new(name, items);
+                        grp.preset = Some(*preset);
+                        grp.concat_enabled = *concat_enabled;
+                        if first_gid.is_none() {
+                            first_gid = Some(grp.id);
+                        }
+                        this.groups.push(grp);
+                    }
+                    for id in probe_ids {
+                        this.spawn_probe_and_thumbnail(id, cx);
+                    }
+                    if let Some(gid) = first_gid {
+                        this.select_group(gid, window, cx);
+                    }
+                    this.status_notice = Some(format!(
+                        "Imported {count} encoding group(s) from memory card."
+                    ));
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                CameraCardEvent::ImportToQueue { paths } => {
+                    this.enqueue_paths(paths.clone(), cx);
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                CameraCardEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            },
+        );
+
+        let capture_sub = cx.subscribe_in(
+            &capture_view,
+            window,
+            |this, _, event: &CaptureEvent, window, cx| match event {
+                CaptureEvent::EnqueueRecording(path) => {
+                    this.enqueue_paths(vec![path.clone()], cx);
+                    this.status_notice = Some(format!(
+                        "Added screen capture to queue: {}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("recording")
+                    ));
+                    cx.notify();
+                }
+                CaptureEvent::OpenInTimeline(path) => {
+                    let meta = this
+                        .binaries
+                        .ffprobe
+                        .as_deref()
+                        .and_then(|p| probe_file(p, path).ok());
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("ScreenCapture")
+                        .to_string();
+                    let clip = MergeClip::from_metadata(
+                        uuid::Uuid::new_v4(),
+                        path.clone(),
+                        TrimPlan::default(),
+                        meta.as_ref(),
+                    );
+                    let bins = this.binaries.clone();
+                    let out_dir = this.settings.output_dir.clone();
+                    let opts = this.settings.preset_options.clone();
+                    this.merge_view.update(cx, |mv, cx| {
+                        mv.sync_config(bins, out_dir, opts, cx);
+                        mv.load_from_camera_card(
+                            vec![clip],
+                            stem,
+                            ExportPreset::H264,
+                            amc_core::MergeMode::StreamCopy,
+                            window,
+                            cx,
+                        );
+                    });
+                    this.active_page = ActivePage::Merge;
+                    cx.notify();
+                }
+                CaptureEvent::SettingsChanged(cap_settings) => {
+                    this.settings.capture = cap_settings.clone();
+                    let _ = this.settings.save();
+                }
+                CaptureEvent::RecordingStateChanged { .. } => {
+                    cx.notify();
+                }
+                CaptureEvent::Close => {
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            },
+        );
 
         let transcription_sub = cx.subscribe(
             &transcription_view,
@@ -382,6 +595,26 @@ impl ConverterAppView {
                 }
             });
 
+        let group_name_sub =
+            cx.subscribe_in(&group_name_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input {
+                    return;
+                }
+                if matches!(event, InputEvent::Change)
+                    && let Some(gid) = this.selected_group_id
+                    && let Some(grp) = this.groups.iter_mut().find(|g| g.id == gid)
+                {
+                    let raw = state.read(cx).value().trim().to_string();
+                    if !raw.is_empty() {
+                        grp.name = raw;
+                        if grp.sequential_naming_enabled {
+                            grp.normalize_sequential_naming();
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+
         let meta_title_sub =
             cx.subscribe_in(&meta_title_input, window, |this, state, event, _, cx| {
                 if this.syncing_output_input || !matches!(event, InputEvent::Change) {
@@ -461,8 +694,10 @@ impl ConverterAppView {
             settings,
             selected_preset,
             items: Vec::new(),
+            groups: Vec::new(),
             thumbnails: HashMap::new(),
             selected_item_id: None,
+            selected_group_id: None,
             is_converting: false,
             cancel_flag: None,
             active_page: ActivePage::Queue,
@@ -471,6 +706,8 @@ impl ConverterAppView {
             show_watch_drawer: false,
             show_all_item_overrides: false,
             metadata_view: MetadataViewState::default(),
+            camera_card_view,
+            capture_view,
             analytics_view,
             merge_view,
             transcription_view,
@@ -483,6 +720,7 @@ impl ConverterAppView {
             status_notice: None,
             mpv_preview,
             output_name_input,
+            group_name_input,
             meta_title_input,
             meta_artist_input,
             meta_album_input,
@@ -495,10 +733,13 @@ impl ConverterAppView {
                 settings_sub,
                 analytics_sub,
                 merge_sub,
+                camera_card_sub,
+                capture_sub,
                 transcription_sub,
                 upload_sub,
                 download_sub,
                 input_sub,
+                group_name_sub,
                 meta_title_sub,
                 meta_artist_sub,
                 meta_album_sub,
@@ -677,6 +918,13 @@ impl ConverterAppView {
         self.merge_view.update(cx, |mv, cx| {
             mv.sync_config(bins.clone(), out_dir.clone(), preset_opts, cx);
         });
+        self.camera_card_view.update(cx, |cv, cx| {
+            cv.sync_binaries(bins.clone(), cx);
+        });
+        let cap_settings = self.settings.capture.clone();
+        self.capture_view.update(cx, |cv, cx| {
+            cv.sync_config(bins.clone(), cap_settings, cx);
+        });
         self.upload_view.update(cx, |uv, cx| {
             uv.sync_config(bins.clone(), rclone_cfg, cx);
         });
@@ -849,10 +1097,9 @@ impl ConverterAppView {
 
     fn select_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_item_id = Some(id);
+        self.selected_group_id = None;
         let (stem, title, artist, album, copyright, comment, tc) = self
-            .items
-            .iter()
-            .find(|i| i.id == id)
+            .find_item(id)
             .map(|i| {
                 let e = i.metadata_edits.as_ref();
                 (
@@ -906,12 +1153,12 @@ impl ConverterAppView {
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        // Expand dropped folders into supported media files (up to depth 2) while keeping direct files as-is.
+        // Expand dropped folders into supported media files (up to depth 6) while keeping direct files as-is.
         fn collect_media_paths(path: PathBuf, depth: usize, out: &mut Vec<PathBuf>) {
             if path.is_file() {
                 out.push(path);
             } else if path.is_dir()
-                && depth < 2
+                && depth < 6
                 && let Ok(entries) = std::fs::read_dir(&path)
             {
                 let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -954,13 +1201,219 @@ impl ConverterAppView {
         cx.notify();
     }
 
-    fn spawn_probe_and_thumbnail(&self, id: QueueItemId, cx: &mut Context<Self>) {
-        let Some(path) = self
+    fn find_item(&self, id: QueueItemId) -> Option<&QueueItem> {
+        self.items.iter().find(|i| i.id == id).or_else(|| {
+            self.groups
+                .iter()
+                .flat_map(|g| g.items.iter())
+                .find(|i| i.id == id)
+        })
+    }
+
+    fn find_item_mut(&mut self, id: QueueItemId) -> Option<&mut QueueItem> {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            return Some(item);
+        }
+        self.groups
+            .iter_mut()
+            .flat_map(|g| g.items.iter_mut())
+            .find(|i| i.id == id)
+    }
+
+    fn select_group(&mut self, gid: EncodingGroupId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_group_id = Some(gid);
+        self.selected_item_id = None;
+        if let Some(name) = self
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .map(|g| g.name.clone())
+        {
+            self.syncing_output_input = true;
+            self.group_name_input.update(cx, |input, cx| {
+                input.set_value(name, window, cx);
+            });
+            self.syncing_output_input = false;
+        }
+        cx.notify();
+    }
+
+    fn create_group_from_queue_or_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_converting {
+            return;
+        }
+        // If there are waiting standalone items, bundle them into a new Encoding Group!
+        let waiting_count = self
             .items
             .iter()
-            .find(|i| i.id == id)
-            .map(|i| i.source_path.clone())
-        else {
+            .filter(|i| i.status == ConversionStatus::Waiting)
+            .count();
+        if waiting_count > 0 {
+            let mut moved = Vec::new();
+            let mut remaining = Vec::new();
+            for item in std::mem::take(&mut self.items) {
+                if item.status == ConversionStatus::Waiting {
+                    moved.push(item);
+                } else {
+                    remaining.push(item);
+                }
+            }
+            self.items = remaining;
+            let idx = self.groups.len() + 1;
+            let name = format!("Group {idx}");
+            let grp = EncodingGroup::new(name.clone(), moved);
+            let gid = grp.id;
+            self.groups.push(grp);
+            self.select_group(gid, window, cx);
+            self.status_notice = Some(format!(
+                "Created encoding group \"{name}\" from {waiting_count} waiting clip(s)."
+            ));
+            cx.notify();
+            return;
+        }
+
+        // Otherwise prompt for files to create a fresh group
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Select Files for New Encoding Group")
+                        .pick_files()
+                })
+                .await;
+            if let Some(paths) = picked
+                && !paths.is_empty()
+            {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    let items: Vec<QueueItem> = paths.into_iter().map(QueueItem::new).collect();
+                    let ids: Vec<QueueItemId> = items.iter().map(|i| i.id).collect();
+                    let idx = view.groups.len() + 1;
+                    let grp = EncodingGroup::new(format!("Group {idx}"), items);
+                    let gid = grp.id;
+                    view.groups.push(grp);
+                    for id in ids {
+                        view.spawn_probe_and_thumbnail(id, cx);
+                    }
+                    view.select_group(gid, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn add_paths_to_group(&mut self, gid: EncodingGroupId, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut expanded = Vec::new();
+        for p in paths {
+            if p.is_file() {
+                expanded.push(p);
+            } else if p.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&p)
+            {
+                let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                kids.sort();
+                for k in kids {
+                    if k.is_file() && is_supported_media_file(&k) {
+                        expanded.push(k);
+                    }
+                }
+            }
+        }
+        let mut added_ids = Vec::new();
+        if let Some(grp) = self.groups.iter_mut().find(|g| g.id == gid) {
+            for p in expanded {
+                if grp.items.iter().any(|i| i.source_path == p) {
+                    continue;
+                }
+                let item = QueueItem::new(p);
+                added_ids.push(item.id);
+                grp.items.push(item);
+            }
+            if grp.sequential_naming_enabled {
+                grp.normalize_sequential_naming();
+            }
+        }
+        for id in added_ids {
+            self.spawn_probe_and_thumbnail(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_add_files_to_group_dialog(&mut self, gid: EncodingGroupId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Add Files to Encoding Group")
+                        .pick_files()
+                })
+                .await;
+            if let Some(paths) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.add_paths_to_group(gid, paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_group_in_timeline(
+        &mut self,
+        gid: EncodingGroupId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(grp) = self.groups.iter().find(|g| g.id == gid) else {
+            return;
+        };
+        let clips = grp.to_merge_clips();
+        let name = grp.name.clone();
+        let preset = grp.effective_preset(self.selected_preset);
+        let compat = grp.merge_compatibility();
+        let preferred_mode = if preset == ExportPreset::StreamCopy && compat.is_compatible() {
+            amc_core::MergeMode::StreamCopy
+        } else {
+            amc_core::MergeMode::Reencode
+        };
+        let target_preset = if preset == ExportPreset::StreamCopy {
+            ExportPreset::H264
+        } else {
+            preset
+        };
+        let bins = self.binaries.clone();
+        let out_dir = self.settings.output_dir.clone();
+        let opts = self.settings.preset_options.clone();
+        self.merge_view.update(cx, |mv, cx| {
+            mv.sync_config(bins, out_dir, opts, cx);
+            mv.load_from_group(gid, clips, name, target_preset, preferred_mode, window, cx);
+        });
+        self.active_page = ActivePage::Merge;
+        cx.notify();
+    }
+
+    fn reveal_path_on_disk(path: &std::path::Path) {
+        let dir = path.parent().unwrap_or(path);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .args(["-R", &path.to_string_lossy()])
+                .spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer")
+                .args(["/select,", &path.to_string_lossy()])
+                .spawn();
+        }
+    }
+
+    fn spawn_probe_and_thumbnail(&self, id: QueueItemId, cx: &mut Context<Self>) {
+        let Some(path) = self.find_item(id).map(|i| i.source_path.clone()) else {
             return;
         };
 
@@ -985,7 +1438,7 @@ impl ConverterAppView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if let Some(item) = view.items.iter_mut().find(|i| i.id == id) {
+                if let Some(item) = view.find_item_mut(id) {
                     if item.audio_routing.is_none()
                         && let Some(ref m) = meta
                         && !m.audio_streams.is_empty()
@@ -1125,7 +1578,7 @@ impl ConverterAppView {
     fn preview_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
         self.select_item(id, window, cx);
         self.show_inspector = true;
-        if let Some(item) = self.items.iter().find(|i| i.id == id) {
+        if let Some(item) = self.find_item(id) {
             let path = item.source_path.clone();
             let fps = item
                 .metadata
@@ -1246,28 +1699,12 @@ impl ConverterAppView {
             .items
             .iter()
             .map(|item| {
-                let dims = item
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.primary_video())
-                    .and_then(|v| v.oriented_dimensions());
-                MergeClip {
-                    id: item.id,
-                    path: item.source_path.clone(),
-                    trim: item.trim.clone(),
-                    source_duration: item.metadata.as_ref().and_then(|m| m.duration),
-                    has_video: item
-                        .metadata
-                        .as_ref()
-                        .map(|m| m.has_video())
-                        .unwrap_or(true),
-                    has_audio: item
-                        .metadata
-                        .as_ref()
-                        .map(|m| m.has_audio())
-                        .unwrap_or(true),
-                    dimensions: dims,
-                }
+                MergeClip::from_metadata(
+                    item.id,
+                    item.source_path.clone(),
+                    item.trim.clone(),
+                    item.metadata.as_ref(),
+                )
             })
             .collect();
         let bins = self.binaries.clone();
@@ -1335,7 +1772,8 @@ impl ConverterAppView {
             return;
         };
         let bmxtranswrap_path = self.binaries.bmxtranswrap.clone();
-        if !QueueState::has_waiting(&self.items) {
+        let has_waiting_groups = self.groups.iter().any(|g| g.has_waiting_work());
+        if !QueueState::has_waiting(&self.items) && !has_waiting_groups {
             return;
         }
 
@@ -1351,53 +1789,178 @@ impl ConverterAppView {
                     break;
                 }
 
+                // 1. Execute any waiting concat-mode Encoding Groups first
+                let next_concat_group = this
+                    .update(cx, |view, cx| {
+                        let out_dir = view.settings.output_dir.clone();
+                        let global_preset = view.selected_preset;
+                        let options = view.settings.preset_options.clone();
+                        let overwrite = view.settings.overwrite_existing;
+                        let grp = view.groups.iter_mut().find(|g| {
+                            g.concat_enabled
+                                && !g.items.is_empty()
+                                && g.status == ConversionStatus::Waiting
+                        })?;
+                        let plan = grp.build_merge_plan(&out_dir, global_preset, &options, overwrite);
+                        let gid = grp.id;
+                        let upload = grp.upload_enabled;
+                        grp.status = ConversionStatus::Converting;
+                        grp.progress = 0.0;
+                        grp.error_message = None;
+                        grp.output_path = Some(plan.output_path.clone());
+                        cx.notify();
+                        Some((gid, plan, options, upload))
+                    })
+                    .ok()
+                    .flatten();
+
+                if let Some((gid, plan, options, group_upload)) = next_concat_group {
+                    let (tx, rx) = mpsc::channel();
+                    let ffmpeg_for_worker = ffmpeg_path.clone();
+                    let bmx_for_worker = bmxtranswrap_path.clone();
+                    let cancel_for_worker = cancel_flag.clone();
+                    let out_path = plan.output_path.clone();
+
+                    let worker = cx.background_executor().spawn(async move {
+                        run_merge_with_bmx(
+                            &ffmpeg_for_worker,
+                            bmx_for_worker.as_deref(),
+                            &plan,
+                            &options,
+                            cancel_for_worker,
+                            |prog| {
+                                let _ = tx.send(prog);
+                            },
+                        )
+                    });
+
+                    let poll_this = this.clone();
+                    let poll_task = cx.spawn(async move |cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(120))
+                                .await;
+                            let mut latest = None;
+                            while let Ok(p) = rx.try_recv() {
+                                latest = Some(p);
+                            }
+                            if let Some(p) = latest {
+                                let done = p.finished;
+                                let ok = poll_this.update(cx, |view, cx| {
+                                    if let Some(g) = view.groups.iter_mut().find(|g| g.id == gid) {
+                                        g.progress = p.fraction;
+                                        g.speed_label = p.speed_label();
+                                        g.eta_label = p.eta_label();
+                                        cx.notify();
+                                    }
+                                });
+                                if ok.is_err() || done {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                    let result = worker.await;
+                    drop(poll_task);
+
+                    let _ = this.update(cx, |view, cx| {
+                        let mut finished_out = None;
+                        if let Some(g) = view.groups.iter_mut().find(|g| g.id == gid) {
+                            match result {
+                                Ok(()) => {
+                                    g.status = ConversionStatus::Done;
+                                    g.progress = 1.0;
+                                    g.eta_label = None;
+                                    g.output_path = Some(out_path.clone());
+                                    if out_path.is_file() {
+                                        finished_out = Some(out_path);
+                                    }
+                                }
+                                Err(amc_media::MergeError::Conversion(ConversionError::Cancelled)) => {
+                                    g.status = ConversionStatus::Cancelled;
+                                    g.progress = 0.0;
+                                    g.eta_label = None;
+                                }
+                                Err(err) => {
+                                    g.status = ConversionStatus::Failed;
+                                    g.error_message = Some(err.to_string());
+                                    g.eta_label = None;
+                                }
+                            }
+                        }
+                        if let Some(path) = finished_out
+                            && (group_upload || view.settings.rclone.auto_upload_converted)
+                            && view.settings.rclone.destination_spec().is_some()
+                            && view.binaries.rclone.is_some()
+                        {
+                            view.upload_view.update(cx, |uv, cx| {
+                                uv.enqueue_upload(path, cx);
+                            });
+                        }
+                        cx.notify();
+                    });
+                    continue;
+                }
+
+                // 2. Otherwise pick the next waiting per-clip group item or standalone queue item
                 let next_job = this
                     .update(cx, |view, cx| {
-                        let next_id = QueueState::next_waiting_id(&view.items)?;
-                        let idx = view.items.iter().position(|i| i.id == next_id)?;
-                        let preset = view.items[idx].effective_preset(view.selected_preset);
-                        let output_path = view.items[idx].expected_output_path_with_template(
-                            &view.settings.output_dir,
-                            view.selected_preset,
-                            &view.settings.preset_options,
-                            &view.settings.filename_template,
-                            view.settings.overwrite_existing,
+                        let out_dir = view.settings.output_dir.clone();
+                        let opts = view.settings.preset_options.clone();
+                        let tmpl = view.settings.filename_template.clone();
+                        let overwrite = view.settings.overwrite_existing;
+                        let global_preset = view.selected_preset;
+
+                        let (next_id, base_preset, force_upload) = if let Some((item_id, gpreset, gupload)) =
+                            view.groups.iter().find_map(|g| {
+                                g.next_waiting_item_id()
+                                    .map(|id| (id, g.effective_preset(global_preset), g.upload_enabled))
+                            })
+                        {
+                            (item_id, gpreset, gupload)
+                        } else {
+                            let id = QueueState::next_waiting_id(&view.items)?;
+                            (id, global_preset, false)
+                        };
+
+                        let item = view.find_item_mut(next_id)?;
+                        let preset = item.effective_preset(base_preset);
+                        let output_path = item.expected_output_path_with_template(
+                            &out_dir,
+                            base_preset,
+                            &opts,
+                            &tmpl,
+                            overwrite,
                         );
-                        let source_path = view.items[idx].source_path.clone();
-                        let trim = view.items[idx].trim.clone();
-                        let crop = view.items[idx].crop.clone();
-                        let audio_routing = view.items[idx].audio_routing.clone();
-                        let loudness = view.items[idx]
-                            .effective_loudness(&view.settings.preset_options.loudness)
-                            .clone();
-                        let metadata_edits = view.items[idx].metadata_edits.clone();
-                        let subtitle = view.items[idx].subtitle.clone();
-                        let image_sequence = view.items[idx].image_sequence.clone();
-                        let has_audio = view.items[idx]
+                        let source_path = item.source_path.clone();
+                        let trim = item.trim.clone();
+                        let crop = item.crop.clone();
+                        let audio_routing = item.audio_routing.clone();
+                        let loudness = item.effective_loudness(&opts.loudness).clone();
+                        let metadata_edits = item.metadata_edits.clone();
+                        let subtitle = item.subtitle.clone();
+                        let image_sequence = item.image_sequence.clone();
+                        let has_audio = item
                             .metadata
                             .as_ref()
                             .map(|m| m.has_audio())
                             .unwrap_or(false);
-                        let dims = view.items[idx]
+                        let dims = item
                             .metadata
                             .as_ref()
                             .and_then(|m| m.primary_video())
                             .and_then(|v| v.oriented_dimensions());
-                        let duration = view.items[idx]
+                        let duration = item
                             .metadata
                             .as_ref()
                             .and_then(|m| m.duration)
-                            .or_else(|| {
-                                image_sequence
-                                    .as_ref()
-                                    .map(|s| s.estimated_duration())
-                            });
-                        let options = view.settings.preset_options.clone();
+                            .or_else(|| image_sequence.as_ref().map(|s| s.estimated_duration()));
 
-                        view.items[idx].status = ConversionStatus::Converting;
-                        view.items[idx].progress = 0.0;
-                        view.items[idx].error_message = None;
-                        view.items[idx].output_path = Some(output_path.clone());
+                        item.status = ConversionStatus::Converting;
+                        item.progress = 0.0;
+                        item.error_message = None;
+                        item.output_path = Some(output_path.clone());
                         cx.notify();
 
                         Some((
@@ -1405,7 +1968,7 @@ impl ConverterAppView {
                             source_path,
                             output_path,
                             preset,
-                            options,
+                            opts,
                             trim,
                             crop,
                             audio_routing,
@@ -1416,6 +1979,7 @@ impl ConverterAppView {
                             has_audio,
                             dims,
                             duration,
+                            force_upload,
                         ))
                     })
                     .ok()
@@ -1437,6 +2001,7 @@ impl ConverterAppView {
                     has_audio,
                     dims,
                     duration,
+                    force_upload,
                 )) = next_job
                 else {
                     break;
@@ -1690,8 +2255,7 @@ impl ConverterAppView {
                         if let Some(p) = latest {
                             let done = p.finished;
                             let ok = poll_this.update(cx, |view, cx| {
-                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
-                                {
+                                if let Some(item) = view.find_item_mut(item_id) {
                                     item.progress = p.fraction;
                                     item.speed_label = p.speed_label();
                                     item.eta_label = p.eta_label();
@@ -1710,7 +2274,7 @@ impl ConverterAppView {
 
                 let _ = this.update(cx, |view, cx| {
                     let mut probed_output = None;
-                    if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                    if let Some(item) = view.find_item_mut(item_id) {
                         match result {
                             Ok(final_path) => {
                                 item.status = ConversionStatus::Done;
@@ -1734,7 +2298,7 @@ impl ConverterAppView {
                         }
                     }
                     if let Some(out_path) = probed_output {
-                        if view.settings.rclone.auto_upload_converted
+                        if (force_upload || view.settings.rclone.auto_upload_converted)
                             && view.settings.rclone.destination_spec().is_some()
                             && view.binaries.rclone.is_some()
                         {
@@ -1763,6 +2327,15 @@ impl ConverterAppView {
             flag.store(true, Ordering::Relaxed);
         }
         QueueState::cancel_active_and_waiting(&mut self.items);
+        for grp in &mut self.groups {
+            if matches!(
+                grp.status,
+                ConversionStatus::Waiting | ConversionStatus::Converting
+            ) {
+                grp.status = ConversionStatus::Cancelled;
+            }
+            QueueState::cancel_active_and_waiting(&mut grp.items);
+        }
         self.status_notice = Some("Conversion cancelled.".to_string());
         cx.notify();
     }
@@ -1773,6 +2346,11 @@ impl ConverterAppView {
                 item.reset();
             }
         }
+        for grp in &mut self.groups {
+            if grp.effective_status() != ConversionStatus::Converting {
+                grp.reset();
+            }
+        }
         cx.notify();
     }
 
@@ -1781,8 +2359,10 @@ impl ConverterAppView {
             return;
         }
         self.items.clear();
+        self.groups.clear();
         self.thumbnails.clear();
         self.selected_item_id = None;
+        self.selected_group_id = None;
         self.clear_inspector_inputs(window, cx);
         cx.notify();
     }
@@ -3886,11 +4466,169 @@ impl ConverterAppView {
                         )
                     })
                     .into_any_element()
+            } else if let Some(grp) = self
+                .selected_group_id
+                .and_then(|gid| self.groups.iter().find(|g| g.id == gid))
+                .cloned()
+            {
+                let gid = grp.id;
+                let compat = grp.merge_compatibility();
+                let group_presets: &[Option<ExportPreset>] = &[
+                    None,
+                    Some(ExportPreset::StreamCopy),
+                    Some(ExportPreset::H264),
+                    Some(ExportPreset::H265),
+                    Some(ExportPreset::ProRes),
+                    Some(ExportPreset::DnxHr),
+                    Some(ExportPreset::Av1),
+                ];
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Encoding Group · {} clip(s)", grp.items.len())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Group Master Name:"),
+                            )
+                            .child(Input::new(&self.group_name_input).small()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Group Preset Override:"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(group_presets.iter().copied().map(|opt_p| {
+                                        let active = grp.preset == opt_p;
+                                        let lbl = match opt_p {
+                                            None => "Follow Global".to_string(),
+                                            Some(p) => p.display_name().to_string(),
+                                        };
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "ginsp-p-{opt_p:?}"
+                                        )))
+                                        .xsmall()
+                                        .label(lbl);
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(g) =
+                                                this.groups.iter_mut().find(|g| g.id == gid)
+                                            {
+                                                g.preset = opt_p;
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1()
+                            .child({
+                                let on = grp.concat_enabled;
+                                let btn = Button::new("ginsp-concat").xsmall().label(if on {
+                                    "☑ Merge into Single File"
+                                } else {
+                                    "☐ Merge into Single File"
+                                });
+                                let btn = if on { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                        g.concat_enabled = !g.concat_enabled;
+                                        cx.notify();
+                                    }
+                                }))
+                            })
+                            .child({
+                                let on = grp.sequential_naming_enabled;
+                                let btn = Button::new("ginsp-seq").xsmall().label(if on {
+                                    "☑ Sequential Naming (#001)"
+                                } else {
+                                    "☐ Sequential Naming (#001)"
+                                });
+                                let btn = if on { btn.outline() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                        g.sequential_naming_enabled =
+                                            !g.sequential_naming_enabled;
+                                        g.normalize_sequential_naming();
+                                        cx.notify();
+                                    }
+                                }))
+                            })
+                            .child({
+                                let on = grp.upload_enabled;
+                                let btn = Button::new("ginsp-upload").xsmall().label(if on {
+                                    "☑ Auto-Upload (rclone)"
+                                } else {
+                                    "☐ Auto-Upload (rclone)"
+                                });
+                                let btn = if on { btn.outline() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                        g.upload_enabled = !g.upload_enabled;
+                                        cx.notify();
+                                    }
+                                }))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .bg(rgb(0x14161c))
+                            .border_1()
+                            .border_color(rgba(0xffffff14))
+                            .text_xs()
+                            .text_color(match &compat {
+                                MergeCompatibility::Compatible => rgb(0x86efac),
+                                MergeCompatibility::Incompatible { .. } => rgb(0xfcd34d),
+                                MergeCompatibility::Unknown => rgb(0xd4d4d8),
+                            })
+                            .child(format!("Merge check: {}", compat.summary())),
+                    )
+                    .child(
+                        Button::new("ginsp-open-timeline")
+                            .primary()
+                            .small()
+                            .label("Open Group in Timeline Editor →")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_group_in_timeline(gid, window, cx);
+                            })),
+                    )
+                    .into_any_element()
             } else {
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("Select any file in the queue to customize its filename, preset override, trim/crop, and inspect its ffprobe streams.")
+                    .child("Select any file or encoding group in the queue to customize its filename, preset override, trim/crop, or merge settings.")
                     .into_any_element()
             })
     }
@@ -3901,20 +4639,50 @@ impl Render for ConverterAppView {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
         let theme_border = cx.theme().border;
-        let can_start = QueueState::has_waiting(&self.items) && !self.is_converting;
-        let has_resettable = QueueState::has_resettable(&self.items) && !self.is_converting;
-        let overall = (QueueState::overall_progress(&self.items) * 100.0) as f32;
+        let has_waiting_groups = self.groups.iter().any(|g| g.has_waiting_work());
+        let has_resettable_groups = self
+            .groups
+            .iter()
+            .any(|g| g.effective_status().is_terminal());
+        let can_start = (QueueState::has_waiting(&self.items) || has_waiting_groups)
+            && !self.is_converting;
+        let has_resettable =
+            (QueueState::has_resettable(&self.items) || has_resettable_groups)
+                && !self.is_converting;
+
+        let total_units = self.items.len() + self.groups.len();
+        let overall = if total_units == 0 {
+            0.0
+        } else {
+            let item_sum: f64 = self
+                .items
+                .iter()
+                .map(|i| match i.status {
+                    ConversionStatus::Done => 1.0,
+                    ConversionStatus::Converting => i.progress.clamp(0.0, 1.0),
+                    _ => 0.0,
+                })
+                .sum();
+            let grp_sum: f64 = self.groups.iter().map(|g| g.effective_progress()).sum();
+            (((item_sum + grp_sum) / total_units as f64) * 100.0) as f32
+        };
 
         let waiting_count = self
             .items
             .iter()
             .filter(|i| i.status == ConversionStatus::Waiting)
-            .count();
+            .count()
+            + self.groups.iter().filter(|g| g.has_waiting_work()).count();
         let done_count = self
             .items
             .iter()
             .filter(|i| i.status == ConversionStatus::Done)
-            .count();
+            .count()
+            + self
+                .groups
+                .iter()
+                .filter(|g| g.effective_status() == ConversionStatus::Done)
+                .count();
 
         let output_label = self
             .settings
@@ -3930,6 +4698,247 @@ impl Render for ConverterAppView {
         let mpv_ok = self.mpv_preview.read(cx).is_available();
 
         let entity = cx.entity().clone();
+        let group_cards: Vec<AnyElement> = self
+            .groups
+            .iter()
+            .map(|group| {
+                let e_sel = entity.clone();
+                let e_exp = entity.clone();
+                let e_con = entity.clone();
+                let e_seq = entity.clone();
+                let e_tl = entity.clone();
+                let e_add = entity.clone();
+                let e_sort = entity.clone();
+                let e_ung = entity.clone();
+                let e_rev = entity.clone();
+                let e_cp = entity.clone();
+                let e_rst = entity.clone();
+                let e_rm = entity.clone();
+                let e_drop_card = entity.clone();
+                let e_drop_ext = entity.clone();
+                let e_cprev = entity.clone();
+                let e_cext = entity.clone();
+                let e_crm = entity.clone();
+                let e_cmv = entity.clone();
+                let e_crev = entity.clone();
+
+                let callbacks = GroupCardCallbacks {
+                    on_select: Box::new(move |gid, window, cx| {
+                        e_sel.update(cx, |this, cx| {
+                            this.select_group(gid, window, cx);
+                        });
+                    }),
+                    on_toggle_expand: Box::new(move |gid, _, cx| {
+                        e_exp.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.is_expanded = !g.is_expanded;
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_concat: Box::new(move |gid, _, cx| {
+                        e_con.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.concat_enabled = !g.concat_enabled;
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_sequential: Box::new(move |gid, _, cx| {
+                        e_seq.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.sequential_naming_enabled = !g.sequential_naming_enabled;
+                                g.normalize_sequential_naming();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_open_timeline: Box::new(move |gid, window, cx| {
+                        e_tl.update(cx, |this, cx| {
+                            this.open_group_in_timeline(gid, window, cx);
+                        });
+                    }),
+                    on_add_files: Box::new(move |gid, _, cx| {
+                        e_add.update(cx, |this, cx| {
+                            this.open_add_files_to_group_dialog(gid, cx);
+                        });
+                    }),
+                    on_sort: Box::new(move |gid, _, cx| {
+                        e_sort.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                let next = g
+                                    .last_sort_mode
+                                    .map(GroupSortMode::next)
+                                    .unwrap_or(GroupSortMode::NameAsc);
+                                g.sort_items(next);
+                                this.status_notice =
+                                    Some(format!("Sorted \"{}\" by {}.", g.name, next.label()));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_ungroup: Box::new(move |gid, _, cx| {
+                        e_ung.update(cx, |this, cx| {
+                            if let Some(pos) = this.groups.iter().position(|g| g.id == gid) {
+                                let grp = this.groups.remove(pos);
+                                if this.selected_group_id == Some(gid) {
+                                    this.selected_group_id = None;
+                                }
+                                for mut item in grp.items {
+                                    item.custom_output_stem = None;
+                                    this.items.push(item);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_reveal_output: Box::new(move |gid, _, cx| {
+                        e_rev.update(cx, |this, _| {
+                            if let Some(path) = this
+                                .groups
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .and_then(|g| g.output_path.as_ref())
+                            {
+                                Self::reveal_path_on_disk(path);
+                            }
+                        });
+                    }),
+                    on_copy_output: Box::new(move |gid, _, cx| {
+                        e_cp.update(cx, |this, cx| {
+                            if let Some(path) = this
+                                .groups
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .and_then(|g| g.output_path.as_ref())
+                            {
+                                let s = path.display().to_string();
+                                cx.write_to_clipboard(ClipboardItem::new_string(s.clone()));
+                                this.status_notice = Some(format!("Copied path: {s}"));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_reset: Box::new(move |gid, _, cx| {
+                        e_rst.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.reset();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_remove: Box::new(move |gid, _, cx| {
+                        e_rm.update(cx, |this, cx| {
+                            if let Some(pos) = this.groups.iter().position(|g| g.id == gid) {
+                                let grp = this.groups.remove(pos);
+                                for it in grp.items {
+                                    this.thumbnails.remove(&it.id);
+                                }
+                                if this.selected_group_id == Some(gid) {
+                                    this.selected_group_id = None;
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_drop_queue_card: Box::new(move |gid, item_id, _, cx| {
+                        e_drop_card.update(cx, |this, cx| {
+                            if let Some(pos) = this.items.iter().position(|i| i.id == item_id) {
+                                let moved = this.items.remove(pos);
+                                if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                    g.items.push(moved);
+                                    if g.sequential_naming_enabled {
+                                        g.normalize_sequential_naming();
+                                    }
+                                    if this.selected_item_id == Some(item_id) {
+                                        this.selected_item_id = None;
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }),
+                    on_drop_external_paths: Box::new(move |gid, paths, _, cx| {
+                        e_drop_ext.update(cx, |this, cx| {
+                            this.add_paths_to_group(gid, paths, cx);
+                        });
+                    }),
+                    on_child_preview: Rc::new(move |_, cid, window, cx| {
+                        e_cprev.update(cx, |this, cx| {
+                            this.preview_item(cid, window, cx);
+                        });
+                    }),
+                    on_child_extract: Rc::new(move |gid, cid, _, cx| {
+                        e_cext.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid)
+                                && let Some(pos) = g.items.iter().position(|i| i.id == cid)
+                            {
+                                let mut item = g.items.remove(pos);
+                                item.custom_output_stem = None;
+                                if g.sequential_naming_enabled {
+                                    g.normalize_sequential_naming();
+                                }
+                                this.items.push(item);
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_child_remove: Rc::new(move |gid, cid, _, cx| {
+                        e_crm.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.items.retain(|i| i.id != cid);
+                                if g.sequential_naming_enabled {
+                                    g.normalize_sequential_naming();
+                                }
+                                this.thumbnails.remove(&cid);
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_child_move: Rc::new(move |gid, idx, delta, _, cx| {
+                        e_cmv.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                let new_idx = idx as isize + delta;
+                                if new_idx >= 0 && (new_idx as usize) < g.items.len() {
+                                    g.items.swap(idx, new_idx as usize);
+                                    if g.sequential_naming_enabled {
+                                        g.normalize_sequential_naming();
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }),
+                    on_child_reveal: Rc::new(move |gid, cid, _, cx| {
+                        e_crev.update(cx, |this, _| {
+                            if let Some(path) = this
+                                .groups
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .and_then(|g| g.items.iter().find(|i| i.id == cid))
+                                .and_then(|i| i.output_path.as_ref())
+                            {
+                                Self::reveal_path_on_disk(path);
+                            }
+                        });
+                    }),
+                };
+
+                render_group_card(
+                    group,
+                    &self.thumbnails,
+                    self.selected_group_id == Some(group.id),
+                    &self.settings.output_dir,
+                    self.selected_preset,
+                    &self.settings.preset_options,
+                    self.settings.overwrite_existing,
+                    callbacks,
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
+
         let cards: Vec<AnyElement> = self
             .items
             .iter()
@@ -3938,6 +4947,8 @@ impl Render for ConverterAppView {
                 let e_preview = entity.clone();
                 let e_metadata = entity.clone();
                 let e_reveal = entity.clone();
+                let e_copy = entity.clone();
+                let e_reorder = entity.clone();
                 let e_reset = entity.clone();
                 let e_remove = entity.clone();
 
@@ -3962,6 +4973,34 @@ impl Render for ConverterAppView {
                     on_reveal: Box::new(move |id, _, cx| {
                         e_reveal.update(cx, |this, cx| {
                             this.reveal_output_for_item(id, cx);
+                        });
+                    }),
+                    on_copy_path: Box::new(move |id, _, cx| {
+                        e_copy.update(cx, |this, cx| {
+                            if let Some(path) = this
+                                .items
+                                .iter()
+                                .find(|i| i.id == id)
+                                .and_then(|i| i.output_path.as_ref())
+                            {
+                                let text = path.display().to_string();
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                this.status_notice = Some(format!("Copied path: {text}"));
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_reorder: Box::new(move |dragged_id, target_id, _, cx| {
+                        e_reorder.update(cx, |this, cx| {
+                            let from = this.items.iter().position(|i| i.id == dragged_id);
+                            let to = this.items.iter().position(|i| i.id == target_id);
+                            if let (Some(from_idx), Some(to_idx)) = (from, to)
+                                && from_idx != to_idx
+                            {
+                                let moved = this.items.remove(from_idx);
+                                this.items.insert(to_idx, moved);
+                                cx.notify();
+                            }
                         });
                     }),
                     on_reset: Box::new(move |id, _, cx| {
@@ -4083,6 +5122,8 @@ impl Render for ConverterAppView {
             .into_any_element()
         });
         let watch_active = self.settings.watch_folder_enabled;
+        let cap_is_recording = self.capture_view.read(cx).is_recording();
+        let cap_elapsed = self.capture_view.read(cx).elapsed_secs();
         let active_page = self.active_page;
         let active_downloads = self.download_view.read(cx).active_count();
         let active_uploads = self.upload_view.read(cx).active_count();
@@ -4097,8 +5138,20 @@ impl Render for ConverterAppView {
             .flex_col()
             .bg(rgb(0x111216))
             .text_color(theme_fg)
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.enqueue_paths(paths.paths().to_vec(), cx);
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let list = paths.paths();
+                if list.len() == 1 && is_camera_card_directory(&list[0]) {
+                    let card_dir = list[0].clone();
+                    let bins = this.binaries.clone();
+                    this.camera_card_view.update(cx, |cv, cx| {
+                        cv.sync_binaries(bins, cx);
+                        cv.scan_folder(card_dir, window, cx);
+                    });
+                    this.active_page = ActivePage::CameraCard;
+                    cx.notify();
+                } else {
+                    this.enqueue_paths(list.to_vec(), cx);
+                }
             }))
             // Top Toolbar
             .child(
@@ -4128,6 +5181,16 @@ impl Render for ConverterAppView {
                                     })),
                             )
                             .child(
+                                Button::new("new-group-btn")
+                                    .ghost()
+                                    .small()
+                                    .disabled(self.is_converting)
+                                    .label("+ Group")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_group_from_queue_or_picker(window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("add-img-seq")
                                     .ghost()
                                     .small()
@@ -4136,6 +5199,57 @@ impl Render for ConverterAppView {
                                         this.open_add_image_sequence_dialog(cx);
                                     })),
                             )
+                            .child({
+                                let btn = Button::new("import-card-toggle")
+                                    .small()
+                                    .label("Import Card");
+                                let btn = if active_page == ActivePage::CameraCard {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::CameraCard {
+                                        this.active_page = ActivePage::Queue;
+                                    } else {
+                                        let bins = this.binaries.clone();
+                                        this.camera_card_view.update(cx, |cv, cx| {
+                                            cv.sync_binaries(bins, cx);
+                                        });
+                                        this.active_page = ActivePage::CameraCard;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let label = if cap_is_recording {
+                                    format!("● Rec {}", format_duration(cap_elapsed))
+                                } else {
+                                    "Capture".to_string()
+                                };
+                                let btn = Button::new("capture-toggle").small().label(label);
+                                let btn = if cap_is_recording {
+                                    btn.danger()
+                                } else if active_page == ActivePage::Capture {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_page == ActivePage::Capture {
+                                        this.active_page = ActivePage::Queue;
+                                    } else {
+                                        let bins = this.binaries.clone();
+                                        let cap_cfg = this.settings.capture.clone();
+                                        this.capture_view.update(cx, |cv, cx| {
+                                            cv.sync_config(bins, cap_cfg, cx);
+                                            cv.refresh_devices(cx);
+                                        });
+                                        this.active_page = ActivePage::Capture;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
                             .child(
                                 Button::new("preset-toggle")
                                     .outline()
@@ -4196,7 +5310,7 @@ impl Render for ConverterAppView {
                                 }))
                             })
                             .child({
-                                let btn = Button::new("merge-toggle").small().label("Merge");
+                                let btn = Button::new("merge-toggle").small().label("Timeline / Merge");
                                 let btn = if active_page == ActivePage::Merge {
                                     btn.primary()
                                 } else {
@@ -4204,6 +5318,7 @@ impl Render for ConverterAppView {
                                 };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
                                     if this.active_page == ActivePage::Merge {
+                                        this.merge_view.update(cx, |mv, cx| mv.pause_playback(cx));
                                         this.active_page = ActivePage::Queue;
                                     } else {
                                         let bins = this.binaries.clone();
@@ -4340,17 +5455,21 @@ impl Render for ConverterAppView {
                                         })),
                                 )
                             })
-                            .when(!self.items.is_empty() && !self.is_converting, |el| {
-                                el.child(
-                                    Button::new("clear-queue")
-                                        .ghost()
-                                        .small()
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.clear_queue(window, cx);
-                                        })),
-                                )
-                            })
+                            .when(
+                                (!self.items.is_empty() || !self.groups.is_empty())
+                                    && !self.is_converting,
+                                |el| {
+                                    el.child(
+                                        Button::new("clear-queue")
+                                            .ghost()
+                                            .small()
+                                            .label("Clear")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_queue(window, cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("toggle-inspector")
                                     .ghost()
@@ -4429,6 +5548,12 @@ impl Render for ConverterAppView {
                     .w_full()
                     .flex()
                     .when_some(metadata_panel, |el, panel| el.child(panel))
+                    .when(active_page == ActivePage::CameraCard, |el| {
+                        el.child(self.camera_card_view.clone())
+                    })
+                    .when(active_page == ActivePage::Capture, |el| {
+                        el.child(self.capture_view.clone())
+                    })
                     .when(active_page == ActivePage::Merge, |el| {
                         el.child(self.merge_view.clone())
                     })
@@ -4459,7 +5584,7 @@ impl Render for ConverterAppView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .when(cards.is_empty(), |el| {
+                                .when(cards.is_empty() && group_cards.is_empty(), |el| {
                                     el.items_center().justify_center().child(
                                         div()
                                             .w(px(460.0))
@@ -4501,6 +5626,7 @@ impl Render for ConverterAppView {
                                             ),
                                     )
                                 })
+                                .children(group_cards)
                                 .children(cards),
                         )
                     })
@@ -4527,8 +5653,9 @@ impl Render for ConverterAppView {
                             .text_xs()
                             .text_color(theme_muted)
                             .child(format!(
-                                "{} queued  •  {} waiting  •  {} done",
+                                "{} item(s)  •  {} group(s)  •  {} waiting  •  {} done",
                                 self.items.len(),
+                                self.groups.len(),
                                 waiting_count,
                                 done_count
                             ))

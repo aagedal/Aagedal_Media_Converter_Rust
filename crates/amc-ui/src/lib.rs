@@ -1,7 +1,10 @@
 pub mod analytics_view;
 pub mod app_view;
+pub mod camera_card_view;
+pub mod capture_view;
 pub mod download_view;
 pub mod fullscreen_player;
+pub mod group_card;
 pub mod merge_view;
 pub mod metadata_view;
 pub mod mpv_preview;

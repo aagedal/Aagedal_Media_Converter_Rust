@@ -1,7 +1,10 @@
+use crate::bmx::parse_bmx_progress_line;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{FfmpegProgress, MergeMode, MergePlan, MergePlanError, PresetOptions};
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -26,8 +29,31 @@ pub fn run_merge<F>(
 where
     F: FnMut(FfmpegProgress),
 {
+    run_merge_with_bmx(ffmpeg_path, None, plan, options, cancel, on_progress)
+}
+
+/// Executes a `MergePlan`, preferring native `bmxtranswrap` OP1a concatenation when
+/// stream-copying untrimmed MXF clips (with automatic fallback to FFmpeg concat demuxer).
+pub fn run_merge_with_bmx<F>(
+    ffmpeg_path: &Path,
+    bmxtranswrap_path: Option<&Path>,
+    plan: &MergePlan,
+    options: &PresetOptions,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<(), MergeError>
+where
+    F: FnMut(FfmpegProgress),
+{
     match plan.mode {
         MergeMode::StreamCopy => {
+            if plan.can_use_native_mxf_merge()
+                && let Some(bmx) = bmxtranswrap_path
+                && try_bmx_native_mxf_merge(bmx, plan, cancel.clone(), &mut on_progress)?
+            {
+                return Ok(());
+            }
+
             let mut list_file = tempfile::Builder::new()
                 .prefix("amc_concat_")
                 .suffix(".txt")
@@ -45,6 +71,82 @@ where
             run_conversion(ffmpeg_path, &cmd, cancel, on_progress)?;
             Ok(())
         }
+    }
+}
+
+fn try_bmx_native_mxf_merge<F>(
+    bmxtranswrap_path: &Path,
+    plan: &MergePlan,
+    cancel: CancelFlag,
+    on_progress: &mut F,
+) -> Result<bool, MergeError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    let mut cmd = Command::new(bmxtranswrap_path);
+    cmd.arg("-p")
+        .arg("-t")
+        .arg("op1a")
+        .arg("-o")
+        .arg(&plan.output_path);
+    for clip in &plan.clips {
+        cmd.arg(&clip.path);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return Ok(false),
+    };
+
+    let stdout = child.stdout.take();
+    let total_dur = plan.total_duration();
+    if let Some(out) = stdout {
+        let mut reader = BufReader::new(out);
+        let mut buf = [0u8; 256];
+        let mut line = String::new();
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MergeError::Conversion(ConversionError::Cancelled));
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    if let Some(frac) = parse_bmx_progress_line(&line) {
+                        on_progress(FfmpegProgress {
+                            out_time_secs: frac * total_dur,
+                            fraction: frac,
+                            ..Default::default()
+                        });
+                    }
+                    line.clear();
+                } else {
+                    line.push(b as char);
+                }
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(MergeError::Conversion(ConversionError::Cancelled));
+    }
+    if status.success() && plan.output_path.exists() {
+        on_progress(FfmpegProgress {
+            out_time_secs: total_dur,
+            fraction: 1.0,
+            eta_seconds: Some(0.0),
+            finished: true,
+            ..Default::default()
+        });
+        Ok(true)
+    } else {
+        let _ = std::fs::remove_file(&plan.output_path);
+        Ok(false)
     }
 }
 
@@ -100,25 +202,11 @@ mod tests {
         generate_clip(&ffmpeg, &c1_path, "testsrc2", 440, 2);
         generate_clip(&ffmpeg, &c2_path, "smptebars", 660, 2);
 
+        let m1 = probe_file(&ffprobe, &c1_path).ok();
+        let m2 = probe_file(&ffprobe, &c2_path).ok();
         let clips = vec![
-            MergeClip {
-                id: Uuid::new_v4(),
-                path: c1_path.clone(),
-                trim: TrimPlan::default(),
-                source_duration: Some(2.0),
-                has_video: true,
-                has_audio: true,
-                dimensions: Some((320, 180)),
-            },
-            MergeClip {
-                id: Uuid::new_v4(),
-                path: c2_path.clone(),
-                trim: TrimPlan::default(),
-                source_duration: Some(2.0),
-                has_video: true,
-                has_audio: true,
-                dimensions: Some((320, 180)),
-            },
+            MergeClip::from_metadata(Uuid::new_v4(), c1_path.clone(), TrimPlan::default(), m1.as_ref()),
+            MergeClip::from_metadata(Uuid::new_v4(), c2_path.clone(), TrimPlan::default(), m2.as_ref()),
         ];
 
         // 1. Stream Copy merge (~4.0s)

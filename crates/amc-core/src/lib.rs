@@ -1,9 +1,12 @@
 pub mod alignment;
 pub mod audio_routing;
+pub mod camera_card;
+pub mod capture;
 pub mod cinema;
 pub mod command;
 pub mod crop;
 pub mod filename;
+pub mod group;
 pub mod loudness;
 pub mod merge;
 pub mod metadata;
@@ -18,6 +21,17 @@ pub mod upload;
 
 pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
+pub use camera_card::{
+    CameraCardKind, CardClipEntry, CardGroupingMode, P2Clip, P2Shot, ProposedCardGroup,
+    detect_camera_card_kind, extract_recording_timestamp, group_p2_clips_into_shots,
+    is_camera_card_directory, is_removable_media_path, natural_cmp, parse_iso8601_date,
+    parse_p2_clip_xml, propose_card_groups, sorted_for_import,
+};
+pub use capture::{
+    CaptureAudioDevice, CaptureBackend, CaptureDisplay, CaptureFrameRate, CapturePreset,
+    CaptureQuality, CaptureRegion, CaptureRequest, CaptureSettings, ScheduledCapture,
+    ScheduledCaptureQueue, generate_capture_output_path, generate_screenshot_output_path,
+};
 pub use cinema::{
     DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfProfile,
     Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
@@ -29,13 +43,16 @@ pub use command::{
 };
 pub use crop::{CropAspectPreset, CropRect};
 pub use filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem};
+pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport, SilenceInterval,
     VideoQualityMetrics, parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr,
     parse_ssim_stderr, parse_vmaf_stderr, suggest_non_silent_trim,
 };
 pub use merge::{
-    MergeClip, MergeMode, MergePlan, MergePlanError, MergeResolution, MergeTransition,
+    MergeClip, MergeCompatibility, MergeMode, MergePlan, MergePlanError, MergeResolution,
+    MergeTransition, StitchingTimeline, TimelineEditHistory, TimelineLocation, TimelineMarker,
+    check_stream_copy_compatibility,
 };
 pub use amc_metadata::{
     AscCdl, C2paAction, C2paClaim, C2paData, C2paManifest, C2paSignatureInfo, CameraMetadata,
@@ -63,4 +80,4 @@ pub use preset::{
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser};
 pub use queue::{ConversionStatus, QueueItem, QueueItemId, QueueState};
-pub use settings::{AppSettings, YtDlpQuality};
+pub use settings::{AppSettings, YtDlpQuality, default_capture_dir};
