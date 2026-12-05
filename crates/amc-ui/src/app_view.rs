@@ -29,10 +29,11 @@ use amc_core::{
     sidecar_path_for, validate_timecode,
 };
 use amc_media::{
-    CancelFlag, ConversionError, MediaBinaries, WatchFolderScanner, analyze_loudness,
-    extract_thumbnail_png, is_supported_media_file, probe_file, probe_file_with_bmx,
-    rewrap_mxf_in_place, run_conversion, run_dcp_package, run_image_sequence_export,
-    run_imf_package, run_merge_with_bmx,
+    CancelFlag, ConversionError, MediaBinaries, PowerAssertionGuard, WatchFolderScanner,
+    analyze_loudness, capture_frame_screenshot, check_conversion_preflight, extract_thumbnail_png,
+    is_supported_media_file, probe_file, probe_file_with_bmx, rewrap_mxf_in_place, run_conversion,
+    run_dcp_package, run_image_sequence_export, run_imf_package, run_merge_with_bmx,
+    send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -64,6 +65,7 @@ enum ActivePage {
 }
 
 pub struct ConverterAppView {
+    focus_handle: FocusHandle,
     binaries: MediaBinaries,
     settings: AppSettings,
     selected_preset: ExportPreset,
@@ -74,9 +76,11 @@ pub struct ConverterAppView {
     selected_group_id: Option<EncodingGroupId>,
     is_converting: bool,
     cancel_flag: Option<CancelFlag>,
+    conversion_power_guard: Option<PowerAssertionGuard>,
     active_page: ActivePage,
     show_inspector: bool,
     show_preset_drawer: bool,
+    show_preset_quick_select: bool,
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
     metadata_view: MetadataViewState,
@@ -204,6 +208,12 @@ impl ConverterAppView {
                 }
                 MpvPreviewEvent::OpenFullscreen { item_id } => {
                     this.open_fullscreen_player(*item_id, cx);
+                }
+                MpvPreviewEvent::TakeScreenshot {
+                    item_id,
+                    timestamp_secs,
+                } => {
+                    this.take_item_screenshot(*item_id, *timestamp_secs, cx);
                 }
             }
         });
@@ -738,6 +748,7 @@ impl ConverterAppView {
         }
 
         let mut view = Self {
+            focus_handle: cx.focus_handle(),
             binaries,
             settings,
             selected_preset,
@@ -748,9 +759,11 @@ impl ConverterAppView {
             selected_group_id: None,
             is_converting: false,
             cancel_flag: None,
+            conversion_power_guard: None,
             active_page: ActivePage::Queue,
             show_inspector: true,
             show_preset_drawer: false,
+            show_preset_quick_select: false,
             show_watch_drawer: false,
             show_all_item_overrides: false,
             metadata_view: MetadataViewState::default(),
@@ -1794,6 +1807,8 @@ impl ConverterAppView {
             ..Default::default()
         };
 
+        let out_dir_fs = self.settings.output_dir.clone();
+        let shot_settings_fs = self.settings.screenshot.clone();
         let _ = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 FullscreenPlayerView::new(
@@ -1807,8 +1822,82 @@ impl ConverterAppView {
                     window,
                     cx,
                 )
+                .with_screenshot_config(out_dir_fs, shot_settings_fs)
             })
         });
+    }
+
+    fn take_item_screenshot(
+        &mut self,
+        item_id: QueueItemId,
+        timestamp_secs: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.status_notice = Some("ffmpeg unavailable for frame capture.".into());
+            cx.notify();
+            return;
+        };
+        let Some(item) = self.find_item(item_id).cloned() else {
+            return;
+        };
+        let dims = item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.oriented_dimensions());
+        let bit_depth = item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.bit_depth)
+            .unwrap_or(8) as u8;
+        let has_alpha = item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.pixel_format.as_deref())
+            .is_some_and(|pf| pf.contains('a') || pf.contains("rgba") || pf.contains("bgra"));
+        let out_dir = self.settings.output_dir.clone();
+        let shot_settings = self.settings.screenshot.clone();
+        self.status_notice = Some("Capturing still frame…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    capture_frame_screenshot(
+                        &ffmpeg,
+                        &item.source_path,
+                        timestamp_secs,
+                        dims,
+                        item.crop.as_ref(),
+                        item.adjustments.as_ref(),
+                        bit_depth,
+                        has_alpha,
+                        &shot_settings,
+                        &out_dir,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(saved) => {
+                        let name = saved
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("still.png");
+                        view.status_notice = Some(format!("Saved still frame: {name}"));
+                    }
+                    Err(e) => {
+                        view.status_notice = Some(format!("Still frame capture failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn sync_merge_clips_from_queue(&mut self, cx: &mut Context<Self>) {
@@ -1894,9 +1983,39 @@ impl ConverterAppView {
             return;
         }
 
+        // Preflight dependency check for every waiting item & group before starting encoding
+        for item in self
+            .items
+            .iter()
+            .filter(|i| i.status == ConversionStatus::Waiting)
+        {
+            let preset = item.effective_preset(self.selected_preset);
+            if let Err(reason) =
+                check_conversion_preflight(preset, &self.settings.preset_options, &self.binaries)
+            {
+                self.status_notice = Some(format!("Preflight check failed: {reason}"));
+                cx.notify();
+                return;
+            }
+        }
+        for grp in self.groups.iter().filter(|g| g.has_waiting_work()) {
+            let preset = grp.preset.unwrap_or(self.selected_preset);
+            if let Err(reason) =
+                check_conversion_preflight(preset, &self.settings.preset_options, &self.binaries)
+            {
+                self.status_notice = Some(format!("Preflight check failed: {reason}"));
+                cx.notify();
+                return;
+            }
+        }
+
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel_flag.clone());
         self.is_converting = true;
+        if self.settings.post_conversion.prevent_sleep_during_conversion {
+            self.conversion_power_guard =
+                Some(PowerAssertionGuard::acquire("Converting media queue"));
+        }
         self.status_notice = None;
         cx.notify();
 
@@ -2492,14 +2611,57 @@ impl ConverterAppView {
             }
 
             let _ = this.update(cx, |view, cx| {
-                let any_done = view
+                let done_count = view
                     .items
                     .iter()
-                    .any(|i| i.status == ConversionStatus::Done);
+                    .filter(|i| i.status == ConversionStatus::Done)
+                    .count()
+                    + view
+                        .groups
+                        .iter()
+                        .filter(|g| g.status == ConversionStatus::Done)
+                        .count();
+                let failed_count = view
+                    .items
+                    .iter()
+                    .filter(|i| i.status == ConversionStatus::Failed)
+                    .count()
+                    + view
+                        .groups
+                        .iter()
+                        .filter(|g| g.status == ConversionStatus::Failed)
+                        .count();
+                let any_done = done_count > 0;
+                let was_cancelled = cancel_flag.load(Ordering::Relaxed);
                 view.is_converting = false;
                 view.cancel_flag = None;
+                view.conversion_power_guard = None;
                 if any_done && view.settings.post_conversion.open_output_folder_on_complete {
                     Self::reveal_path_on_disk(&view.settings.output_dir);
+                }
+                if !was_cancelled
+                    && (any_done || failed_count > 0)
+                    && view.settings.post_conversion.notify_on_complete
+                {
+                    let summary = if failed_count > 0 {
+                        format!("{done_count} finished, {failed_count} failed.")
+                    } else {
+                        format!("{done_count} item(s) converted successfully.")
+                    };
+                    send_desktop_notification("Aagedal Media Converter", &summary);
+                }
+                if any_done
+                    && !was_cancelled
+                    && view.settings.post_conversion.auto_clear_completed
+                {
+                    view.items.retain(|i| i.status != ConversionStatus::Done);
+                    view.groups.retain(|g| g.status != ConversionStatus::Done);
+                    if view
+                        .selected_item_id
+                        .is_some_and(|id| !view.items.iter().any(|i| i.id == id))
+                    {
+                        view.selected_item_id = view.items.first().map(|i| i.id);
+                    }
                 }
                 cx.notify();
             });
@@ -3593,7 +3755,21 @@ impl ConverterAppView {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(format!("({} ingested)", self.watch_ingested_count)),
+                            .child({
+                                let pending_count = self
+                                    .watch_scanner
+                                    .lock()
+                                    .map(|g| g.pending_files().len())
+                                    .unwrap_or(0);
+                                if pending_count > 0 {
+                                    format!(
+                                        "({} ingested · {} stabilizing…)",
+                                        self.watch_ingested_count, pending_count
+                                    )
+                                } else {
+                                    format!("({} ingested)", self.watch_ingested_count)
+                                }
+                            }),
                     ),
             )
             .child(
@@ -3940,7 +4116,7 @@ impl ConverterAppView {
                 item.metadata.as_ref().and_then(|m| m.duration),
             )
             .ok()
-            .map(|c| format!("ffmpeg {}", c.args.join(" ")))
+            .map(|c| c.to_shell_string("ffmpeg"))
         });
 
         let audio_routing_ui = selected.and_then(|item| self.render_audio_routing_section(item, cx));
@@ -4898,8 +5074,9 @@ impl ConverterAppView {
                                 )
                         },
                     )))
-                    // Generated FFmpeg command preview
+                    // Generated FFmpeg command preview (copyable)
                     .when_some(cmd_preview, |el, cmd| {
+                        let cmd_copy = cmd.clone();
                         el.child(
                             div()
                                 .mt_1()
@@ -4908,10 +5085,45 @@ impl ConverterAppView {
                                 .bg(rgb(0x0d0e11))
                                 .border_1()
                                 .border_color(border)
-                                .text_xs()
-                                .font_family(mono_font)
-                                .text_color(muted)
-                                .child(cmd),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(muted)
+                                                .child("FFmpeg Command"),
+                                        )
+                                        .child(
+                                            Button::new("copy-ffmpeg-cmd")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Copy Command")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(cmd_copy.clone()),
+                                                    );
+                                                    this.status_notice = Some(
+                                                        "Copied FFmpeg command to clipboard."
+                                                            .into(),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono_font)
+                                        .text_color(muted)
+                                        .child(cmd),
+                                ),
                         )
                     })
                     .into_any_element()
@@ -5080,6 +5292,159 @@ impl ConverterAppView {
                     .child("Select any file or encoding group in the queue to customize its filename, preset override, trim/crop, or merge settings.")
                     .into_any_element()
             })
+    }
+    fn handle_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cmd_mod = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if self.show_preset_quick_select {
+                    self.show_preset_quick_select = false;
+                    cx.notify();
+                } else if self.show_preset_drawer {
+                    self.show_preset_drawer = false;
+                    cx.notify();
+                } else if self.show_watch_drawer {
+                    self.show_watch_drawer = false;
+                    cx.notify();
+                } else if self.active_page != ActivePage::Queue {
+                    self.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+            }
+            "o" if cmd_mod => {
+                self.open_add_files_dialog(cx);
+                cx.stop_propagation();
+            }
+            "enter" if cmd_mod => {
+                if self.is_converting {
+                    self.cancel_conversion(cx);
+                } else {
+                    self.start_conversion(cx);
+                }
+                cx.stop_propagation();
+            }
+            "p" if cmd_mod => {
+                self.show_preset_quick_select = !self.show_preset_quick_select;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "," if cmd_mod => {
+                if self.active_page == ActivePage::Settings {
+                    self.active_page = ActivePage::Queue;
+                } else {
+                    let s = self.settings.clone();
+                    let b = self.binaries.clone();
+                    let mpv = self.mpv_preview.read(cx).is_available();
+                    self.settings_view.update(cx, |sv, cx| {
+                        sv.sync_from_app(s, b, mpv, window, cx);
+                    });
+                    self.active_page = ActivePage::Settings;
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_preset_quick_select_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let opts = &self.settings.preset_options;
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_preset_quick_select = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(680.0))
+                    .max_h(px(540.0))
+                    .p_4()
+                    .rounded(px(12.0))
+                    .bg(rgb(0x16181f))
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Quick-Select Export Preset  (Ctrl+P)"),
+                            )
+                            .child(
+                                Button::new("pqs-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Close [Esc]")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_preset_quick_select = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("pqs-grid-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(ExportPreset::ALL.iter().copied().enumerate().map(
+                                |(idx, preset)| {
+                                    let active = self.selected_preset == preset;
+                                    let name = preset.resolved_display_name(opts);
+                                    let b = Button::new(("pqs-item", idx))
+                                        .small()
+                                        .label(name);
+                                    let b = if active { b.primary() } else { b.outline() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_preset = preset;
+                                        this.settings.default_preset = preset;
+                                        let _ = this.settings.save();
+                                        this.show_preset_quick_select = false;
+                                        cx.notify();
+                                    }))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Shortcuts: Ctrl+O Add Files · Ctrl+Enter Convert/Stop · Ctrl+P Quick Preset · Ctrl+, Settings · Esc Close"),
+                    ),
+            )
     }
 }
 
@@ -5582,7 +5947,10 @@ impl Render for ConverterAppView {
             .resolved_display_name(&self.settings.preset_options);
 
         div()
+            .relative()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_global_key_down))
             .flex()
             .flex_col()
             .bg(rgb(0x111216))
@@ -6187,5 +6555,8 @@ impl Render for ConverterAppView {
                             )),
                     ),
             )
+            .when(self.show_preset_quick_select, |el| {
+                el.child(self.render_preset_quick_select_overlay(cx))
+            })
     }
 }

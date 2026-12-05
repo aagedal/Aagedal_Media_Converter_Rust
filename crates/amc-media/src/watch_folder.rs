@@ -53,6 +53,13 @@ impl WatchFolderScanner {
         self.processed.insert(path);
     }
 
+    /// Returns currently detected files waiting for size/mtime stability across scans.
+    pub fn pending_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = self.pending.keys().cloned().collect();
+        files.sort();
+        files
+    }
+
     /// Scans `dir` and returns newly stabilized media files ready to enqueue.
     pub fn poll(&mut self, dir: &Path, output_dir: Option<&Path>) -> Vec<PathBuf> {
         if !dir.is_dir() {

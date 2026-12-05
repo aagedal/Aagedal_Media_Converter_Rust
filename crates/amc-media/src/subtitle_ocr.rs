@@ -1,0 +1,353 @@
+use crate::converter::CancelFlag;
+use crate::probe::probe_file;
+use amc_core::{
+    BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,
+    SubtitleOcrParseError, TranscriptSegment, cleanup_ocr_text, format_srt, parse_pgs_sup,
+    parse_vobsub_idx_sub,
+};
+use image::{GrayImage, ImageFormat};
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SubtitleOcrError {
+    #[error("Failed to run helper process: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("FFprobe error: {0}")]
+    Probe(String),
+    #[error("Subtitle extraction failed: {0}")]
+    ExtractFailed(String),
+    #[error("Bitmap subtitle parse error: {0}")]
+    Parse(#[from] SubtitleOcrParseError),
+    #[error("Tesseract OCR failed: {0}")]
+    TesseractFailed(String),
+    #[error("No bitmap subtitle tracks (PGS/VOBSUB) found in media file")]
+    NoBitmapTracks,
+    #[error("Subtitle OCR cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtitleOcrProgress {
+    pub fraction: f64,
+    pub stage: String,
+    pub completed_frames: usize,
+    pub total_frames: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtitleOcrResult {
+    pub srt_path: PathBuf,
+    pub segments: Vec<TranscriptSegment>,
+    pub total_bitmap_frames: usize,
+    pub format: BitmapSubtitleFormat,
+}
+
+/// Lists embedded PGS / VOBSUB bitmap subtitle tracks in a container via `ffprobe`.
+pub fn list_bitmap_subtitle_tracks(
+    ffprobe_path: &Path,
+    input: &Path,
+) -> Result<Vec<BitmapSubtitleTrack>, SubtitleOcrError> {
+    let meta = probe_file(ffprobe_path, input).map_err(|e| SubtitleOcrError::Probe(e.to_string()))?;
+    let mut tracks = Vec::new();
+    for (sub_idx, sub) in meta.subtitle_streams.iter().enumerate() {
+        let Some(codec) = sub.codec.as_deref() else {
+            continue;
+        };
+        let Some(format) = BitmapSubtitleFormat::from_codec_name(codec) else {
+            continue;
+        };
+        tracks.push(BitmapSubtitleTrack {
+            stream_index: sub.index.unwrap_or(sub_idx),
+            subtitle_index: sub_idx,
+            codec_name: codec.to_string(),
+            language: sub.language.clone(),
+            title: sub.title.clone(),
+            format,
+        });
+    }
+    Ok(tracks)
+}
+
+/// Encodes a decoded `BitmapSubtitleFrame` into high-contrast black-on-white PNG bytes for Tesseract.
+pub fn encode_frame_for_ocr_png(frame: &BitmapSubtitleFrame) -> Result<Vec<u8>, SubtitleOcrError> {
+    let (w, h, luma) = frame.to_ocr_luma_padded(14);
+    let img = GrayImage::from_raw(w, h, luma).ok_or_else(|| {
+        SubtitleOcrError::ExtractFailed(format!("Invalid OCR bitmap dimensions {w}x{h}"))
+    })?;
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| SubtitleOcrError::ExtractFailed(format!("PNG encode failed: {e}")))?;
+    Ok(out.into_inner())
+}
+
+/// Runs bitmap subtitle OCR on either:
+/// - a standalone Blu-ray `.sup` file,
+/// - a standalone DVD `.idx` (with sibling `.sub`) file, or
+/// - an embedded PGS / VOBSUB subtitle track inside a media container (`.mkv`, `.m2ts`, `.ts`, etc.).
+#[allow(clippy::too_many_arguments)]
+pub fn run_bitmap_subtitle_ocr<F>(
+    ffmpeg_path: Option<&Path>,
+    ffprobe_path: Option<&Path>,
+    tesseract_path: &Path,
+    input: &Path,
+    subtitle_track_index: Option<usize>,
+    config: &SubtitleOcrConfig,
+    output_srt_path: &Path,
+    cancel_flag: CancelFlag,
+    mut on_progress: F,
+) -> Result<SubtitleOcrResult, SubtitleOcrError>
+where
+    F: FnMut(SubtitleOcrProgress),
+{
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(SubtitleOcrError::Cancelled);
+    }
+
+    on_progress(SubtitleOcrProgress {
+        fraction: 0.02,
+        stage: "Loading bitmap subtitle stream…".into(),
+        completed_frames: 0,
+        total_frames: 0,
+    });
+
+    let ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (format, mut frames) = if ext == "sup" {
+        let bytes = fs::read(input)?;
+        (BitmapSubtitleFormat::Pgs, parse_pgs_sup(&bytes)?)
+    } else if ext == "idx" {
+        let idx_text = fs::read_to_string(input)?;
+        let sub_path = input.with_extension("sub");
+        let sub_bytes = fs::read(&sub_path).map_err(|e| {
+            SubtitleOcrError::ExtractFailed(format!(
+                "Missing sibling .sub file ({}): {e}",
+                sub_path.display()
+            ))
+        })?;
+        (
+            BitmapSubtitleFormat::VobSub,
+            parse_vobsub_idx_sub(&idx_text, &sub_bytes)?,
+        )
+    } else {
+        let ffmpeg = ffmpeg_path.ok_or_else(|| {
+            SubtitleOcrError::ExtractFailed("ffmpeg is required to extract embedded subtitle tracks".into())
+        })?;
+        let ffprobe = ffprobe_path.ok_or_else(|| {
+            SubtitleOcrError::ExtractFailed("ffprobe is required to inspect embedded subtitle tracks".into())
+        })?;
+        let tracks = list_bitmap_subtitle_tracks(ffprobe, input)?;
+        if tracks.is_empty() {
+            return Err(SubtitleOcrError::NoBitmapTracks);
+        }
+        let chosen = if let Some(idx) = subtitle_track_index {
+            tracks
+                .iter()
+                .find(|t| t.subtitle_index == idx)
+                .cloned()
+                .unwrap_or_else(|| tracks[0].clone())
+        } else {
+            tracks[0].clone()
+        };
+        let tmp_dir = tempfile::tempdir()?;
+        match chosen.format {
+            BitmapSubtitleFormat::Pgs => {
+                let sup_out = tmp_dir.path().join("track.sup");
+                let out = Command::new(ffmpeg)
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-nostdin",
+                        "-y",
+                        "-i",
+                    ])
+                    .arg(input)
+                    .args([
+                        "-map",
+                        &format!("0:s:{}", chosen.subtitle_index),
+                        "-c:s",
+                        "copy",
+                        "-f",
+                        "sup",
+                    ])
+                    .arg(&sup_out)
+                    .output()?;
+                if !out.status.success() || !sup_out.is_file() {
+                    return Err(SubtitleOcrError::ExtractFailed(
+                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    ));
+                }
+                let bytes = fs::read(&sup_out)?;
+                (BitmapSubtitleFormat::Pgs, parse_pgs_sup(&bytes)?)
+            }
+            BitmapSubtitleFormat::VobSub => {
+                // Use mkvextract if available and source is Matroska, otherwise report clear guidance.
+                let mkvextract = which::which("mkvextract").ok();
+                if let Some(mkv_bin) = mkvextract {
+                    let base = tmp_dir.path().join("track");
+                    let out = Command::new(mkv_bin)
+                        .arg(input)
+                        .arg("tracks")
+                        .arg(format!("{}:{}", chosen.stream_index, base.display()))
+                        .output()?;
+                    let idx_path = base.with_extension("idx");
+                    let sub_path = base.with_extension("sub");
+                    if out.status.success() && idx_path.is_file() && sub_path.is_file() {
+                        let idx_text = fs::read_to_string(&idx_path)?;
+                        let sub_bytes = fs::read(&sub_path)?;
+                        (
+                            BitmapSubtitleFormat::VobSub,
+                            parse_vobsub_idx_sub(&idx_text, &sub_bytes)?,
+                        )
+                    } else {
+                        return Err(SubtitleOcrError::ExtractFailed(
+                            "mkvextract failed to extract VOBSUB track".into(),
+                        ));
+                    }
+                } else {
+                    return Err(SubtitleOcrError::ExtractFailed(
+                        "Extracting embedded DVD VOBSUB tracks requires mkvextract (or pass a standalone .idx + .sub pair)".into(),
+                    ));
+                }
+            }
+        }
+    };
+
+    // Clip to optional trim range
+    if config.trim_start.is_some() || config.trim_end.is_some() {
+        let start = config.trim_start.unwrap_or(0.0);
+        frames = frames
+            .into_iter()
+            .filter_map(|f| f.clipped(start, config.trim_end))
+            .collect();
+    }
+
+    if frames.is_empty() {
+        return Err(SubtitleOcrError::Parse(SubtitleOcrParseError::NoFrames));
+    }
+
+    let total = frames.len();
+    let lang = if config.language.trim().is_empty() {
+        "eng"
+    } else {
+        config.language.trim()
+    };
+
+    let tmp_dir = tempfile::tempdir()?;
+    let png_path = tmp_dir.path().join("cue.png");
+    let mut segments = Vec::with_capacity(total);
+
+    for (idx, frame) in frames.iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(SubtitleOcrError::Cancelled);
+        }
+
+        let png_bytes = encode_frame_for_ocr_png(frame)?;
+        fs::write(&png_path, &png_bytes)?;
+
+        let out = Command::new(tesseract_path)
+            .arg(&png_path)
+            .arg("stdout")
+            .args(["-l", lang, "--psm", "6"])
+            .stdin(Stdio::null())
+            .output()?;
+
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(SubtitleOcrError::TesseractFailed(if err.is_empty() {
+                format!("tesseract exited with status {}", out.status)
+            } else {
+                err
+            }));
+        }
+
+        let text = cleanup_ocr_text(&String::from_utf8_lossy(&out.stdout));
+        if !text.is_empty() {
+            let next_index = segments.len() + 1;
+            segments.push(TranscriptSegment {
+                index: next_index,
+                start_secs: frame.start_secs,
+                end_secs: frame.end_secs,
+                text,
+                words: Vec::new(),
+            });
+        }
+
+        let done = idx + 1;
+        on_progress(SubtitleOcrProgress {
+            fraction: 0.05 + 0.90 * (done as f64 / total as f64),
+            stage: format!("OCR cue {done}/{total}…"),
+            completed_frames: done,
+            total_frames: total,
+        });
+    }
+
+    if let Some(parent) = output_srt_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let srt = format_srt(&segments);
+    fs::write(output_srt_path, srt)?;
+
+    on_progress(SubtitleOcrProgress {
+        fraction: 1.0,
+        stage: format!("Wrote {} cues to SRT", segments.len()),
+        completed_frames: total,
+        total_frames: total,
+    });
+
+    Ok(SubtitleOcrResult {
+        srt_path: output_srt_path.to_path_buf(),
+        segments,
+        total_bitmap_frames: total,
+        format,
+    })
+}
+
+/// Lists installed Tesseract language packs (`tesseract --list-langs`).
+pub fn list_tesseract_languages(tesseract_path: &Path) -> Vec<String> {
+    let Ok(out) = Command::new(tesseract_path).arg("--list-langs").output() else {
+        return Vec::new();
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("List of available")
+                && !line.contains(' ')
+                && *line != "osd"
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_bitmap_subtitle_frame_to_valid_png() {
+        let frame = BitmapSubtitleFrame {
+            start_secs: 1.0,
+            end_secs: 3.0,
+            width: 8,
+            height: 4,
+            rgba: vec![255u8; 8 * 4 * 4],
+        };
+        let png = encode_frame_for_ocr_png(&frame).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+    }
+}

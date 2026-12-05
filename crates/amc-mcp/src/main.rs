@@ -2,17 +2,20 @@ use amc_core::{
     AppSettings, CommandExtras, CropAspectPreset, CropRect, DcpConfig, ExportPreset,
     FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
     MergeMode, MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode,
-    PresetOptions, RcloneConfig, SubtitleAttachment, SubtitleMode, TranscriptFormat, TrimPlan,
-    VideoRotation, WhisperConfig, WhisperModel, YtDlpQuality, parse_imf_package,
-    resolve_output_path_with_template, suggest_non_silent_trim, validate_dcp_directory,
+    PresetOptions, RcloneConfig, ScreenshotAlphaHandling, ScreenshotFormat, ScreenshotSettings,
+    SubtitleAttachment, SubtitleMode, SubtitleOcrConfig, TranscriptFormat, TrimPlan, VideoRotation,
+    WhisperConfig, WhisperModel, YtDlpQuality, parse_imf_package, resolve_output_path_with_template,
+    suggest_non_silent_trim, validate_dcp_directory,
 };
 use amc_media::{
     MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks, analyze_audio_phase,
-    analyze_bitrate, analyze_loudness, detect_silence, detect_video_events,
-    ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf,
-    list_rclone_remotes, measure_video_quality, probe_file, probe_file_native, probe_file_with_bmx,
-    rewrap_mxf_in_place, run_conversion, run_dcp_package, run_download, run_image_sequence_export,
-    run_imf_package, run_merge, run_rclone_upload, run_transcription, transwrap_mxf,
+    analyze_bitrate, analyze_loudness, capture_frame_screenshot, detect_silence,
+    detect_video_events, ffmpeg_supports_filter, ffmpeg_supports_whisper,
+    find_local_wav2vec2_model, inspect_mxf, list_bitmap_subtitle_tracks, list_rclone_remotes,
+    measure_video_quality, probe_file, probe_file_native, probe_file_with_bmx, rewrap_mxf_in_place,
+    run_bitmap_subtitle_ocr, run_conversion, run_dcp_package, run_download,
+    run_image_sequence_export, run_imf_package, run_merge, run_rclone_upload, run_transcription,
+    transwrap_mxf,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -430,6 +433,35 @@ fn tool_definitions() -> Value {
                     "directory": { "type": "string" }
                 },
                 "required": ["directory"]
+            }
+        },
+        {
+            "name": "ocr_bitmap_subtitles",
+            "description": "Convert Blu-ray PGS (.sup), DVD VOBSUB (.idx + .sub), or embedded MKV/M2TS bitmap subtitle tracks to SRT using Tesseract OCR.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Path to .sup, .idx, or media container (.mkv/.m2ts/.ts)" },
+                    "output_srt": { "type": "string", "description": "Optional output .srt path (defaults beside input)" },
+                    "language": { "type": "string", "description": "Tesseract language code (default 'eng')" },
+                    "track_index": { "type": "integer", "description": "Optional relative subtitle track index (0:s:N) for embedded tracks" },
+                    "list_tracks_only": { "type": "boolean", "description": "Only list detected PGS/VOBSUB tracks without running OCR" }
+                },
+                "required": ["input"]
+            }
+        },
+        {
+            "name": "capture_screenshot",
+            "description": "Capture a full-resolution still frame from a media file at a given timestamp in PNG, JPEG, JPEG XL, AVIF, or TIFF.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "timestamp_secs": { "type": "number", "description": "Timestamp in seconds (default 0.0)" },
+                    "output_dir": { "type": "string", "description": "Output directory (defaults to app output_dir)" },
+                    "format": { "type": "string", "description": "png | jpg | jxl | avif | tiff" }
+                },
+                "required": ["input"]
             }
         }
     ])
@@ -1464,6 +1496,120 @@ fn dispatch_tool(
             let summary = parse_imf_package(Path::new(dir))?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
+        "ocr_bitmap_subtitles" => {
+            let input = PathBuf::from(
+                args.get("input")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument `input`")?,
+            );
+            let list_only = args
+                .get("list_tracks_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if list_only {
+                let ffprobe = binaries
+                    .ffprobe
+                    .as_deref()
+                    .ok_or("ffprobe binary not found")?;
+                let tracks = list_bitmap_subtitle_tracks(ffprobe, &input)
+                    .map_err(|e| e.to_string())?;
+                return serde_json::to_value(tracks).map_err(|e| e.to_string());
+            }
+            let tesseract = binaries
+                .tesseract
+                .as_deref()
+                .ok_or("tesseract binary not found on PATH")?;
+            let language = args
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or("eng")
+                .to_string();
+            let track_index = args
+                .get("track_index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let output_srt = args
+                .get("output_srt")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.with_extension("ocr.srt"));
+            let cfg = SubtitleOcrConfig {
+                language,
+                trim_start: None,
+                trim_end: None,
+            };
+            let res = run_bitmap_subtitle_ocr(
+                binaries.ffmpeg.as_deref(),
+                binaries.ffprobe.as_deref(),
+                tesseract,
+                &input,
+                track_index,
+                &cfg,
+                &output_srt,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "srt_path": res.srt_path,
+                "format": res.format.label(),
+                "total_bitmap_frames": res.total_bitmap_frames,
+                "cue_count": res.segments.len(),
+            }))
+        }
+        "capture_screenshot" => {
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let input = PathBuf::from(
+                args.get("input")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument `input`")?,
+            );
+            let ts = args
+                .get("timestamp_secs")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let output_dir = args
+                .get("output_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| settings.output_dir.clone());
+            let mut shot_settings = settings.screenshot.clone();
+            if let Some(fmt_raw) = args.get("format").and_then(Value::as_str) {
+                let fmt = match fmt_raw.to_ascii_lowercase().as_str() {
+                    "jpg" | "jpeg" => ScreenshotFormat::Jpeg,
+                    "jxl" | "jpegxl" => ScreenshotFormat::JpegXl,
+                    "avif" => ScreenshotFormat::Avif,
+                    "tiff" | "tif" => ScreenshotFormat::Tiff,
+                    _ => ScreenshotFormat::Png,
+                };
+                shot_settings = ScreenshotSettings {
+                    eight_bit_format: fmt,
+                    ten_bit_format: fmt,
+                    high_bit_format: fmt,
+                    alpha_handling: ScreenshotAlphaHandling::UseSelectedFormat,
+                };
+            }
+            let saved = capture_frame_screenshot(
+                ffmpeg,
+                &input,
+                ts,
+                None,
+                None,
+                None,
+                8,
+                false,
+                &shot_settings,
+                &output_dir,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "output_path": saved,
+                "timestamp_secs": ts,
+            }))
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -1495,7 +1641,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 10);
+        assert_eq!(tools.len(), 25);
 
         // 3. list_presets tool call
         let presets_resp = handle_request(

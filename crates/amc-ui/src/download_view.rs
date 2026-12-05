@@ -1,5 +1,10 @@
-use amc_core::{YtDlpCookieSource, YtDlpQuality};
-use amc_media::{CancelFlag, MediaBinaries, YtDlpError, run_download_with_cookies};
+use amc_core::{
+    DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem, ScheduledDownloadQueue,
+    YtDlpCookieSource, YtDlpQuality, format_utc_timestamp, now_utc_secs,
+};
+use amc_media::{
+    CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, run_download_with_cookies,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
@@ -70,6 +75,10 @@ pub struct DownloadView {
     auto_enqueue: bool,
     url_input: Entity<InputState>,
     jobs: Vec<DownloadJob>,
+    history: DownloadHistoryStore,
+    scheduled: ScheduledDownloadQueue,
+    _schedule_guard: Option<PowerAssertionGuard>,
+    _schedule_task: Option<Task<()>>,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -115,6 +124,10 @@ impl DownloadView {
             auto_enqueue,
             url_input,
             jobs: Vec::new(),
+            history: DownloadHistoryStore::load_default(),
+            scheduled: ScheduledDownloadQueue::default(),
+            _schedule_guard: None,
+            _schedule_task: None,
             notice: None,
             _subscriptions: vec![sub],
         }
@@ -196,27 +209,115 @@ impl DownloadView {
         if url.is_empty() {
             return;
         }
+        let quality = self.quality;
+        if self.start_download_url(url, quality, cx) {
+            self.url_input.update(cx, |i, cx| {
+                i.set_value(String::new(), window, cx);
+            });
+        }
+    }
+
+    fn schedule_download_from_input(
+        &mut self,
+        delay_secs: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = self.url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            return;
+        }
         let url_lower = url.to_ascii_lowercase();
         if !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
             self.notice = Some("URL must start with http:// or https://".to_string());
             cx.notify();
             return;
         }
+        let item = ScheduledDownloadItem::new(url, self.quality, delay_secs);
+        self.scheduled.schedule(item);
+        self.url_input.update(cx, |i, cx| {
+            i.set_value(String::new(), window, cx);
+        });
+        self.notice = Some(format!(
+            "Scheduled download in {} min.",
+            (delay_secs / 60).max(1)
+        ));
+        self.ensure_schedule_timer(cx);
+        cx.notify();
+    }
+
+    fn ensure_schedule_timer(&mut self, cx: &mut Context<Self>) {
+        if self.scheduled.is_empty() {
+            self._schedule_task = None;
+            self._schedule_guard = None;
+            return;
+        }
+        if self._schedule_guard.is_none() {
+            self._schedule_guard = Some(PowerAssertionGuard::acquire("Waiting for scheduled download"));
+        }
+        if self._schedule_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep_going = this.update(cx, |view, cx| {
+                    let due = view.scheduled.take_due(now_utc_secs());
+                    for item in due {
+                        view.start_download_url(item.url, item.quality, cx);
+                    }
+                    if view.scheduled.is_empty() {
+                        view._schedule_task = None;
+                        view._schedule_guard = None;
+                        cx.notify();
+                        false
+                    } else {
+                        cx.notify();
+                        true
+                    }
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self._schedule_task = Some(task);
+    }
+
+    fn cancel_scheduled(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.scheduled.cancel(id);
+        if self.scheduled.is_empty() {
+            self._schedule_task = None;
+            self._schedule_guard = None;
+        }
+        cx.notify();
+    }
+
+    fn start_download_url(
+        &mut self,
+        url: String,
+        quality: YtDlpQuality,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let url_lower = url.to_ascii_lowercase();
+        if !url_lower.starts_with("http://") && !url_lower.starts_with("https://") {
+            self.notice = Some("URL must start with http:// or https://".to_string());
+            cx.notify();
+            return false;
+        }
         let Some(ytdlp_path) = self.binaries.yt_dlp.clone() else {
             self.notice =
                 Some("yt-dlp not found on PATH (or set AMC_YTDLP_PATH).".to_string());
             cx.notify();
-            return;
+            return false;
         };
 
         self.notice = None;
-        self.url_input.update(cx, |i, cx| {
-            i.set_value(String::new(), window, cx);
-        });
 
         let job_id = Uuid::new_v4();
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let quality = self.quality;
         let cookie_source = self.cookie_source;
         let download_dir = self.download_dir.clone();
         let ffmpeg_path = self.binaries.ffmpeg.clone();
@@ -316,6 +417,18 @@ impl DownloadView {
                     }
                 }
                 if let Some(path) = completed_path {
+                    let title = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&url)
+                        .to_string();
+                    view.history.record(DownloadHistoryEntry::new(
+                        url.clone(),
+                        title,
+                        quality,
+                        Some(path.clone()),
+                    ));
+                    let _ = view.history.save_default();
                     cx.emit(DownloadEvent::Completed {
                         path,
                         auto_enqueue: auto,
@@ -325,6 +438,7 @@ impl DownloadView {
             });
         })
         .detach();
+        true
     }
 
     fn cancel_job(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -586,6 +700,26 @@ impl Render for DownloadView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_download_from_input(window, cx);
                                     })),
+                            )
+                            .child(
+                                Button::new("dl-sched-15m")
+                                    .outline()
+                                    .small()
+                                    .disabled(!ytdlp_ok)
+                                    .label("+15m")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.schedule_download_from_input(15 * 60, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dl-sched-1h")
+                                    .outline()
+                                    .small()
+                                    .disabled(!ytdlp_ok)
+                                    .label("+1h")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.schedule_download_from_input(60 * 60, window, cx);
+                                    })),
                             ),
                     )
                     .child(
@@ -684,8 +818,140 @@ impl Render for DownloadView {
                         el.child(div().text_xs().text_color(rgb(0xfcd34d)).child(msg))
                     }),
             )
-            // Downloads List
-            .child(
+            // Downloads, Scheduled & Persistent History List
+            .child({
+                let now = now_utc_secs();
+                let scheduled_cards: Vec<AnyElement> = self
+                    .scheduled
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let id = item.id;
+                        let countdown = item.countdown_label(now);
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .bg(rgb(0x181b24))
+                            .border_1()
+                            .border_color(rgba(0x38bdf844))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .truncate()
+                                            .child(item.url.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x38bdf8))
+                                            .child(format!("{} · Starts {countdown}", item.quality.label())),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("dl-cancel-sched-{id}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cancel_scheduled(id, cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let history_rows: Vec<AnyElement> = self
+                    .history
+                    .entries
+                    .iter()
+                    .take(25)
+                    .map(|entry| {
+                        let id = entry.id;
+                        let url = entry.url.clone();
+                        let q = entry.quality;
+                        let out_path = entry.output_path.clone();
+                        let exists = out_path.as_ref().is_some_and(|p| p.is_file());
+                        let ts = format_utc_timestamp(entry.downloaded_at_utc);
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .bg(rgb(0x15171d))
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .truncate()
+                                            .child(entry.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .truncate()
+                                            .child(format!("{ts} · {} · {}", q.label(), entry.url)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(exists, |el| {
+                                        let p = out_path.clone().unwrap();
+                                        el.child(
+                                            Button::new(SharedString::from(format!("dl-hist-enq-{id}")))
+                                                .outline()
+                                                .xsmall()
+                                                .label("Enqueue")
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(DownloadEvent::EnqueueFile(p.clone()));
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!("dl-hist-redl-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(!ytdlp_ok)
+                                            .label("Re-download")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_download_url(url.clone(), q, cx);
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                let has_any =
+                    !job_cards.is_empty() || !scheduled_cards.is_empty() || !history_rows.is_empty();
+
                 div()
                     .id("downloads-scroll")
                     .flex_1()
@@ -695,16 +961,71 @@ impl Render for DownloadView {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .when(job_cards.is_empty(), |el| {
+                    .gap_3()
+                    .when(!has_any, |el| {
                         el.items_center().justify_center().child(
                             div()
                                 .text_sm()
                                 .text_color(muted)
-                                .child("Paste any supported URL above and press Enter or click Download."),
+                                .child("Paste any supported URL above and press Enter, Download, or Schedule (+15m / +1h)."),
                         )
                     })
-                    .children(job_cards),
-            )
+                    .when(!scheduled_cards.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x38bdf8))
+                                        .child(format!("Scheduled Downloads ({})", scheduled_cards.len())),
+                                )
+                                .children(scheduled_cards),
+                        )
+                    })
+                    .children(job_cards)
+                    .when(!history_rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(muted)
+                                                .child(format!(
+                                                    "Download History ({})",
+                                                    self.history.entries.len()
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("dl-hist-clear")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Clear History")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.history.clear();
+                                                    let _ = this.history.save_default();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .children(history_rows),
+                        )
+                    })
+            })
     }
 }

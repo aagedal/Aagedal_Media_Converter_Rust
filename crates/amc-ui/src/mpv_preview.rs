@@ -1,7 +1,11 @@
 use amc_core::{
-    CropAspectPreset, CropRect, QueueItemId, TrimPlan, format_duration, format_timecode,
+    AudioMeterSample, AudioMeterTrack, CropAspectPreset, CropRect, METER_FLOOR_DB, QueueItemId,
+    TrimPlan, db_to_meter_fraction, format_duration, format_timecode,
 };
-use amc_media::{MpvFrame, MpvPlayer, MpvState, extract_filmstrip_png, extract_waveform_png};
+use amc_media::{
+    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track, extract_filmstrip_png,
+    extract_waveform_png,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -52,6 +56,137 @@ pub enum MpvPreviewEvent {
     OpenFullscreen {
         item_id: QueueItemId,
     },
+    TakeScreenshot {
+        item_id: QueueItemId,
+        timestamp_secs: f64,
+    },
+}
+
+/// Renders a compact broadcast stereo L/R dBFS VU meter with peak-hold ticks.
+pub(crate) fn render_stereo_audio_meter(
+    sample: AudioMeterSample,
+    peak_hold_l_db: f32,
+    peak_hold_r_db: f32,
+    mono_font: SharedString,
+    border: Hsla,
+    muted: Hsla,
+) -> AnyElement {
+    let meter_bar = |label: &'static str, rms_db: f32, peak_db: f32, hold_db: f32| {
+        let rms_frac = db_to_meter_fraction(rms_db);
+        let peak_frac = db_to_meter_fraction(peak_db);
+        let hold_frac = db_to_meter_fraction(hold_db);
+        let fill_color = if peak_db >= -1.0 {
+            rgb(0xef4444) // Clip / Red
+        } else if peak_db >= -9.0 {
+            rgb(0xf59e0b) // Hot / Amber
+        } else {
+            rgb(0x22c55e) // Safe / Green
+        };
+        let readout = if hold_db <= METER_FLOOR_DB + 0.5 {
+            "-∞".to_string()
+        } else {
+            format!("{hold_db:+.1}")
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .font_family(mono_font.clone())
+                    .text_color(muted)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .h(px(6.0))
+                    .rounded(px(3.0))
+                    .overflow_hidden()
+                    .bg(rgb(0x111318))
+                    .border_1()
+                    .border_color(border)
+                    .when(peak_frac > 0.005, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(relative(peak_frac))
+                                .bg(fill_color)
+                                .opacity(0.45),
+                        )
+                    })
+                    .when(rms_frac > 0.005, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(relative(rms_frac))
+                                .bg(fill_color),
+                        )
+                    })
+                    .when(hold_frac > 0.01, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(relative(hold_frac.min(0.985)))
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.0))
+                                .bg(if hold_db >= -1.0 {
+                                    rgb(0xf87171)
+                                } else {
+                                    rgb(0xf8fafc)
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(42.0))
+                    .text_right()
+                    .text_xs()
+                    .font_family(mono_font.clone())
+                    .text_color(if hold_db >= -1.0 {
+                        Hsla::from(rgb(0xf87171))
+                    } else {
+                        muted
+                    })
+                    .child(readout),
+            )
+    };
+
+    div()
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(rgb(0x0d0e11))
+        .border_1()
+        .border_color(border)
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(meter_bar(
+            "L",
+            sample.left_rms_db,
+            sample.left_peak_db,
+            peak_hold_l_db,
+        ))
+        .child(meter_bar(
+            "R",
+            sample.right_rms_db,
+            sample.right_peak_db,
+            peak_hold_r_db,
+        ))
+        .into_any_element()
 }
 
 /// Converts an RGBA8 `MpvFrame` into a GPUI `RenderImage` ready to paint via `img(...)`.
@@ -79,6 +214,9 @@ pub struct MpvPreviewView {
     current_frame: Option<Arc<RenderImage>>,
     filmstrip: Option<Arc<RenderImage>>,
     waveform: Option<Arc<RenderImage>>,
+    audio_meter: Option<AudioMeterTrack>,
+    peak_hold_l_db: f32,
+    peak_hold_r_db: f32,
     timeline_layer: TimelineLayer,
     state: MpvState,
     active_item_id: Option<QueueItemId>,
@@ -108,6 +246,9 @@ impl MpvPreviewView {
             current_frame: None,
             filmstrip: None,
             waveform: None,
+            audio_meter: None,
+            peak_hold_l_db: METER_FLOOR_DB,
+            peak_hold_r_db: METER_FLOOR_DB,
             timeline_layer: TimelineLayer::Both,
             state: MpvState::default(),
             active_item_id: None,
@@ -153,6 +294,9 @@ impl MpvPreviewView {
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
+        self.audio_meter = None;
+        self.peak_hold_l_db = METER_FLOOR_DB;
+        self.peak_hold_r_db = METER_FLOOR_DB;
         self.state = MpvState {
             position: trim.start.unwrap_or(0.0),
             duration: duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
@@ -197,11 +341,12 @@ impl MpvPreviewView {
             .detach();
 
             let clip_wave = path.to_path_buf();
+            let ff_wave = ffmpeg.clone();
             cx.spawn(async move |this, cx| {
                 let wave = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_waveform_png(&ffmpeg, &clip_wave, 760, 48)
+                        extract_waveform_png(&ff_wave, &clip_wave, 760, 48)
                             .ok()
                             .and_then(|png| png_bytes_to_render_image(&png))
                     })
@@ -211,6 +356,24 @@ impl MpvPreviewView {
                     let _ = this.update(cx, |view, cx| {
                         if view.active_item_id == Some(item_id) {
                             view.waveform = Some(img);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            let clip_meter = path.to_path_buf();
+            cx.spawn(async move |this, cx| {
+                let track = cx
+                    .background_executor()
+                    .spawn(async move { extract_audio_meter_track(&ffmpeg, &clip_meter, 50).ok() })
+                    .await;
+
+                if let Some(meter) = track {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_item_id == Some(item_id) {
+                            view.audio_meter = Some(meter);
                             cx.notify();
                         }
                     });
@@ -374,6 +537,14 @@ impl MpvPreviewView {
             "l" => self.shuttle_jkl(1, cx),
             "i" => self.set_trim_in(cx),
             "o" => self.set_trim_out(cx),
+            "s" => {
+                if let Some(item_id) = self.active_item_id {
+                    cx.emit(MpvPreviewEvent::TakeScreenshot {
+                        item_id,
+                        timestamp_secs: self.state.position.max(0.0),
+                    });
+                }
+            }
             "left" => self.step_frame(false, cx),
             "right" => self.step_frame(true, cx),
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
@@ -429,6 +600,17 @@ impl MpvPreviewView {
                         || view.state.reverse != state.reverse
                         || (view.state.duration - state.duration).abs() > 0.05;
                     view.state = state;
+                    if let Some(meter) = &view.audio_meter {
+                        let sample = if !view.state.paused {
+                            meter.sample_at(view.state.position).unwrap_or_default()
+                        } else {
+                            AudioMeterSample::default()
+                        };
+                        view.peak_hold_l_db =
+                            (view.peak_hold_l_db - 0.6).max(sample.left_peak_db).max(METER_FLOOR_DB);
+                        view.peak_hold_r_db =
+                            (view.peak_hold_r_db - 0.6).max(sample.right_peak_db).max(METER_FLOOR_DB);
+                    }
                     if let Some(img) = maybe_frame {
                         view.current_frame = Some(img);
                     }
@@ -592,8 +774,24 @@ impl Render for MpvPreviewView {
                 format_duration(eff)
             )
         } else {
-            "Keys: Space · J/K/L · I/O · ←/→".to_string()
+            "Keys: Space · J/K/L · I/O · S snap · ←/→".to_string()
         };
+
+        let live_meter = self.audio_meter.as_ref().map(|meter| {
+            let sample = if !self.state.paused {
+                meter.sample_at(self.state.position).unwrap_or_default()
+            } else {
+                AudioMeterSample::default()
+            };
+            render_stereo_audio_meter(
+                sample,
+                self.peak_hold_l_db,
+                self.peak_hold_r_db,
+                theme.mono_font_family.clone(),
+                theme.border,
+                theme.muted_foreground,
+            )
+        });
 
         div()
             .track_focus(&self.focus_handle)
@@ -795,6 +993,8 @@ impl Render for MpvPreviewView {
                             .bg(rgb(0xffffff)),
                     ),
             )
+            // Live stereo dBFS VU meter (when clip has audio)
+            .when_some(live_meter, |el, meter| el.child(meter))
             // Transport controls row (JKL + frame stepping + duration)
             .child(
                 div()
@@ -876,7 +1076,20 @@ impl Render for MpvPreviewView {
                                     })),
                             )
                             .when_some(self.active_item_id, |el, id| {
+                                let ts = self.state.position.max(0.0);
                                 el.child(
+                                    Button::new("mpv-snapshot")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Snap")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(MpvPreviewEvent::TakeScreenshot {
+                                                item_id: id,
+                                                timestamp_secs: ts,
+                                            });
+                                        })),
+                                )
+                                .child(
                                     Button::new("mpv-fullscreen")
                                         .outline()
                                         .xsmall()

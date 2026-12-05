@@ -53,6 +53,32 @@ pub struct FfmpegCommand {
     pub effective_duration: Option<f64>,
 }
 
+impl FfmpegCommand {
+    /// Renders this command as a copy-pasteable POSIX shell command line.
+    pub fn to_shell_string(&self, ffmpeg_bin: &str) -> String {
+        let mut parts = Vec::with_capacity(self.args.len() + 1);
+        parts.push(shell_quote_arg(ffmpeg_bin));
+        for arg in &self.args {
+            parts.push(shell_quote_arg(arg));
+        }
+        parts.join(" ")
+    }
+}
+
+/// Quotes a single shell argument only when needed for safe copy-paste into bash/zsh.
+pub fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'+' | b'=' | b'@')
+        })
+    {
+        return arg.to_string();
+    }
+    let escaped = arg.replace('\'', r"'\''");
+    format!("'{escaped}'")
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CommandExtras<'a> {
     pub crop: Option<&'a CropRect>,

@@ -3,7 +3,8 @@ use amc_core::{
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
     ImfProfile, LoudnessConfig, LoudnessTarget, MxfWrapperMode, ProResProfile, ProxyCodec,
-    ProxyResolutionLimit, StreamCopyContainer, TranscriptFormat, TvFramerateMode,
+    ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat, StreamCopyContainer,
+    TranscriptFormat, TvFramerateMode,
     TvResolutionLimit, WaveformColor, WaveformResolution, WaveformStyle, WhisperModel,
     YtDlpQuality, render_filename_stem,
 };
@@ -68,6 +69,7 @@ pub struct ToolVersions {
     pub mpv: Option<String>,
     pub whisper: Option<String>,
     pub rclone: Option<String>,
+    pub tesseract: Option<String>,
     pub ffmpeg_whisper_ok: bool,
     pub ffmpeg_vmaf_ok: bool,
 }
@@ -83,6 +85,7 @@ enum BinaryOverrideTarget {
     YtDlp,
     Whisper,
     Rclone,
+    Tesseract,
     WhisperModel,
     SileroVad,
 }
@@ -462,6 +465,10 @@ impl SettingsView {
                             .rclone
                             .as_deref()
                             .and_then(|p| probe_tool_version(p, "--version")),
+                        tesseract: bins
+                            .tesseract
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--version")),
                         ffmpeg_whisper_ok,
                         ffmpeg_vmaf_ok,
                     }
@@ -583,6 +590,7 @@ impl SettingsView {
             BinaryOverrideTarget::YtDlp => self.settings.ytdlp_path_override = path,
             BinaryOverrideTarget::Whisper => self.settings.whisper_path_override = path,
             BinaryOverrideTarget::Rclone => self.settings.rclone_path_override = path,
+            BinaryOverrideTarget::Tesseract => self.settings.tesseract_path_override = path,
             BinaryOverrideTarget::WhisperModel => self.settings.whisper_model_path = path,
             BinaryOverrideTarget::SileroVad => self.settings.silero_vad_model_override = path,
         }
@@ -924,6 +932,54 @@ impl SettingsView {
                                     !this.settings.post_conversion.auto_save_session;
                                 this.commit(cx);
                             }))
+                        })
+                        .child({
+                            let on = post.prevent_sleep_during_conversion;
+                            let b = Button::new("s-post-sleep")
+                                .xsmall()
+                                .label(if on {
+                                    "Prevent System Sleep: On"
+                                } else {
+                                    "Prevent System Sleep: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.prevent_sleep_during_conversion =
+                                    !this.settings.post_conversion.prevent_sleep_during_conversion;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.notify_on_complete;
+                            let b = Button::new("s-post-notify")
+                                .xsmall()
+                                .label(if on {
+                                    "Desktop Notification: On"
+                                } else {
+                                    "Desktop Notification: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.notify_on_complete =
+                                    !this.settings.post_conversion.notify_on_complete;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.auto_clear_completed;
+                            let b = Button::new("s-post-autoclear")
+                                .xsmall()
+                                .label(if on {
+                                    "Auto-Clear Completed: On"
+                                } else {
+                                    "Auto-Clear Completed: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.auto_clear_completed =
+                                    !this.settings.post_conversion.auto_clear_completed;
+                                this.commit(cx);
+                            }))
                         }),
                 )
                 .child(
@@ -973,6 +1029,85 @@ impl SettingsView {
             cx,
         );
 
+        let shot = &self.settings.screenshot;
+        let shot_8 = shot.eight_bit_format;
+        let shot_10 = shot.ten_bit_format;
+        let shot_hi = shot.high_bit_format;
+        let shot_alpha = shot.alpha_handling;
+        let screenshot_card = self.section_box(
+            "Preview Still-Frame Screenshots",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w(px(95.0)).text_xs().text_color(muted).child("8-bit Source:"))
+                        .children(ScreenshotFormat::ALL.iter().copied().enumerate().map(|(i, fmt)| {
+                            let b = Button::new(("s-shot8", i)).xsmall().label(fmt.label());
+                            let b = if shot_8 == fmt { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.screenshot.eight_bit_format = fmt;
+                                this.commit(cx);
+                            }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w(px(95.0)).text_xs().text_color(muted).child("10-bit Source:"))
+                        .children(ScreenshotFormat::ALL.iter().copied().enumerate().map(|(i, fmt)| {
+                            let b = Button::new(("s-shot10", i)).xsmall().label(fmt.label());
+                            let b = if shot_10 == fmt { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.screenshot.ten_bit_format = fmt;
+                                this.commit(cx);
+                            }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w(px(95.0)).text_xs().text_color(muted).child("12-bit+ Source:"))
+                        .children(ScreenshotFormat::ALL.iter().copied().enumerate().map(|(i, fmt)| {
+                            let b = Button::new(("s-shothi", i)).xsmall().label(fmt.label());
+                            let b = if shot_hi == fmt { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.screenshot.high_bit_format = fmt;
+                                this.commit(cx);
+                            }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().w(px(95.0)).text_xs().text_color(muted).child("Alpha Channel:"))
+                        .children(ScreenshotAlphaHandling::ALL.iter().copied().enumerate().map(|(i, mode)| {
+                            let b = Button::new(("s-shotalpha", i)).xsmall().label(mode.label());
+                            let b = if shot_alpha == mode { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.screenshot.alpha_handling = mode;
+                                this.commit(cx);
+                            }))
+                        })),
+                )
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -981,6 +1116,7 @@ impl SettingsView {
             .child(default_preset_card)
             .child(naming_card)
             .child(post_card)
+            .child(screenshot_card)
             .child(behavior_card)
             .into_any_element()
     }
@@ -2657,6 +2793,18 @@ impl SettingsView {
                 version: self.versions.rclone.clone(),
                 override_target: Some(BinaryOverrideTarget::Rclone),
                 is_overridden: self.settings.rclone_path_override.is_some(),
+            },
+            ToolRow {
+                id: "tesseract",
+                name: "tesseract (PGS / VOBSUB bitmap subtitle OCR)",
+                path: self
+                    .binaries
+                    .tesseract
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.tesseract.clone(),
+                override_target: Some(BinaryOverrideTarget::Tesseract),
+                is_overridden: self.settings.tesseract_path_override.is_some(),
             },
             {
                 let cap = CaptureCapabilities::discover(&self.binaries);

@@ -9,6 +9,9 @@ pub mod filmstrip;
 pub mod merge;
 pub mod mpv;
 pub mod probe;
+pub mod screenshot;
+pub mod subtitle_ocr;
+pub mod system;
 pub mod thumbnail;
 pub mod transcription;
 pub mod upload;
@@ -44,6 +47,12 @@ pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,
     probe_file_with_bmx,
 };
+pub use screenshot::{ScreenshotError, capture_frame_screenshot, extract_audio_meter_track};
+pub use subtitle_ocr::{
+    SubtitleOcrError, SubtitleOcrProgress, SubtitleOcrResult, encode_frame_for_ocr_png,
+    list_bitmap_subtitle_tracks, list_tesseract_languages, run_bitmap_subtitle_ocr,
+};
+pub use system::{PowerAssertionGuard, check_conversion_preflight, send_desktop_notification};
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
     TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,
