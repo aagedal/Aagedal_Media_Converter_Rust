@@ -1,10 +1,11 @@
 use amc_core::{
     DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem, ScheduledDownloadQueue,
-    YtDlpCookieSource, YtDlpQuality, format_duration, format_utc_timestamp, now_utc_secs,
+    YtDlpCookieSource, YtDlpEngine, YtDlpQuality, format_duration, format_utc_timestamp,
+    now_utc_secs,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
-    inspect_ytdlp_url, run_download_with_cookies,
+    inspect_ytdlp_url_routed, run_download_routed,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -74,11 +75,13 @@ pub struct DownloadView {
     quality: YtDlpQuality,
     cookie_source: YtDlpCookieSource,
     auto_enqueue: bool,
+    prefer_ytdlp_rs: bool,
     url_input: Entity<InputState>,
     jobs: Vec<DownloadJob>,
     history: DownloadHistoryStore,
     scheduled: ScheduledDownloadQueue,
     inspect_result: Option<YtDlpInspectResult>,
+    last_engine: Option<YtDlpEngine>,
     is_inspecting: bool,
     _schedule_guard: Option<PowerAssertionGuard>,
     _schedule_task: Option<Task<()>>,
@@ -125,11 +128,13 @@ impl DownloadView {
             quality,
             cookie_source,
             auto_enqueue,
+            prefer_ytdlp_rs: true,
             url_input,
             jobs: Vec::new(),
             history: DownloadHistoryStore::load_default(),
             scheduled: ScheduledDownloadQueue::default(),
             inspect_result: None,
+            last_engine: None,
             is_inspecting: false,
             _schedule_guard: None,
             _schedule_task: None,
@@ -159,6 +164,11 @@ impl DownloadView {
         self.quality = quality;
         self.cookie_source = cookie_source;
         self.auto_enqueue = auto_enqueue;
+        cx.notify();
+    }
+
+    pub fn set_prefer_ytdlp_rs(&mut self, prefer: bool, cx: &mut Context<Self>) {
+        self.prefer_ytdlp_rs = prefer;
         cx.notify();
     }
 
@@ -214,34 +224,57 @@ impl DownloadView {
         if url.is_empty() {
             return;
         }
-        let Some(ytdlp) = self.binaries.yt_dlp.clone() else {
-            self.notice = Some("yt-dlp binary not found.".into());
+        if self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none() {
+            self.notice = Some("yt-dlp / yt-dlp-rs binary not found.".into());
             cx.notify();
             return;
-        };
+        }
+        let ytdlp = self.binaries.yt_dlp.clone();
+        let ytdlp_rs = self.binaries.yt_dlp_rs.clone();
+        let prefer_rs = self.prefer_ytdlp_rs;
         let cookie_source = self.cookie_source;
         self.is_inspecting = true;
         self.inspect_result = None;
-        self.notice = Some("Inspecting URL metadata via yt-dlp…".into());
+        self.notice = Some("Inspecting URL metadata…".into());
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { inspect_ytdlp_url(&ytdlp, &url, cookie_source) })
+                .spawn(async move {
+                    inspect_ytdlp_url_routed(
+                        ytdlp.as_deref(),
+                        ytdlp_rs.as_deref(),
+                        prefer_rs,
+                        &url,
+                        cookie_source,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.is_inspecting = false;
                 match res {
-                    Ok(info) => {
+                    Ok((info, engine)) => {
+                        view.last_engine = Some(engine);
                         view.notice = if info.is_playlist {
                             Some(format!(
-                                "Playlist '{}' ({} entries) ready to queue.",
+                                "Playlist '{}' ({} entries) ready via {}.",
                                 info.title,
-                                info.entries.len()
+                                info.entries.len(),
+                                engine.label()
                             ))
                         } else {
-                            Some(format!("Inspected '{}'.", info.title))
+                            let preview_note = info
+                                .preview_streams
+                                .first()
+                                .and_then(|s| s.height)
+                                .map(|h| format!(" · {h}p preview stream ready"))
+                                .unwrap_or_default();
+                            Some(format!(
+                                "Inspected '{}' via {}{preview_note}.",
+                                info.title,
+                                engine.label()
+                            ))
                         };
                         view.inspect_result = Some(info);
                     }
@@ -358,12 +391,15 @@ impl DownloadView {
             cx.notify();
             return false;
         }
-        let Some(ytdlp_path) = self.binaries.yt_dlp.clone() else {
+        if self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none() {
             self.notice =
-                Some("yt-dlp not found on PATH (or set AMC_YTDLP_PATH).".to_string());
+                Some("yt-dlp / yt-dlp-rs not found on PATH (configure in Settings → Tools).".to_string());
             cx.notify();
             return false;
-        };
+        }
+        let ytdlp_path = self.binaries.yt_dlp.clone();
+        let ytdlp_rs_path = self.binaries.yt_dlp_rs.clone();
+        let prefer_rs = self.prefer_ytdlp_rs;
 
         self.notice = None;
 
@@ -372,6 +408,7 @@ impl DownloadView {
         let cookie_source = self.cookie_source;
         let download_dir = self.download_dir.clone();
         let ffmpeg_path = self.binaries.ffmpeg.clone();
+        let ffprobe_path = self.binaries.ffprobe.clone();
 
         self.jobs.insert(
             0,
@@ -381,7 +418,7 @@ impl DownloadView {
                 quality,
                 status: DownloadStatus::Running,
                 progress: 0.0,
-                stage: "Starting yt-dlp…".to_string(),
+                stage: "Starting download…".to_string(),
                 speed: None,
                 eta: None,
                 output_path: None,
@@ -397,13 +434,16 @@ impl DownloadView {
             let worker_url = url.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_download_with_cookies(
-                    &ytdlp_path,
-                    ffmpeg_path.as_deref(),
+                run_download_routed(
+                    ytdlp_path.as_deref(),
+                    ytdlp_rs_path.as_deref(),
+                    prefer_rs,
                     &worker_url,
                     &download_dir,
                     quality,
                     cookie_source,
+                    ffmpeg_path.as_deref(),
+                    ffprobe_path.as_deref(),
                     worker_cancel,
                     |prog| {
                         let _ = tx.send(prog);
@@ -446,10 +486,10 @@ impl DownloadView {
                 let mut completed_path = None;
                 if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
                     match result {
-                        Ok(path) => {
+                        Ok((path, engine)) => {
                             job.status = DownloadStatus::Done;
                             job.progress = 1.0;
-                            job.stage = "Download complete".to_string();
+                            job.stage = format!("Download complete ({})", engine.label());
                             job.eta = None;
                             job.output_path = Some(path.clone());
                             completed_path = Some(path);
@@ -512,7 +552,7 @@ impl Render for DownloadView {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let mono = cx.theme().mono_font_family.clone();
-        let ytdlp_ok = self.binaries.yt_dlp.is_some();
+        let ytdlp_ok = self.binaries.yt_dlp.is_some() || self.binaries.yt_dlp_rs.is_some();
 
         let job_cards: Vec<AnyElement> = self
             .jobs
@@ -961,6 +1001,33 @@ impl Render for DownloadView {
                                                 .flex()
                                                 .items_center()
                                                 .gap_1p5()
+                                                .when_some(info.preview_streams.first().cloned(), |b, stream| {
+                                                    let stream_url = stream.video_url.clone();
+                                                    let res_lbl = stream
+                                                        .height
+                                                        .map(|h| format!("Copy {h}p Stream"))
+                                                        .unwrap_or_else(|| "Copy Preview Stream".into());
+                                                    b.child(
+                                                        Button::new("dl-copy-preview-stream")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(res_lbl)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            stream_url.clone(),
+                                                                        ),
+                                                                    );
+                                                                    this.notice = Some(
+                                                                        "Copied direct preview stream URL to clipboard."
+                                                                            .into(),
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
                                                 .when(is_playlist && !entries_preview.is_empty(), |b| {
                                                     let all_urls: Vec<String> = entries_preview
                                                         .iter()

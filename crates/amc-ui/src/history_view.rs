@@ -444,14 +444,40 @@ impl HistoryView {
                             .child("Lifetime Encoding Statistics"),
                     )
                     .child(
-                        Button::new("stats-export-md")
-                            .label("Export Markdown Report")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let md = this.store.export_markdown_report();
-                                this.export_history_file("md", md, cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("stats-export-summary-csv")
+                                    .label("Summary CSV")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let csv = this.store.export_summary_csv();
+                                        this.export_history_file("csv", csv, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("stats-export-html")
+                                    .label("HTML / PDF Report")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let html = this.store.export_report_html();
+                                        this.export_history_file("html", html, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("stats-export-md")
+                                    .label("Markdown")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let md = this.store.export_markdown_report();
+                                        this.export_history_file("md", md, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(

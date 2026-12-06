@@ -1,14 +1,26 @@
+use crate::binaries::probe_tool_version;
 use crate::converter::CancelFlag;
-use amc_core::{YtDlpCookieSource, YtDlpQuality};
+use amc_core::{
+    YtDlpCookieSource, YtDlpDownloadOptions, YtDlpEngine, YtDlpEngineFailureMemory,
+    YtDlpOperation, YtDlpPreviewStream, YtDlpQuality, decide_ytdlp_engine, ytdlp_leftover_stem,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use thiserror::Error;
+
+static YTDLP_RS_FAILURE_MEMORY: OnceLock<YtDlpEngineFailureMemory> = OnceLock::new();
+
+pub fn ytdlp_rs_failure_memory() -> &'static YtDlpEngineFailureMemory {
+    YTDLP_RS_FAILURE_MEMORY.get_or_init(YtDlpEngineFailureMemory::default)
+}
 
 const FILEPATH_MARKER: &str = "AMC_FILEPATH:";
 
@@ -33,6 +45,9 @@ pub struct YtDlpInspectResult {
     pub release_timestamp_utc: Option<u64>,
     pub is_playlist: bool,
     pub entries: Vec<YtDlpPlaylistEntry>,
+    /// Ordered `<= 720p` direct HTTP/HLS preview stream candidates extracted from `formats`.
+    #[serde(default)]
+    pub preview_streams: Vec<YtDlpPreviewStream>,
 }
 
 impl YtDlpInspectResult {
@@ -116,6 +131,11 @@ pub fn parse_ytdlp_inspect_json(
     }
 
     let is_playlist = v.get("_type").and_then(Value::as_str) == Some("playlist") || !entries.is_empty();
+    let preview_streams = if is_playlist {
+        Vec::new()
+    } else {
+        YtDlpPreviewStream::candidates_from_metadata(&v, 4)
+    };
 
     Ok(YtDlpInspectResult {
         url: original_url.trim().to_string(),
@@ -127,6 +147,7 @@ pub fn parse_ytdlp_inspect_json(
         release_timestamp_utc,
         is_playlist,
         entries,
+        preview_streams,
     })
 }
 
@@ -483,6 +504,213 @@ where
     }
 
     output_path.ok_or(YtDlpError::MissingOutputPath)
+}
+
+/// Snapshots filenames currently present in `folder` before a download attempt.
+pub fn snapshot_download_dir(folder: &Path) -> HashSet<String> {
+    fs::read_dir(folder)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect()
+}
+
+/// Removes newly created leftover partial/format files left behind by a failed `yt-dlp-rs`
+/// attempt before falling back to `yt-dlp`.
+pub fn cleanup_failed_ytdlp_leftovers(
+    folder: &Path,
+    reported_paths: &[String],
+    preexisting: &HashSet<String>,
+) -> Vec<PathBuf> {
+    let resolved_folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut stems: HashSet<String> = HashSet::new();
+    for raw in reported_paths {
+        let p = Path::new(raw);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            folder.join(p)
+        };
+        if let Some(parent) = full.parent() {
+            let parent_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            if parent_canon != resolved_folder {
+                continue;
+            }
+        }
+        if let Some(name) = full.file_name().and_then(|n| n.to_str()) {
+            let stem = ytdlp_leftover_stem(name);
+            if !stem.is_empty() {
+                stems.insert(stem);
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    for name in snapshot_download_dir(folder).difference(preexisting) {
+        let matches = if stems.is_empty() {
+            name.ends_with(".part") || name.ends_with(".ytdl")
+        } else {
+            stems
+                .iter()
+                .any(|s| name == s || name.starts_with(&format!("{s}.")))
+        };
+        if !matches {
+            continue;
+        }
+        let candidate = folder.join(name);
+        if fs::symlink_metadata(&candidate)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+            && fs::remove_file(&candidate).is_ok()
+        {
+            removed.push(candidate);
+        }
+    }
+    removed
+}
+
+/// Inspects a URL routing between native `yt-dlp-rs` and upstream `yt-dlp` with automatic fallback.
+pub fn inspect_ytdlp_url_routed(
+    ytdlp_path: Option<&Path>,
+    ytdlp_rs_path: Option<&Path>,
+    prefer_rs: bool,
+    url: &str,
+    cookie_source: YtDlpCookieSource,
+) -> Result<(YtDlpInspectResult, YtDlpEngine), YtDlpError> {
+    let mem = ytdlp_rs_failure_memory();
+    let rs_version = ytdlp_rs_path.and_then(|p| probe_tool_version(p, "--version"));
+    let rs_avail = prefer_rs && ytdlp_rs_path.is_some() && !mem.is_disabled();
+    let decision = decide_ytdlp_engine(
+        url,
+        YtDlpOperation::Metadata,
+        rs_avail,
+        rs_version.as_deref(),
+        mem.is_skipped(url),
+    );
+
+    if decision.engine == YtDlpEngine::YtDlpRs
+        && let Some(rs_bin) = ytdlp_rs_path
+    {
+        match inspect_ytdlp_url(rs_bin, url, cookie_source) {
+            Ok(res) => return Ok((res, YtDlpEngine::YtDlpRs)),
+            Err(YtDlpError::Failed { code: Some(2), .. }) => {
+                mem.disable_for_session();
+                if ytdlp_path.is_none() {
+                    return Err(YtDlpError::MissingBinary);
+                }
+            }
+            Err(err) => {
+                mem.record_failure(url);
+                if ytdlp_path.is_none() {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let bin = ytdlp_path
+        .or(ytdlp_rs_path)
+        .ok_or(YtDlpError::MissingBinary)?;
+    let engine = if ytdlp_path.is_some() {
+        YtDlpEngine::YtDlp
+    } else {
+        YtDlpEngine::YtDlpRs
+    };
+    let res = inspect_ytdlp_url(bin, url, cookie_source)?;
+    Ok((res, engine))
+}
+
+/// Runs a download routing between `yt-dlp-rs` and `yt-dlp`, cleaning partial leftovers and
+/// falling back to `yt-dlp` if `yt-dlp-rs` fails.
+#[allow(clippy::too_many_arguments)]
+pub fn run_download_routed<F>(
+    ytdlp_path: Option<&Path>,
+    ytdlp_rs_path: Option<&Path>,
+    prefer_rs: bool,
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    ffmpeg_path: Option<&Path>,
+    ffprobe_path: Option<&Path>,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<(PathBuf, YtDlpEngine), YtDlpError>
+where
+    F: FnMut(YtDlpProgress),
+{
+    let mem = ytdlp_rs_failure_memory();
+    let rs_version = ytdlp_rs_path.and_then(|p| probe_tool_version(p, "--version"));
+    let rs_avail = prefer_rs && ytdlp_rs_path.is_some() && !mem.is_disabled();
+    let audio_only = matches!(
+        quality,
+        YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+    );
+    let decision = decide_ytdlp_engine(
+        url,
+        YtDlpOperation::Download(YtDlpDownloadOptions {
+            section: false,
+            audio_only,
+            live_from_start: false,
+            has_ffmpeg: ffmpeg_path.is_some(),
+            has_ffprobe: ffprobe_path.is_some(),
+        }),
+        rs_avail,
+        rs_version.as_deref(),
+        mem.is_skipped(url),
+    );
+
+    if decision.engine == YtDlpEngine::YtDlpRs
+        && let Some(rs_bin) = ytdlp_rs_path
+    {
+        let preexisting = snapshot_download_dir(download_dir);
+        match run_download_with_cookies(
+            rs_bin,
+            ffmpeg_path,
+            url,
+            download_dir,
+            quality,
+            cookie_source,
+            Arc::clone(&cancel),
+            &mut on_progress,
+        ) {
+            Ok(path) => return Ok((path, YtDlpEngine::YtDlpRs)),
+            Err(YtDlpError::Cancelled) => return Err(YtDlpError::Cancelled),
+            Err(err) => {
+                if matches!(err, YtDlpError::Failed { code: Some(2), .. }) {
+                    mem.disable_for_session();
+                } else {
+                    mem.record_failure(url);
+                }
+                let _ = cleanup_failed_ytdlp_leftovers(download_dir, &[], &preexisting);
+                if ytdlp_path.is_none() {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let bin = ytdlp_path
+        .or(ytdlp_rs_path)
+        .ok_or(YtDlpError::MissingBinary)?;
+    let engine = if ytdlp_path.is_some() {
+        YtDlpEngine::YtDlp
+    } else {
+        YtDlpEngine::YtDlpRs
+    };
+    let path = run_download_with_cookies(
+        bin,
+        ffmpeg_path,
+        url,
+        download_dir,
+        quality,
+        cookie_source,
+        cancel,
+        on_progress,
+    )?;
+    Ok((path, engine))
 }
 
 #[cfg(unix)]

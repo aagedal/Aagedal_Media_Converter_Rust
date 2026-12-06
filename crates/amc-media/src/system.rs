@@ -298,6 +298,157 @@ pub fn clear_preview_cache() -> PreviewCacheCleanupReport {
     apply_preview_cache_policy(PreviewCacheCleanupPolicy::PurgeOnLaunch)
 }
 
+// ---------------------------------------------------------------------------
+// Output Ownership Safety & Growing Recording Registry
+// (ported from Swift `FileSafetyUtils.swift` & `GrowingRecordingTag.swift`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompletedOutputMarker {
+    pub path: std::path::PathBuf,
+    pub size_bytes: u64,
+    pub modified_secs: u64,
+    pub completed_at_utc: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CompletedOutputLedger {
+    pub entries: std::collections::BTreeMap<String, CompletedOutputMarker>,
+}
+
+impl CompletedOutputLedger {
+    pub fn default_path() -> std::path::PathBuf {
+        if let Some(proj) = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        {
+            proj.cache_dir().join("completed_outputs.json")
+        } else {
+            std::env::temp_dir().join("amc-completed-outputs.json")
+        }
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Records `(size, mtime)` of a completed regular non-symlink output file so future
+    /// automated cleanup only deletes outputs still owned and unmodified externally.
+    pub fn mark_completed(&mut self, output: &std::path::Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(output) else {
+            return false;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return false;
+        }
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let completed_at_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = output.to_string_lossy().into_owned();
+        self.entries.insert(
+            key,
+            CompletedOutputMarker {
+                path: output.to_path_buf(),
+                size_bytes: meta.len(),
+                modified_secs,
+                completed_at_utc,
+            },
+        );
+        true
+    }
+
+    /// Returns true only if `output` is a recorded completed output whose current file size and
+    /// modification timestamp still match the recorded values.
+    pub fn is_unmodified_owned_output(&self, output: &std::path::Path) -> bool {
+        let key = output.to_string_lossy();
+        let Some(marker) = self.entries.get(key.as_ref()) else {
+            return false;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(output) else {
+            return false;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return false;
+        }
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        meta.len() == marker.size_bytes && modified_secs == marker.modified_secs
+    }
+}
+
+/// Tracks active screen-capture / growing recording paths so any crash-orphaned recording tags
+/// can be inspected or cleared cleanly on next launch (ported from Swift `GrowingRecordingTag.swift`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct GrowingRecordingRegistry {
+    pub active_paths: Vec<std::path::PathBuf>,
+}
+
+impl GrowingRecordingRegistry {
+    pub fn default_path() -> std::path::PathBuf {
+        if let Some(proj) = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        {
+            proj.cache_dir().join("growing_recordings.json")
+        } else {
+            std::env::temp_dir().join("amc-growing-recordings.json")
+        }
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        std::fs::write(path, json)
+    }
+
+    pub fn register(&mut self, recording_path: std::path::PathBuf) {
+        if !self.active_paths.contains(&recording_path) {
+            self.active_paths.push(recording_path);
+        }
+    }
+
+    pub fn clear(&mut self, recording_path: &std::path::Path) {
+        self.active_paths.retain(|p| p != recording_path);
+    }
+
+    /// Drains all stale paths left behind from a previous crashed session.
+    pub fn drain_stale(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.active_paths)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +464,7 @@ mod tests {
             bmxtranswrap: None,
             mxf2raw: None,
             yt_dlp: None,
+            yt_dlp_rs: None,
             whisper: None,
             rclone: None,
             tesseract: None,
@@ -364,5 +516,24 @@ mod tests {
         assert_eq!(purge.removed_files, 2);
         assert_eq!(purge.reclaimed_bytes, 768);
         assert_eq!(purge.remaining_bytes, 0);
+    }
+
+    #[test]
+    fn completed_output_ledger_detects_external_modifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out.mp4");
+        std::fs::write(&file, b"original-bytes").unwrap();
+
+        let ledger_path = dir.path().join("ledger.json");
+        let mut ledger = CompletedOutputLedger::default();
+        assert!(ledger.mark_completed(&file));
+        ledger.save_to(&ledger_path).unwrap();
+
+        let reloaded = CompletedOutputLedger::load_from(&ledger_path);
+        assert!(reloaded.is_unmodified_owned_output(&file));
+
+        // External overwrite changes size -> no longer eligible for automated cleanup!
+        std::fs::write(&file, b"user-edited-different-content").unwrap();
+        assert!(!reloaded.is_unmodified_owned_output(&file));
     }
 }

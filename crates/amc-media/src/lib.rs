@@ -6,6 +6,7 @@ pub mod camera_card;
 pub mod capture;
 pub mod cinema;
 pub mod converter;
+pub mod diagnostics;
 pub mod filmstrip;
 pub mod keyframes;
 pub mod merge;
@@ -27,7 +28,10 @@ pub use analytics::{
     detect_silence, detect_video_events, ffmpeg_supports_filter, measure_ssimulacra2_frames,
     measure_video_quality, measure_video_quality_extended,
 };
-pub use av2::{Av2RunError, run_av2_conversion};
+pub use av2::{
+    Av2RecoveryStore, Av2RunError, extract_av2_audio_tracks, read_system_memory_snapshot,
+    run_av2_conversion,
+};
 pub use binaries::{
     FfmpegCapabilities, MediaBinaries, probe_ffmpeg_capabilities, probe_tool_version,
     resolve_silero_vad_model,
@@ -49,6 +53,11 @@ pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
 pub use converter::{
     CancelFlag, ConversionError, ConversionEvent, probe_stream_copy_clean_end_cut, run_conversion,
 };
+pub use diagnostics::{
+    ModelDiagnostic, ToolDiagnostic, diagnose_tool, format_diagnostics_report,
+    inspect_binary_architecture, inspect_binary_architecture_for_host, model_file_is_available,
+    run_model_diagnostics, run_tool_diagnostics,
+};
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
 pub use merge::{MergeError, run_conformance_merge, run_merge, run_merge_with_bmx};
@@ -66,9 +75,10 @@ pub use subtitle_ocr::{
     list_bitmap_subtitle_tracks, list_tesseract_languages, run_bitmap_subtitle_ocr,
 };
 pub use system::{
-    PowerAssertionGuard, PreviewCacheCleanupReport, apply_preview_cache_policy,
-    apply_preview_cache_policy_in_dir, check_conversion_preflight, clear_preview_cache,
-    measure_dir_bytes, measure_preview_cache_bytes, preview_cache_dir, send_desktop_notification,
+    CompletedOutputLedger, CompletedOutputMarker, GrowingRecordingRegistry, PowerAssertionGuard,
+    PreviewCacheCleanupReport, apply_preview_cache_policy, apply_preview_cache_policy_in_dir,
+    check_conversion_preflight, clear_preview_cache, measure_dir_bytes,
+    measure_preview_cache_bytes, preview_cache_dir, send_desktop_notification,
 };
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
@@ -91,6 +101,7 @@ pub use wav2vec2::{
 pub use waveform::{WaveformError, extract_waveform_png, render_native_waveform_video};
 pub use ytdlp::{
     YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,
-    build_ytdlp_args_with_cookies, inspect_ytdlp_url, parse_ytdlp_inspect_json,
-    parse_ytdlp_progress_line, run_download, run_download_with_cookies,
+    build_ytdlp_args_with_cookies, cleanup_failed_ytdlp_leftovers, inspect_ytdlp_url,
+    inspect_ytdlp_url_routed, parse_ytdlp_inspect_json, parse_ytdlp_progress_line, run_download,
+    run_download_routed, run_download_with_cookies, snapshot_download_dir, ytdlp_rs_failure_memory,
 };

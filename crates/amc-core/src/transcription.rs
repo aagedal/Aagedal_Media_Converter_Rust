@@ -113,6 +113,16 @@ pub struct WhisperConfig {
     /// Directory containing HuggingFace wav2vec2 files (`config.json`, `vocab.json`, `model.safetensors`).
     #[serde(default)]
     pub wav2vec2_model_dir: Option<PathBuf>,
+    /// Broadcast subtitle cue formatting style for speaker changes.
+    #[serde(default)]
+    pub speaker_style: SubtitleSpeakerStyle,
+    /// Maximum Latin characters per subtitle line (auto-scaled for CJK; default `42`).
+    #[serde(default = "default_max_line_length")]
+    pub max_line_length: usize,
+}
+
+fn default_max_line_length() -> usize {
+    42
 }
 
 fn default_true() -> bool {
@@ -146,6 +156,8 @@ impl Default for WhisperConfig {
             vad_min_silence_ms: 500,
             wav2vec2_enabled: false,
             wav2vec2_model_dir: None,
+            speaker_style: SubtitleSpeakerStyle::Off,
+            max_line_length: 42,
         }
     }
 }
@@ -322,6 +334,516 @@ impl TranscriptScript {
             Self::Spaced => latin_max.max(12),
             Self::Japanese => ((base * 13.0 / 42.0).round() as usize).max(8),
             Self::Chinese | Self::Korean => ((base * 16.0 / 42.0).round() as usize).max(10),
+        }
+    }
+
+    /// Standard broadcast reading speed (characters per second) for minimum readable cue duration.
+    pub fn characters_per_second(self) -> f64 {
+        match self {
+            Self::Spaced => 17.0,
+            Self::Japanese => 4.0,
+            Self::Chinese => 7.0,
+            Self::Korean => 12.0,
+        }
+    }
+}
+
+/// How speaker changes appear in broadcast subtitle cues (ported from Swift `SubtitleCueBuilder.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubtitleSpeakerStyle {
+    /// No speaker attribution markers.
+    #[default]
+    Off,
+    /// Broadcast dialogue style: two-speaker cues put each speaker on its own line starting with `"– "`.
+    Dashes,
+    /// Prefix every speaker change with the speaker name (`"Speaker 1: ..."`).
+    Names,
+}
+
+impl SubtitleSpeakerStyle {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Dashes, Self::Names];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Dashes => "Dialogue Dashes (– )",
+            Self::Names => "Speaker Names",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptWord {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<usize>,
+}
+
+impl TranscriptWord {
+    const SENTENCE_ENDS: &'static [char] = &['.', '!', '?', '。', '！', '？', '…'];
+    const CLAUSE_ENDS: &'static [char] = &[',', ';', ':', '、', '，', '；', '：'];
+
+    pub fn ends_sentence(&self) -> bool {
+        self.text
+            .chars()
+            .last()
+            .is_some_and(|c| Self::SENTENCE_ENDS.contains(&c))
+    }
+
+    pub fn ends_clause(&self) -> bool {
+        self.text
+            .chars()
+            .last()
+            .is_some_and(|c| Self::CLAUSE_ENDS.contains(&c))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleCue {
+    pub start: f64,
+    pub end: f64,
+    pub lines: Vec<String>,
+}
+
+/// Groups timed words into readable broadcast subtitle cues applying script-scaled line lengths,
+/// sentence/clause break preference, bottom-heavy 2-line balancing, reading-speed timing, and
+/// speaker dialogue attribution (ported from Swift `SubtitleCueBuilder.swift`).
+#[derive(Debug, Clone)]
+pub struct SubtitleCueBuilder {
+    pub max_line_length: usize,
+    pub script: TranscriptScript,
+    pub max_lines: usize,
+    pub max_duration: f64,
+    pub min_duration: f64,
+    pub max_pause_in_cue: f64,
+    pub min_gap_between_cues: f64,
+    pub speaker_style: SubtitleSpeakerStyle,
+    pub speaker_names: Vec<String>,
+}
+
+impl Default for SubtitleCueBuilder {
+    fn default() -> Self {
+        Self {
+            max_line_length: 42,
+            script: TranscriptScript::Spaced,
+            max_lines: 2,
+            max_duration: 7.0,
+            min_duration: 1.0,
+            max_pause_in_cue: 1.2,
+            min_gap_between_cues: 0.08,
+            speaker_style: SubtitleSpeakerStyle::Off,
+            speaker_names: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CueBreak {
+    None,
+    Hard,
+    Full,
+}
+
+impl SubtitleCueBuilder {
+    pub const DIALOGUE_DASH: &'static str = "– ";
+
+    fn line_length(&self) -> usize {
+        self.script.line_length(self.max_line_length.max(10))
+    }
+
+    fn dialogue_line_length(&self) -> usize {
+        self.line_length()
+            .saturating_sub(Self::DIALOGUE_DASH.chars().count())
+    }
+
+    fn speaker_label(&self, speaker: usize) -> String {
+        self.speaker_names
+            .get(speaker)
+            .cloned()
+            .unwrap_or_else(|| format!("Speaker {}", speaker + 1))
+    }
+
+    fn join_words(&self, words: &[&str]) -> String {
+        match self.script {
+            TranscriptScript::Japanese | TranscriptScript::Chinese => words.concat(),
+            TranscriptScript::Spaced | TranscriptScript::Korean => words.join(" "),
+        }
+    }
+
+    fn words_len(&self, words: &[TranscriptWord]) -> usize {
+        let refs: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        self.join_words(&refs).chars().count()
+    }
+
+    fn speaker_turns<'a>(&self, words: &'a [TranscriptWord]) -> Vec<Vec<&'a TranscriptWord>> {
+        let mut turns: Vec<Vec<&'a TranscriptWord>> = Vec::new();
+        let mut current: Option<usize> = None;
+        for w in words {
+            if let (Some(sp), Some(cur)) = (w.speaker, current)
+                && sp != cur
+            {
+                turns.push(vec![w]);
+            } else if turns.is_empty() {
+                turns.push(vec![w]);
+            } else {
+                turns.last_mut().unwrap().push(w);
+            }
+            if w.speaker.is_some() {
+                current = w.speaker;
+            }
+        }
+        turns
+    }
+
+    fn prefix_len(&self, words: &[TranscriptWord]) -> usize {
+        if self.speaker_style != SubtitleSpeakerStyle::Names {
+            return 0;
+        }
+        words
+            .iter()
+            .find_map(|w| w.speaker)
+            .map(|sp| self.speaker_label(sp).chars().count() + 2)
+            .unwrap_or(0)
+    }
+
+    fn reply_length(&self, start_idx: usize, words: &[TranscriptWord]) -> Option<usize> {
+        if self.speaker_style != SubtitleSpeakerStyle::Dashes {
+            return None;
+        }
+        let speaker = words[start_idx].speaker?;
+        let prev = words[..start_idx]
+            .iter()
+            .rev()
+            .find_map(|w| w.speaker)?;
+        if prev == speaker {
+            return None;
+        }
+        let mut end = start_idx;
+        while end + 1 < words.len()
+            && words[end + 1].speaker.unwrap_or(speaker) == speaker
+            && words[end + 1].start - words[end].end <= self.max_pause_in_cue
+        {
+            end += 1;
+        }
+        Some(self.words_len(&words[start_idx..=end]))
+    }
+
+    fn break_before(
+        &self,
+        word: &TranscriptWord,
+        cue: &[TranscriptWord],
+        reply_len: Option<usize>,
+    ) -> CueBreak {
+        let (Some(first), Some(last)) = (cue.first(), cue.last()) else {
+            return CueBreak::None;
+        };
+        if word.start - last.end > self.max_pause_in_cue {
+            return CueBreak::Hard;
+        }
+        let mut candidate = cue.to_vec();
+        candidate.push(word.clone());
+        let turns = self.speaker_turns(&candidate);
+        if turns.len() > 1 {
+            match self.speaker_style {
+                SubtitleSpeakerStyle::Off => {}
+                SubtitleSpeakerStyle::Names => return CueBreak::Hard,
+                SubtitleSpeakerStyle::Dashes => {
+                    let dlg_len = self.dialogue_line_length();
+                    let fits_dialogue = turns.len() == 2
+                        && turns.iter().all(|t| {
+                            let refs: Vec<&str> = t.iter().map(|w| w.text.as_str()).collect();
+                            self.join_words(&refs).chars().count() <= dlg_len
+                        })
+                        && reply_len.unwrap_or(0) <= dlg_len;
+                    if !fits_dialogue {
+                        return CueBreak::Hard;
+                    }
+                    return if word.end - first.start > self.max_duration {
+                        CueBreak::Hard
+                    } else {
+                        CueBreak::None
+                    };
+                }
+            }
+        }
+        if word.end - first.start > self.max_duration {
+            return CueBreak::Full;
+        }
+        let texts: Vec<&str> = candidate.iter().map(|w| w.text.as_str()).collect();
+        let fits = self
+            .layout_lines(&texts, self.line_length(), self.prefix_len(&candidate))
+            .is_some();
+        if fits { CueBreak::None } else { CueBreak::Full }
+    }
+
+    fn should_close_after(&self, cue: &[TranscriptWord], next: Option<&TranscriptWord>) -> bool {
+        let Some(last) = cue.last() else {
+            return false;
+        };
+        if self.speaker_style == SubtitleSpeakerStyle::Dashes
+            && let Some(nx) = next
+            && let Some(nx_sp) = nx.speaker
+            && let Some(cur_sp) = cue.iter().rev().find_map(|w| w.speaker)
+            && nx_sp != cur_sp
+            && self.speaker_turns(cue).len() == 1
+            && self.words_len(cue) <= self.dialogue_line_length()
+            && nx.start - last.end <= self.max_pause_in_cue
+        {
+            return false;
+        }
+        let chars = self.words_len(cue);
+        let ll = self.line_length();
+        if last.ends_sentence() {
+            return chars >= ll / 2;
+        }
+        if last.ends_clause() {
+            return chars >= (ll * 3) / 2;
+        }
+        false
+    }
+
+    /// Splits words into at most `max_lines` balanced lines (favouring punctuation breaks
+    /// and bottom-heavy readability).
+    pub fn layout_lines(
+        &self,
+        words: &[&str],
+        width: usize,
+        first_line_indent: usize,
+    ) -> Option<Vec<String>> {
+        let joined = self.join_words(words);
+        if joined.chars().count() + first_line_indent <= width || words.len() <= 1 {
+            return Some(vec![joined]);
+        }
+        if self.max_lines < 2 {
+            return None;
+        }
+        let mut best: Option<(f64, Vec<String>)> = None;
+        for split in 1..words.len() {
+            let first = self.join_words(&words[..split]);
+            let second = self.join_words(&words[split..]);
+            let f_len = first.chars().count();
+            let s_len = second.chars().count();
+            if f_len + first_line_indent > width || s_len > width {
+                continue;
+            }
+            let mut score = ((f_len + first_line_indent) as isize - s_len as isize).abs() as f64;
+            if words[split - 1].chars().last().is_some_and(|c| {
+                TranscriptWord::SENTENCE_ENDS.contains(&c)
+                    || TranscriptWord::CLAUSE_ENDS.contains(&c)
+            }) {
+                score -= (width as f64) / 2.0;
+            }
+            // Bottom-heavy lines read better than top-heavy lines.
+            if f_len > s_len {
+                score += 2.0;
+            }
+            if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
+                best = Some((score, vec![first, second]));
+            }
+        }
+        best.map(|(_, lines)| lines)
+    }
+
+    pub fn build_cues(&self, words: &[TranscriptWord]) -> Vec<SubtitleCue> {
+        let clean: Vec<TranscriptWord> = words
+            .iter()
+            .filter(|w| !w.text.trim().is_empty())
+            .cloned()
+            .collect();
+        let mut groups: Vec<Vec<TranscriptWord>> = Vec::new();
+        let mut current: Vec<TranscriptWord> = Vec::new();
+        let ll = self.line_length();
+
+        for (idx, word) in clean.iter().enumerate() {
+            let reply_len = self.reply_length(idx, &clean);
+            match self.break_before(word, &current, reply_len) {
+                CueBreak::None => {}
+                CueBreak::Hard => {
+                    if !current.is_empty() {
+                        groups.push(std::mem::take(&mut current));
+                    }
+                }
+                CueBreak::Full => {
+                    if let Some(clause_end) = current
+                        .iter()
+                        .rposition(|w| w.ends_sentence() || w.ends_clause())
+                        && self.words_len(&current[..=clause_end]) >= ll
+                    {
+                        let tail = current.split_off(clause_end + 1);
+                        groups.push(std::mem::replace(&mut current, tail));
+                        if self.break_before(word, &current, None) != CueBreak::None
+                            && !current.is_empty()
+                        {
+                            groups.push(std::mem::take(&mut current));
+                        }
+                    } else if !current.is_empty() {
+                        groups.push(std::mem::take(&mut current));
+                    }
+                }
+            }
+            current.push(word.clone());
+            if self.should_close_after(&current, clean.get(idx + 1)) && !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            groups.push(current);
+        }
+
+        let mut prev_speaker: Option<usize> = None;
+        let mut cues: Vec<SubtitleCue> = groups
+            .into_iter()
+            .map(|grp| {
+                let first_sp = grp.iter().find_map(|w| w.speaker);
+                let naming = first_sp.is_some() && first_sp != prev_speaker;
+                if let Some(last_sp) = grp.iter().rev().find_map(|w| w.speaker) {
+                    prev_speaker = Some(last_sp);
+                }
+                let turns = self.speaker_turns(&grp);
+                let lines = if self.speaker_style == SubtitleSpeakerStyle::Dashes
+                    && turns.len() == 2
+                {
+                    turns
+                        .iter()
+                        .map(|t| {
+                            let refs: Vec<&str> = t.iter().map(|w| w.text.as_str()).collect();
+                            format!("{}{}", Self::DIALOGUE_DASH, self.join_words(&refs))
+                        })
+                        .collect()
+                } else {
+                    let refs: Vec<&str> = grp.iter().map(|w| w.text.as_str()).collect();
+                    let indent = if naming { self.prefix_len(&grp) } else { 0 };
+                    let mut laid = self
+                        .layout_lines(&refs, ll, indent)
+                        .unwrap_or_else(|| vec![self.join_words(&refs)]);
+                    if self.speaker_style == SubtitleSpeakerStyle::Names
+                        && naming
+                        && let Some(sp) = first_sp
+                        && let Some(first_line) = laid.first_mut()
+                    {
+                        *first_line = format!("{}: {}", self.speaker_label(sp), first_line);
+                    }
+                    laid
+                };
+                SubtitleCue {
+                    start: grp.first().map(|w| w.start).unwrap_or(0.0),
+                    end: grp.last().map(|w| w.end).unwrap_or(0.0),
+                    lines,
+                }
+            })
+            .collect();
+
+        // Reading-speed & non-overlapping gap enforcement
+        let cps = self.script.characters_per_second();
+        for idx in 0..cues.len() {
+            let chars: usize = cues[idx].lines.iter().map(|l| l.chars().count()).sum();
+            let readable = ((chars as f64) / cps)
+                .clamp(self.min_duration, self.max_duration);
+            let mut end = cues[idx].end.max(cues[idx].start + readable);
+            if idx + 1 < cues.len() {
+                end = end.min(cues[idx + 1].start - self.min_gap_between_cues);
+            }
+            cues[idx].end = end.max(cues[idx].start + 0.04);
+        }
+
+        cues
+    }
+
+    pub fn build_srt(&self, words: &[TranscriptWord]) -> String {
+        Self::format_cues_srt(&self.build_cues(words))
+    }
+
+    pub fn build_vtt(&self, words: &[TranscriptWord]) -> String {
+        Self::format_cues_vtt(&self.build_cues(words))
+    }
+
+    pub fn format_cues_srt(cues: &[SubtitleCue]) -> String {
+        let mut out = String::new();
+        for (idx, cue) in cues.iter().enumerate() {
+            out.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                idx + 1,
+                format_srt_timestamp(cue.start),
+                format_srt_timestamp(cue.end),
+                cue.lines.join("\n"),
+            ));
+        }
+        out
+    }
+
+    pub fn format_cues_vtt(cues: &[SubtitleCue]) -> String {
+        let mut out = String::from("WEBVTT\n\n");
+        for cue in cues {
+            out.push_str(&format!(
+                "{} --> {}\n{}\n\n",
+                format_vtt_timestamp(cue.start),
+                format_vtt_timestamp(cue.end),
+                cue.lines.join("\n"),
+            ));
+        }
+        out
+    }
+}
+
+/// Converts `TranscriptSegment`s into `TranscriptWord`s, preserving wav2vec2 forced-aligned word
+/// timestamps when present or proportionally interpolating per-word timings across each segment.
+pub fn words_from_segments(segments: &[TranscriptSegment]) -> Vec<TranscriptWord> {
+    let mut out = Vec::new();
+    for seg in segments {
+        if !seg.words.is_empty() {
+            for w in &seg.words {
+                out.push(TranscriptWord {
+                    text: w.word.clone(),
+                    start: w.start_secs,
+                    end: w.end_secs,
+                    speaker: None,
+                });
+            }
+            continue;
+        }
+        let tokens: Vec<&str> = seg.text.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let total_chars: usize = tokens.iter().map(|t| t.chars().count().max(1)).sum();
+        let dur = (seg.end_secs - seg.start_secs).max(0.04);
+        let mut cursor = seg.start_secs;
+        for (i, tok) in tokens.iter().enumerate() {
+            let weight = tok.chars().count().max(1) as f64 / total_chars as f64;
+            let end = if i + 1 == tokens.len() {
+                seg.end_secs.max(cursor + 0.01)
+            } else {
+                cursor + dur * weight
+            };
+            out.push(TranscriptWord {
+                text: (*tok).to_string(),
+                start: cursor,
+                end,
+                speaker: None,
+            });
+            cursor = end;
+        }
+    }
+    out
+}
+
+/// Assigns speaker IDs to words by maximum time overlap with `(start, end, speaker_id)` turns.
+pub fn assign_speakers_to_words(
+    words: &mut [TranscriptWord],
+    speaker_segments: &[(f64, f64, usize)],
+) {
+    for word in words {
+        let mut best: Option<(f64, usize)> = None;
+        for &(s_start, s_end, speaker) in speaker_segments {
+            let overlap = (word.end.min(s_end) - word.start.max(s_start)).max(0.0);
+            if overlap > 0.0 && best.is_none_or(|(b, _)| overlap > b) {
+                best = Some((overlap, speaker));
+            }
+        }
+        if let Some((_, sp)) = best {
+            word.speaker = Some(sp);
         }
     }
 }
@@ -666,5 +1188,63 @@ mod tests {
             2,
         );
         assert_eq!(wrapped_en.lines().count(), 2);
+    }
+
+    #[test]
+    fn cue_builder_handles_dialogue_dashes_speaker_names_and_reading_time() {
+        let words = vec![
+            TranscriptWord { text: "Are".into(), start: 0.0, end: 0.2, speaker: Some(0) },
+            TranscriptWord { text: "you".into(), start: 0.2, end: 0.4, speaker: Some(0) },
+            TranscriptWord { text: "ready?".into(), start: 0.4, end: 0.7, speaker: Some(0) },
+            TranscriptWord { text: "Yes,".into(), start: 0.8, end: 1.0, speaker: Some(1) },
+            TranscriptWord { text: "let's".into(), start: 1.0, end: 1.2, speaker: Some(1) },
+            TranscriptWord { text: "go.".into(), start: 1.2, end: 1.5, speaker: Some(1) },
+        ];
+
+        // Broadcast dialogue dashes combine two short alternating turns into one 2-line cue.
+        let dash_builder = SubtitleCueBuilder {
+            speaker_style: SubtitleSpeakerStyle::Dashes,
+            ..Default::default()
+        };
+        let dash_cues = dash_builder.build_cues(&words);
+        assert_eq!(dash_cues.len(), 1);
+        assert_eq!(
+            dash_cues[0].lines,
+            vec!["– Are you ready?".to_string(), "– Yes, let's go.".to_string()]
+        );
+        assert!(dash_cues[0].end >= dash_cues[0].start + 1.0);
+
+        // Speaker names split into separate cues prefixed on speaker change.
+        let name_builder = SubtitleCueBuilder {
+            speaker_style: SubtitleSpeakerStyle::Names,
+            speaker_names: vec!["Alice".into(), "Bob".into()],
+            ..Default::default()
+        };
+        let name_cues = name_builder.build_cues(&words);
+        assert_eq!(name_cues.len(), 2);
+        assert_eq!(name_cues[0].lines, vec!["Alice: Are you ready?".to_string()]);
+        assert_eq!(name_cues[1].lines, vec!["Bob: Yes, let's go.".to_string()]);
+        // Non-overlapping minimum gap respected
+        assert!(name_cues[0].end <= name_cues[1].start - 0.079);
+
+        let srt = name_builder.build_srt(&words);
+        assert!(srt.contains("Alice: Are you ready?"));
+        assert!(srt.contains("Bob: Yes, let's go."));
+    }
+
+    #[test]
+    fn interpolates_words_from_segments_and_assigns_speakers() {
+        let segs = vec![TranscriptSegment {
+            index: 1,
+            start_secs: 0.0,
+            end_secs: 2.0,
+            text: "Hello world from Rust".into(),
+            words: Vec::new(),
+        }];
+        let mut words = words_from_segments(&segs);
+        assert_eq!(words.len(), 4);
+        assign_speakers_to_words(&mut words, &[(0.0, 1.0, 0), (1.0, 2.0, 1)]);
+        assert_eq!(words[0].speaker, Some(0));
+        assert_eq!(words[3].speaker, Some(1));
     }
 }

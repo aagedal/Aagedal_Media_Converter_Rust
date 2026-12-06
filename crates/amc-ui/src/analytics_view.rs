@@ -1962,7 +1962,16 @@ impl Render for AnalyticsView {
                                             .gap_2()
                                             .when_some(self.video_events_result.clone(), |el, ev| {
                                                 let ev_edl = ev.clone();
-                                                let ev_csv = ev;
+                                                let ev_csv = ev.clone();
+                                                let ev_black = ev.clone();
+                                                let ev_cuts = ev;
+                                                let src_name = active_path
+                                                    .as_ref()
+                                                    .and_then(|p| p.file_name())
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("source")
+                                                    .to_string();
+                                                let src_name_cuts = src_name.clone();
                                                 el.child(
                                                     Button::new("an-ev-edl")
                                                         .ghost()
@@ -1986,6 +1995,46 @@ impl Render for AnalyticsView {
                                                             let txt = ev_csv.export_csv(25.0);
                                                             this.save_text_export(
                                                                 "video_events.csv".into(),
+                                                                txt,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("an-ev-black-json")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Black JSON")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            let ts = amc_core::format_utc_timestamp(
+                                                                amc_core::now_utc_secs(),
+                                                            );
+                                                            let txt = ev_black
+                                                                .export_black_semantic_json(
+                                                                    &src_name, &ts,
+                                                                );
+                                                            this.save_text_export(
+                                                                "black_events.json".into(),
+                                                                txt,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("an-ev-cuts-json")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Cuts JSON")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            let ts = amc_core::format_utc_timestamp(
+                                                                amc_core::now_utc_secs(),
+                                                            );
+                                                            let txt = ev_cuts
+                                                                .export_scene_cut_semantic_json(
+                                                                    &src_name_cuts, &ts,
+                                                                );
+                                                            this.save_text_export(
+                                                                "scene_cuts.json".into(),
                                                                 txt,
                                                                 cx,
                                                             );
