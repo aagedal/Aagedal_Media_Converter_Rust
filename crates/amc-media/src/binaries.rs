@@ -25,6 +25,7 @@ pub struct MediaBinaries {
     pub avmdec: Option<PathBuf>,
     pub ssimulacra2: Option<PathBuf>,
     pub silero_vad: Option<PathBuf>,
+    pub mcp_server: Option<PathBuf>,
 }
 
 impl MediaBinaries {
@@ -105,6 +106,7 @@ impl MediaBinaries {
                 settings.ssimulacra2_path_override.as_deref(),
             ),
             silero_vad: resolve_silero_vad_model(settings.silero_vad_model_override.as_deref()),
+            mcp_server: resolve_mcp_server_binary(),
         }
     }
 
@@ -137,6 +139,7 @@ impl MediaBinaries {
                 None,
             ),
             silero_vad: resolve_silero_vad_model(None),
+            mcp_server: resolve_mcp_server_binary(),
         }
     }
 
@@ -263,6 +266,32 @@ pub fn resolve_silero_vad_model(user_override: Option<&Path>) -> Option<PathBuf>
         }
     }
 
+    None
+}
+
+/// Resolves the companion `aagedal-media-converter-mcp` stdio server binary via
+/// `AMC_MCP_PATH`, sibling to the current executable, workspace `target/{release,debug}`, or `PATH`.
+pub fn resolve_mcp_server_binary() -> Option<PathBuf> {
+    const BIN_NAME: &str = "aagedal-media-converter-mcp";
+    if let Some(found) = resolve_binary(BIN_NAME, "AMC_MCP_PATH", None) {
+        return Some(found);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(BIN_NAME);
+            if direct.is_file() {
+                return Some(direct);
+            }
+        }
+        for ancestor in exe.ancestors() {
+            for profile in ["release", "debug"] {
+                let cand = ancestor.join("target").join(profile).join(BIN_NAME);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
     None
 }
 

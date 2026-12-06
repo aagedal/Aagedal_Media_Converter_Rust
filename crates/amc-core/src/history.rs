@@ -473,6 +473,14 @@ pub struct SavedQueueItem {
     pub crop: Option<CropRect>,
     pub adjustments: Option<MediaAdjustments>,
     pub comment: Option<String>,
+    #[serde(default)]
+    pub auto_analytics: bool,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+    #[serde(default)]
+    pub embed_subtitles: bool,
+    #[serde(default)]
+    pub auto_upload: bool,
 }
 
 impl SavedQueueItem {
@@ -486,6 +494,10 @@ impl SavedQueueItem {
             crop: item.crop.clone(),
             adjustments: item.adjustments.clone(),
             comment: item.comment.clone(),
+            auto_analytics: item.auto_analytics,
+            auto_transcribe: item.auto_transcribe,
+            embed_subtitles: item.embed_subtitles,
+            auto_upload: item.auto_upload,
         }
     }
 
@@ -500,6 +512,10 @@ impl SavedQueueItem {
         item.crop = self.crop;
         item.adjustments = self.adjustments;
         item.comment = self.comment;
+        item.auto_analytics = self.auto_analytics;
+        item.auto_transcribe = self.auto_transcribe;
+        item.embed_subtitles = self.embed_subtitles;
+        item.auto_upload = self.auto_upload;
         item.status = ConversionStatus::Waiting;
         item
     }

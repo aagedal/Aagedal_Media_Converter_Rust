@@ -2,22 +2,22 @@ use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
-    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, MxfWrapperMode, OutputSubfolderMode,
-    PackageMetadataSettings, ProResProfile, ProxyCodec, ProxyResolutionLimit,
-    ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand, ShortcutMap, ShortcutScope,
-    StreamCopyContainer, TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind,
-    WaveformColor, WaveformResolution, WaveformStyle, WhisperModel, YtDlpQuality, format_bytes,
-    render_filename_stem,
+    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode,
+    OutputSubfolderMode, PackageMetadataSettings, PostConversionSettings, ProResProfile,
+    ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand,
+    ShortcutMap, ShortcutScope, StreamCopyContainer, TranscriptFormat, TvFramerateMode,
+    TvResolutionLimit, UploadSidecarKind, WaveformColor, WaveformResolution, WaveformStyle,
+    WhisperModel, YtDlpQuality, format_bytes, render_filename_stem,
 };
 use amc_media::{
-    CaptureCapabilities, FfmpegCapabilities, MediaBinaries, ModelDiagnostic, ToolDiagnostic,
-    ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model,
-    format_diagnostics_report, probe_ffmpeg_capabilities, probe_tool_version,
+    CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries, ModelDiagnostic,
+    ToolDiagnostic, ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model,
+    format_diagnostics_report, probe_ffmpeg_capabilities, probe_mcp_server, probe_tool_version,
     run_model_diagnostics, run_tool_diagnostics,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -30,6 +30,7 @@ pub enum SettingsTab {
     Shortcuts,
     WatchFolder,
     Integrations,
+    Agent,
     Tools,
 }
 
@@ -41,6 +42,7 @@ impl SettingsTab {
         Self::Shortcuts,
         Self::WatchFolder,
         Self::Integrations,
+        Self::Agent,
         Self::Tools,
     ];
 
@@ -52,6 +54,7 @@ impl SettingsTab {
             Self::Shortcuts => "Shortcuts",
             Self::WatchFolder => "Watch Folder",
             Self::Integrations => "Web, Cloud & Whisper",
+            Self::Agent => "Agent / MCP",
             Self::Tools => "Tools & Diagnostics",
         }
     }
@@ -136,6 +139,9 @@ pub struct SettingsView {
     kb_mod_alt: bool,
     kb_mod_shift: bool,
     settings_notice: Option<String>,
+    selected_mcp_client: McpClientKind,
+    mcp_test_report: Option<McpSelfTestReport>,
+    mcp_test_running: bool,
     filename_template_input: Entity<InputState>,
     output_subfolder_input: Entity<InputState>,
     custom_name_input: Entity<InputState>,
@@ -358,6 +364,9 @@ impl SettingsView {
             kb_mod_alt: false,
             kb_mod_shift: false,
             settings_notice: None,
+            selected_mcp_client: McpClientKind::ClaudeDesktop,
+            mcp_test_report: None,
+            mcp_test_running: false,
             filename_template_input,
             output_subfolder_input,
             custom_name_input,
@@ -1275,6 +1284,138 @@ impl SettingsView {
                                             this.commit(cx);
                                         }))
                                     }),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgba(0xffffff12))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child({
+                                    let on = post.auto_analytics_default;
+                                    let b = Button::new("s-post-auto-analytics")
+                                        .xsmall()
+                                        .label(if on {
+                                            "Auto Quality Analytics (Default): On"
+                                        } else {
+                                            "Auto Quality Analytics (Default): Off"
+                                        });
+                                    let b = if on { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.post_conversion.auto_analytics_default =
+                                            !this.settings.post_conversion.auto_analytics_default;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let on = post.auto_analytics_export_report;
+                                    let b = Button::new("s-post-analytics-export")
+                                        .xsmall()
+                                        .label(if on {
+                                            "Save Analytics HTML Sidecar: On"
+                                        } else {
+                                            "Save Analytics HTML Sidecar: Off"
+                                        });
+                                    let b = if on { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.post_conversion.auto_analytics_export_report =
+                                            !this.settings.post_conversion.auto_analytics_export_report;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .mr_1()
+                                        .child("Follow-up metrics:"),
+                                )
+                                .children(
+                                    PostConversionSettings::ANALYTICS_METRIC_KEYS
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, &(key, label))| {
+                                            let active = post.metric_enabled(key);
+                                            let b = Button::new(("s-post-metric", i))
+                                                .xsmall()
+                                                .label(label);
+                                            let b = if active { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings
+                                                    .post_conversion
+                                                    .toggle_metric(key);
+                                                this.commit(cx);
+                                            }))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child({
+                                    let on = post.auto_transcribe_default;
+                                    let b = Button::new("s-post-auto-transcribe")
+                                        .xsmall()
+                                        .label(if on {
+                                            "Auto Whisper Subtitles (Default): On"
+                                        } else {
+                                            "Auto Whisper Subtitles (Default): Off"
+                                        });
+                                    let b = if on { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.post_conversion.auto_transcribe_default =
+                                            !this.settings.post_conversion.auto_transcribe_default;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let on = post.embed_generated_subtitles;
+                                    let b = Button::new("s-post-embed-srt")
+                                        .xsmall()
+                                        .label(if on {
+                                            "Embed Generated SRT into Output: On"
+                                        } else {
+                                            "Embed Generated SRT into Output: Off"
+                                        });
+                                    let b = if on { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.post_conversion.embed_generated_subtitles =
+                                            !this.settings.post_conversion.embed_generated_subtitles;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        )
+                        .when(post.embed_generated_subtitles, |el| {
+                            el.child(
+                                div()
+                                    .p_2()
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xf59e0b1a))
+                                    .border_1()
+                                    .border_color(rgba(0xf59e0b44))
+                                    .text_xs()
+                                    .text_color(rgb(0xfde68a))
+                                    .child("MP4/MOV outputs convert SRT to mov_text; MKV embeds native subrip. External .srt files are always preserved alongside the video."),
                             )
                         }),
                 )
@@ -3905,6 +4046,257 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn run_mcp_self_test(&mut self, cx: &mut Context<Self>) {
+        let Some(bin) = self.binaries.mcp_server.clone() else {
+            self.mcp_test_report = Some(McpSelfTestReport {
+                ok: false,
+                binary_path: PathBuf::from("aagedal-media-converter-mcp"),
+                protocol_version: None,
+                server_version: None,
+                tool_count: 0,
+                latency_ms: 0,
+                message: "aagedal-media-converter-mcp binary was not found. Build with `cargo build --release -p amc-mcp` or set AMC_MCP_PATH.".into(),
+            });
+            cx.notify();
+            return;
+        };
+        if self.mcp_test_running {
+            return;
+        }
+        self.mcp_test_running = true;
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let report = probe_mcp_server(&bin);
+            let _ = tx.send(report);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(25))
+                    .await;
+                if let Ok(report) = rx.try_recv() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.mcp_test_running = false;
+                        view.mcp_test_report = Some(report);
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_agent_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let mcp_path = self
+            .binaries
+            .mcp_server
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("aagedal-media-converter-mcp"));
+        let mcp_found = self.binaries.mcp_server.is_some();
+        let selected_client = self.selected_mcp_client;
+        let config_snippet = selected_client.generate_config(&mcp_path);
+
+        let status_card = self.section_box(
+            "Local MCP Server (AI Agent Integration)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Expose Aagedal Media Converter's 42 media automation tools (probing, planning, async batch jobs, analytics, transcription, subtitle embedding, MXF/DCP/IMF, and downloads) to local MCP clients over JSON-RPC stdio."),
+                )
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(rgb(0x111319))
+                        .border_1()
+                        .border_color(rgba(0xffffff18))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if mcp_found {
+                                            rgb(0x86efac)
+                                        } else {
+                                            rgb(0xfde047)
+                                        })
+                                        .child(if mcp_found {
+                                            "MCP Helper Binary Detected"
+                                        } else {
+                                            "MCP Helper Binary Not Found (using PATH fallback)"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono_font.clone())
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(mcp_path.display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let p = mcp_path.display().to_string();
+                                    Button::new("s-mcp-copy-path")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Copy Path")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                p.clone(),
+                                            ));
+                                            this.settings_notice =
+                                                Some("Copied MCP server path to clipboard.".into());
+                                            cx.notify();
+                                        }))
+                                })
+                                .child(
+                                    Button::new("s-mcp-test")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(self.mcp_test_running)
+                                        .label(if self.mcp_test_running {
+                                            "Testing..."
+                                        } else {
+                                            "Test MCP Server"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_mcp_self_test(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when_some(self.mcp_test_report.clone(), |el, rep| {
+                    let (bg, border_c, text_c) = if rep.ok {
+                        (rgba(0x16a34a22), rgba(0x86efac55), rgb(0x86efac))
+                    } else {
+                        (rgba(0xdc262622), rgba(0xfca5a555), rgb(0xfca5a5))
+                    };
+                    el.child(
+                        div()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border_c)
+                            .text_xs()
+                            .text_color(text_c)
+                            .child(rep.message),
+                    )
+                })
+                .into_any_element(),
+            cx,
+        );
+
+        let snippet_for_copy = config_snippet.clone();
+        let config_card = self.section_box(
+            "MCP Client Setup Snippets",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(McpClientKind::ALL.iter().copied().enumerate().map(|(i, c)| {
+                            let active = selected_client == c;
+                            let b = Button::new(("s-mcp-client", i))
+                                .xsmall()
+                                .label(c.label());
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_mcp_client = c;
+                                cx.notify();
+                            }))
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(selected_client.config_hint()),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(6.0))
+                        .bg(rgb(0x0d0f14))
+                        .border_1()
+                        .border_color(rgba(0xffffff1a))
+                        .font_family(mono_font)
+                        .text_xs()
+                        .text_color(rgb(0xdbeafe))
+                        .child(config_snippet),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("s-mcp-copy-config")
+                                .primary()
+                                .xsmall()
+                                .label("Copy Configuration")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        snippet_for_copy.clone(),
+                                    ));
+                                    this.settings_notice = Some(format!(
+                                        "Copied {} MCP configuration to clipboard.",
+                                        selected_client.label()
+                                    ));
+                                    cx.notify();
+                                })),
+                        )
+                        .when_some(self.settings_notice.clone(), |el, note| {
+                            el.child(div().text_xs().text_color(rgb(0x86efac)).child(note))
+                        }),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(status_card)
+            .child(config_card)
+            .into_any_element()
+    }
+
     fn render_tools_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
@@ -4520,6 +4912,7 @@ impl Render for SettingsView {
             SettingsTab::Shortcuts => self.render_shortcuts_tab(cx),
             SettingsTab::WatchFolder => self.render_watch_tab(cx),
             SettingsTab::Integrations => self.render_integrations_tab(cx),
+            SettingsTab::Agent => self.render_agent_tab(cx),
             SettingsTab::Tools => self.render_tools_tab(cx),
         };
 

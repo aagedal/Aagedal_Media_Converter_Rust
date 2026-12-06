@@ -210,6 +210,25 @@ pub struct PostConversionSettings {
     pub play_sound_on_error: bool,
     #[serde(default)]
     pub auto_clear_completed: bool,
+    /// Automatically enable quality analytics on newly added queue items.
+    #[serde(default)]
+    pub auto_analytics_default: bool,
+    /// Enabled quality metrics for post-conversion analytics (`psnr`, `xpsnr`, `ssim`, `vmaf`, `ssimulacra2`).
+    #[serde(default = "default_auto_analytics_metrics")]
+    pub auto_analytics_metrics: Vec<String>,
+    /// Export an HTML/JSON quality analytics sidecar next to the encoded output when auto-analytics finishes.
+    #[serde(default)]
+    pub auto_analytics_export_report: bool,
+    /// Automatically enable Whisper subtitle generation on newly added queue items.
+    #[serde(default)]
+    pub auto_transcribe_default: bool,
+    /// Mux generated SRT subtitles into the output container (`mov_text` for MP4/MOV, `subrip` for MKV) while keeping external `.srt`.
+    #[serde(default)]
+    pub embed_generated_subtitles: bool,
+}
+
+fn default_auto_analytics_metrics() -> Vec<String> {
+    vec!["psnr".to_string(), "ssim".to_string(), "vmaf".to_string()]
 }
 
 impl Default for PostConversionSettings {
@@ -225,6 +244,113 @@ impl Default for PostConversionSettings {
             play_sound_on_success: true,
             play_sound_on_error: true,
             auto_clear_completed: false,
+            auto_analytics_default: false,
+            auto_analytics_metrics: default_auto_analytics_metrics(),
+            auto_analytics_export_report: false,
+            auto_transcribe_default: false,
+            embed_generated_subtitles: false,
+        }
+    }
+}
+
+impl PostConversionSettings {
+    pub const ANALYTICS_METRIC_KEYS: &'static [(&'static str, &'static str)] = &[
+        ("psnr", "PSNR"),
+        ("xpsnr", "XPSNR"),
+        ("ssim", "SSIM"),
+        ("vmaf", "VMAF"),
+        ("ssimulacra2", "SSIMULACRA2"),
+    ];
+
+    pub fn metric_enabled(&self, key: &str) -> bool {
+        self.auto_analytics_metrics
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(key))
+    }
+
+    pub fn toggle_metric(&mut self, key: &str) {
+        if let Some(pos) = self
+            .auto_analytics_metrics
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(key))
+        {
+            self.auto_analytics_metrics.remove(pos);
+        } else {
+            self.auto_analytics_metrics.push(key.to_ascii_lowercase());
+        }
+    }
+}
+
+/// Supported MCP client configuration generators (ported from Swift 4.8 `AgentAccessSettingsView.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum McpClientKind {
+    #[default]
+    ClaudeDesktop,
+    ClaudeCode,
+    Codex,
+    OpenCode,
+}
+
+impl McpClientKind {
+    pub const ALL: &'static [Self] = &[
+        Self::ClaudeDesktop,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::OpenCode,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn config_hint(self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "Paste into claude_desktop_config.json",
+            Self::ClaudeCode => "Run in your terminal to register globally",
+            Self::Codex => "Run in your terminal to register with Codex CLI",
+            Self::OpenCode => "Paste into opencode.json",
+        }
+    }
+
+    /// Generates the ready-to-paste client configuration JSON or CLI command for `mcp_binary`.
+    pub fn generate_config(self, mcp_binary: &std::path::Path) -> String {
+        let bin_str = mcp_binary.to_string_lossy();
+        let shell_quoted = format!("'{}'", bin_str.replace('\'', "'\\''"));
+        match self {
+            Self::ClaudeCode => {
+                format!("claude mcp add --scope user aagedal-media-converter -- {shell_quoted}")
+            }
+            Self::Codex => {
+                format!("codex mcp add aagedal-media-converter -- {shell_quoted}")
+            }
+            Self::ClaudeDesktop => {
+                let val = serde_json::json!({
+                    "mcpServers": {
+                        "aagedal-media-converter": {
+                            "command": bin_str.as_ref()
+                        }
+                    }
+                });
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+            }
+            Self::OpenCode => {
+                let val = serde_json::json!({
+                    "$schema": "https://opencode.ai/config.json",
+                    "mcp": {
+                        "aagedal-media-converter": {
+                            "type": "local",
+                            "command": [bin_str.as_ref()],
+                            "enabled": true
+                        }
+                    }
+                });
+                serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into())
+            }
         }
     }
 }
@@ -773,5 +899,39 @@ mod tests {
             dest.resolve_dir_for_source(&rewrap, std::path::Path::new("/fallback"), "_prores"),
             PathBuf::from("/mnt/cards/P2_ROLL_01/prores")
         );
+    }
+
+    #[test]
+    fn generates_mcp_client_configs_for_all_clients() {
+        let bin = PathBuf::from("/usr/local/bin/aagedal-media-converter-mcp");
+        let desktop = McpClientKind::ClaudeDesktop.generate_config(&bin);
+        assert!(desktop.contains("\"mcpServers\""));
+        assert!(desktop.contains("/usr/local/bin/aagedal-media-converter-mcp"));
+
+        let claude_code = McpClientKind::ClaudeCode.generate_config(&bin);
+        assert!(claude_code.starts_with("claude mcp add --scope user aagedal-media-converter -- "));
+
+        let codex = McpClientKind::Codex.generate_config(&bin);
+        assert!(codex.starts_with("codex mcp add aagedal-media-converter -- "));
+
+        let opencode = McpClientKind::OpenCode.generate_config(&bin);
+        assert!(opencode.contains("\"type\": \"local\""));
+        assert!(opencode.contains("\"enabled\": true"));
+
+        // Verify shell quoting escapes single quotes safely
+        let weird_bin = PathBuf::from("/opt/user's apps/aagedal-media-converter-mcp");
+        let quoted = McpClientKind::ClaudeCode.generate_config(&weird_bin);
+        assert!(quoted.contains("'\\''"));
+    }
+
+    #[test]
+    fn post_conversion_metric_toggles_work() {
+        let mut post = PostConversionSettings::default();
+        assert!(post.metric_enabled("vmaf"));
+        assert!(!post.metric_enabled("xpsnr"));
+        post.toggle_metric("xpsnr");
+        assert!(post.metric_enabled("xpsnr"));
+        post.toggle_metric("vmaf");
+        assert!(!post.metric_enabled("vmaf"));
     }
 }

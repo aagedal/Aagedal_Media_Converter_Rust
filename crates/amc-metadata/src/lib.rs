@@ -16,11 +16,13 @@ pub mod camera;
 pub mod cbor;
 pub mod error;
 pub mod exif;
+pub mod flac;
 pub mod format;
 pub mod matroska;
 pub mod mp4;
 pub mod mxf;
 pub mod nrt;
+pub mod riff;
 pub mod xmp;
 
 pub use c2pa::{
@@ -31,6 +33,7 @@ pub use camera::{AscCdl, CameraMetadata};
 pub use cbor::{CborValue, decode_cbor};
 pub use error::{MetadataError, Result};
 pub use exif::{ExifData, parse_exif};
+pub use flac::{FlacMetadata, read_flac_metadata};
 pub use format::{AudioFormat, ImageFormat, MediaFormat, VideoFormat, detect_format};
 pub use matroska::{MatroskaMetadata, NativeAttachment, read_matroska_metadata};
 pub use mp4::{
@@ -42,6 +45,7 @@ pub use mxf::{
     decode_mxf_operational_pattern_ul, read_mxf_metadata,
 };
 pub use nrt::{find_sony_nrt_sidecar, parse_sony_nrt_xml};
+pub use riff::{AviMetadata, BwfMetadata, WavMetadata, read_avi_metadata, read_wav_metadata};
 pub use xmp::{BMFF_XMP_UUID, XmpData, parse_xmp, read_xmp_sidecar_for};
 
 use serde::{Deserialize, Serialize};
@@ -168,6 +172,29 @@ pub fn probe_path(path: &Path) -> Result<ParsedMetadata> {
                 && let Some(embedded_nrt) = scan_mxf_for_nrt_xml(path, file_size)
             {
                 camera.merge_from(&embedded_nrt);
+            }
+        }
+        Some(MediaFormat::Video(VideoFormat::Avi)) => {
+            if let Ok(avi) = read_avi_metadata(path) {
+                parsed.duration_secs = avi.duration_secs;
+                parsed.video_tracks = avi.video_tracks;
+                parsed.audio_tracks = avi.audio_tracks;
+                parsed.tags = avi.tags;
+            }
+        }
+        Some(MediaFormat::Audio(AudioFormat::Wav)) => {
+            if let Ok(wav) = read_wav_metadata(path) {
+                parsed.duration_secs = wav.duration_secs;
+                parsed.start_timecode = wav.start_timecode;
+                parsed.audio_tracks = wav.audio_tracks;
+                parsed.tags = wav.tags;
+            }
+        }
+        Some(MediaFormat::Audio(AudioFormat::Flac)) => {
+            if let Ok(flac) = read_flac_metadata(path) {
+                parsed.duration_secs = flac.duration_secs;
+                parsed.audio_tracks = flac.audio_tracks;
+                parsed.tags = flac.tags;
             }
         }
         Some(MediaFormat::Image(ImageFormat::Jpeg)) => {

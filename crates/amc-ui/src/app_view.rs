@@ -1,3 +1,4 @@
+use crate::CliLaunchOptions;
 use crate::analytics_view::{AnalyticsEvent, AnalyticsItemOption, AnalyticsView};
 use crate::camera_card_view::{CameraCardEvent, CameraCardImportView};
 use crate::capture_view::{CaptureEvent, CaptureView};
@@ -17,10 +18,11 @@ use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
     Av2BitDepth, Av2Container, Av2RateControl, Av2SourceGeometry, Av2TrimPlan, CodecAudioFormat,
-    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras, ConversionStatus,
-    DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodeHistoryEntry, EncodeHistoryStore,
-    EncodeOutcome, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
-    FfmpegCommandBuilder, GroupSortMode, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
+    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CombinedAnalyticsReport,
+    CommandExtras, ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile,
+    EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodingGroup, EncodingGroupId,
+    EncodingSpeed, ExportPreset, FfmpegCommandBuilder, FollowUpStatus, GroupSortMode,
+    HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
     LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MatroskaMetadata, MediaAdjustments,
     MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig,
     ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, Rgb,
@@ -33,11 +35,12 @@ use amc_core::{
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, PowerAssertionGuard, WatchFolderScanner,
     WatchPollOptions, analyze_loudness, apply_preview_cache_policy, capture_frame_screenshot,
-    check_conversion_preflight, cleanup_old_outputs, extract_thumbnail_png,
-    is_supported_media_file, play_completion_sound, probe_file, probe_file_with_bmx,
-    probe_stream_copy_clean_end_cut, render_native_waveform_video, rewrap_mxf_in_place,
-    rewrap_mxf_in_place_with_mca, run_av2_conversion, run_conversion, run_dcp_package,
-    run_image_sequence_export, run_imf_package, run_merge_with_bmx, send_desktop_notification,
+    check_conversion_preflight, cleanup_old_outputs, embed_subtitle_into_video,
+    extract_thumbnail_png, is_supported_media_file, measure_video_quality_extended,
+    play_completion_sound, probe_file, probe_file_with_bmx, probe_stream_copy_clean_end_cut,
+    render_native_waveform_video, rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca,
+    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export,
+    run_imf_package, run_merge_with_bmx, run_transcription, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -166,9 +169,29 @@ pub struct ConverterAppView {
 
 impl ConverterAppView {
     pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = AppSettings::load();
+        Self::new_with_options(
+            CliLaunchOptions {
+                initial_files,
+                ..Default::default()
+            },
+            window,
+            cx,
+        )
+    }
+
+    pub fn new_with_options(
+        launch_opts: CliLaunchOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut settings = AppSettings::load();
+        if let Some(dir) = launch_opts.output_dir_override {
+            settings.output_dir = dir;
+        }
         let binaries = MediaBinaries::discover_from_settings(&settings);
-        let selected_preset = settings.default_preset;
+        let selected_preset = launch_opts
+            .preset_override
+            .unwrap_or(settings.default_preset);
         let mpv_preview = cx.new(MpvPreviewView::new);
         let libmpv_ok = mpv_preview.read(cx).is_available();
         let settings_view = cx.new(|cx| {
@@ -921,8 +944,11 @@ impl ConverterAppView {
             })
             .detach();
 
-        if !initial_files.is_empty() {
-            view.enqueue_paths(initial_files, cx);
+        if !launch_opts.initial_files.is_empty() {
+            view.enqueue_paths(launch_opts.initial_files, cx);
+            if launch_opts.auto_start && !view.items.is_empty() {
+                view.start_conversion(cx);
+            }
         }
 
         view
@@ -1219,6 +1245,214 @@ impl ConverterAppView {
                         cx.notify();
                     }
                 });
+            }
+        })
+        .detach();
+    }
+
+    /// Runs configured post-conversion quality analytics (`PSNR`/`XPSNR`/`SSIM`/`VMAF`/`SSIMULACRA2`)
+    /// comparing `source_path` against `output_path` and optionally writes an HTML sidecar report.
+    fn spawn_post_conversion_analytics(
+        &mut self,
+        item_id: QueueItemId,
+        source_path: PathBuf,
+        output_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            if let Some(item) = self.find_item_mut(item_id) {
+                item.analytics_status = FollowUpStatus::Failed("FFmpeg unavailable".into());
+            }
+            return;
+        };
+        let ssim2_bin = self.binaries.ssimulacra2.clone();
+        let post = self.settings.post_conversion.clone();
+        let include_vmaf = post.metric_enabled("vmaf");
+        let include_ssim2 = post.metric_enabled("ssimulacra2");
+        let export_html = post.auto_analytics_export_report;
+
+        if let Some(item) = self.find_item_mut(item_id) {
+            item.analytics_status = FollowUpStatus::Running("Analyzing quality...".into());
+        }
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let res = measure_video_quality_extended(
+                &ffmpeg,
+                ssim2_bin.as_deref(),
+                &source_path,
+                &output_path,
+                include_vmaf,
+                include_ssim2,
+                24,
+                cancel,
+            );
+            let outcome = match res {
+                Ok(metrics) => {
+                    if export_html {
+                        let file_name = output_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("output")
+                            .to_string();
+                        let report = CombinedAnalyticsReport {
+                            file_name,
+                            quality: Some(metrics.clone()),
+                            ..Default::default()
+                        };
+                        let stem = output_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("output");
+                        let report_path = output_path.with_file_name(format!("{stem}_analytics.html"));
+                        let _ = std::fs::write(report_path, report.to_html());
+                    }
+                    let mut parts = Vec::new();
+                    if let Some(v) = metrics.vmaf {
+                        parts.push(format!("VMAF {v:.1}"));
+                    }
+                    if let Some(s) = metrics.ssim_all {
+                        parts.push(format!("SSIM {s:.3}"));
+                    }
+                    if let Some(p) = metrics.psnr_avg {
+                        parts.push(format!("PSNR {p:.1}dB"));
+                    }
+                    if let Some(x) = metrics.xpsnr {
+                        parts.push(format!("XPSNR {x:.1}dB"));
+                    }
+                    if let Some(s2) = metrics.ssimulacra2 {
+                        parts.push(format!("SSIM2 {s2:.1}"));
+                    }
+                    let summary = if parts.is_empty() {
+                        "Analytics done".to_string()
+                    } else {
+                        parts.join(" · ")
+                    };
+                    Ok(summary)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+                if let Ok(outcome) = rx.try_recv() {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(item) = view.find_item_mut(item_id) {
+                            item.analytics_status = match outcome {
+                                Ok(summary) => FollowUpStatus::Done(summary),
+                                Err(err) => FollowUpStatus::Failed(err),
+                            };
+                            cx.notify();
+                        }
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Runs automatic post-conversion Whisper transcription on `output_path` and optionally
+    /// embeds the generated SRT into `output_path` atomically (`mov_text`/`subrip`).
+    fn spawn_post_conversion_transcription(
+        &mut self,
+        item_id: QueueItemId,
+        output_path: PathBuf,
+        embed_subtitles: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            if let Some(item) = self.find_item_mut(item_id) {
+                item.subtitle_status = FollowUpStatus::Failed("FFmpeg unavailable".into());
+            }
+            return;
+        };
+        let whisper_bin = self.binaries.whisper.clone();
+        let whisper_cfg = WhisperConfig {
+            model: self.settings.whisper_model,
+            model_path: self.settings.whisper_model_path.clone(),
+            language: self.settings.whisper_language.clone(),
+            translate_to_english: self.settings.whisper_translate_to_english,
+            format: self.settings.whisper_format,
+            vad_enabled: self.settings.whisper_vad_enabled,
+            vad_model_path: self.settings.silero_vad_model_override.clone(),
+            vad_threshold: self.settings.whisper_vad_threshold,
+            vad_min_speech_ms: 100,
+            vad_min_silence_ms: 500,
+            wav2vec2_enabled: self.settings.wav2vec2_enabled,
+            wav2vec2_model_dir: self.settings.wav2vec2_model_dir.clone(),
+            ..Default::default()
+        };
+
+        if let Some(item) = self.find_item_mut(item_id) {
+            item.subtitle_status = FollowUpStatus::Running("Transcribing...".into());
+        }
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let out_dir = output_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let res = run_transcription(
+                &ffmpeg,
+                whisper_bin.as_deref(),
+                &output_path,
+                &out_dir,
+                &whisper_cfg,
+                cancel.clone(),
+                |_| {},
+            );
+            let outcome = match res {
+                Ok(tr) => {
+                    if embed_subtitles {
+                        let lang = (!whisper_cfg.language.eq_ignore_ascii_case("auto"))
+                            .then_some(whisper_cfg.language.as_str());
+                        match embed_subtitle_into_video(
+                            &ffmpeg,
+                            &output_path,
+                            &tr.srt_path,
+                            lang,
+                            cancel,
+                        ) {
+                            Ok(codec) => Ok(format!("SRT + {codec}")),
+                            Err(err) => Err(format!("SRT saved; embed failed: {err}")),
+                        }
+                    } else {
+                        Ok(format!("SRT ({} cues)", tr.segments.len()))
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+                if let Ok(outcome) = rx.try_recv() {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(item) = view.find_item_mut(item_id) {
+                            item.subtitle_status = match outcome {
+                                Ok(summary) => FollowUpStatus::Done(summary),
+                                Err(err) => FollowUpStatus::Failed(err),
+                            };
+                            cx.notify();
+                        }
+                    });
+                    break;
+                }
             }
         })
         .detach();
@@ -1531,6 +1765,9 @@ impl ConverterAppView {
         }
 
         let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
+        let default_auto_analytics = self.settings.post_conversion.auto_analytics_default;
+        let default_auto_transcribe = self.settings.post_conversion.auto_transcribe_default;
+        let default_embed_subtitles = self.settings.post_conversion.embed_generated_subtitles;
         let mut added_ids = Vec::new();
         for (path, detected_seq) in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
@@ -1541,6 +1778,9 @@ impl ConverterAppView {
             }
             let mut item = QueueItem::new(path);
             item.include_date_tag = default_date_tag;
+            item.auto_analytics = default_auto_analytics;
+            item.auto_transcribe = default_auto_transcribe;
+            item.embed_subtitles = default_embed_subtitles;
             item.image_sequence = detected_seq;
             let id = item.id;
             self.items.push(item);
@@ -3096,7 +3336,19 @@ impl ConverterAppView {
                                 let _ = ledger.save_to(&ledger_path);
                             }
                         }
-                        if (force_upload || view.settings.rclone.auto_upload_converted)
+                        let (item_auto_analytics, item_auto_transcribe, item_embed_sub, item_auto_upload) =
+                            view.find_item(item_id)
+                                .map(|i| {
+                                    (
+                                        i.auto_analytics,
+                                        i.auto_transcribe,
+                                        i.embed_subtitles,
+                                        i.auto_upload,
+                                    )
+                                })
+                                .unwrap_or((false, false, false, false));
+
+                        if (item_auto_upload || force_upload || view.settings.rclone.auto_upload_converted)
                             && view.settings.rclone.destination_spec().is_some()
                             && view.binaries.rclone.is_some()
                         {
@@ -3104,6 +3356,25 @@ impl ConverterAppView {
                             view.upload_view.update(cx, |uv, cx| {
                                 uv.enqueue_upload(up_path, cx);
                             });
+                            if let Some(item) = view.find_item_mut(item_id) {
+                                item.upload_status = FollowUpStatus::Done("Upload queued".into());
+                            }
+                        }
+                        if item_auto_analytics {
+                            view.spawn_post_conversion_analytics(
+                                item_id,
+                                source_path.clone(),
+                                out_path.clone(),
+                                cx,
+                            );
+                        }
+                        if item_auto_transcribe {
+                            view.spawn_post_conversion_transcription(
+                                item_id,
+                                out_path.clone(),
+                                item_embed_sub,
+                                cx,
+                            );
                         }
                         view.spawn_probe_output(item_id, out_path, cx);
                     }
@@ -5742,6 +6013,107 @@ impl ConverterAppView {
                                         .child("Timecode format: HH:MM:SS:FF (e.g. 01:00:00:00)"),
                                 )
                             })
+                    })
+                    .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    // Per-item Post-Conversion Follow-Ups (Analytics / Whisper SRT / Embed / Upload)
+                    .child({
+                        let auto_an = item.auto_analytics;
+                        let auto_tr = item.auto_transcribe;
+                        let embed_sub = item.embed_subtitles;
+                        let auto_up = item.auto_upload;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child("Post-Conversion Follow-Ups"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child({
+                                        let b = Button::new("insp-fu-analytics")
+                                            .xsmall()
+                                            .label(if auto_an {
+                                                "Quality Analytics ✓"
+                                            } else {
+                                                "Quality Analytics"
+                                            });
+                                        let b = if auto_an { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(id) = this.selected_item_id
+                                                && let Some(it) = this.find_item_mut(id)
+                                            {
+                                                it.auto_analytics = !it.auto_analytics;
+                                                this.persist_last_session();
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .child({
+                                        let b = Button::new("insp-fu-transcribe")
+                                            .xsmall()
+                                            .label(if auto_tr {
+                                                "Auto SRT ✓"
+                                            } else {
+                                                "Auto SRT"
+                                            });
+                                        let b = if auto_tr { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(id) = this.selected_item_id
+                                                && let Some(it) = this.find_item_mut(id)
+                                            {
+                                                it.auto_transcribe = !it.auto_transcribe;
+                                                this.persist_last_session();
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .when(auto_tr, |el| {
+                                        let b = Button::new("insp-fu-embed")
+                                            .xsmall()
+                                            .label(if embed_sub {
+                                                "Embed SRT ✓"
+                                            } else {
+                                                "Embed SRT"
+                                            });
+                                        let b = if embed_sub { b.primary() } else { b.ghost() };
+                                        el.child(b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(id) = this.selected_item_id
+                                                && let Some(it) = this.find_item_mut(id)
+                                            {
+                                                it.embed_subtitles = !it.embed_subtitles;
+                                                this.persist_last_session();
+                                                cx.notify();
+                                            }
+                                        })))
+                                    })
+                                    .child({
+                                        let b = Button::new("insp-fu-upload")
+                                            .xsmall()
+                                            .label(if auto_up {
+                                                "Auto Upload ✓"
+                                            } else {
+                                                "Auto Upload"
+                                            });
+                                        let b = if auto_up { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(id) = this.selected_item_id
+                                                && let Some(it) = this.find_item_mut(id)
+                                            {
+                                                it.auto_upload = !it.auto_upload;
+                                                this.persist_last_session();
+                                                cx.notify();
+                                            }
+                                        }))
+                                    }),
+                            )
                     })
                     .child(div().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                     // Metadata rows

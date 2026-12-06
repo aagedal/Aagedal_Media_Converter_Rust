@@ -209,8 +209,22 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
                     .as_ref()
                     .and_then(|c| c.start_timecode.clone())
             }),
-        title: native.xmp.as_ref().and_then(|x| x.title.clone()),
-        comment: native.xmp.as_ref().and_then(|x| x.description.clone()),
+        title: native
+            .xmp
+            .as_ref()
+            .and_then(|x| x.title.clone())
+            .or_else(|| native.tags.get("title").cloned()),
+        comment: native
+            .xmp
+            .as_ref()
+            .and_then(|x| x.description.clone())
+            .or_else(|| {
+                native
+                    .tags
+                    .get("comment")
+                    .or_else(|| native.tags.get("bwf.description"))
+                    .cloned()
+            }),
         tags: native.tags,
         ..Default::default()
     };

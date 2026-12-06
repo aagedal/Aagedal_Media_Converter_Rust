@@ -16,7 +16,8 @@ use amc_core::{
 use amc_media::{
     CancelFlag, MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks,
     analyze_audio_phase, analyze_bitrate, analyze_loudness, capture_frame_screenshot,
-    check_conversion_preflight, detect_silence, detect_video_events, ffmpeg_supports_filter,
+    check_conversion_preflight, detect_silence, detect_video_events, embed_subtitle_into_video,
+    ffmpeg_supports_filter,
     ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url,
     list_bitmap_subtitle_tracks, list_rclone_remotes, measure_video_quality_extended,
     probe_ffmpeg_capabilities, probe_file, probe_file_native, probe_file_with_bmx, probe_keyframes,
@@ -33,7 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum McpJobState {
@@ -154,16 +156,25 @@ pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinar
     let id = id.unwrap_or(Value::Null);
 
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {
-                "tools": {}
-            },
-            "serverInfo": {
-                "name": "aagedal-media-converter-mcp",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        })),
+        "initialize" => {
+            let requested = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str);
+            let negotiated = requested
+                .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            Ok(json!({
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "aagedal-media-converter-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
@@ -759,6 +770,31 @@ fn tool_definitions() -> Value {
                     "job_id": { "type": "string", "description": "UUID returned by submit_conversion" }
                 },
                 "required": ["job_id"]
+            }
+        },
+        {
+            "name": "wait_for_job",
+            "description": "Waits up to timeout_secs (default 30, max 300) for an asynchronous conversion job to reach a terminal state (done, failed, cancelled).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "UUID returned by submit_conversion" },
+                    "timeout_secs": { "type": "number", "description": "Maximum seconds to wait before returning current progress (default 30, range 1..=300)." }
+                },
+                "required": ["job_id"]
+            }
+        },
+        {
+            "name": "embed_subtitles",
+            "description": "Atomically embeds an external .srt subtitle track into an MP4, MOV, MKV, or WebM video without re-encoding video or audio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "video_path": { "type": "string", "description": "Path to the target video file (.mp4, .m4v, .mov, .mkv, .webm)." },
+                    "srt_path": { "type": "string", "description": "Path to the external .srt subtitle file." },
+                    "language": { "type": "string", "description": "Optional ISO 639-2 language code (e.g. 'eng', 'nor')." }
+                },
+                "required": ["video_path", "srt_path"]
             }
         }
     ])
@@ -2847,6 +2883,73 @@ fn dispatch_tool(
             }
             Ok(rec.to_json())
         }
+        "wait_for_job" => {
+            let raw_id = args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `job_id`")?;
+            let id = Uuid::parse_str(raw_id)
+                .map_err(|e| format!("Invalid job_id UUID `{raw_id}`: {e}"))?;
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_f64)
+                .unwrap_or(30.0)
+                .clamp(0.1, 300.0);
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_secs);
+            loop {
+                let snapshot = {
+                    let guard = mcp_jobs()
+                        .lock()
+                        .map_err(|_| "Job registry poisoned".to_string())?;
+                    let rec = guard
+                        .get(&id)
+                        .ok_or_else(|| format!("Unknown job_id `{raw_id}`"))?;
+                    (rec.state, rec.to_json())
+                };
+                let is_terminal = matches!(
+                    snapshot.0,
+                    McpJobState::Done | McpJobState::Failed | McpJobState::Cancelled
+                );
+                if is_terminal || std::time::Instant::now() >= deadline {
+                    let mut payload = snapshot.1;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("timed_out".into(), json!(!is_terminal));
+                    }
+                    return Ok(payload);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        "embed_subtitles" => {
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let video_path = args
+                .get("video_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `video_path`")?;
+            let srt_path = args
+                .get("srt_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `srt_path`")?;
+            let language = args.get("language").and_then(Value::as_str);
+            let codec = embed_subtitle_into_video(
+                ffmpeg,
+                Path::new(video_path),
+                Path::new(srt_path),
+                language,
+                cancel,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "status": "done",
+                "video_path": video_path,
+                "srt_path": srt_path,
+                "subtitle_codec": codec,
+            }))
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -2861,14 +2964,15 @@ mod tests {
         let settings = AppSettings::default();
         let binaries = MediaBinaries::discover();
 
-        // 1. initialize
+        // 1. initialize (with protocol version negotiation)
         let init_resp = handle_request(
-            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
             &settings,
             &binaries,
         )
         .unwrap();
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "aagedal-media-converter-mcp");
+        assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
 
         // 2. tools/list
         let list_resp = handle_request(
@@ -2878,7 +2982,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 42);
 
         // 2b. diagnose_tools + route_download_url + format_subtitle_cues
         let diag_resp = handle_request(
@@ -3189,33 +3293,55 @@ mod tests {
         .unwrap();
         assert_eq!(list_jobs_resp["result"]["isError"], false);
 
-        // Poll get_job until completion (1s test clip encodes in < 2s)
-        let mut final_state = String::new();
-        let mut final_out = String::new();
-        for _ in 0..100 {
-            let job_resp = handle_request(
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 15,
-                    "method": "tools/call",
-                    "params": { "name": "get_job", "arguments": { "job_id": job_id } }
-                }),
-                &settings,
-                &binaries,
-            )
-            .unwrap();
-            assert_eq!(job_resp["result"]["isError"], false);
-            let j: Value =
-                serde_json::from_str(job_resp["result"]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
-            final_state = j["state"].as_str().unwrap_or("").to_string();
-            final_out = j["output_path"].as_str().unwrap_or("").to_string();
-            if final_state == "done" || final_state == "failed" || final_state == "cancelled" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert_eq!(final_state, "done");
+        // Wait for async job completion via wait_for_job tool
+        let wait_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_for_job",
+                    "arguments": { "job_id": job_id, "timeout_secs": 30 }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(wait_resp["result"]["isError"], false);
+        let j: Value =
+            serde_json::from_str(wait_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(j["state"], "done");
+        assert_eq!(j["timed_out"], false);
+        let final_out = j["output_path"].as_str().unwrap().to_string();
         assert!(Path::new(&final_out).is_file());
+
+        // 10. embed_subtitles tool on the newly encoded output
+        let srt_file = dir.path().join("test.srt");
+        std::fs::write(&srt_file, "1\n00:00:00,000 --> 00:00:00,800\nMCP Embedded\n").unwrap();
+        let embed_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "embed_subtitles",
+                    "arguments": {
+                        "video_path": final_out,
+                        "srt_path": srt_file.to_string_lossy(),
+                        "language": "eng"
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(embed_resp["result"]["isError"], false);
+        let embed_json: Value =
+            serde_json::from_str(embed_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(embed_json["subtitle_codec"], "mov_text");
     }
 }
