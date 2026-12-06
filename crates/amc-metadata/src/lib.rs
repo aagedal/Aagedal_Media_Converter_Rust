@@ -6,8 +6,9 @@
 //! - **XMP** XML packet reading, writing, and sidecar discovery
 //! - **EXIF** TIFF/IFD0/ExifIFD/GPS parsing
 //! - **Sony NonRealTimeMeta (RDD-18)** XML camera & ASC CDL metadata (embedded and sidecar)
-//! - **ISO-BMFF (MP4/MOV)** stream-safe track/tag reader + atomic lossless XMP writer
-//! - **Matroska / WebM** stream-safe EBML track/tag reader
+//! - **ISO-BMFF (MP4/MOV)** stream-safe track/tag reader (with fragmented `moof`/`mvex` durations & ProRes 4444 alpha detection) + atomic lossless XMP writer
+//! - **Matroska / WebM** stream-safe EBML track/tag/attachment (`SeekHead` + `AttachedFile`) reader
+//! - **MXF (SMPTE ST 377-1)** partition-skipping KLV reader with RP 224 essence coding UL registry
 
 pub mod binary;
 pub mod c2pa;
@@ -18,6 +19,7 @@ pub mod exif;
 pub mod format;
 pub mod matroska;
 pub mod mp4;
+pub mod mxf;
 pub mod nrt;
 pub mod xmp;
 
@@ -30,10 +32,14 @@ pub use cbor::{CborValue, decode_cbor};
 pub use error::{MetadataError, Result};
 pub use exif::{ExifData, parse_exif};
 pub use format::{AudioFormat, ImageFormat, MediaFormat, VideoFormat, detect_format};
-pub use matroska::{MatroskaMetadata, read_matroska_metadata};
+pub use matroska::{MatroskaMetadata, NativeAttachment, read_matroska_metadata};
 pub use mp4::{
-    Mp4Metadata, NativeAudioTrack, NativeSubtitleTrack, NativeVideoTrack, read_mp4_metadata,
-    write_mp4_xmp,
+    Mp4Metadata, NativeAudioTrack, NativeSubtitleTrack, NativeVideoTrack, detect_prores_frame_alpha,
+    read_mp4_metadata, write_mp4_xmp,
+};
+pub use mxf::{
+    MxfEssenceCoding, MxfMetadata, decode_mxf_essence_coding_ul,
+    decode_mxf_operational_pattern_ul, read_mxf_metadata,
 };
 pub use nrt::{find_sony_nrt_sidecar, parse_sony_nrt_xml};
 pub use xmp::{BMFF_XMP_UUID, XmpData, parse_xmp, read_xmp_sidecar_for};
@@ -53,6 +59,14 @@ pub struct ParsedMetadata {
     pub video_tracks: Vec<NativeVideoTrack>,
     pub audio_tracks: Vec<NativeAudioTrack>,
     pub subtitle_tracks: Vec<NativeSubtitleTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<NativeAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timecode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mca_labels: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,14 +129,44 @@ pub fn probe_path(path: &Path) -> Result<ParsedMetadata> {
                 parsed.video_tracks = mkv.video_tracks;
                 parsed.audio_tracks = mkv.audio_tracks;
                 parsed.subtitle_tracks = mkv.subtitle_tracks;
+                parsed.attachments = mkv.attachments;
                 parsed.tags = mkv.tags;
             }
         }
         Some(MediaFormat::Video(VideoFormat::Mxf | VideoFormat::SonyXocn | VideoFormat::ArriRaw)) => {
+            if let Ok(mxf) = read_mxf_metadata(path) {
+                parsed.duration_secs = mxf.duration_secs;
+                parsed.video_tracks = mxf.video_tracks;
+                parsed.audio_tracks = mxf.audio_tracks;
+                parsed.start_timecode = mxf.start_timecode;
+                parsed.operational_pattern = mxf.operational_pattern;
+                parsed.mca_labels = mxf.mca_labels;
+                if let Some(op) = &parsed.operational_pattern {
+                    parsed
+                        .tags
+                        .insert("mxf.operational_pattern".to_string(), op.clone());
+                }
+                if !parsed.mca_labels.is_empty() {
+                    parsed
+                        .tags
+                        .insert("mxf.mca_labels".to_string(), parsed.mca_labels.join(", "));
+                }
+                if let Some(c2pa) = mxf.c2pa {
+                    parsed.c2pa = Some(c2pa);
+                }
+                if let Some(cam) = mxf.camera {
+                    camera.merge_from(&cam);
+                }
+                if mxf.is_xocn {
+                    parsed.format = Some(MediaFormat::Video(VideoFormat::SonyXocn));
+                }
+            }
             // Check Sony NRT sidecar or embedded NonRealTimeMeta XML in MXF header/footer
             if let Some(sidecar_nrt) = find_sony_nrt_sidecar(path) {
                 camera.merge_from(&sidecar_nrt);
-            } else if let Some(embedded_nrt) = scan_mxf_for_nrt_xml(path, file_size) {
+            } else if camera.is_empty()
+                && let Some(embedded_nrt) = scan_mxf_for_nrt_xml(path, file_size)
+            {
                 camera.merge_from(&embedded_nrt);
             }
         }

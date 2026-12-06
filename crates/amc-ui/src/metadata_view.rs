@@ -718,6 +718,41 @@ fn render_single_metadata(
         }
     }
 
+    // 4b. Container Attachments (Matroska subtitle fonts, cover art, etc.)
+    if !meta.attachments.is_empty() {
+        let mut rows = Vec::new();
+        for (i, att) in meta.attachments.iter().enumerate() {
+            let mut parts = Vec::new();
+            parts.push(
+                att.file_name
+                    .as_deref()
+                    .unwrap_or("unnamed attachment")
+                    .to_string(),
+            );
+            if let Some(mime) = att.mime_type.as_deref() {
+                parts.push(mime.to_string());
+            }
+            if let Some(sz) = att.size_bytes {
+                parts.push(format_bytes(sz));
+            }
+            if let Some(desc) = att.description.as_deref().filter(|d| !d.is_empty()) {
+                parts.push(desc.to_string());
+            }
+            rows.push((
+                if i == 0 { "Attachment" } else { "Attachment +" },
+                parts.join(" · "),
+            ));
+        }
+        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+            sections.push(section_card(
+                &format!("Container Attachments ({})", meta.attachments.len()),
+                border,
+                muted,
+                grid,
+            ));
+        }
+    }
+
     // 5. Chapters
     if !meta.chapters.is_empty() {
         let filtered_chapters: Vec<(usize, &amc_core::Chapter)> = meta

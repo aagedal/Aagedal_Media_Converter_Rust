@@ -250,6 +250,15 @@ pub struct SubtitleStream {
     pub codec: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentStream {
+    pub index: Option<usize>,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub description: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MediaMetadata {
     pub duration: Option<f64>,
@@ -263,6 +272,8 @@ pub struct MediaMetadata {
     pub video_streams: Vec<VideoStream>,
     pub audio_streams: Vec<AudioStream>,
     pub subtitle_streams: Vec<SubtitleStream>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentStream>,
     #[serde(default)]
     pub data_streams: Vec<DataStream>,
     #[serde(default)]
@@ -292,6 +303,17 @@ impl MediaMetadata {
 
     pub fn has_audio(&self) -> bool {
         !self.audio_streams.is_empty()
+    }
+
+    /// Counts how many FFmpeg `0:t:<n>` non-image attachment streams (e.g. Matroska subtitle fonts)
+    /// are present in this container, matching `SubtitleAttachmentPlan::ffmpeg_attachment_stream_count`.
+    pub fn ffmpeg_attachment_stream_count(&self) -> usize {
+        let mimes: Vec<&str> = self
+            .attachments
+            .iter()
+            .map(|a| a.mime_type.as_deref().unwrap_or(""))
+            .collect();
+        crate::subtitles::SubtitleAttachmentPlan::ffmpeg_attachment_stream_count(&mimes)
     }
 
     /// Compact summary matching Aagedal Media Converter's queue row info line,

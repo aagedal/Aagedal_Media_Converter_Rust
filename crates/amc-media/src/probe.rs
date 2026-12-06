@@ -1,6 +1,6 @@
 use amc_core::{
-    AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo, MediaMetadata, Ratio,
-    SubtitleStream, VideoStream,
+    AttachmentStream, AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo,
+    MediaMetadata, Ratio, SubtitleStream, VideoStream,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -151,6 +151,23 @@ pub fn enrich_with_native_metadata(meta: &mut MediaMetadata, input: &Path) {
             }
             meta.camera = Some(cam);
         }
+        if meta.timecode.is_none()
+            && let Some(tc) = native.start_timecode
+        {
+            meta.timecode = Some(tc);
+        }
+
+        if meta.attachments.is_empty() && !native.attachments.is_empty() {
+            for (idx, att) in native.attachments.into_iter().enumerate() {
+                meta.attachments.push(AttachmentStream {
+                    index: Some(idx),
+                    file_name: (!att.file_name.is_empty()).then_some(att.file_name),
+                    mime_type: att.mime_type,
+                    description: att.description,
+                    size_bytes: (att.size_bytes > 0).then_some(att.size_bytes),
+                });
+            }
+        }
 
         if let Some(xmp) = native.xmp {
             if meta.title.is_none() {
@@ -185,9 +202,13 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
             .filter(|&d| d > 0.0)
             .map(|d| ((native.file_size as f64 * 8.0) / d).round() as u64),
         timecode: native
-            .camera
-            .as_ref()
-            .and_then(|c| c.start_timecode.clone()),
+            .start_timecode
+            .or_else(|| {
+                native
+                    .camera
+                    .as_ref()
+                    .and_then(|c| c.start_timecode.clone())
+            }),
         title: native.xmp.as_ref().and_then(|x| x.title.clone()),
         comment: native.xmp.as_ref().and_then(|x| x.description.clone()),
         tags: native.tags,
@@ -202,8 +223,12 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
         meta.video_streams.push(VideoStream {
             index: Some(idx),
             codec: (!v.codec.is_empty()).then_some(v.codec),
+            profile: v.profile,
             width: v.width,
             height: v.height,
+            pixel_format: v.pixel_format,
+            has_alpha: v.has_alpha.unwrap_or(false),
+            bit_depth: v.bit_depth,
             frame_rate,
             duration: v.duration_secs,
             color_primaries: v.color_primaries,
@@ -240,6 +265,16 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
             language: s.language,
             title: s.title,
             codec: (!s.codec.is_empty()).then_some(s.codec),
+        });
+    }
+
+    for (idx, att) in native.attachments.into_iter().enumerate() {
+        meta.attachments.push(AttachmentStream {
+            index: Some(idx),
+            file_name: (!att.file_name.is_empty()).then_some(att.file_name),
+            mime_type: att.mime_type,
+            description: att.description,
+            size_bytes: (att.size_bytes > 0).then_some(att.size_bytes),
         });
     }
 
@@ -495,6 +530,15 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                     handler_name: tag_ci(&stream.tags, "handler_name"),
                 });
             }
+            Some("attachment") => {
+                meta.attachments.push(AttachmentStream {
+                    index: stream.index,
+                    file_name: tag_ci(&stream.tags, "filename"),
+                    mime_type: tag_ci(&stream.tags, "mimetype"),
+                    description: tag_ci(&stream.tags, "comment"),
+                    size_bytes: None,
+                });
+            }
             _ => {}
         }
     }
@@ -673,5 +717,89 @@ mod tests {
             (frag_dur - 3.0).abs() < 0.25,
             "expected ~3.0s fragmented duration, got {frag_dur}"
         );
+
+        // 8. Generate a real Matroska MKV with an attached font and verify both ffprobe & pure-Rust probe.
+        let font_file = dir.path().join("StudioSans.ttf");
+        std::fs::write(&font_file, b"\x00\x01\x00\x00synthetic-ttf-font-bytes").unwrap();
+        let mkv_att = dir.path().join("with_font.mkv");
+        let status = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&mp4)
+            .args(["-c", "copy", "-attach"])
+            .arg(&font_file)
+            .args(["-metadata:s:t:0", "mimetype=application/x-truetype-font"])
+            .arg(&mkv_att)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let probed_mkv_att = probe_file(ffprobe, &mkv_att).unwrap();
+        assert_eq!(probed_mkv_att.attachments.len(), 1);
+        assert_eq!(probed_mkv_att.ffmpeg_attachment_stream_count(), 1);
+        assert_eq!(
+            probed_mkv_att.attachments[0].file_name.as_deref(),
+            Some("StudioSans.ttf")
+        );
+
+        let native_mkv_att = probe_file_native(&mkv_att).unwrap();
+        assert_eq!(native_mkv_att.attachments.len(), 1);
+        assert_eq!(native_mkv_att.ffmpeg_attachment_stream_count(), 1);
+        assert_eq!(
+            native_mkv_att.attachments[0].file_name.as_deref(),
+            Some("StudioSans.ttf")
+        );
+
+        // 9. Generate a real FFmpeg-muxed broadcast MXF (OP1a, MPEG-2 + PCM 48kHz, timecode)
+        //    and verify pure-Rust `probe_file_native` decodes its KLV partition metadata & RP 224 ULs.
+        let real_mxf = dir.path().join("broadcast_check.mxf");
+        let status = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.0:size=720x576:rate=25",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:sample_rate=48000:duration=1.0",
+                "-c:v",
+                "mpeg2video",
+                "-b:v",
+                "15M",
+                "-pix_fmt",
+                "yuv422p",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-timecode",
+                "01:00:00:00",
+            ])
+            .arg(&real_mxf)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let native_mxf = probe_file_native(&real_mxf).unwrap();
+        assert_eq!(
+            native_mxf.tags.get("mxf.operational_pattern").map(String::as_str),
+            Some("OP1a")
+        );
+        assert_eq!(native_mxf.timecode.as_deref(), Some("01:00:00:00"));
+        assert!(!native_mxf.video_streams.is_empty());
+        assert_eq!(
+            native_mxf.video_streams[0].codec.as_deref(),
+            Some("mpeg2video")
+        );
+        assert_eq!(native_mxf.video_streams[0].width, Some(720));
+        assert_eq!(native_mxf.video_streams[0].height, Some(576));
+        assert!(!native_mxf.audio_streams.is_empty());
+        assert_eq!(native_mxf.audio_streams[0].sample_rate, Some(48000));
     }
 }

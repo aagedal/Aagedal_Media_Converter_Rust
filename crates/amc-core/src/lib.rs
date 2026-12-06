@@ -131,9 +131,9 @@ pub use amc_metadata::{
     XmpData,
 };
 pub use metadata::{
-    AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo, MediaMetadata,
-    MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate, format_bytes,
-    format_duration, format_timecode,
+    AttachmentStream, AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo,
+    MediaMetadata, MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate,
+    format_bytes, format_duration, format_timecode,
 };
 pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, render_metadata_plain_text, render_metadata_report_html,
@@ -157,7 +157,8 @@ pub use transcription::{
     words_from_segments, wrap_subtitle_lines,
 };
 pub use upload::{
-    FileZillaServer, RcloneConfig, discover_sidecar_files, parse_filezilla_sitemanager_xml,
+    FileZillaServer, RcloneConfig, UploadSidecarFilter, UploadSidecarKind, classify_sidecar_kind,
+    discover_sidecar_files, discover_sidecar_files_filtered, parse_filezilla_sitemanager_xml,
 };
 pub use preset::{
     AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,

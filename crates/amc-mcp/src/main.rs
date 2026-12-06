@@ -6,7 +6,8 @@ use amc_core::{
     MergeMode, MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode,
     NativeWaveformRenderConfig, PresetOptions, RcloneConfig, Rgb, ScreenshotAlphaHandling,
     ScreenshotFormat, ScreenshotSettings, SubtitleAttachment, SubtitleMode, SubtitleOcrConfig,
-    TranscriptFormat, TrimPlan, VideoRotation, WaveformColor, WaveformStyle, WhisperConfig,
+    TranscriptFormat, TrimPlan, UploadSidecarFilter, VideoRotation, WaveformColor, WaveformStyle,
+    WhisperConfig,
     WhisperModel, YtDlpQuality, parse_imf_package, parse_ivf_header_file,
     resolve_output_path_with_template, scan_ivf_frame_records, suggest_non_silent_trim,
     validate_dcp_directory,
@@ -19,8 +20,8 @@ use amc_media::{
     list_rclone_remotes, measure_video_quality_extended, probe_ffmpeg_capabilities, probe_file,
     probe_file_native, probe_file_with_bmx, probe_keyframes, render_native_waveform_video,
     rewrap_mxf_in_place, run_bitmap_subtitle_ocr, run_conversion, run_dcp_package, run_download,
-    run_image_sequence_export, run_imf_package, run_merge, run_rclone_upload, run_transcription,
-    transwrap_mxf,
+    run_image_sequence_export, run_imf_package, run_merge, run_rclone_upload_with_sidecars,
+    run_transcription, transwrap_mxf,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -1110,7 +1111,10 @@ fn dispatch_tool(
                         .get("keep_subtitles")
                         .and_then(Value::as_bool)
                         .unwrap_or(settings.keep_subtitles),
-                    source_attachment_count: None,
+                    source_attachment_count: meta
+                        .as_ref()
+                        .map(|m| m.ffmpeg_attachment_stream_count())
+                        .filter(|&n| n > 0),
                     source_fps: meta
                         .as_ref()
                         .and_then(|m| m.primary_video())
@@ -1568,10 +1572,16 @@ fn dispatch_tool(
                     .get("upload_sidecars")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                sidecar_filter: UploadSidecarFilter::default(),
             };
-            let remote = run_rclone_upload(rclone, Path::new(local_str), &cfg, cancel, |_| {})
-                .map_err(|e| e.to_string())?;
-            Ok(json!({ "status": "done", "destination": remote }))
+            let (remote, sidecars) =
+                run_rclone_upload_with_sidecars(rclone, Path::new(local_str), &cfg, cancel, |_| {})
+                    .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "status": "done",
+                "destination": remote,
+                "sidecars_uploaded": sidecars,
+            }))
         }
         "analyze_bitrate" => {
             let path = args

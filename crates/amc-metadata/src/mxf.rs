@@ -1,0 +1,1085 @@
+use crate::c2pa::{C2paData, parse_c2pa_manifest_store};
+use crate::camera::CameraMetadata;
+use crate::error::{MetadataError, Result};
+use crate::mp4::{NativeAudioTrack, NativeVideoTrack, apply_video_fourcc_defaults};
+use crate::nrt::parse_sony_nrt_xml;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// SMPTE ST 377-1 Partition Pack key prefix (byte 13: 0x02 Header, 0x03 Body, 0x04 Footer).
+const PARTITION_PACK_PREFIX: [u8; 13] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01,
+];
+
+/// SMPTE ST 377-1 Header Metadata local-set key prefix (2-byte local tags).
+const HEADER_METADATA_PREFIX: [u8; 13] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x01, 0x01, 0x01,
+];
+
+/// SMPTE Essence Element key prefix (body picture/sound/data payload).
+const ESSENCE_ELEMENT_PREFIX: [u8; 12] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x01, 0x02, 0x01, 0x01, 0x0D, 0x01, 0x03, 0x01,
+];
+
+/// C2PA Manifest Store UL prefix in MXF.
+const C2PA_UL_PREFIX: [u8; 13] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x03, 0x01, 0x20,
+];
+
+const MAX_HEADER_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOCAL_SET_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Decoded SMPTE RP 224 / vendor essence coding label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MxfEssenceCoding {
+    pub codec: String,
+    pub long_name: String,
+    pub profile: Option<String>,
+}
+
+/// Pure-Rust summary of an MXF (SMPTE ST 377-1) container parsed directly from Header/Footer
+/// Partition KLV metadata without reading body essence frames.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MxfMetadata {
+    pub operational_pattern: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub edit_rate: Option<(u32, u32)>,
+    pub start_timecode: Option<String>,
+    pub video_tracks: Vec<NativeVideoTrack>,
+    pub audio_tracks: Vec<NativeAudioTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mca_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c2pa: Option<C2paData>,
+    pub is_xocn: bool,
+}
+
+/// Decodes a 16-byte SMPTE RP 224 Picture or Sound Essence Coding Universal Label by registry
+/// category (byte 9), compression (byte 11), and family/member (bytes 12–14), cross-checked
+/// against FFmpeg's `mxf.c`, BBC `bmx`, and `SwiftMediaMetadata` 3.1.3.
+pub fn decode_mxf_essence_coding_ul(ul: &[u8]) -> Option<MxfEssenceCoding> {
+    if ul.len() < 16 {
+        return None;
+    }
+
+    // ARRIRAW: urn:smpte:ul:060e2b34.0401010d.04010201.02010103
+    if ul[8..16] == [0x04, 0x01, 0x02, 0x01, 0x02, 0x01, 0x01, 0x03] {
+        return Some(MxfEssenceCoding {
+            codec: "arriraw".into(),
+            long_name: "ARRIRAW".into(),
+            profile: None,
+        });
+    }
+
+    // Sony X-OCN vendor-private UL: 060e2b34.0401.01xx.0e06.0401.02xx.xxxx
+    if ul[0..6] == [0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01]
+        && ul[8..13] == [0x0E, 0x06, 0x04, 0x01, 0x02]
+    {
+        let (long_name, profile) = match ul[15] {
+            0x01 => ("Sony X-OCN LT", Some("LT")),
+            0x02 => ("Sony X-OCN ST", Some("ST")),
+            0x03 => ("Sony X-OCN XT", Some("XT")),
+            _ => ("Sony X-OCN", None),
+        };
+        return Some(MxfEssenceCoding {
+            codec: "xocn".into(),
+            long_name: long_name.into(),
+            profile: profile.map(str::to_string),
+        });
+    }
+
+    if ul[8] != 0x04 || ul[10] != 0x02 {
+        return None;
+    }
+
+    let category = ul[9];
+    let compression = ul[11];
+    let family = ul[12];
+    let member = ul[13];
+    let byte14 = ul[14];
+
+    match (category, compression) {
+        // Uncompressed Picture (ST 377-1 / ST 384)
+        (0x01, 0x01) => {
+            if family == 0x01 && member == 0x02 && byte14 == 0x02 && ul[15] == 0x01 {
+                Some(MxfEssenceCoding {
+                    codec: "v210".into(),
+                    long_name: "Uncompressed 4:2:2 10-bit".into(),
+                    profile: None,
+                })
+            } else {
+                Some(MxfEssenceCoding {
+                    codec: "rawvideo".into(),
+                    long_name: "Uncompressed video".into(),
+                    profile: None,
+                })
+            }
+        }
+        // Compressed Picture
+        (0x01, 0x02) => decode_compressed_picture_ul(family, member, byte14),
+        // Uncompressed Sound (ST 382 PCM / BWF / AES3)
+        (0x02, 0x01) => {
+            let (codec, long_name) = match (family, member) {
+                (0x01, 0x01) => ("pcm_s16le", "PCM Uncompressed (Little-Endian)"),
+                (0x01, 0x7F) => ("pcm_s24be", "PCM Uncompressed (Big-Endian)"),
+                (0x02, _) => ("pcm_f32le", "PCM IEEE Float"),
+                _ => ("pcm_s24le", "PCM Uncompressed"),
+            };
+            Some(MxfEssenceCoding {
+                codec: codec.into(),
+                long_name: long_name.into(),
+                profile: None,
+            })
+        }
+        // Compressed Sound
+        (0x02, 0x02) => decode_compressed_sound_ul(family, member, byte14),
+        _ => None,
+    }
+}
+
+fn decode_compressed_picture_ul(family: u8, member: u8, byte14: u8) -> Option<MxfEssenceCoding> {
+    match (family, member) {
+        // MPEG-2 (RP 224 / ST 381-1): 01.01 MP@ML, 01.02 422P@ML (D-10), 01.03 MP@HL, 01.04 422P@HL (XDCAM HD422), 01.05 MP@H-14
+        (0x01, 0x01) | (0x01, 0x03) | (0x01, 0x05) => Some(MxfEssenceCoding {
+            codec: "mpeg2video".into(),
+            long_name: "MPEG-2 Video".into(),
+            profile: Some("Main".into()),
+        }),
+        (0x01, 0x02) | (0x01, 0x04) => Some(MxfEssenceCoding {
+            codec: "mpeg2video".into(),
+            long_name: "MPEG-2 Video".into(),
+            profile: Some("4:2:2".into()),
+        }),
+        (0x01, 0x20) => Some(MxfEssenceCoding {
+            codec: "mpeg4".into(),
+            long_name: "MPEG-4 Visual".into(),
+            profile: None,
+        }),
+        // AVC Long GOP (RP 2008, Sony XAVC Long / bmx / FFmpeg H.264 MXF)
+        (0x01, 0x31) => {
+            let profile = match byte14 {
+                0x10 => Some("Baseline"),
+                0x20 => Some("Main"),
+                0x30 => Some("Extended"),
+                0x40 => Some("High"),
+                0x50 => Some("High 10"),
+                0x60 => Some("High 4:2:2"),
+                0x70 => Some("High 4:4:4 Predictive"),
+                _ => None,
+            };
+            Some(MxfEssenceCoding {
+                codec: "avc1".into(),
+                long_name: "H.264 / AVC".into(),
+                profile: profile.map(str::to_string),
+            })
+        }
+        // AVC-Intra (ST 381-3 / RP 2008 / RP 2027)
+        (0x01, 0x32) => {
+            let profile = match byte14 & 0xF0 {
+                0x20 => Some("High 10 Intra"),
+                0x30 => Some("High 4:2:2 Intra"),
+                0x40 => Some("High 4:4:4 Intra"),
+                0x50 => Some("CAVLC 4:4:4 Intra"),
+                _ => None,
+            };
+            Some(MxfEssenceCoding {
+                codec: "avc1".into(),
+                long_name: "H.264 / AVC".into(),
+                profile: profile.map(str::to_string),
+            })
+        }
+        // HEVC / H.265
+        (0x01, 0x33) => Some(MxfEssenceCoding {
+            codec: "hvc1".into(),
+            long_name: "H.265 / HEVC".into(),
+            profile: None,
+        }),
+        // DV / DVCPRO / DVCPRO HD (ST 383)
+        (0x02, 0x01) | (0x02, 0x02) => Some(MxfEssenceCoding {
+            codec: "dvvideo".into(),
+            long_name: "DV".into(),
+            profile: None,
+        }),
+        // JPEG 2000 (ST 422)
+        (0x03, 0x01) => Some(MxfEssenceCoding {
+            codec: "jpeg2000".into(),
+            long_name: "JPEG 2000".into(),
+            profile: None,
+        }),
+        // VC-3 / DNxHD / DNxHR (ST 2019-4)
+        (0x03, 0x02) => Some(MxfEssenceCoding {
+            codec: "dnxhd".into(),
+            long_name: "VC-3 / DNxHD".into(),
+            profile: None,
+        }),
+        // Apple ProRes (RDD 44)
+        (0x03, 0x06) => {
+            let codec = match byte14 {
+                0x01 => "apco",
+                0x02 => "apcs",
+                0x03 => "apcn",
+                0x04 => "apch",
+                0x05 => "ap4h",
+                0x06 => "ap4x",
+                _ => "prores",
+            };
+            Some(MxfEssenceCoding {
+                codec: codec.into(),
+                long_name: "Apple ProRes".into(),
+                profile: None,
+            })
+        }
+        // DNxUncompressed (RDD 50)
+        (0x03, 0x07) => Some(MxfEssenceCoding {
+            codec: "dnxuc".into(),
+            long_name: "DNxUncompressed".into(),
+            profile: None,
+        }),
+        // FFV1 (RDD 48)
+        (0x03, 0x09) => Some(MxfEssenceCoding {
+            codec: "ffv1".into(),
+            long_name: "FFV1".into(),
+            profile: None,
+        }),
+        // VC-1 (RP 2025)
+        (0x04, 0x01..=0x0A) => Some(MxfEssenceCoding {
+            codec: "vc1".into(),
+            long_name: "VC-1".into(),
+            profile: None,
+        }),
+        // Legacy VC-3 / DNxHD / DNxHR labels (member encodes CID)
+        (0x71, _) => {
+            let profile = match member {
+                0x24 => Some("DNXHR 444"),
+                0x25 => Some("DNXHR HQX"),
+                0x26 => Some("DNXHR HQ"),
+                0x27 => Some("DNXHR SQ"),
+                0x28 => Some("DNXHR LB"),
+                _ => Some("DNxHD"),
+            };
+            Some(MxfEssenceCoding {
+                codec: "dnxhd".into(),
+                long_name: "VC-3 / DNxHD".into(),
+                profile: profile.map(str::to_string),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_compressed_sound_ul(family: u8, member: u8, byte14: u8) -> Option<MxfEssenceCoding> {
+    match (family, member, byte14) {
+        (0x03, 0x01, 0x01) => Some(MxfEssenceCoding {
+            codec: "pcm_alaw".into(),
+            long_name: "A-law PCM".into(),
+            profile: None,
+        }),
+        (0x03, 0x02, 0x01) => Some(MxfEssenceCoding {
+            codec: "ac3".into(),
+            long_name: "Dolby Digital (AC-3)".into(),
+            profile: None,
+        }),
+        (0x03, 0x02, 0x05) => Some(MxfEssenceCoding {
+            codec: "mp2".into(),
+            long_name: "MPEG Audio".into(),
+            profile: None,
+        }),
+        (0x03, 0x02, 0x1C) => Some(MxfEssenceCoding {
+            codec: "dolby_e".into(),
+            long_name: "Dolby E".into(),
+            profile: None,
+        }),
+        (0x03, 0x03, _) | (0x04, 0x03, _) | (0x04, 0x04, _) => Some(MxfEssenceCoding {
+            codec: "aac".into(),
+            long_name: "AAC".into(),
+            profile: None,
+        }),
+        _ => None,
+    }
+}
+
+/// Decodes a 16-byte SMPTE Operational Pattern UL into a human-readable OP label (`OP1a`, `OP-Atom`, etc.).
+pub fn decode_mxf_operational_pattern_ul(ul: &[u8]) -> Option<&'static str> {
+    if ul.len() < 16 {
+        return None;
+    }
+    // OP UL: 06 0E 2B 34 04 01 01 xx 0D 01 02 01 <item_complexity> <package_complexity> ...
+    if ul[0..6] != [0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01] || ul[8..12] != [0x0D, 0x01, 0x02, 0x01] {
+        return None;
+    }
+    match (ul[12], ul[13]) {
+        (0x01, 0x01) => Some("OP1a"),
+        (0x01, 0x02) => Some("OP1b"),
+        (0x01, 0x03) => Some("OP1c"),
+        (0x02, 0x01) => Some("OP2a"),
+        (0x02, 0x02) => Some("OP2b"),
+        (0x02, 0x03) => Some("OP2c"),
+        (0x03, 0x01) => Some("OP3a"),
+        (0x03, 0x02) => Some("OP3b"),
+        (0x03, 0x03) => Some("OP3c"),
+        (0x10, _) => Some("OP-Atom"),
+        _ => None,
+    }
+}
+
+/// Reads SMPTE ST 377-1 MXF metadata directly from disk in constant memory, skipping essence
+/// payloads and jumping directly to the Footer Partition when the Header Partition is open/incomplete.
+pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut meta = MxfMetadata::default();
+
+    // Locate first Partition Pack (allow optional run-in up to 64 KiB per SMPTE ST 377-1).
+    let Some(header_pos) = find_partition_pack_offset(&mut file, file_len)? else {
+        return Err(MetadataError::InvalidContainer(
+            "Missing MXF Partition Pack".into(),
+        ));
+    };
+
+    let footer_offset = scan_partition_metadata(&mut file, header_pos, file_len, &mut meta)?;
+
+    // If Header Partition was open/incomplete (missing duration or descriptors) and FooterPartition
+    // points further into the file, jump straight to FooterPartition without reading body essence.
+    let needs_footer = meta.duration_secs.is_none()
+        || (meta.video_tracks.is_empty() && meta.audio_tracks.is_empty());
+    if needs_footer
+        && let Some(footer_rel) = footer_offset
+        && footer_rel > 0
+    {
+        let footer_abs = header_pos.saturating_add(footer_rel);
+        if footer_abs > header_pos && footer_abs < file_len {
+            let _ = scan_partition_metadata(&mut file, footer_abs, file_len, &mut meta);
+        }
+    }
+
+    // Promote Sony X-OCN flag when codec UL or NRT camera metadata indicates X-OCN.
+    meta.is_xocn = meta.video_tracks.iter().any(|v| v.codec == "xocn")
+        || meta
+            .camera
+            .as_ref()
+            .and_then(|c| c.recording_mode.as_deref())
+            .is_some_and(|s| s.to_ascii_uppercase().contains("X-OCN"));
+
+    Ok(meta)
+}
+
+fn find_partition_pack_offset(file: &mut File, file_len: u64) -> Result<Option<u64>> {
+    let probe_len = file_len.min(64 * 1024) as usize;
+    if probe_len < 16 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; probe_len];
+    file.read_exact(&mut buf)?;
+    for i in 0..=buf.len().saturating_sub(16) {
+        if buf[i..i + 13] == PARTITION_PACK_PREFIX && matches!(buf[i + 13], 0x02..=0x04) {
+            return Ok(Some(i as u64));
+        }
+    }
+    Ok(None)
+}
+
+/// Walks KLV packets in one MXF partition starting at `start_offset`, stopping when the next
+/// partition pack or essence element begins. Returns the partition's `FooterPartition` offset
+/// (relative to the header partition) when present.
+fn scan_partition_metadata(
+    file: &mut File,
+    start_offset: u64,
+    file_len: u64,
+    meta: &mut MxfMetadata,
+) -> Result<Option<u64>> {
+    let mut pos = start_offset;
+    let scan_end = start_offset
+        .saturating_add(MAX_HEADER_SCAN_BYTES)
+        .min(file_len);
+    let mut footer_partition: Option<u64> = None;
+    let mut header_meta_end: Option<u64> = None;
+    let mut first_pack = true;
+    let mut packets = 0usize;
+
+    while pos + 17 <= scan_end && packets < 4096 {
+        packets += 1;
+        let Some((key, val_pos, val_len)) = read_klv_header(file, pos, file_len)? else {
+            break;
+        };
+        let next_pos = val_pos.saturating_add(val_len);
+        if next_pos <= pos || next_pos > file_len {
+            break;
+        }
+
+        // Partition Pack
+        if key[0..13] == PARTITION_PACK_PREFIX && matches!(key[13], 0x02..=0x04) {
+            if !first_pack {
+                break; // Reached the next partition
+            }
+            first_pack = false;
+            if (80..=4096).contains(&val_len) {
+                let pack = read_bytes(file, val_pos, val_len as usize)?;
+                let fp = u64::from_be_bytes(pack[24..32].try_into().unwrap());
+                if fp > 0 {
+                    footer_partition = Some(fp);
+                }
+                let header_byte_count = u64::from_be_bytes(pack[40..48].try_into().unwrap());
+                if header_byte_count > 0 {
+                    header_meta_end = Some(next_pos.saturating_add(header_byte_count).min(scan_end));
+                }
+                if meta.operational_pattern.is_none()
+                    && let Some(op) = decode_mxf_operational_pattern_ul(&pack[64..80])
+                {
+                    meta.operational_pattern = Some(op.to_string());
+                }
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        // Stop as soon as body essence elements start.
+        if key[0..12] == ESSENCE_ELEMENT_PREFIX {
+            break;
+        }
+
+        // Header Metadata local set (2-byte local tags)
+        if key[0..13] == HEADER_METADATA_PREFIX && val_len <= MAX_LOCAL_SET_BYTES {
+            let class_hi = key[13];
+            let class_lo = key[14];
+            if class_hi == 0x01 {
+                let payload = read_bytes(file, val_pos, val_len as usize)?;
+                match class_lo {
+                    // Picture descriptors: GenericPicture(0x27), CDCI(0x28), RGBA(0x29), MPEGVideo(0x51)
+                    0x27 | 0x28 | 0x29 | 0x51 => parse_picture_descriptor(&payload, meta),
+                    // Sound descriptors: GenericSound(0x42), AES3(0x47), WaveAudio(0x48)
+                    0x42 | 0x47 | 0x48 => parse_sound_descriptor(&payload, meta),
+                    // Timecode Component (0x14)
+                    0x14 => parse_timecode_component(&payload, meta),
+                    // MCA Audio Labels: AudioChannelLabel(0x6A), SoundfieldGroup(0x6B), GroupOfSoundfield(0x6C)
+                    0x6A..=0x6C => parse_mca_label(&payload, meta),
+                    _ => {}
+                }
+            }
+        } else if key[0..13] == C2PA_UL_PREFIX && val_len <= 16 * 1024 * 1024 {
+            let payload = read_bytes(file, val_pos, val_len as usize)?;
+            let slice = find_subslice(&payload, b"jumb")
+                .and_then(|j| j.checked_sub(4))
+                .map(|off| &payload[off..])
+                .unwrap_or(&payload);
+            if let Ok(c2pa) = parse_c2pa_manifest_store(slice, "Embedded MXF") {
+                meta.c2pa = Some(c2pa);
+            }
+        } else if (32..=2 * 1024 * 1024).contains(&val_len) && meta.camera.is_none() {
+            // Check for embedded Sony NonRealTimeMeta XML dark metadata KLV
+            let peek_len = (val_len as usize).min(256);
+            if let Ok(peek) = read_bytes(file, val_pos, peek_len)
+                && (find_subslice(&peek, b"NonRealTimeMeta").is_some()
+                    || find_subslice(&peek, b"<?xml").is_some())
+                && let Ok(full) = read_bytes(file, val_pos, val_len as usize)
+                && let Ok(text) = std::str::from_utf8(&full)
+                && let Some(cam) = parse_sony_nrt_xml(text)
+            {
+                meta.camera = Some(cam);
+            }
+        }
+
+        pos = next_pos;
+        if let Some(limit) = header_meta_end
+            && pos >= limit
+        {
+            break;
+        }
+    }
+
+    Ok(footer_partition)
+}
+
+fn read_klv_header(file: &mut File, offset: u64, file_len: u64) -> Result<Option<([u8; 16], u64, u64)>> {
+    if offset + 17 > file_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut key = [0u8; 16];
+    file.read_exact(&mut key)?;
+    let mut first = [0u8; 1];
+    file.read_exact(&mut first)?;
+    let (val_len, len_bytes) = if (first[0] & 0x80) == 0 {
+        (first[0] as u64, 1u64)
+    } else {
+        let count = (first[0] & 0x7F) as usize;
+        if count == 0 || count > 8 || offset + 17 + count as u64 > file_len {
+            return Ok(None);
+        }
+        let mut lb = [0u8; 8];
+        file.read_exact(&mut lb[..count])?;
+        let mut v = 0u64;
+        for &b in &lb[..count] {
+            v = (v << 8) | b as u64;
+        }
+        (v, 1 + count as u64)
+    };
+    Ok(Some((key, offset + 16 + len_bytes, val_len)))
+}
+
+fn read_bytes(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn iter_local_tags(data: &[u8]) -> Vec<(u16, &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let tag = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > data.len() {
+            break;
+        }
+        out.push((tag, &data[pos..pos + len]));
+        pos += len;
+    }
+    out
+}
+
+fn parse_picture_descriptor(data: &[u8], meta: &mut MxfMetadata) {
+    let mut track = NativeVideoTrack::default();
+    let mut sample_rate: Option<(u32, u32)> = None;
+    let mut container_duration: Option<u64> = None;
+    let mut stored_w: Option<u32> = None;
+    let mut stored_h: Option<u32> = None;
+    let mut display_w: Option<u32> = None;
+    let mut display_h: Option<u32> = None;
+    let mut component_depth: Option<u32> = None;
+    let mut alpha_sample_depth: Option<u32> = None;
+
+    for (tag, val) in iter_local_tags(data) {
+        match tag {
+            0x3001 if val.len() == 8 => {
+                let num = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                let den = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
+                if num > 0 && den > 0 {
+                    sample_rate = Some((num, den));
+                }
+            }
+            0x3002 if val.len() == 8 => {
+                let dur = i64::from_be_bytes(val.try_into().unwrap());
+                if dur > 0 {
+                    container_duration = Some(dur as u64);
+                }
+            }
+            0x3201 if val.len() >= 16 => {
+                if let Some(coding) = decode_mxf_essence_coding_ul(val) {
+                    track.codec = coding.codec;
+                    track.profile = coding.profile;
+                }
+            }
+            0x3202 if val.len() == 4 => {
+                let h = u32::from_be_bytes(val.try_into().unwrap());
+                if h > 0 {
+                    stored_h = Some(h);
+                }
+            }
+            0x3203 if val.len() == 4 => {
+                let w = u32::from_be_bytes(val.try_into().unwrap());
+                if w > 0 {
+                    stored_w = Some(w);
+                }
+            }
+            0x3208 if val.len() == 4 => {
+                let h = u32::from_be_bytes(val.try_into().unwrap());
+                if h > 0 {
+                    display_h = Some(h);
+                }
+            }
+            0x3209 if val.len() == 4 => {
+                let w = u32::from_be_bytes(val.try_into().unwrap());
+                if w > 0 {
+                    display_w = Some(w);
+                }
+            }
+            0x3210 if val.len() >= 16 => {
+                track.color_transfer = mxf_transfer_ul_name(val).map(str::to_string);
+            }
+            0x3219 if val.len() >= 16 => {
+                track.color_primaries = mxf_primaries_ul_name(val).map(str::to_string);
+            }
+            0x321A if val.len() >= 16 => {
+                track.color_matrix = mxf_matrix_ul_name(val).map(str::to_string);
+            }
+            0x3301 if val.len() == 4 => {
+                let bits = u32::from_be_bytes(val.try_into().unwrap());
+                if (6..=16).contains(&bits) {
+                    component_depth = Some(bits);
+                }
+            }
+            0x3407 if val.len() == 4 => {
+                alpha_sample_depth = Some(u32::from_be_bytes(val.try_into().unwrap()));
+            }
+            _ => {}
+        }
+    }
+
+    track.width = display_w.or(stored_w);
+    track.height = display_h.or(stored_h);
+
+    if let Some((num, den)) = sample_rate {
+        let fps = num as f64 / den as f64;
+        if fps.is_finite() && fps > 0.1 && fps <= 1000.0 {
+            track.frame_rate = Some(fps);
+            meta.edit_rate.get_or_insert((num, den));
+        }
+        if let Some(dur_frames) = container_duration {
+            let secs = (dur_frames as f64 * den as f64) / num as f64;
+            if secs.is_finite() && secs > 0.0 {
+                track.duration_secs = Some(secs);
+                if meta.duration_secs.is_none_or(|d| secs > d) {
+                    meta.duration_secs = Some(secs);
+                }
+            }
+        }
+    }
+
+    // ProRes in MXF uses MOV FourCC defaults (decode depth rather than ComponentDepth)
+    // and resolves 4444 alpha from AlphaSampleDepth (SwiftMediaMetadata 3.1.3 parity).
+    let is_prores = matches!(
+        track.codec.as_str(),
+        "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x"
+    );
+    if is_prores {
+        let sample_depth = match alpha_sample_depth {
+            Some(d) if d > 0 => Some(32u16),
+            Some(0) => Some(24u16),
+            _ => None,
+        };
+        apply_video_fourcc_defaults(&mut track, sample_depth);
+    } else if let Some(bits) = component_depth {
+        track.bit_depth = Some(bits);
+    }
+
+    if !track.codec.is_empty() || track.width.is_some() {
+        // Avoid duplicating identical tracks when scanning both Header and Footer partitions.
+        if let Some(existing) = meta.video_tracks.first_mut() {
+            if existing.codec.is_empty() && !track.codec.is_empty() {
+                existing.codec = track.codec;
+            }
+            if existing.profile.is_none() {
+                existing.profile = track.profile;
+            }
+            if existing.width.is_none() {
+                existing.width = track.width;
+                existing.height = track.height;
+            }
+            if existing.duration_secs.is_none() {
+                existing.duration_secs = track.duration_secs;
+            }
+            if existing.frame_rate.is_none() {
+                existing.frame_rate = track.frame_rate;
+            }
+            if existing.pixel_format.is_none() {
+                existing.pixel_format = track.pixel_format;
+            }
+            if existing.bit_depth.is_none() {
+                existing.bit_depth = track.bit_depth;
+            }
+            if existing.has_alpha.is_none() {
+                existing.has_alpha = track.has_alpha;
+            }
+        } else {
+            meta.video_tracks.push(track);
+        }
+    }
+}
+
+fn parse_sound_descriptor(data: &[u8], meta: &mut MxfMetadata) {
+    let mut track = NativeAudioTrack::default();
+    let mut sample_rate: Option<(u32, u32)> = None;
+    let mut container_duration: Option<u64> = None;
+
+    for (tag, val) in iter_local_tags(data) {
+        match tag {
+            0x3001 if val.len() == 8 => {
+                let num = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                let den = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
+                if num > 0 && den > 0 {
+                    sample_rate = Some((num, den));
+                }
+            }
+            0x3002 if val.len() == 8 => {
+                let dur = i64::from_be_bytes(val.try_into().unwrap());
+                if dur > 0 {
+                    container_duration = Some(dur as u64);
+                }
+            }
+            0x3D03 if val.len() == 8 => {
+                let num = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                let den = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
+                if num > 0 && den > 0 {
+                    track.sample_rate = Some(num / den);
+                }
+            }
+            0x3D07 if val.len() == 4 => {
+                let ch = u32::from_be_bytes(val.try_into().unwrap());
+                if ch > 0 {
+                    track.channels = Some(ch);
+                }
+            }
+            0x3D01 if val.len() == 4 => {
+                let bits = u32::from_be_bytes(val.try_into().unwrap());
+                if bits > 0 {
+                    track.bit_depth = Some(bits);
+                }
+            }
+            0x3D06 if val.len() >= 16 => {
+                if let Some(coding) = decode_mxf_essence_coding_ul(val) {
+                    track.codec = coding.codec;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if track.codec.is_empty() && track.channels.is_some() {
+        track.codec = match track.bit_depth {
+            Some(16) => "pcm_s16le".into(),
+            Some(24) => "pcm_s24le".into(),
+            Some(32) => "pcm_s32le".into(),
+            _ => "pcm".into(),
+        };
+    }
+
+    if let (Some((num, den)), Some(dur_units)) = (sample_rate, container_duration) {
+        let secs = (dur_units as f64 * den as f64) / num as f64;
+        if secs.is_finite() && secs > 0.0 && meta.duration_secs.is_none_or(|d| secs > d) {
+            meta.duration_secs = Some(secs);
+        }
+    }
+
+    if !track.codec.is_empty() || track.channels.is_some() {
+        meta.audio_tracks.push(track);
+    }
+}
+
+fn parse_timecode_component(data: &[u8], meta: &mut MxfMetadata) {
+    if meta.start_timecode.is_some() {
+        return;
+    }
+    let mut start_frames: Option<u64> = None;
+    let mut rounded_base: Option<u16> = None;
+    let mut drop_frame = false;
+
+    for (tag, val) in iter_local_tags(data) {
+        match tag {
+            0x1501 if val.len() == 8 => {
+                let v = i64::from_be_bytes(val.try_into().unwrap());
+                if v >= 0 {
+                    start_frames = Some(v as u64);
+                }
+            }
+            0x1502 if val.len() == 2 => {
+                let base = u16::from_be_bytes([val[0], val[1]]);
+                if base > 0 {
+                    rounded_base = Some(base);
+                }
+            }
+            0x1503 if val.len() == 1 => {
+                drop_frame = val[0] != 0;
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(frames), Some(base)) = (start_frames, rounded_base) {
+        let base = base as u64;
+        let ff = frames % base;
+        let total_secs = frames / base;
+        let ss = total_secs % 60;
+        let mm = (total_secs / 60) % 60;
+        let hh = (total_secs / 3600) % 24;
+        let sep = if drop_frame { ';' } else { ':' };
+        meta.start_timecode = Some(format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}"));
+    }
+}
+
+fn parse_mca_label(data: &[u8], meta: &mut MxfMetadata) {
+    for (tag, val) in iter_local_tags(data) {
+        // Common local tags for MCATagSymbol / MCATagName (UTF-16BE in SMPTE ST 377-4)
+        if matches!(tag, 0x3D0B | 0x0303 | 0x0304) && val.len() >= 2 {
+            let text = decode_utf16be_or_ascii(val);
+            if !text.is_empty() && !meta.mca_labels.contains(&text) {
+                meta.mca_labels.push(text);
+            }
+        }
+    }
+}
+
+fn decode_utf16be_or_ascii(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[0] == 0 {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16_lossy(&units).trim().to_string()
+    } else {
+        let clean = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+        String::from_utf8_lossy(clean).trim().to_string()
+    }
+}
+
+fn mxf_primaries_ul_name(ul: &[u8]) -> Option<&'static str> {
+    if ul.len() < 16 {
+        return None;
+    }
+    match ul[14] {
+        0x01 => Some("bt709"),
+        0x04 => Some("bt470bg"),
+        0x06 => Some("bt2020"),
+        0x07 => Some("smpte428"),
+        _ => None,
+    }
+}
+
+fn mxf_transfer_ul_name(ul: &[u8]) -> Option<&'static str> {
+    if ul.len() < 16 {
+        return None;
+    }
+    match ul[14] {
+        0x01 => Some("bt709"),
+        0x02 => Some("gamma22"),
+        0x04 => Some("smpte170m"),
+        0x05 => Some("linear"),
+        0x06 => Some("bt2020-10"),
+        0x08 => Some("smpte2084"),
+        0x0B => Some("arib-std-b67"),
+        _ => None,
+    }
+}
+
+fn mxf_matrix_ul_name(ul: &[u8]) -> Option<&'static str> {
+    if ul.len() < 16 {
+        return None;
+    }
+    match ul[14] {
+        0x01 => Some("bt470bg"),
+        0x02 => Some("bt709"),
+        0x05 | 0x06 => Some("bt2020nc"),
+        _ => None,
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_klv(buf: &mut Vec<u8>, key: &[u8; 16], val: &[u8]) {
+        buf.extend_from_slice(key);
+        let len = val.len();
+        if len < 128 {
+            buf.push(len as u8);
+        } else {
+            buf.push(0x84);
+            buf.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+        buf.extend_from_slice(val);
+    }
+
+    fn push_tag(buf: &mut Vec<u8>, tag: u16, val: &[u8]) {
+        buf.extend_from_slice(&tag.to_be_bytes());
+        buf.extend_from_slice(&(val.len() as u16).to_be_bytes());
+        buf.extend_from_slice(val);
+    }
+
+    #[test]
+    fn decodes_rp224_picture_and_sound_coding_uls_by_registry_category_and_family() {
+        // AVC Long GOP High 4:2:2 (Sony XAVC Long / bmx H.264 MXF)
+        let xavc_long = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0A, 0x04, 0x01, 0x02, 0x02, 0x01, 0x31,
+            0x60, 0x01,
+        ];
+        let c = decode_mxf_essence_coding_ul(&xavc_long).unwrap();
+        assert_eq!(c.codec, "avc1");
+        assert_eq!(c.profile.as_deref(), Some("High 4:2:2"));
+
+        // AVC-Intra 100 (High 4:2:2 Intra)
+        let avci = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0A, 0x04, 0x01, 0x02, 0x02, 0x01, 0x32,
+            0x31, 0x01,
+        ];
+        let c = decode_mxf_essence_coding_ul(&avci).unwrap();
+        assert_eq!(c.codec, "avc1");
+        assert_eq!(c.profile.as_deref(), Some("High 4:2:2 Intra"));
+
+        // MPEG-2 422P@HL (XDCAM HD422)
+        let xdcam = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x03, 0x04, 0x01, 0x02, 0x02, 0x01, 0x04,
+            0x03, 0x00,
+        ];
+        let c = decode_mxf_essence_coding_ul(&xdcam).unwrap();
+        assert_eq!(c.codec, "mpeg2video");
+        assert_eq!(c.profile.as_deref(), Some("4:2:2"));
+
+        // Apple ProRes 4444 (RDD 44)
+        let prores4444 = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0D, 0x04, 0x01, 0x02, 0x02, 0x03, 0x06,
+            0x05, 0x00,
+        ];
+        let c = decode_mxf_essence_coding_ul(&prores4444).unwrap();
+        assert_eq!(c.codec, "ap4h");
+
+        // DNxHR HQX (legacy VC-3 label)
+        let dnxhr = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0A, 0x04, 0x01, 0x02, 0x02, 0x71, 0x25,
+            0x00, 0x00,
+        ];
+        let c = decode_mxf_essence_coding_ul(&dnxhr).unwrap();
+        assert_eq!(c.codec, "dnxhd");
+        assert_eq!(c.profile.as_deref(), Some("DNXHR HQX"));
+
+        // Sony X-OCN LT
+        let xocn = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x06, 0x0E, 0x06, 0x04, 0x01, 0x02, 0x06,
+            0x06, 0x01,
+        ];
+        let c = decode_mxf_essence_coding_ul(&xocn).unwrap();
+        assert_eq!(c.codec, "xocn");
+        assert_eq!(c.profile.as_deref(), Some("LT"));
+
+        // AC-3 Sound
+        let ac3 = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x01, 0x04, 0x02, 0x02, 0x02, 0x03, 0x02,
+            0x01, 0x00,
+        ];
+        let c = decode_mxf_essence_coding_ul(&ac3).unwrap();
+        assert_eq!(c.codec, "ac3");
+
+        // PCM Sound (must not collide with picture)
+        let pcm = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x01, 0x04, 0x02, 0x02, 0x01, 0x01, 0x01,
+            0x00, 0x00,
+        ];
+        let c = decode_mxf_essence_coding_ul(&pcm).unwrap();
+        assert_eq!(c.codec, "pcm_s16le");
+    }
+
+    #[test]
+    fn parses_mxf_header_and_skips_body_to_footer_partition() {
+        // Build an open Header Partition (no duration) + Body Essence + Footer Partition (with duration,
+        // ProRes 4444 alpha descriptor, PCM sound descriptor, and Timecode Component).
+        let op1a: [u8; 16] = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x01,
+            0x09, 0x00,
+        ];
+        let mut header_key = [0u8; 16];
+        header_key[..13].copy_from_slice(&PARTITION_PACK_PREFIX);
+        header_key[13] = 0x02; // Header
+        header_key[14] = 0x03; // Open and Incomplete
+
+        let mut footer_key = [0u8; 16];
+        footer_key[..13].copy_from_slice(&PARTITION_PACK_PREFIX);
+        footer_key[13] = 0x04; // Footer
+        footer_key[14] = 0x04; // Closed and Complete
+
+        let mut essence_key = [0u8; 16];
+        essence_key[..12].copy_from_slice(&ESSENCE_ELEMENT_PREFIX);
+        essence_key[12..16].copy_from_slice(&[0x15, 0x01, 0x05, 0x01]);
+
+        let build_pack = |footer_off: u64| {
+            let mut p = vec![0u8; 88];
+            p[24..32].copy_from_slice(&footer_off.to_be_bytes());
+            p[64..80].copy_from_slice(&op1a);
+            p
+        };
+
+        // Measure header + essence size to compute exact FooterPartition offset.
+        let mut prefix = Vec::new();
+        write_klv(&mut prefix, &header_key, &build_pack(0));
+        write_klv(&mut prefix, &essence_key, &vec![0x55; 1024]);
+        let footer_offset = prefix.len() as u64;
+
+        let mut mxf = Vec::new();
+        write_klv(&mut mxf, &header_key, &build_pack(footer_offset));
+        write_klv(&mut mxf, &essence_key, &vec![0x55; 1024]);
+        assert_eq!(mxf.len() as u64, footer_offset);
+
+        // Footer partition pack + descriptors
+        write_klv(&mut mxf, &footer_key, &build_pack(footer_offset));
+
+        // Picture descriptor (CDCI 0x28): ProRes 4444 with AlphaSampleDepth=16 -> yuva444p12le
+        let mut pic_key = [0u8; 16];
+        pic_key[..13].copy_from_slice(&HEADER_METADATA_PREFIX);
+        pic_key[13] = 0x01;
+        pic_key[14] = 0x28;
+        let prores4444_ul = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0D, 0x04, 0x01, 0x02, 0x02, 0x03, 0x06,
+            0x05, 0x00,
+        ];
+        let mut pic_set = Vec::new();
+        push_tag(&mut pic_set, 0x3001, &[0, 0, 0, 25, 0, 0, 0, 1]); // 25/1 fps
+        push_tag(&mut pic_set, 0x3002, &250i64.to_be_bytes()); // 10.0 s
+        push_tag(&mut pic_set, 0x3201, &prores4444_ul);
+        push_tag(&mut pic_set, 0x3203, &1920u32.to_be_bytes());
+        push_tag(&mut pic_set, 0x3202, &1080u32.to_be_bytes());
+        push_tag(&mut pic_set, 0x3407, &16u32.to_be_bytes()); // AlphaSampleDepth = 16
+        write_klv(&mut mxf, &pic_key, &pic_set);
+
+        // Sound descriptor (WaveAudio 0x48)
+        let mut snd_key = [0u8; 16];
+        snd_key[..13].copy_from_slice(&HEADER_METADATA_PREFIX);
+        snd_key[13] = 0x01;
+        snd_key[14] = 0x48;
+        let mut snd_set = Vec::new();
+        push_tag(&mut snd_set, 0x3D03, &[0, 0, 0xBB, 0x80, 0, 0, 0, 1]); // 48000/1
+        push_tag(&mut snd_set, 0x3D07, &2u32.to_be_bytes());
+        push_tag(&mut snd_set, 0x3D01, &24u32.to_be_bytes());
+        write_klv(&mut mxf, &snd_key, &snd_set);
+
+        // Timecode Component (0x14): 01:00:00:00 @ 25 fps = 90000 frames
+        let mut tc_key = [0u8; 16];
+        tc_key[..13].copy_from_slice(&HEADER_METADATA_PREFIX);
+        tc_key[13] = 0x01;
+        tc_key[14] = 0x14;
+        let mut tc_set = Vec::new();
+        push_tag(&mut tc_set, 0x1501, &90_000i64.to_be_bytes());
+        push_tag(&mut tc_set, 0x1502, &25u16.to_be_bytes());
+        push_tag(&mut tc_set, 0x1503, &[0u8]);
+        write_klv(&mut mxf, &tc_key, &tc_set);
+
+        let tmp = std::env::temp_dir().join("amc_meta_mxf_footer_test.mxf");
+        let mut f = File::create(&tmp).unwrap();
+        f.write_all(&mxf).unwrap();
+        drop(f);
+
+        let parsed = read_mxf_metadata(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(parsed.operational_pattern.as_deref(), Some("OP1a"));
+        assert!((parsed.duration_secs.unwrap() - 10.0).abs() < 1e-4);
+        assert_eq!(parsed.start_timecode.as_deref(), Some("01:00:00:00"));
+        assert_eq!(parsed.video_tracks.len(), 1);
+        assert_eq!(parsed.video_tracks[0].codec, "ap4h");
+        assert_eq!(parsed.video_tracks[0].profile.as_deref(), Some("4444"));
+        assert_eq!(parsed.video_tracks[0].has_alpha, Some(true));
+        assert_eq!(
+            parsed.video_tracks[0].pixel_format.as_deref(),
+            Some("yuva444p12le")
+        );
+        assert_eq!(parsed.video_tracks[0].bit_depth, Some(12));
+        assert_eq!(parsed.audio_tracks.len(), 1);
+        assert_eq!(parsed.audio_tracks[0].sample_rate, Some(48000));
+        assert_eq!(parsed.audio_tracks[0].channels, Some(2));
+        assert_eq!(parsed.audio_tracks[0].bit_depth, Some(24));
+    }
+}
