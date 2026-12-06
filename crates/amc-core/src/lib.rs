@@ -146,7 +146,7 @@ pub use mxf_broadcast::{
 };
 pub use subtitles::{
     SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnStyle, SubtitleMappingPlan,
-    SubtitleMode,
+    SubtitleMode, SubtitleSrtMethod, SubtitleSrtOwnershipEntry, SubtitleSrtOwnershipLedger,
 };
 pub use transcription::{
     SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript,
@@ -166,7 +166,7 @@ pub use preset::{
     ProxyCodec, ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit,
     WaveformColor, WaveformResolution, WaveformStyle, parse_shell_args,
 };
-pub use progress::{FfmpegProgress, FfmpegProgressParser};
+pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{ConversionStatus, QueueItem, QueueItemId, QueueState};
 pub use screenshot::{
     AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, ScreenshotAlphaHandling, ScreenshotFormat,
@@ -177,7 +177,8 @@ pub use settings::{
     PreviewCacheCleanupPolicy, YtDlpCookieSource, YtDlpQuality, default_capture_dir,
 };
 pub use shortcuts::{
-    KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope, normalize_key,
+    KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,
+    map_non_latin_key_to_us, normalize_key,
 };
 pub use spectrum::{
     AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,

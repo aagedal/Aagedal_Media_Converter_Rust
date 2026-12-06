@@ -187,6 +187,108 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     }
 }
 
+/// Synthesizes a subtle, pleasant 16-bit 22.05 kHz mono PCM WAV chime in memory
+/// (ascending C5 -> E5 for success, gentle descending E4 -> C4 for error) so no
+/// binary audio assets need to be bundled (Swift `SoundManager.swift` parity).
+pub fn generate_chime_wav(is_error: bool) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    let notes: &[(f64, f64)] = if is_error {
+        &[(329.63, 0.14), (261.63, 0.22)]
+    } else {
+        &[(523.25, 0.11), (659.25, 0.20)]
+    };
+
+    let mut samples: Vec<i16> = Vec::new();
+    for &(freq, dur_secs) in notes {
+        let count = (SAMPLE_RATE as f64 * dur_secs) as usize;
+        for i in 0..count {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let progress = i as f64 / count.max(1) as f64;
+            // Smooth Hann-like attack/decay envelope to avoid clicks.
+            let env = (std::f64::consts::PI * progress).sin().powf(0.85);
+            let tone = (2.0 * std::f64::consts::PI * freq * t).sin()
+                + 0.25 * (2.0 * std::f64::consts::PI * freq * 2.0 * t).sin();
+            let amp = (tone * env * 0.22 * i16::MAX as f64).clamp(i16::MIN as f64, i16::MAX as f64);
+            samples.push(amp as i16);
+        }
+    }
+
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    wav
+}
+
+/// Plays a non-blocking completion chime (`is_error = false` for success, `true` for error)
+/// using the platform audio player (`paplay` / `pw-play` / `aplay` on Linux, `afplay` on macOS).
+pub fn play_completion_sound(is_error: bool) {
+    let sounds_dir = if let Some(proj) =
+        directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+    {
+        proj.cache_dir().join("sounds")
+    } else {
+        std::env::temp_dir().join("amc-sounds")
+    };
+    if std::fs::create_dir_all(&sounds_dir).is_err() {
+        return;
+    }
+    let wav_path = sounds_dir.join(if is_error { "error.wav" } else { "done.wav" });
+    if !wav_path.is_file() {
+        let wav = generate_chime_wav(is_error);
+        if std::fs::write(&wav_path, wav).is_err() {
+            return;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for bin in ["paplay", "pw-play", "aplay"] {
+            if let Ok(path) = which::which(bin) {
+                let mut cmd = Command::new(path);
+                if bin == "aplay" {
+                    cmd.arg("-q");
+                }
+                let _ = cmd
+                    .arg(&wav_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                return;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("afplay")
+            .arg(&wav_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = wav_path;
+    }
+}
+
 // ============================================================================
 // Managed Preview Cache Cleanup Policy (Swift PreviewCacheCleanupPolicy.swift)
 // ============================================================================
@@ -535,5 +637,18 @@ mod tests {
         // External overwrite changes size -> no longer eligible for automated cleanup!
         std::fs::write(&file, b"user-edited-different-content").unwrap();
         assert!(!reloaded.is_unmodified_owned_output(&file));
+    }
+
+    #[test]
+    fn generates_valid_pcm_wav_completion_chimes() {
+        for is_error in [false, true] {
+            let wav = generate_chime_wav(is_error);
+            assert!(wav.len() > 44);
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            assert_eq!(&wav[36..40], b"data");
+            let pcm = &wav[44..];
+            assert!(pcm.iter().any(|&b| b != 0));
+        }
     }
 }

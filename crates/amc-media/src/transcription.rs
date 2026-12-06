@@ -3,8 +3,9 @@ use crate::binaries::resolve_silero_vad_model;
 use crate::converter::CancelFlag;
 use crate::wav2vec2::{align_segments_with_wav2vec2, find_local_wav2vec2_model};
 use amc_core::{
-    TranscriptFormat, TranscriptSegment, WhisperConfig, build_ffmpeg_whisper_filter_with_vad,
-    build_whisper_cpp_args_with_vad, format_srt_wrapped, format_txt, format_vtt_wrapped, parse_srt,
+    SubtitleSrtMethod, SubtitleSrtOwnershipLedger, TranscriptFormat, TranscriptSegment,
+    WhisperConfig, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args_with_vad,
+    format_srt_wrapped, format_txt, format_vtt_wrapped, parse_srt,
 };
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -162,7 +163,10 @@ where
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("transcript");
-    let srt_path = output_dir.join(format!("{stem}.srt"));
+    // Stage raw Whisper output in a private temp dir so cancellation or failure never clobbers
+    // an existing or user-edited SRT in `output_dir`.
+    let stage_dir = tempfile::tempdir()?;
+    let staged_srt = stage_dir.path().join("staged.srt");
     let vad_model = if config.vad_enabled {
         resolve_silero_vad_model(config.vad_model_path.as_deref())
     } else {
@@ -192,18 +196,17 @@ where
             stage: "Extracting 16 kHz mono audio…".to_string(),
         });
 
-        let tmp_dir = tempfile::tempdir()?;
-        let wav_path = tmp_dir.path().join("whisper_input.wav");
+        let wav_path = stage_dir.path().join("whisper_input.wav");
         extract_whisper_wav(ffmpeg_path, input, &wav_path, cancel.clone())?;
 
-        let out_prefix = output_dir.join(stem);
+        let out_prefix = stage_dir.path().join("staged");
         let args: Vec<String> = if is_python_whisper {
             let mut a = vec![
                 wav_path.to_string_lossy().into_owned(),
                 "--model".into(),
                 config.model.openai_name().into(),
                 "--output_dir".into(),
-                output_dir.to_string_lossy().into_owned(),
+                stage_dir.path().to_string_lossy().into_owned(),
                 "--output_format".into(),
                 "srt".into(),
             ];
@@ -292,8 +295,6 @@ where
         let _ = stdout_handle.join();
 
         if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&srt_path);
-            let _ = std::fs::remove_file(output_dir.join("whisper_input.srt"));
             return Err(TranscriptionError::Cancelled);
         }
 
@@ -304,19 +305,16 @@ where
             });
         }
 
-        // Python whisper writes `<wav_stem>.srt`; always replace `<input_stem>.srt` so re-runs aren't stale.
-        let py_srt = output_dir.join("whisper_input.srt");
+        // Python whisper writes `<wav_stem>.srt`; normalize to `staged_srt`.
+        let py_srt = stage_dir.path().join("whisper_input.srt");
         if is_python_whisper && py_srt.is_file() {
-            if srt_path.exists() {
-                let _ = std::fs::remove_file(&srt_path);
-            }
-            let _ = std::fs::rename(&py_srt, &srt_path);
+            let _ = std::fs::rename(&py_srt, &staged_srt);
         }
     } else if ffmpeg_supports_whisper(ffmpeg_path) {
         let model_path = find_local_whisper_model(config).ok_or(TranscriptionError::MissingModel)?;
         let filter = build_ffmpeg_whisper_filter_with_vad(
             &model_path,
-            &srt_path,
+            &staged_srt,
             config,
             vad_model.as_deref(),
         );
@@ -387,7 +385,6 @@ where
         let status = child.wait()?;
 
         if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(&srt_path);
             return Err(TranscriptionError::Cancelled);
         }
         if !status.success() {
@@ -400,16 +397,16 @@ where
         return Err(TranscriptionError::MissingBackend);
     }
 
-    if !srt_path.is_file() {
+    if !staged_srt.is_file() {
         return Err(TranscriptionError::WhisperFailed {
             code: Some(0),
             stderr: format!(
                 "Whisper exited cleanly but did not produce {}",
-                srt_path.display()
+                staged_srt.display()
             ),
         });
     }
-    let raw_srt = std::fs::read_to_string(&srt_path)?;
+    let raw_srt = std::fs::read_to_string(&staged_srt)?;
     let mut segments = parse_srt(&raw_srt);
 
     // Optional post-transcription wav2vec2 CTC forced alignment for word-level timestamps
@@ -441,13 +438,21 @@ where
         }
     }
 
-    // Always write normalized SRT (with CJK/Latin script-aware line wrapping) and target format (VTT / TXT)
-    if !segments.is_empty() {
-        let _ = std::fs::write(
-            &srt_path,
-            format_srt_wrapped(&segments, Some(&config.language), 42),
-        );
-    }
+    // Publish normalized SRT atomically with ownership tracking so external/user-edited SRTs are preserved.
+    let srt_content = if !segments.is_empty() {
+        format_srt_wrapped(&segments, Some(&config.language), 42)
+    } else {
+        raw_srt
+    };
+    let mut srt_ledger = SubtitleSrtOwnershipLedger::load_default();
+    let srt_path = srt_ledger.publish_srt(
+        output_dir,
+        input,
+        SubtitleSrtMethod::Whisper,
+        &srt_content,
+    )?;
+    let _ = srt_ledger.save_default();
+
     let output_path = match config.format {
         TranscriptFormat::Srt => srt_path.clone(),
         TranscriptFormat::Vtt => {

@@ -11,6 +11,24 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MOOF_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct TrackFragmentState {
+    timescale: u32,
+    moov_duration_ticks: u64,
+    moov_samples: u64,
+    moov_sample_delta: u64,
+    trex_default_sample_duration: Option<u32>,
+    fragment_duration_ticks: u64,
+    fragment_samples: u64,
+    video_track_index: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+struct FragmentAccum {
+    tracks: BTreeMap<u32, TrackFragmentState>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeVideoTrack {
@@ -66,6 +84,7 @@ pub fn read_mp4_metadata(path: &Path) -> Result<Mp4Metadata> {
 
     let mut meta = Mp4Metadata::default();
     let mut camera = CameraMetadata::default();
+    let mut frag = FragmentAccum::default();
 
     for b in top_boxes {
         match &b.box_type {
@@ -85,7 +104,11 @@ pub fn read_mp4_metadata(path: &Path) -> Result<Mp4Metadata> {
             }
             b"moov" if b.payload_size <= MAX_MOOV_BYTES => {
                 let data = read_box_payload(&mut file, b.payload_offset, b.payload_size)?;
-                parse_moov(&data, &mut meta, &mut camera);
+                parse_moov(&data, &mut meta, &mut camera, &mut frag);
+            }
+            b"moof" if b.payload_size <= MAX_MOOF_BYTES => {
+                let data = read_box_payload(&mut file, b.payload_offset, b.payload_size)?;
+                parse_moof(&data, &mut frag);
             }
             b"meta" if b.payload_size <= 16 * 1024 * 1024 => {
                 let data = read_box_payload(&mut file, b.payload_offset, b.payload_size)?;
@@ -117,6 +140,8 @@ pub fn read_mp4_metadata(path: &Path) -> Result<Mp4Metadata> {
             _ => {}
         }
     }
+
+    apply_fragment_durations(&frag, &mut meta);
 
     if !camera.is_empty() {
         meta.camera = Some(camera);
@@ -208,7 +233,12 @@ fn find_jumb_offset(data: &[u8]) -> Option<usize> {
     (0..data.len().saturating_sub(8)).find(|&i| &data[i + 4..i + 8] == b"jumb")
 }
 
-fn parse_moov(data: &[u8], meta: &mut Mp4Metadata, camera: &mut CameraMetadata) {
+fn parse_moov(
+    data: &[u8],
+    meta: &mut Mp4Metadata,
+    camera: &mut CameraMetadata,
+    frag: &mut FragmentAccum,
+) {
     let Ok(children) = parse_iso_boxes(data) else {
         return;
     };
@@ -219,11 +249,199 @@ fn parse_moov(data: &[u8], meta: &mut Mp4Metadata, camera: &mut CameraMetadata) 
                     meta.duration_secs = Some(dur);
                 }
             }
-            b"trak" => parse_trak(b.data, meta),
+            b"trak" => parse_trak(b.data, meta, frag),
+            b"mvex" => parse_mvex(b.data, frag),
             b"udta" => parse_udta(b.data, &mut meta.tags, camera),
             b"meta" => parse_meta_box(b.data, &mut meta.tags, camera),
             _ => {}
         }
+    }
+}
+
+fn parse_mvex(data: &[u8], frag: &mut FragmentAccum) {
+    let Ok(children) = parse_iso_boxes(data) else {
+        return;
+    };
+    for b in children {
+        if &b.box_type == b"trex" {
+            let mut r = BinaryReader::new(b.data);
+            if r.skip(4).is_err() {
+                continue;
+            }
+            let Ok(track_id) = r.read_u32_be() else {
+                continue;
+            };
+            let _ = r.read_u32_be(); // default_sample_description_index
+            let Ok(default_dur) = r.read_u32_be() else {
+                continue;
+            };
+            if default_dur > 0 {
+                frag.tracks
+                    .entry(track_id)
+                    .or_default()
+                    .trex_default_sample_duration = Some(default_dur);
+            }
+        }
+    }
+}
+
+fn parse_moof(data: &[u8], frag: &mut FragmentAccum) {
+    let Ok(children) = parse_iso_boxes(data) else {
+        return;
+    };
+    for b in children {
+        if &b.box_type != b"traf" {
+            continue;
+        }
+        let Ok(traf_boxes) = parse_iso_boxes(b.data) else {
+            continue;
+        };
+        let mut track_id: Option<u32> = None;
+        let mut tfhd_default_duration: Option<u32> = None;
+        let mut duration_is_empty = false;
+
+        for tb in &traf_boxes {
+            if &tb.box_type == b"tfhd"
+                && let Some((tid, def_dur, empty)) = parse_tfhd(tb.data)
+            {
+                track_id = Some(tid);
+                tfhd_default_duration = def_dur;
+                duration_is_empty = empty;
+            }
+        }
+
+        let Some(tid) = track_id else { continue };
+        if duration_is_empty {
+            continue;
+        }
+
+        let default_dur = tfhd_default_duration.or_else(|| {
+            frag.tracks
+                .get(&tid)
+                .and_then(|t| t.trex_default_sample_duration)
+        });
+
+        let mut added_ticks = 0u64;
+        let mut added_samples = 0u64;
+        for tb in &traf_boxes {
+            if &tb.box_type == b"trun"
+                && let Some((ticks, samples)) = parse_trun(tb.data, default_dur)
+            {
+                added_ticks = added_ticks.saturating_add(ticks);
+                added_samples = added_samples.saturating_add(samples);
+            }
+        }
+
+        if added_ticks > 0 || added_samples > 0 {
+            let entry = frag.tracks.entry(tid).or_default();
+            entry.fragment_duration_ticks =
+                entry.fragment_duration_ticks.saturating_add(added_ticks);
+            entry.fragment_samples = entry.fragment_samples.saturating_add(added_samples);
+        }
+    }
+}
+
+fn parse_tfhd(data: &[u8]) -> Option<(u32, Option<u32>, bool)> {
+    let mut r = BinaryReader::new(data);
+    let _version = r.read_u8().ok()?;
+    let f0 = r.read_u8().ok()? as u32;
+    let f1 = r.read_u8().ok()? as u32;
+    let f2 = r.read_u8().ok()? as u32;
+    let flags = (f0 << 16) | (f1 << 8) | f2;
+    let track_id = r.read_u32_be().ok()?;
+
+    if (flags & 0x000001) != 0 {
+        r.skip(8).ok()?; // base_data_offset
+    }
+    if (flags & 0x000002) != 0 {
+        r.skip(4).ok()?; // sample_description_index
+    }
+    let default_sample_duration = if (flags & 0x000008) != 0 {
+        Some(r.read_u32_be().ok()?)
+    } else {
+        None
+    };
+    let duration_is_empty = (flags & 0x010000) != 0;
+    Some((track_id, default_sample_duration, duration_is_empty))
+}
+
+fn parse_trun(data: &[u8], default_sample_duration: Option<u32>) -> Option<(u64, u64)> {
+    let mut r = BinaryReader::new(data);
+    let _version = r.read_u8().ok()?;
+    let f0 = r.read_u8().ok()? as u32;
+    let f1 = r.read_u8().ok()? as u32;
+    let f2 = r.read_u8().ok()? as u32;
+    let flags = (f0 << 16) | (f1 << 8) | f2;
+    let sample_count = r.read_u32_be().ok()? as u64;
+
+    if (flags & 0x000001) != 0 {
+        r.skip(4).ok()?; // data_offset
+    }
+    if (flags & 0x000004) != 0 {
+        r.skip(4).ok()?; // first_sample_flags
+    }
+
+    let has_duration = (flags & 0x000100) != 0;
+    let has_size = (flags & 0x000200) != 0;
+    let has_flags = (flags & 0x000400) != 0;
+    let has_cto = (flags & 0x000800) != 0;
+
+    if !has_duration {
+        let dur = default_sample_duration.unwrap_or(0) as u64;
+        return Some((sample_count.saturating_mul(dur), sample_count));
+    }
+
+    let per_sample_skip =
+        (if has_size { 4 } else { 0 }) + (if has_flags { 4 } else { 0 }) + (if has_cto { 4 } else { 0 });
+
+    let mut total_ticks = 0u64;
+    let mut parsed_samples = 0u64;
+    for _ in 0..sample_count {
+        let Ok(d) = r.read_u32_be() else { break };
+        total_ticks = total_ticks.saturating_add(d as u64);
+        parsed_samples += 1;
+        if per_sample_skip > 0 && r.skip(per_sample_skip).is_err() {
+            break;
+        }
+    }
+    Some((total_ticks, parsed_samples))
+}
+
+fn apply_fragment_durations(frag: &FragmentAccum, meta: &mut Mp4Metadata) {
+    let mut max_dur = meta.duration_secs.unwrap_or(0.0);
+    let mut any_fragment = false;
+
+    for state in frag.tracks.values() {
+        if state.fragment_duration_ticks == 0 || state.timescale == 0 {
+            continue;
+        }
+        any_fragment = true;
+        let total_ticks = state
+            .moov_duration_ticks
+            .saturating_add(state.fragment_duration_ticks);
+        let dur_secs = total_ticks as f64 / state.timescale as f64;
+        if dur_secs.is_finite() && dur_secs > max_dur {
+            max_dur = dur_secs;
+        }
+        if let Some(v_idx) = state.video_track_index
+            && let Some(vt) = meta.video_tracks.get_mut(v_idx)
+        {
+            vt.duration_secs = Some(dur_secs);
+            let total_samples = state.moov_samples.saturating_add(state.fragment_samples);
+            let total_delta = state
+                .moov_sample_delta
+                .saturating_add(state.fragment_duration_ticks);
+            if total_samples > 0 && total_delta > 0 {
+                let fps = (total_samples as f64 * state.timescale as f64) / total_delta as f64;
+                if fps.is_finite() && fps > 0.1 && fps <= 1000.0 {
+                    vt.frame_rate = Some(fps);
+                }
+            }
+        }
+    }
+
+    if any_fragment && max_dur > 0.0 {
+        meta.duration_secs = Some(max_dur);
     }
 }
 
@@ -248,10 +466,11 @@ fn parse_mvhd_duration(data: &[u8]) -> Option<f64> {
     Some(duration as f64 / timescale as f64)
 }
 
-fn parse_trak(data: &[u8], meta: &mut Mp4Metadata) {
+fn parse_trak(data: &[u8], meta: &mut Mp4Metadata, frag: &mut FragmentAccum) {
     let Ok(boxes) = parse_iso_boxes(data) else {
         return;
     };
+    let mut track_id: Option<u32> = None;
     let mut tkhd_dims: Option<(u32, u32)> = None;
     let mut rotation: Option<i32> = None;
     let mut handler_type: Option<[u8; 4]> = None;
@@ -264,7 +483,8 @@ fn parse_trak(data: &[u8], meta: &mut Mp4Metadata) {
     for b in boxes {
         match &b.box_type {
             b"tkhd" => {
-                if let Some((w, h, rot)) = parse_tkhd(b.data) {
+                if let Some((tid, w, h, rot)) = parse_tkhd(b.data) {
+                    track_id = Some(tid);
                     if w > 0 && h > 0 {
                         tkhd_dims = Some((w, h));
                     }
@@ -316,6 +536,8 @@ fn parse_trak(data: &[u8], meta: &mut Mp4Metadata) {
         .then(|| mdhd_duration as f64 / mdhd_timescale as f64);
 
     let Some(hdlr) = handler_type else { return };
+    let mut video_track_index = None;
+    let mut stts_totals: Option<(u64, u64)> = None;
     match &hdlr {
         b"vide" => {
             let mut vt = NativeVideoTrack {
@@ -335,8 +557,13 @@ fn parse_trak(data: &[u8], meta: &mut Mp4Metadata) {
             if let Some(stts) = stts_data
                 && mdhd_timescale > 0
             {
-                vt.frame_rate = parse_stts_fps(stts, mdhd_timescale);
+                stts_totals = parse_stts_totals(stts);
+                vt.frame_rate = stts_totals.and_then(|(samples, delta)| {
+                    let fps = (samples as f64 * mdhd_timescale as f64) / delta as f64;
+                    (fps.is_finite() && fps > 0.1 && fps <= 1000.0).then_some(fps)
+                });
             }
+            video_track_index = Some(meta.video_tracks.len());
             meta.video_tracks.push(vt);
         }
         b"soun" => {
@@ -361,17 +588,36 @@ fn parse_trak(data: &[u8], meta: &mut Mp4Metadata) {
         }
         _ => {}
     }
+
+    if let Some(tid) = track_id {
+        let entry = frag.tracks.entry(tid).or_default();
+        entry.timescale = mdhd_timescale;
+        entry.moov_duration_ticks = mdhd_duration;
+        if let Some((samples, delta)) = stts_totals {
+            entry.moov_samples = samples;
+            entry.moov_sample_delta = delta;
+        }
+        if video_track_index.is_some() {
+            entry.video_track_index = video_track_index;
+        }
+    }
 }
 
-fn parse_tkhd(data: &[u8]) -> Option<(u32, u32, Option<i32>)> {
+fn parse_tkhd(data: &[u8]) -> Option<(u32, u32, u32, Option<i32>)> {
     let mut r = BinaryReader::new(data);
     let version = r.read_u8().ok()?;
     r.skip(3).ok()?;
-    if version == 1 {
-        r.skip(32).ok()?;
+    let track_id = if version == 1 {
+        r.skip(16).ok()?; // creation + modification (8+8)
+        let tid = r.read_u32_be().ok()?;
+        r.skip(12).ok()?; // reserved (4) + duration (8)
+        tid
     } else {
-        r.skip(20).ok()?;
-    }
+        r.skip(8).ok()?; // creation + modification (4+4)
+        let tid = r.read_u32_be().ok()?;
+        r.skip(8).ok()?; // reserved (4) + duration (4)
+        tid
+    };
     r.skip(8).ok()?; // reserved
     r.skip(8).ok()?; // layer, alt_group, volume, reserved
     // 3x3 matrix (36 bytes): a, b, u, c, d, v, x, y, w (16.16 fixed point for a,b,c,d)
@@ -387,7 +633,7 @@ fn parse_tkhd(data: &[u8]) -> Option<(u32, u32, Option<i32>)> {
     } else {
         Some(angle_deg)
     };
-    Some((width, height, rot))
+    Some((track_id, width, height, rot))
 }
 
 fn parse_mdhd(data: &[u8]) -> Option<(u32, u64, Option<String>)> {
@@ -503,7 +749,7 @@ fn parse_audio_stsd(stsd: &[u8], track: &mut NativeAudioTrack) {
     }
 }
 
-fn parse_stts_fps(stts: &[u8], timescale: u32) -> Option<f64> {
+fn parse_stts_totals(stts: &[u8]) -> Option<(u64, u64)> {
     let mut r = BinaryReader::new(stts);
     r.skip(4).ok()?; // version + flags
     let count = r.read_u32_be().ok()?.min(4096);
@@ -518,8 +764,7 @@ fn parse_stts_fps(stts: &[u8], timescale: u32) -> Option<f64> {
     if total_samples == 0 || total_delta == 0 {
         return None;
     }
-    let fps = (total_samples as f64 * timescale as f64) / total_delta as f64;
-    (fps.is_finite() && fps > 0.1 && fps <= 1000.0).then_some(fps)
+    Some((total_samples, total_delta))
 }
 
 fn parse_udta(data: &[u8], tags: &mut BTreeMap<String, String>, camera: &mut CameraMetadata) {
@@ -786,5 +1031,111 @@ mod tests {
             parsed2.xmp.as_ref().and_then(|x| x.title.as_deref()),
             Some("Updated XMP Title")
         );
+    }
+
+    #[test]
+    fn parses_fragmented_mp4_moof_durations_and_fps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("frag.mp4");
+
+        // Build empty-moov fragmented MP4:
+        // track 1 (vide), timescale = 24000, default sample duration = 1000 (24 fps)
+        // Two moof fragments: 24 samples each -> 2.0 seconds total.
+        let mut tkhd = Vec::new();
+        tkhd.extend_from_slice(&[0, 0, 0, 3]); // v0 flags
+        tkhd.extend_from_slice(&0u32.to_be_bytes()); // creation
+        tkhd.extend_from_slice(&0u32.to_be_bytes()); // mod
+        tkhd.extend_from_slice(&1u32.to_be_bytes()); // track_id = 1
+        tkhd.extend_from_slice(&0u32.to_be_bytes()); // reserved
+        tkhd.extend_from_slice(&0u32.to_be_bytes()); // duration = 0 (empty_moov)
+        tkhd.extend_from_slice(&[0u8; 8]); // reserved
+        tkhd.extend_from_slice(&[0u8; 8]); // layer/alt/vol/reserved
+        // identity matrix
+        tkhd.extend_from_slice(&(1i32 << 16).to_be_bytes());
+        tkhd.extend_from_slice(&0i32.to_be_bytes());
+        tkhd.extend_from_slice(&[0u8; 28]);
+        tkhd.extend_from_slice(&(1920u32 << 16).to_be_bytes());
+        tkhd.extend_from_slice(&(1080u32 << 16).to_be_bytes());
+
+        let mut mdhd = Vec::new();
+        mdhd.extend_from_slice(&[0, 0, 0, 0]); // v0 flags
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&0u32.to_be_bytes());
+        mdhd.extend_from_slice(&24000u32.to_be_bytes()); // timescale
+        mdhd.extend_from_slice(&0u32.to_be_bytes()); // duration = 0
+        mdhd.extend_from_slice(&0u16.to_be_bytes()); // lang
+        mdhd.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut hdlr = vec![0u8; 24];
+        hdlr[8..12].copy_from_slice(b"vide");
+
+        let mut mdia = BinaryWriter::new();
+        mdia.write_iso_box(b"mdhd", &mdhd);
+        mdia.write_iso_box(b"hdlr", &hdlr);
+
+        let mut trak = BinaryWriter::new();
+        trak.write_iso_box(b"tkhd", &tkhd);
+        trak.write_iso_box(b"mdia", mdia.as_slice());
+
+        let mut trex = Vec::new();
+        trex.extend_from_slice(&[0, 0, 0, 0]);
+        trex.extend_from_slice(&1u32.to_be_bytes()); // track_id
+        trex.extend_from_slice(&1u32.to_be_bytes()); // sample_desc_idx
+        trex.extend_from_slice(&1000u32.to_be_bytes()); // default_sample_duration
+        trex.extend_from_slice(&0u32.to_be_bytes());
+        trex.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut mvex = BinaryWriter::new();
+        mvex.write_iso_box(b"trex", &trex);
+
+        let mut mvhd = vec![0u8; 20];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale
+        // duration = 0
+
+        let mut moov = BinaryWriter::new();
+        moov.write_iso_box(b"mvhd", &mvhd);
+        moov.write_iso_box(b"trak", trak.as_slice());
+        moov.write_iso_box(b"mvex", mvex.as_slice());
+
+        // Fragment 1: uses trex default_sample_duration (24 samples * 1000 = 1.0s)
+        let mut tfhd1 = Vec::new();
+        tfhd1.extend_from_slice(&[0, 0, 0, 0]);
+        tfhd1.extend_from_slice(&1u32.to_be_bytes());
+        let mut trun1 = Vec::new();
+        trun1.extend_from_slice(&[0, 0, 0, 0]);
+        trun1.extend_from_slice(&24u32.to_be_bytes());
+        let mut traf1 = BinaryWriter::new();
+        traf1.write_iso_box(b"tfhd", &tfhd1);
+        traf1.write_iso_box(b"trun", &trun1);
+        let mut moof1 = BinaryWriter::new();
+        moof1.write_iso_box(b"traf", traf1.as_slice());
+
+        // Fragment 2: explicit per-sample durations in trun (24 samples * 1000 = 1.0s)
+        let mut trun2 = Vec::new();
+        trun2.extend_from_slice(&[0, 0, 0x01, 0x00]); // sample-duration-present
+        trun2.extend_from_slice(&24u32.to_be_bytes());
+        for _ in 0..24 {
+            trun2.extend_from_slice(&1000u32.to_be_bytes());
+        }
+        let mut traf2 = BinaryWriter::new();
+        traf2.write_iso_box(b"tfhd", &tfhd1);
+        traf2.write_iso_box(b"trun", &trun2);
+        let mut moof2 = BinaryWriter::new();
+        moof2.write_iso_box(b"traf", traf2.as_slice());
+
+        let mut file = BinaryWriter::new();
+        file.write_iso_box(b"ftyp", b"isom\0\0\x02\0isommp41");
+        file.write_iso_box(b"moov", moov.as_slice());
+        file.write_iso_box(b"moof", moof1.as_slice());
+        file.write_iso_box(b"mdat", b"01234567");
+        file.write_iso_box(b"moof", moof2.as_slice());
+        file.write_iso_box(b"mdat", b"89abcdef");
+        std::fs::write(&mp4, file.as_slice()).unwrap();
+
+        let parsed = read_mp4_metadata(&mp4).unwrap();
+        assert!((parsed.duration_secs.unwrap() - 2.0).abs() < 1e-4);
+        assert_eq!(parsed.video_tracks.len(), 1);
+        assert!((parsed.video_tracks[0].duration_secs.unwrap() - 2.0).abs() < 1e-4);
+        assert!((parsed.video_tracks[0].frame_rate.unwrap() - 24.0).abs() < 1e-4);
     }
 }

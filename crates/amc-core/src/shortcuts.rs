@@ -277,13 +277,128 @@ impl KeyBinding {
     }
 }
 
+/// Maps single non-Latin keyboard layout characters (Russian ЙЦУКЕН, Greek, Arabic)
+/// and French AZERTY unshifted number-row symbols to their physical US-QWERTY key
+/// equivalent so letter/digit shortcuts work across keyboard layouts (Swift 4.8 `1400c7b`).
+pub fn map_non_latin_key_to_us(ch: char) -> Option<char> {
+    let lower = ch.to_lowercase().next()?;
+    let mapped = match lower {
+        // Russian (ЙЦУКЕН) -> US QWERTY physical positions
+        'й' => 'q',
+        'ц' => 'w',
+        'у' => 'e',
+        'к' => 'r',
+        'е' => 't',
+        'н' => 'y',
+        'г' => 'u',
+        'ш' => 'i',
+        'щ' => 'o',
+        'з' => 'p',
+        'х' => '[',
+        'ъ' => ']',
+        'ф' => 'a',
+        'ы' => 's',
+        'в' => 'd',
+        'а' => 'f',
+        'п' => 'g',
+        'р' => 'h',
+        'о' => 'j',
+        'л' => 'k',
+        'д' => 'l',
+        'ж' => ';',
+        'э' => '\'',
+        'я' => 'z',
+        'ч' => 'x',
+        'с' => 'c',
+        'м' => 'v',
+        'и' => 'b',
+        'т' => 'n',
+        'ь' => 'm',
+        'б' => ',',
+        'ю' => '.',
+        // Greek -> US QWERTY physical positions
+        'ς' => 'w',
+        'ε' => 'e',
+        'ρ' => 'r',
+        'τ' => 't',
+        'υ' => 'y',
+        'θ' => 'u',
+        'ι' => 'i',
+        'ο' => 'o',
+        'π' => 'p',
+        'α' => 'a',
+        'σ' => 's',
+        'δ' => 'd',
+        'φ' => 'f',
+        'γ' => 'g',
+        'η' => 'h',
+        'ξ' => 'j',
+        'κ' => 'k',
+        'λ' => 'l',
+        'ζ' => 'z',
+        'χ' => 'x',
+        'ψ' => 'c',
+        'ω' => 'v',
+        'β' => 'b',
+        'ν' => 'n',
+        'μ' => 'm',
+        // Arabic -> US QWERTY physical positions
+        'ض' => 'q',
+        'ص' => 'w',
+        'ث' => 'e',
+        'ق' => 'r',
+        'ف' => 't',
+        'غ' => 'y',
+        'ع' => 'u',
+        'ه' => 'i',
+        'خ' => 'o',
+        'ح' => 'p',
+        'ش' => 'a',
+        'س' => 's',
+        'ي' => 'd',
+        'ب' => 'f',
+        'ل' => 'g',
+        'ا' => 'h',
+        'ت' => 'j',
+        'ن' => 'k',
+        'م' => 'l',
+        'ئ' => 'z',
+        'ء' => 'x',
+        'ؤ' => 'c',
+        'ر' => 'v',
+        'ى' => 'n',
+        'ة' => 'm',
+        // French AZERTY unshifted top number-row characters
+        '&' => '1',
+        'é' => '2',
+        '"' => '3',
+        '(' => '5',
+        'è' => '7',
+        'ç' => '9',
+        'à' => '0',
+        _ => return None,
+    };
+    Some(mapped)
+}
+
 pub fn normalize_key(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
+    let trimmed = raw.trim();
+    if trimmed == " " || raw == " " {
+        return "space".to_string();
+    }
+    let lower = trimmed.to_lowercase();
     match lower.as_str() {
         "return" => "enter".to_string(),
         "esc" => "escape".to_string(),
-        " " => "space".to_string(),
-        other => other.to_string(),
+        s => {
+            let mut chars = s.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && let Some(us) = map_non_latin_key_to_us(ch)
+            {
+                return us.to_string();
+            }
+            s.to_string()
+        }
     }
 }
 
@@ -444,5 +559,34 @@ mod tests {
             restored.binding_for(ShortcutCommand::PreviewScreenshot),
             KeyBinding::primary("s")
         );
+    }
+
+    #[test]
+    fn matches_shortcuts_on_non_latin_and_azerty_keyboard_layouts() {
+        let map = ShortcutMap::default();
+        // Russian ЙЦУКЕН: 'щ' is on the physical 'o' key, 'з' on 'p', 'ш' on 'i', 'ы' on 's'
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "щ", true, false, false),
+            Some(ShortcutCommand::OpenFiles)
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "з", true, false, false),
+            Some(ShortcutCommand::TogglePresetQuickSelect)
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "ш", false, false, false),
+            Some(ShortcutCommand::PreviewSetIn)
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "ы", false, false, false),
+            Some(ShortcutCommand::PreviewScreenshot)
+        );
+        // Greek: 'π' is on physical 'p'
+        assert_eq!(
+            map.resolve(ShortcutScope::Global, "π", true, false, false),
+            Some(ShortcutCommand::TogglePresetQuickSelect)
+        );
+        // French AZERTY top row '&' maps to '1'
+        assert_eq!(normalize_key("&"), "1");
     }
 }

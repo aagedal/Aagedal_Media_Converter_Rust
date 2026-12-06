@@ -24,15 +24,33 @@ pub enum WaveformError {
 
 /// Renders a transparent horizontal audio waveform PNG (`width × height`) in one fast FFmpeg pass
 /// for overlaying on the interactive trim timeline.
+/// Discards any partial output if FFmpeg exits non-zero or produces truncated PNG bytes (Swift 4.8 `b7f3b4b`).
 pub fn extract_waveform_png(
     ffmpeg_path: &Path,
     input: &Path,
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, WaveformError> {
+    extract_waveform_png_for_channel(ffmpeg_path, input, None, width, height)
+}
+
+/// Renders a waveform PNG either from a mono mixdown (`channel = None`) or from a single
+/// source channel pinned 1:1 via `pan=mono|c0=c{ch}` so wrong probed channel counts never
+/// misalign channel waveforms (Swift 4.8 `5ad2a5f`).
+pub fn extract_waveform_png_for_channel(
+    ffmpeg_path: &Path,
+    input: &Path,
+    channel_index: Option<u32>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, WaveformError> {
     let w = width.clamp(120, 2048);
     let h = height.clamp(24, 512);
-    let filter = format!("aformat=channel_layouts=mono,showwavespic=s={w}x{h}:colors=0x38bdf8:scale=sqrt");
+    let channel_stage = match channel_index {
+        Some(ch) => format!("pan=mono|c0=c{ch}"),
+        None => "aformat=channel_layouts=mono".to_string(),
+    };
+    let filter = format!("{channel_stage},showwavespic=s={w}x{h}:colors=0x38bdf8:scale=sqrt");
 
     let output = Command::new(ffmpeg_path)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
@@ -48,9 +66,20 @@ pub fn extract_waveform_png(
             "png",
             "pipe:1",
         ])
+        .stdin(Stdio::null())
         .output()?;
 
-    if output.stdout.is_empty() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.trim().is_empty() {
+            return Err(WaveformError::EmptyOutput);
+        }
+        return Err(WaveformError::EncodeFailed(extract_ffmpeg_error_reason(
+            &stderr,
+            output.status.code(),
+        )));
+    }
+    if output.stdout.len() < 8 || !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(WaveformError::EmptyOutput);
     }
     Ok(output.stdout)

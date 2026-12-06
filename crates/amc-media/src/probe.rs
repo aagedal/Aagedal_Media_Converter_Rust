@@ -639,5 +639,39 @@ mod tests {
             native_mkv.tags.get("title").map(String::as_str),
             Some("Matroska Native Check")
         );
+
+        // 7. Generate a real fragmented MOV (`empty_moov+frag_keyframe+default_base_moof`)
+        //    and verify pure-Rust `probe_file_native` recovers the full ~3.0s duration across all `moof` fragments.
+        let frag_mov = dir.path().join("fragmented_live.mov");
+        let status = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3.0:size=320x180:rate=25",
+                "-c:v",
+                "libx264",
+                "-g",
+                "25",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+            ])
+            .arg(&frag_mov)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let native_frag = probe_file_native(&frag_mov).unwrap();
+        let frag_dur = native_frag.duration.expect("fragmented MOV duration");
+        assert!(
+            (frag_dur - 3.0).abs() < 0.25,
+            "expected ~3.0s fragmented duration, got {frag_dur}"
+        );
     }
 }

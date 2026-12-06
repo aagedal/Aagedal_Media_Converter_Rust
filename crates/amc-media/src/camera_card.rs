@@ -248,9 +248,18 @@ pub fn probe_card_entries(
         .collect()
 }
 
+const P2_MKV_FALLBACK_MARKER_EXT: &str = "mkv.amc-fallback";
+
+fn p2_fallback_marker_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
+    cache_dir.join(format!("{cache_key}.{P2_MKV_FALLBACK_MARKER_EXT}"))
+}
+
 /// Rewraps a Panasonic P2 OP-Atom shot (video + per-channel audio MXFs, including
 /// spanned multi-clip shots) into a single OP1a MXF using `bmxtranswrap`, with an
 /// FFmpeg Matroska stream-copy fallback when `bmxtranswrap` is unavailable or fails.
+/// Writes a fallback marker so deliberate Matroska fallbacks and audio-only shots are
+/// reused on subsequent imports, while legacy unmarked MKVs upgrade cleanly to MXF
+/// once `bmxtranswrap` is available (Swift 4.8 `P2CardImporter`).
 pub fn prepare_p2_shot(
     shot: &P2Shot,
     cache_dir: &Path,
@@ -263,12 +272,18 @@ pub fn prepare_p2_shot(
     }
     std::fs::create_dir_all(cache_dir)?;
 
-    let mxf_out = cache_dir.join(format!("{}.mxf", shot.cache_key()));
+    let cache_key = shot.cache_key();
+    let mxf_out = cache_dir.join(format!("{cache_key}.mxf"));
     if mxf_out.is_file() && std::fs::metadata(&mxf_out).is_ok_and(|m| m.len() > 0) {
         return Ok(mxf_out);
     }
-    let mkv_out = cache_dir.join(format!("{}.mkv", shot.cache_key()));
-    if mkv_out.is_file() && std::fs::metadata(&mkv_out).is_ok_and(|m| m.len() > 0) {
+    let mkv_out = cache_dir.join(format!("{cache_key}.mkv"));
+    let fallback_marker = p2_fallback_marker_path(cache_dir, &cache_key);
+    let audio_only = shot.is_audio_only();
+    let can_reuse_mkv = mkv_out.is_file()
+        && std::fs::metadata(&mkv_out).is_ok_and(|m| m.len() > 0)
+        && (fallback_marker.is_file() || audio_only || binaries.bmxtranswrap.is_none());
+    if can_reuse_mkv {
         return Ok(mkv_out);
     }
 
@@ -276,8 +291,10 @@ pub fn prepare_p2_shot(
         return Err(CameraCardError::Cancelled);
     }
 
-    // 1. Prefer bmxtranswrap OP1a rewrap (preserves AVC-Intra labels, field order, timecode)
-    if let Some(bmx) = binaries.bmxtranswrap.as_deref() {
+    // 1. Prefer bmxtranswrap OP1a rewrap for video shots (preserves AVC-Intra labels, field order, timecode)
+    if !audio_only
+        && let Some(bmx) = binaries.bmxtranswrap.as_deref()
+    {
         let mut cmd = Command::new(bmx);
         cmd.arg("-t").arg("op1a").arg("-o").arg(&mxf_out);
         for src in &sources {
@@ -288,6 +305,9 @@ pub fn prepare_p2_shot(
             && output.status.success()
             && mxf_out.is_file()
         {
+            // Retire superseded legacy MKV cache + marker if present.
+            let _ = std::fs::remove_file(&mkv_out);
+            let _ = std::fs::remove_file(&fallback_marker);
             return Ok(mxf_out);
         }
         let _ = std::fs::remove_file(&mxf_out);
@@ -295,6 +315,13 @@ pub fn prepare_p2_shot(
 
     if cancel.load(Ordering::Relaxed) {
         return Err(CameraCardError::Cancelled);
+    }
+
+    // If an unmarked legacy MKV already exists and bmxtranswrap just failed on it,
+    // mark and reuse it instead of re-muxing needlessly.
+    if mkv_out.is_file() && std::fs::metadata(&mkv_out).is_ok_and(|m| m.len() > 0) {
+        let _ = std::fs::write(&fallback_marker, b"fallback\n");
+        return Ok(mkv_out);
     }
 
     // 2. Fallback: stream-copy into MKV via FFmpeg (preserves H.264/AVC-Intra field order)
@@ -313,6 +340,7 @@ pub fn prepare_p2_shot(
     cmd.args(["-c", "copy"]).arg(&mkv_out);
     let output = cmd.output()?;
     if output.status.success() && mkv_out.is_file() {
+        let _ = std::fs::write(&fallback_marker, b"fallback\n");
         Ok(mkv_out)
     } else {
         let _ = std::fs::remove_file(&mkv_out);
@@ -364,5 +392,23 @@ mod tests {
         assert_eq!(scan.kind, CameraCardKind::PanasonicP2);
         assert_eq!(scan.p2_shots.len(), 1);
         assert_eq!(scan.p2_shots[0].name(), "0001AA");
+
+        // Marked MKV fallback is reused immediately without invoking bmxtranswrap or ffmpeg
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let shot = &scan.p2_shots[0];
+        let mkv = cache.join(format!("{}.mkv", shot.cache_key()));
+        let marker = p2_fallback_marker_path(&cache, &shot.cache_key());
+        std::fs::write(&mkv, b"cached-mkv-bytes").unwrap();
+        std::fs::write(&marker, b"fallback\n").unwrap();
+        let empty_bins = MediaBinaries::default();
+        let reused = prepare_p2_shot(
+            shot,
+            &cache,
+            &empty_bins,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(reused, mkv);
     }
 }

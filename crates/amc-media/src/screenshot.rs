@@ -96,20 +96,51 @@ pub fn capture_frame_screenshot(
     }
 }
 
+/// Builds an FFmpeg `pan` filter that maps the first `channels` source channels 1:1
+/// without downmixing (`-ac` would downmix or allow channel-count drift when metadata lies).
+/// Missing source channels stay silent (Swift 4.8 `SourceAudioMeterDecoder`).
+pub fn build_pinned_channel_pan_filter(channels: u32) -> String {
+    let ch = channels.clamp(1, 8);
+    let mappings: Vec<String> = (0..ch).map(|i| format!("c{i}=c{i}")).collect();
+    format!("pan={ch}c|{}", mappings.join("|"))
+}
+
 /// Extracts a lightweight stereo 50ms-bucketed dBFS RMS/Peak track for playhead-synchronized
 /// live VU metering in `MpvPreviewView` and `FullscreenPlayerView`.
+/// Uses `aresample=async=1:first_pts=0` to keep delayed audio tracks aligned with video.
 pub fn extract_audio_meter_track(
     ffmpeg_path: &Path,
     input: &Path,
     bucket_ms: u32,
 ) -> Result<AudioMeterTrack, ScreenshotError> {
+    extract_audio_meter_track_with_channels(ffmpeg_path, input, None, bucket_ms)
+}
+
+/// Extracts a stereo dBFS meter track with optional explicit source-channel pinning:
+/// when `source_channels` is `Some(n)` with `n >= 2`, pins `c0`/`c1` via `pan=2c|c0=c0|c1=c1`
+/// so multi-channel surround files (5.1/8ch) meter their true L/R channels rather than downmixing.
+pub fn extract_audio_meter_track_with_channels(
+    ffmpeg_path: &Path,
+    input: &Path,
+    source_channels: Option<u32>,
+    bucket_ms: u32,
+) -> Result<AudioMeterTrack, ScreenshotError> {
     const SAMPLE_RATE: u32 = 8000;
+    let af = match source_channels {
+        Some(n) if n >= 2 => format!(
+            "{},aresample={SAMPLE_RATE}:async=1:first_pts=0",
+            build_pinned_channel_pan_filter(2)
+        ),
+        _ => format!("aresample={SAMPLE_RATE}:async=1:first_pts=0"),
+    };
     let out = Command::new(ffmpeg_path)
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-nostdin",
+            "-threads",
+            "1",
             "-i",
         ])
         .arg(input)
@@ -119,6 +150,8 @@ pub fn extract_audio_meter_track(
             "-dn",
             "-t",
             "14400", // Cap at 4 hours to bound memory
+            "-af",
+            &af,
             "-ac",
             "2",
             "-ar",
@@ -130,7 +163,7 @@ pub fn extract_audio_meter_track(
         .stdin(Stdio::null())
         .output()?;
 
-    if out.stdout.is_empty() {
+    if !out.status.success() || out.stdout.is_empty() {
         return Err(ScreenshotError::NoAudio);
     }
     let track = AudioMeterTrack::from_stereo_s16le_pcm(&out.stdout, SAMPLE_RATE, bucket_ms);

@@ -53,6 +53,7 @@ pub struct FfmpegCommand {
     pub args: Vec<String>,
     pub output_path: PathBuf,
     pub effective_duration: Option<f64>,
+    pub source_fps: Option<f64>,
 }
 
 impl FfmpegCommand {
@@ -96,6 +97,8 @@ pub struct CommandExtras<'a> {
     pub keep_subtitles: bool,
     /// Number of non-image Matroska attachment streams (`0:t:<n>`) for tag restoration when stripping metadata.
     pub source_attachment_count: Option<usize>,
+    /// Optional source video frame rate for frame-count progress fallback on stream-copy jobs.
+    pub source_fps: Option<f64>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -211,6 +214,7 @@ impl FfmpegCommandBuilder {
                 image_sequence: None,
                 keep_subtitles: false,
                 source_attachment_count: None,
+                source_fps: None,
             },
             source_dimensions,
             source_duration,
@@ -251,6 +255,7 @@ impl FfmpegCommandBuilder {
             args,
             output_path: output.to_path_buf(),
             effective_duration: source_duration,
+            source_fps: None,
         }
     }
 
@@ -525,6 +530,7 @@ impl FfmpegCommandBuilder {
             args,
             output_path: output.to_path_buf(),
             effective_duration,
+            source_fps: extras.source_fps,
         })
     }
 
