@@ -1,6 +1,6 @@
 use amc_core::{
-    AudioMeterTrack, CropRect, MediaAdjustments, ScreenshotFormat, ScreenshotSettings,
-    generate_frame_screenshot_path,
+    AudioFrequencyAnalyzer, AudioMeterTrack, AudioSpectrumTrack, CropRect, MediaAdjustments,
+    SPECTRUM_BANDS, ScreenshotFormat, ScreenshotSettings, generate_frame_screenshot_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,6 +140,68 @@ pub fn extract_audio_meter_track(
     Ok(track)
 }
 
+/// Extracts a logarithmic 24-band FFT audio frequency spectrum timeline (`AudioSpectrumTrack`)
+/// by streaming mono `f32le` PCM at 48 kHz from FFmpeg into `AudioFrequencyAnalyzer`
+/// (capped at 10 minutes to bound memory on very long master files).
+pub fn extract_audio_spectrum_track(
+    ffmpeg_path: &Path,
+    input: &Path,
+    band_count: usize,
+    frames_per_sec: f64,
+) -> Result<AudioSpectrumTrack, ScreenshotError> {
+    let sr = 48_000u32;
+    let output = Command::new(ffmpeg_path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-i",
+        ])
+        .arg(input)
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-t",
+            "600",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+
+    if !output.status.success() || output.stdout.len() < 4 {
+        return Err(ScreenshotError::CaptureFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+
+    let samples: Vec<f32> = output
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect();
+
+    Ok(AudioFrequencyAnalyzer::analyze_pcm(
+        &samples,
+        sr,
+        if band_count == 0 {
+            SPECTRUM_BANDS
+        } else {
+            band_count
+        },
+        frames_per_sec,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +272,11 @@ mod tests {
             "unexpected right_peak_db: {}",
             sample.right_peak_db
         );
+
+        let spectrum = extract_audio_spectrum_track(&ffmpeg, &clip, SPECTRUM_BANDS, 15.0).unwrap();
+        assert!(!spectrum.is_empty());
+        let bands = spectrum.bands_at(0.5).unwrap();
+        assert_eq!(bands.len(), SPECTRUM_BANDS);
+        assert!(bands.iter().copied().fold(0.0f32, f32::max) > 0.5);
     }
 }

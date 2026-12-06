@@ -307,6 +307,298 @@ pub fn check_stream_copy_compatibility(clips: &[MergeClip]) -> MergeCompatibilit
     }
 }
 
+/// Reference clip format that non-matching clips must conform to for lossless concat
+/// (ported from Swift `MergeCompatibilityPolicy.swift` / `ConformanceTarget`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConformanceTarget {
+    pub reference_clip_index: usize,
+    pub reference_file_name: String,
+    pub video_codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub pixel_format: Option<String>,
+    pub has_audio: bool,
+    pub audio_codec: Option<String>,
+    pub audio_sample_rate: Option<u32>,
+    pub audio_channels: Option<u32>,
+    pub container_ext: String,
+}
+
+/// Per-clip conformance check result relative to a `ConformanceTarget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipConformanceDiff {
+    pub clip_index: usize,
+    pub file_name: String,
+    pub conforms: bool,
+    pub mismatches: Vec<String>,
+}
+
+/// Full conformance analysis across a merge clip sequence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConformanceReport {
+    pub target: Option<ConformanceTarget>,
+    pub clips: Vec<ClipConformanceDiff>,
+}
+
+impl ConformanceReport {
+    pub fn conforming_count(&self) -> usize {
+        self.clips.iter().filter(|c| c.conforms).count()
+    }
+
+    pub fn non_conforming_count(&self) -> usize {
+        self.clips.iter().filter(|c| !c.conforms).count()
+    }
+
+    pub fn all_conform(&self) -> bool {
+        !self.clips.is_empty() && self.clips.iter().all(|c| c.conforms)
+    }
+
+    pub fn summary(&self) -> String {
+        let non = self.non_conforming_count();
+        if non == 0 {
+            format!("All {} clips conform for lossless Stream Copy", self.clips.len())
+        } else {
+            format!(
+                "{non} of {} clip(s) require conformance to match reference",
+                self.clips.len()
+            )
+        }
+    }
+}
+
+/// Analyzes a sequence of `MergeClip`s against a chosen reference clip (defaults to clip 0)
+/// to determine which clips can stay lossless and which must be conformed.
+pub fn analyze_conformance(clips: &[MergeClip], reference_index: usize) -> ConformanceReport {
+    if clips.is_empty() {
+        return ConformanceReport {
+            target: None,
+            clips: Vec::new(),
+        };
+    }
+    let ref_idx = reference_index.min(clips.len() - 1);
+    let r = &clips[ref_idx];
+    let (w, h) = r.dimensions.unwrap_or((1920, 1080));
+    let target = ConformanceTarget {
+        reference_clip_index: ref_idx,
+        reference_file_name: r.file_name(),
+        video_codec: r
+            .video_codec
+            .clone()
+            .unwrap_or_else(|| "h264".to_string()),
+        width: (w / 2).max(1) * 2,
+        height: (h / 2).max(1) * 2,
+        fps: r.fps.unwrap_or(25.0).clamp(1.0, 240.0),
+        pixel_format: r.pixel_format.clone(),
+        has_audio: r.has_audio,
+        audio_codec: r.audio_codec.clone(),
+        audio_sample_rate: r.audio_sample_rate,
+        audio_channels: r.audio_channels,
+        container_ext: r
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4")
+            .to_ascii_lowercase(),
+    };
+
+    let mut diffs = Vec::with_capacity(clips.len());
+    for (idx, clip) in clips.iter().enumerate() {
+        if idx == ref_idx {
+            diffs.push(ClipConformanceDiff {
+                clip_index: idx,
+                file_name: clip.file_name(),
+                conforms: true,
+                mismatches: Vec::new(),
+            });
+            continue;
+        }
+        let mut mismatches = Vec::new();
+        if clip.has_video != r.has_video {
+            mismatches.push("video presence differs".into());
+        }
+        if clip.has_audio != r.has_audio {
+            mismatches.push("audio presence differs".into());
+        }
+        if r.has_video && clip.has_video {
+            if let Some(c) = &clip.video_codec
+                && !c.eq_ignore_ascii_case(&target.video_codec)
+            {
+                mismatches.push(format!("codec {c} ≠ {}", target.video_codec));
+            }
+            if let Some((cw, ch)) = clip.dimensions
+                && (cw != w || ch != h)
+            {
+                mismatches.push(format!("{cw}×{ch} ≠ {w}×{h}"));
+            }
+            if let (Some(rf), Some(cf)) = (r.fps, clip.fps)
+                && (rf - cf).abs() > 0.05
+            {
+                mismatches.push(format!("{cf:.2} fps ≠ {rf:.2} fps"));
+            }
+            if let (Some(rp), Some(cp)) = (&target.pixel_format, &clip.pixel_format)
+                && !rp.eq_ignore_ascii_case(cp)
+            {
+                mismatches.push(format!("pix_fmt {cp} ≠ {rp}"));
+            }
+        }
+        if r.has_audio && clip.has_audio {
+            if let (Some(ra), Some(ca)) = (&target.audio_codec, &clip.audio_codec)
+                && !ra.eq_ignore_ascii_case(ca)
+            {
+                mismatches.push(format!("audio {ca} ≠ {ra}"));
+            }
+            if let (Some(rsr), Some(csr)) = (target.audio_sample_rate, clip.audio_sample_rate)
+                && rsr != csr
+            {
+                mismatches.push(format!("{csr} Hz ≠ {rsr} Hz"));
+            }
+            if let (Some(rch), Some(cch)) = (target.audio_channels, clip.audio_channels)
+                && rch != cch
+            {
+                mismatches.push(format!("{cch} ch ≠ {rch} ch"));
+            }
+        }
+        diffs.push(ClipConformanceDiff {
+            clip_index: idx,
+            file_name: clip.file_name(),
+            conforms: mismatches.is_empty(),
+            mismatches,
+        });
+    }
+
+    ConformanceReport {
+        target: Some(target),
+        clips: diffs,
+    }
+}
+
+/// Builds an FFmpeg command that conforms a single non-matching `MergeClip` to `target`
+/// so it can be losslessly stream-copy concatenated with already-conforming clips.
+pub fn build_clip_conformance_command(
+    clip: &MergeClip,
+    target: &ConformanceTarget,
+    output_path: &Path,
+) -> FfmpegCommand {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-nostdin".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-stats_period".into(),
+        "0.25".into(),
+    ];
+
+    if let Some(start) = clip.trim.start
+        && start > 0.0005
+    {
+        args.push("-ss".into());
+        args.push(format!("{start:.3}"));
+    }
+    args.push("-i".into());
+    args.push(clip.path.to_string_lossy().into_owned());
+    if let Some(end) = clip.trim.end
+        && end > 0.0005
+    {
+        let dur = (end - clip.trim.start.unwrap_or(0.0)).max(0.05);
+        args.push("-t".into());
+        args.push(format!("{dur:.3}"));
+    }
+
+    let synthesize_silence = target.has_audio && !clip.has_audio;
+    if synthesize_silence {
+        let sr = target.audio_sample_rate.unwrap_or(48_000);
+        let ch = target.audio_channels.unwrap_or(2);
+        let layout = if ch == 1 { "mono" } else { "stereo" };
+        args.push("-f".into());
+        args.push("lavfi".into());
+        args.push("-i".into());
+        args.push(format!("anullsrc=channel_layout={layout}:sample_rate={sr}"));
+        args.push("-map".into());
+        args.push("0:v:0".into());
+        args.push("-map".into());
+        args.push("1:a:0".into());
+        args.push("-shortest".into());
+    }
+
+    let w = target.width;
+    let h = target.height;
+    let fps = target.fps;
+    let vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:.3}"
+    );
+    args.push("-vf".into());
+    args.push(vf);
+
+    // Map target video codec to an FFmpeg encoder
+    let codec_lc = target.video_codec.to_ascii_lowercase();
+    let (v_enc, extra_v): (&str, Vec<&str>) = match codec_lc.as_str() {
+        "hevc" | "h265" => ("libx265", vec!["-crf", "18", "-preset", "medium"]),
+        "prores" => ("prores_ks", vec!["-profile:v", "3"]),
+        "dnxhd" | "dnxhr" => ("dnxhd", vec!["-profile:v", "dnxhr_hq"]),
+        "mpeg2video" => ("mpeg2video", vec!["-b:v", "50M", "-maxrate", "50M", "-bufsize", "17825792"]),
+        "vp9" => ("libvpx-vp9", vec!["-crf", "24", "-b:v", "0"]),
+        "av1" => ("libsvtav1", vec!["-crf", "26", "-preset", "6"]),
+        _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
+    };
+    args.push("-c:v".into());
+    args.push(v_enc.into());
+    for a in extra_v {
+        args.push(a.into());
+    }
+    if let Some(pix) = &target.pixel_format {
+        args.push("-pix_fmt".into());
+        args.push(pix.clone());
+    } else {
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+    }
+
+    if target.has_audio {
+        let ac_lc = target
+            .audio_codec
+            .as_deref()
+            .unwrap_or("aac")
+            .to_ascii_lowercase();
+        let a_enc = if ac_lc.starts_with("pcm_") {
+            ac_lc.as_str()
+        } else if ac_lc == "opus" {
+            "libopus"
+        } else if ac_lc == "mp3" {
+            "libmp3lame"
+        } else if ac_lc == "flac" {
+            "flac"
+        } else {
+            "aac"
+        };
+        args.push("-c:a".into());
+        args.push(a_enc.into());
+        if a_enc == "aac" || a_enc == "libopus" || a_enc == "libmp3lame" {
+            args.push("-b:a".into());
+            args.push("192k".into());
+        }
+        if let Some(sr) = target.audio_sample_rate {
+            args.push("-ar".into());
+            args.push(sr.to_string());
+        }
+        if let Some(ch) = target.audio_channels {
+            args.push("-ac".into());
+            args.push(ch.to_string());
+        }
+    } else {
+        args.push("-an".into());
+    }
+
+    args.push(output_path.to_string_lossy().into_owned());
+
+    FfmpegCommand {
+        args,
+        output_path: output_path.to_path_buf(),
+        effective_duration: Some(clip.effective_duration()),
+    }
+}
+
 /// Resolved playback location inside a gapless multi-clip stitching timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineLocation {
@@ -657,19 +949,24 @@ impl MergePlan {
 
     /// True if every clip is an MXF file and no trims are active, making native
     /// `bmxtranswrap` OP1a concatenation possible.
+    /// Returns `true` when all clips and the output target are MXF files in Stream Copy mode,
+    /// allowing native `bmxtranswrap` concatenation (either direct or via trimmed segment rewrap).
     pub fn can_use_native_mxf_merge(&self) -> bool {
         self.mode == MergeMode::StreamCopy
             && self.clips.len() >= 2
             && self.clips.iter().all(|c| c.is_mxf())
             && self
-                .clips
-                .iter()
-                .all(|c| c.trim.start.is_none() && c.trim.end.is_none())
-            && self
                 .output_path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
+    }
+
+    /// Returns `true` when any clip in the plan has active trim in/out points.
+    pub fn has_any_trims(&self) -> bool {
+        self.clips
+            .iter()
+            .any(|c| c.trim.start.is_some() || c.trim.end.is_some())
     }
 
     /// Builds a lossless concat-demuxer stream copy FFmpeg command.

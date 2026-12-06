@@ -3,11 +3,12 @@ use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
     EncodingGroupId, ExportPreset, MergeClip, MergeCompatibility, MergeMode, MergePlan,
     MergeResolution, MergeTransition, PresetOptions, QueueItemId, StitchingTimeline,
-    TimelineEditHistory, TimelineMarker, TrimPlan, check_stream_copy_compatibility,
-    format_duration, format_timecode,
+    TimelineEditHistory, TimelineMarker, TrimPlan, analyze_conformance,
+    check_stream_copy_compatibility, format_duration, format_timecode,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, MergeError, MpvPlayer, probe_file, run_merge_with_bmx,
+    CancelFlag, MediaBinaries, MergeError, MpvPlayer, probe_file, run_conformance_merge,
+    run_merge_with_bmx,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -882,6 +883,117 @@ impl MergeView {
         .detach();
     }
 
+    fn start_conformance_merge(&mut self, cx: &mut Context<Self>) {
+        if self.is_merging {
+            return;
+        }
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found. Configure it in Settings → Binaries.".into());
+            cx.notify();
+            return;
+        };
+        if self.clips.len() < 2 {
+            self.notice = Some("Add at least 2 clips to run Conformance Merge.".into());
+            cx.notify();
+            return;
+        }
+
+        self.pause_playback(cx);
+
+        let output_path = self.resolved_output_path(cx);
+        let plan = MergePlan {
+            clips: self.clips.clone(),
+            mode: MergeMode::StreamCopy,
+            resolution: self.resolution,
+            transition: MergeTransition::Cut,
+            fps: self.fps,
+            output_path: output_path.clone(),
+            preset: self.preset,
+        };
+        let bmx = self.binaries.bmxtranswrap.clone();
+        let options = self.preset_options.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        self.is_merging = true;
+        self.progress = 0.0;
+        self.speed_label = None;
+        self.eta_label = None;
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = Some("Conforming mismatched clips to reference format…".into());
+        self.last_output = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = mpsc::channel();
+            let worker_cancel = cancel.clone();
+
+            let worker = cx.background_executor().spawn(async move {
+                run_conformance_merge(
+                    &ffmpeg,
+                    bmx.as_deref(),
+                    &plan,
+                    0,
+                    &options,
+                    worker_cancel,
+                    |prog| {
+                        let _ = tx.send(prog);
+                    },
+                )
+            });
+
+            let poll_this = this.clone();
+            let poll_task = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let mut latest = None;
+                    while let Ok(p) = rx.try_recv() {
+                        latest = Some(p);
+                    }
+                    if let Some(p) = latest {
+                        let ok = poll_this.update(cx, |view, cx| {
+                            view.progress = p.fraction;
+                            view.speed_label = p.speed_label();
+                            view.eta_label = p.eta_label();
+                            cx.notify();
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let result = worker.await;
+            drop(poll_task);
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_merging = false;
+                view.cancel_flag = None;
+                match result {
+                    Ok(conformed) => {
+                        view.progress = 1.0;
+                        view.eta_label = None;
+                        view.last_output = Some(output_path.clone());
+                        view.notice = Some(format!(
+                            "Conformance merge complete ({conformed} clip(s) conformed, rest lossless)."
+                        ));
+                        cx.emit(MergeEvent::Completed(output_path));
+                    }
+                    Err(MergeError::Conversion(amc_media::ConversionError::Cancelled)) => {
+                        view.notice = Some("Conformance merge cancelled.".into());
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn cancel_merge(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
@@ -966,10 +1078,11 @@ impl Render for MergeView {
         let can_merge = !self.clips.is_empty() && !self.is_merging;
         let clip_count = self.clips.len();
         let compat = check_stream_copy_compatibility(&self.clips);
+        let conformance = analyze_conformance(&self.clips, 0);
         let native_mxf = self.mode == MergeMode::StreamCopy
             && self.binaries.bmxtranswrap.is_some()
             && self.clips.len() >= 2
-            && self.clips.iter().all(|c| c.is_mxf() && c.trim.start.is_none() && c.trim.end.is_none());
+            && self.clips.iter().all(|c| c.is_mxf());
 
         let active_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
         let active_clip_label = active_loc
@@ -1836,6 +1949,88 @@ impl Render for MergeView {
                                             cx.notify();
                                         }))
                                     })),
+                            )
+                            // Smart conformance banner when clips differ from Clip #1
+                            .when(
+                                clip_count >= 2 && conformance.non_conforming_count() > 0,
+                                |el| {
+                                    let non_cnt = conformance.non_conforming_count();
+                                    let ref_summary = conformance
+                                        .target
+                                        .as_ref()
+                                        .map(|t| {
+                                            format!(
+                                                "Ref #1 ({}) · {}×{} {} @ {:.2} fps",
+                                                t.reference_file_name,
+                                                t.width,
+                                                t.height,
+                                                t.video_codec.to_uppercase(),
+                                                t.fps
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    let diffs: Vec<String> = conformance
+                                        .clips
+                                        .iter()
+                                        .filter(|c| !c.conforms)
+                                        .take(4)
+                                        .map(|c| {
+                                            format!(
+                                                "#{} {}: {}",
+                                                c.clip_index + 1,
+                                                c.file_name,
+                                                c.mismatches.join(", ")
+                                            )
+                                        })
+                                        .collect();
+
+                                    el.child(
+                                        div()
+                                            .p_2()
+                                            .rounded(px(6.0))
+                                            .bg(rgba(0xd9770618))
+                                            .border_1()
+                                            .border_color(rgba(0xd9770655))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(0xfcd34d))
+                                                            .child(format!(
+                                                                "Smart Conformance: {non_cnt} mismatched clip(s) · {ref_summary}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("merge-conform-btn")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .disabled(!can_merge)
+                                                            .label(format!(
+                                                                "Conform {non_cnt} & Merge"
+                                                            ))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.start_conformance_merge(cx);
+                                                            })),
+                                                    ),
+                                            )
+                                            .children(diffs.into_iter().map(|line| {
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .truncate()
+                                                    .child(line)
+                                            })),
+                                    )
+                                },
                             )
                             // Re-encode options
                             .when(self.mode == MergeMode::Reencode, |el| {

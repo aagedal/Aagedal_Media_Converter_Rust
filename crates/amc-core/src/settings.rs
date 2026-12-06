@@ -60,6 +60,133 @@ impl YtDlpCookieSource {
     }
 }
 
+/// Comment formatting & optional date-tag injection settings (ported from Swift `CommentSettings.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentSettings {
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+    #[serde(default = "default_comment_separator")]
+    pub separator: String,
+    #[serde(default = "default_date_tag_prefix")]
+    pub date_tag_prefix: String,
+    #[serde(default)]
+    pub include_date_tag_by_default: bool,
+}
+
+fn default_comment_separator() -> String {
+    " | ".to_string()
+}
+
+fn default_date_tag_prefix() -> String {
+    "Date generated:".to_string()
+}
+
+impl Default for CommentSettings {
+    fn default() -> Self {
+        Self {
+            prefix: String::new(),
+            suffix: String::new(),
+            separator: default_comment_separator(),
+            date_tag_prefix: default_date_tag_prefix(),
+            include_date_tag_by_default: false,
+        }
+    }
+}
+
+impl CommentSettings {
+    /// Formats a clip's metadata comment with configured prefix, suffix, separator, and optional date tag.
+    pub fn format_comment(
+        &self,
+        raw_comment: Option<&str>,
+        include_date_tag: bool,
+        date_ymd: &str,
+    ) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let pref = self.prefix.trim();
+        if !pref.is_empty() {
+            parts.push(pref.to_string());
+        }
+        if let Some(raw) = raw_comment.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(raw.to_string());
+        }
+        if include_date_tag && !date_ymd.trim().is_empty() {
+            let dp = self.date_tag_prefix.trim();
+            if dp.is_empty() {
+                parts.push(date_ymd.trim().to_string());
+            } else {
+                parts.push(format!("{dp} {}", date_ymd.trim()));
+            }
+        }
+        let suff = self.suffix.trim();
+        if !suff.is_empty() {
+            parts.push(suff.to_string());
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let sep = if self.separator.is_empty() {
+            " "
+        } else {
+            &self.separator
+        };
+        Some(parts.join(sep))
+    }
+}
+
+/// Strategy for trimming cached thumbnails, filmstrips, and waveform assets
+/// (ported from Swift `PreviewCacheCleanupPolicy.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PreviewCacheCleanupPolicy {
+    PurgeOnLaunch,
+    Keep1Day,
+    #[default]
+    Keep3Days,
+    Keep7Days,
+    Manual,
+}
+
+impl PreviewCacheCleanupPolicy {
+    pub const ALL: &'static [Self] = &[
+        Self::PurgeOnLaunch,
+        Self::Keep1Day,
+        Self::Keep3Days,
+        Self::Keep7Days,
+        Self::Manual,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PurgeOnLaunch => "Delete on launch",
+            Self::Keep1Day => "Keep 1 day",
+            Self::Keep3Days => "Keep 3 days",
+            Self::Keep7Days => "Keep 7 days",
+            Self::Manual => "Manual",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::PurgeOnLaunch => "Removes all cached preview assets every time the app launches.",
+            Self::Keep1Day => "Removes preview cache items older than 24 hours on launch.",
+            Self::Keep3Days => "Removes preview cache items older than 3 days on launch.",
+            Self::Keep7Days => "Keeps preview cache items for up to 7 days.",
+            Self::Manual => "Never cleans preview cache automatically; clear manually in Settings.",
+        }
+    }
+
+    pub fn max_age_secs(self) -> Option<u64> {
+        match self {
+            Self::PurgeOnLaunch => Some(0),
+            Self::Keep1Day => Some(86_400),
+            Self::Keep3Days => Some(3 * 86_400),
+            Self::Keep7Days => Some(7 * 86_400),
+            Self::Manual => None,
+        }
+    }
+}
+
 /// Post-conversion automation settings (Swift `PostConversionSettings.swift`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostConversionSettings {
@@ -210,6 +337,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub post_conversion: PostConversionSettings,
     #[serde(default)]
+    pub comment_settings: CommentSettings,
+    #[serde(default)]
+    pub preview_cache_policy: PreviewCacheCleanupPolicy,
+    #[serde(default)]
     pub shortcuts: ShortcutMap,
 }
 
@@ -285,6 +416,8 @@ impl Default for AppSettings {
             capture: CaptureSettings::default(),
             screenshot: ScreenshotSettings::default(),
             post_conversion: PostConversionSettings::default(),
+            comment_settings: CommentSettings::default(),
+            preview_cache_policy: PreviewCacheCleanupPolicy::default(),
             shortcuts: ShortcutMap::default(),
         }
     }

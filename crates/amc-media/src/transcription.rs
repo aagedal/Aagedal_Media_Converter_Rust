@@ -4,7 +4,7 @@ use crate::converter::CancelFlag;
 use crate::wav2vec2::{align_segments_with_wav2vec2, find_local_wav2vec2_model};
 use amc_core::{
     TranscriptFormat, TranscriptSegment, WhisperConfig, build_ffmpeg_whisper_filter_with_vad,
-    build_whisper_cpp_args_with_vad, format_srt, format_txt, format_vtt, parse_srt,
+    build_whisper_cpp_args_with_vad, format_srt_wrapped, format_txt, format_vtt_wrapped, parse_srt,
 };
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -441,15 +441,18 @@ where
         }
     }
 
-    // Always write normalized SRT (with refined boundaries when aligned) and target format (VTT / TXT)
+    // Always write normalized SRT (with CJK/Latin script-aware line wrapping) and target format (VTT / TXT)
     if !segments.is_empty() {
-        let _ = std::fs::write(&srt_path, format_srt(&segments));
+        let _ = std::fs::write(
+            &srt_path,
+            format_srt_wrapped(&segments, Some(&config.language), 42),
+        );
     }
     let output_path = match config.format {
         TranscriptFormat::Srt => srt_path.clone(),
         TranscriptFormat::Vtt => {
             let p = output_dir.join(format!("{stem}.vtt"));
-            std::fs::write(&p, format_vtt(&segments))?;
+            std::fs::write(&p, format_vtt_wrapped(&segments, Some(&config.language), 42))?;
             p
         }
         TranscriptFormat::Txt => {

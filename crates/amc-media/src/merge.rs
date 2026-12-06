@@ -1,10 +1,14 @@
 use crate::bmx::parse_bmx_progress_line;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
-use amc_core::{FfmpegProgress, MergeMode, MergePlan, MergePlanError, PresetOptions};
+use amc_core::{
+    FfmpegProgress, MergeClip, MergeMode, MergePlan, MergePlanError, PresetOptions,
+    TrimPlan, analyze_conformance, build_clip_conformance_command,
+};
 use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
+use std::thread;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -74,6 +78,115 @@ where
     }
 }
 
+/// Executes a smart conformance merge: keeps clips already matching `reference_index`
+/// untouched (lossless), transcodes ONLY non-conforming clips to match the reference
+/// specification, and then concatenates everything losslessly (using native BMX if MXF).
+pub fn run_conformance_merge<F>(
+    ffmpeg_path: &Path,
+    bmxtranswrap_path: Option<&Path>,
+    plan: &MergePlan,
+    reference_index: usize,
+    options: &PresetOptions,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<usize, MergeError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    if plan.clips.len() < 2 {
+        return Err(MergeError::Plan(MergePlanError::TooFewClips));
+    }
+
+    let report = analyze_conformance(&plan.clips, reference_index);
+    let Some(target) = report.target.clone() else {
+        return Err(MergeError::Plan(MergePlanError::TooFewClips));
+    };
+
+    let non_conforming: Vec<usize> = report
+        .clips
+        .iter()
+        .filter(|c| !c.conforms)
+        .map(|c| c.clip_index)
+        .collect();
+
+    if non_conforming.is_empty() {
+        let mut sc_plan = plan.clone();
+        sc_plan.mode = MergeMode::StreamCopy;
+        run_merge_with_bmx(ffmpeg_path, bmxtranswrap_path, &sc_plan, options, cancel, on_progress)?;
+        return Ok(0);
+    }
+
+    let work_dir = tempfile::Builder::new()
+        .prefix("amc_conform_")
+        .tempdir()?;
+    let mut conformed_clips: Vec<MergeClip> = plan.clips.clone();
+    let total_steps = non_conforming.len() as f64;
+    let total_dur = plan.total_duration();
+
+    for (step_idx, &clip_idx) in non_conforming.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MergeError::Conversion(ConversionError::Cancelled));
+        }
+        let clip = &plan.clips[clip_idx];
+        let ext = if target.container_ext.is_empty() {
+            "mp4"
+        } else {
+            &target.container_ext
+        };
+        let out_seg = work_dir
+            .path()
+            .join(format!("conformed_{clip_idx:03}.{ext}"));
+        let cmd = build_clip_conformance_command(clip, &target, &out_seg);
+        let base_frac = (step_idx as f64 / total_steps) * 0.85;
+        let span = 0.85 / total_steps;
+        run_conversion(ffmpeg_path, &cmd, cancel.clone(), |mut p| {
+            p.fraction = (base_frac + p.fraction * span).clamp(0.0, 0.85);
+            p.out_time_secs = p.fraction * total_dur;
+            p.finished = false;
+            on_progress(p);
+        })?;
+
+        let mut updated = clip.clone();
+        updated.path = out_seg;
+        // Trim was already baked into the conformed segment.
+        updated.trim = TrimPlan::default();
+        updated.video_codec = Some(target.video_codec.clone());
+        updated.dimensions = Some((target.width, target.height));
+        updated.fps = Some(target.fps);
+        updated.pixel_format = target.pixel_format.clone();
+        updated.has_audio = target.has_audio;
+        updated.audio_codec = target.audio_codec.clone();
+        updated.audio_sample_rate = target.audio_sample_rate;
+        updated.audio_channels = target.audio_channels;
+        conformed_clips[clip_idx] = updated;
+    }
+
+    let sc_plan = MergePlan {
+        clips: conformed_clips,
+        mode: MergeMode::StreamCopy,
+        resolution: plan.resolution,
+        transition: plan.transition,
+        fps: plan.fps,
+        output_path: plan.output_path.clone(),
+        preset: plan.preset,
+    };
+
+    run_merge_with_bmx(
+        ffmpeg_path,
+        bmxtranswrap_path,
+        &sc_plan,
+        options,
+        cancel,
+        |mut p| {
+            p.fraction = (0.85 + p.fraction * 0.15).clamp(0.85, 1.0);
+            p.out_time_secs = p.fraction * total_dur;
+            on_progress(p);
+        },
+    )?;
+
+    Ok(non_conforming.len())
+}
+
 fn try_bmx_native_mxf_merge<F>(
     bmxtranswrap_path: &Path,
     plan: &MergePlan,
@@ -83,59 +196,110 @@ fn try_bmx_native_mxf_merge<F>(
 where
     F: FnMut(FfmpegProgress),
 {
+    let total_dur = plan.total_duration();
+    let _temp_dir: Option<tempfile::TempDir>;
+    let segment_paths: Vec<PathBuf>;
+
+    // When any MXF clip has trim points, pre-rewrap every clip into a normalized OP1a
+    // temp segment so bmx's sequence reader sees consistent descriptors (Swift NativeMXFMerge).
+    if plan.has_any_trims() {
+        let dir = tempfile::Builder::new()
+            .prefix("amc_mxf_trim_")
+            .tempdir()?;
+        let mut paths = Vec::with_capacity(plan.clips.len());
+        let n_clips = plan.clips.len() as f64;
+        for (idx, clip) in plan.clips.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MergeError::Conversion(ConversionError::Cancelled));
+            }
+            let seg_path = dir.path().join(format!("seg_{idx:03}.mxf"));
+            let mut seg_cmd = Command::new(bmxtranswrap_path);
+            seg_cmd
+                .arg("-p")
+                .arg("-t")
+                .arg("op1a")
+                .arg("-o")
+                .arg(&seg_path);
+            let fps = clip.fps.unwrap_or(25.0).max(1.0);
+            if let Some(start) = clip.trim.start
+                && start > 0.0005
+            {
+                let start_frames = (start * fps).round() as u64;
+                seg_cmd.arg("--start").arg(start_frames.to_string());
+            }
+            if let Some(end) = clip.trim.end
+                && end > 0.0005
+            {
+                let dur_secs = (end - clip.trim.start.unwrap_or(0.0)).max(0.05);
+                let dur_frames = (dur_secs * fps).round().max(1.0) as u64;
+                seg_cmd.arg("--dur").arg(dur_frames.to_string());
+            }
+            seg_cmd.arg(&clip.path);
+            let ok = run_bmx_child_with_progress(
+                seg_cmd,
+                cancel.clone(),
+                |frac| {
+                    let overall = ((idx as f64 + frac) / n_clips) * 0.5;
+                    on_progress(FfmpegProgress {
+                        out_time_secs: overall * total_dur,
+                        fraction: overall,
+                        ..Default::default()
+                    });
+                },
+            )?;
+            if !ok || !seg_path.is_file() {
+                return Ok(false);
+            }
+            paths.push(seg_path);
+        }
+        segment_paths = paths;
+        _temp_dir = Some(dir);
+    } else {
+        segment_paths = plan.clips.iter().map(|c| c.path.clone()).collect();
+        _temp_dir = None;
+    }
+
+    // Discover Sony NonRealTimeMeta sidecar (`<stem>M01.XML`) next to first clip if present.
+    let sony_nrt_sidecar = plan
+        .clips
+        .first()
+        .and_then(|c| find_sony_nrt_sidecar_path(&c.path));
+
     let mut cmd = Command::new(bmxtranswrap_path);
     cmd.arg("-p")
         .arg("-t")
         .arg("op1a")
+        .arg("--product")
+        .arg("Aagedal Media Converter")
         .arg("-o")
         .arg(&plan.output_path);
-    for clip in &plan.clips {
-        cmd.arg(&clip.path);
+    if let Some(nrt_path) = &sony_nrt_sidecar {
+        cmd.arg("--embed-xml").arg(nrt_path);
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    for seg in &segment_paths {
+        cmd.arg(seg);
+    }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return Ok(false),
-    };
+    let progress_offset = if plan.has_any_trims() { 0.5 } else { 0.0 };
+    let progress_span = if plan.has_any_trims() { 0.5 } else { 1.0 };
 
-    let stdout = child.stdout.take();
-    let total_dur = plan.total_duration();
-    if let Some(out) = stdout {
-        let mut reader = BufReader::new(out);
-        let mut buf = [0u8; 256];
-        let mut line = String::new();
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(MergeError::Conversion(ConversionError::Cancelled));
-            }
-            for &b in &buf[..n] {
-                if b == b'\r' || b == b'\n' {
-                    if let Some(frac) = parse_bmx_progress_line(&line) {
-                        on_progress(FfmpegProgress {
-                            out_time_secs: frac * total_dur,
-                            fraction: frac,
-                            ..Default::default()
-                        });
-                    }
-                    line.clear();
-                } else {
-                    line.push(b as char);
-                }
-            }
+    let ok = run_bmx_child_with_progress(cmd, cancel, |frac| {
+        let overall = (progress_offset + frac * progress_span).clamp(0.0, 0.99);
+        on_progress(FfmpegProgress {
+            out_time_secs: overall * total_dur,
+            fraction: overall,
+            ..Default::default()
+        });
+    })?;
+
+    if ok && plan.output_path.exists() {
+        // Also write companion `<stem>M01.XML` sidecar next to merged MXF when present.
+        if let Some(nrt_src) = sony_nrt_sidecar
+            && let Some(stem) = plan.output_path.file_stem().and_then(|s| s.to_str())
+        {
+            let sidecar_dst = plan.output_path.with_file_name(format!("{stem}M01.XML"));
+            let _ = std::fs::copy(&nrt_src, &sidecar_dst);
         }
-    }
-
-    let status = child.wait()?;
-    if cancel.load(Ordering::Relaxed) {
-        return Err(MergeError::Conversion(ConversionError::Cancelled));
-    }
-    if status.success() && plan.output_path.exists() {
         on_progress(FfmpegProgress {
             out_time_secs: total_dur,
             fraction: 1.0,
@@ -148,6 +312,81 @@ where
         let _ = std::fs::remove_file(&plan.output_path);
         Ok(false)
     }
+}
+
+fn run_bmx_child_with_progress<F>(
+    mut cmd: Command,
+    cancel: CancelFlag,
+    mut on_frac: F,
+) -> Result<bool, MergeError>
+where
+    F: FnMut(f64),
+{
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return Ok(false),
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    // Always drain stderr on a dedicated thread to prevent pipe buffer deadlock.
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    if let Some(out) = stdout {
+        let mut reader = BufReader::new(out);
+        let mut buf = [0u8; 256];
+        let mut line = String::new();
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err(MergeError::Conversion(ConversionError::Cancelled));
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    if let Some(frac) = parse_bmx_progress_line(&line) {
+                        on_frac(frac);
+                    }
+                    line.clear();
+                } else {
+                    line.push(b as char);
+                }
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    let _ = stderr_handle.join();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(MergeError::Conversion(ConversionError::Cancelled));
+    }
+    Ok(status.success())
+}
+
+fn find_sony_nrt_sidecar_path(media_path: &Path) -> Option<PathBuf> {
+    let stem = media_path.file_stem()?.to_str()?;
+    for suffix in ["M01.XML", "M01.xml", ".XML", ".xml"] {
+        let candidate = media_path.with_file_name(format!("{stem}{suffix}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -256,5 +495,86 @@ mod tests {
             (dur - 3.5).abs() < 0.35,
             "expected crossfaded duration near 3.5s, got {dur}"
         );
+    }
+
+    #[test]
+    fn conforms_only_mismatched_clips_and_merges_losslessly() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let c1_path = dir.path().join("ref_320.mp4");
+        let c2_path = dir.path().join("other_480.mp4");
+        generate_clip(&ffmpeg, &c1_path, "testsrc2", 440, 1);
+
+        // Second clip has different resolution (480x270) and fps (30)
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "smptebars=size=480x270:rate=30:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&c2_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let m1 = probe_file(&ffprobe, &c1_path).ok();
+        let m2 = probe_file(&ffprobe, &c2_path).ok();
+        let clips = vec![
+            MergeClip::from_metadata(Uuid::new_v4(), c1_path, TrimPlan::default(), m1.as_ref()),
+            MergeClip::from_metadata(Uuid::new_v4(), c2_path, TrimPlan::default(), m2.as_ref()),
+        ];
+
+        let report = analyze_conformance(&clips, 0);
+        assert_eq!(report.conforming_count(), 1);
+        assert_eq!(report.non_conforming_count(), 1);
+
+        let out_path = dir.path().join("conformed_merged.mp4");
+        let plan = MergePlan {
+            clips,
+            mode: MergeMode::StreamCopy,
+            resolution: MergeResolution::MatchFirst,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: out_path.clone(),
+            preset: ExportPreset::H264,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let conformed_n = run_conformance_merge(
+            &ffmpeg,
+            None,
+            &plan,
+            0,
+            &PresetOptions::default(),
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(conformed_n, 1);
+
+        let merged_meta = probe_file(&ffprobe, &out_path).unwrap();
+        assert_eq!(
+            merged_meta.primary_video().unwrap().oriented_dimensions(),
+            Some((320, 180))
+        );
+        assert!(merged_meta.duration.unwrap() >= 1.7);
     }
 }

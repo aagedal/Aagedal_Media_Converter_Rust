@@ -269,6 +269,7 @@ pub fn render_queue_card(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("Note: {}", s.chars().take(24).collect::<String>()));
+    let date_tag_badge = item.include_date_tag.then(|| "Date Tag".to_string());
     let preset_override_badge = item
         .preset_override
         .map(|p| format!("Override: {}", p.resolved_display_name(options)));
@@ -497,6 +498,18 @@ pub fn render_queue_card(
                                             .bg(rgba(0x64748b33))
                                             .text_xs()
                                             .text_color(rgb(0xcbd5e1))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(date_tag_badge, |el, label| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x0284c733))
+                                            .text_xs()
+                                            .text_color(rgb(0x7dd3fc))
                                             .child(label),
                                     )
                                 })

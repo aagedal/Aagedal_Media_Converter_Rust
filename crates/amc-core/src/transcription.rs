@@ -266,6 +266,189 @@ pub fn format_vtt(segments: &[TranscriptSegment]) -> String {
     out
 }
 
+/// Writing script convention for subtitle line-length scaling and wrapping
+/// (ported from Swift `TranscriptScript.swift`).
+///
+/// Follows Netflix Timed Text Style Guides: Japanese scales 42 Latin chars to ~13 full-width
+/// characters per line; Chinese and Korean scale 42 Latin chars to ~16 characters per line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TranscriptScript {
+    #[default]
+    Spaced,
+    Japanese,
+    Chinese,
+    Korean,
+}
+
+impl TranscriptScript {
+    /// Detects the dominant script from an optional ISO language code and transcript text.
+    pub fn detect(language: Option<&str>, text: &str) -> Self {
+        if let Some(lang) = language {
+            let norm = lang.trim().to_ascii_lowercase();
+            let base = norm.split(['-', '_']).next().unwrap_or("");
+            match base {
+                "ja" | "jpn" | "japanese" => return Self::Japanese,
+                "zh" | "yue" | "zho" | "chi" | "chinese" => return Self::Chinese,
+                "ko" | "kor" | "korean" => return Self::Korean,
+                _ => {}
+            }
+        }
+        let (mut kana, mut han, mut hangul, mut other) = (0usize, 0usize, 0usize, 0usize);
+        for ch in text.chars().filter(|c| c.is_alphabetic()).take(500) {
+            let u = ch as u32;
+            if (0x3040..=0x30FF).contains(&u) || (0x31F0..=0x31FF).contains(&u) {
+                kana += 1;
+            } else if (0x4E00..=0x9FFF).contains(&u) || (0x3400..=0x4DBF).contains(&u) {
+                han += 1;
+            } else if (0xAC00..=0xD7AF).contains(&u) || (0x1100..=0x11FF).contains(&u) {
+                hangul += 1;
+            } else {
+                other += 1;
+            }
+        }
+        if hangul > other + kana + han {
+            return Self::Korean;
+        }
+        if kana + han > other + hangul {
+            return if kana > 0 { Self::Japanese } else { Self::Chinese };
+        }
+        Self::Spaced
+    }
+
+    /// Scales a Latin-script maximum character count per line (typically 42) to this script.
+    pub fn line_length(self, latin_max: usize) -> usize {
+        let base = latin_max.max(12) as f64;
+        match self {
+            Self::Spaced => latin_max.max(12),
+            Self::Japanese => ((base * 13.0 / 42.0).round() as usize).max(8),
+            Self::Chinese | Self::Korean => ((base * 16.0 / 42.0).round() as usize).max(10),
+        }
+    }
+}
+
+/// Wraps a subtitle cue cleanly into at most `max_lines` balanced lines according to `script`.
+pub fn wrap_subtitle_lines(
+    text: &str,
+    script: TranscriptScript,
+    max_latin_chars: usize,
+    max_lines: usize,
+) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let max_chars = script.line_length(max_latin_chars);
+    let max_lines = max_lines.max(1);
+    let char_count = cleaned.chars().count();
+    if char_count <= max_chars || max_lines == 1 {
+        return cleaned;
+    }
+
+    match script {
+        TranscriptScript::Japanese | TranscriptScript::Chinese => {
+            // Character-level balanced wrap (no inter-word spaces)
+            let compact: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+            let chars: Vec<char> = compact.chars().collect();
+            if chars.len() <= max_chars {
+                return compact;
+            }
+            let lines_needed = chars.len().div_ceil(max_chars).min(max_lines);
+            let target = chars.len().div_ceil(lines_needed);
+            let mut out_lines = Vec::with_capacity(lines_needed);
+            let mut start = 0usize;
+            for line_idx in 0..lines_needed {
+                if start >= chars.len() {
+                    break;
+                }
+                let end = if line_idx + 1 == lines_needed {
+                    chars.len()
+                } else {
+                    (start + target).min(chars.len())
+                };
+                out_lines.push(chars[start..end].iter().collect::<String>());
+                start = end;
+            }
+            out_lines.join("\n")
+        }
+        TranscriptScript::Spaced | TranscriptScript::Korean => {
+            let words: Vec<&str> = cleaned.split_whitespace().collect();
+            if words.len() <= 1 {
+                return cleaned;
+            }
+            let mut lines: Vec<String> = Vec::new();
+            let mut current = String::new();
+            for word in words {
+                let candidate_len = if current.is_empty() {
+                    word.chars().count()
+                } else {
+                    current.chars().count() + 1 + word.chars().count()
+                };
+                if !current.is_empty() && candidate_len > max_chars && lines.len() + 1 < max_lines {
+                    lines.push(std::mem::take(&mut current));
+                }
+                if !current.is_empty() {
+                    current.push(' ');
+                }
+                current.push_str(word);
+            }
+            if !current.is_empty() {
+                lines.push(current);
+            }
+            lines.join("\n")
+        }
+    }
+}
+
+/// Formats segments as SRT with automatic CJK/Latin script-aware line wrapping.
+pub fn format_srt_wrapped(
+    segments: &[TranscriptSegment],
+    language: Option<&str>,
+    max_latin_chars: usize,
+) -> String {
+    let sample: String = segments
+        .iter()
+        .take(20)
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = TranscriptScript::detect(language, &sample);
+    let mut out = String::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        let wrapped = wrap_subtitle_lines(seg.text.trim(), script, max_latin_chars, 2);
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_timestamp(seg.start_secs),
+            format_srt_timestamp(seg.end_secs),
+            wrapped,
+        ));
+    }
+    out
+}
+
+/// Formats segments as WebVTT with automatic CJK/Latin script-aware line wrapping.
+pub fn format_vtt_wrapped(
+    segments: &[TranscriptSegment],
+    language: Option<&str>,
+    max_latin_chars: usize,
+) -> String {
+    let sample: String = segments
+        .iter()
+        .take(20)
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = TranscriptScript::detect(language, &sample);
+    let mut out = String::from("WEBVTT\n\n");
+    for seg in segments {
+        let wrapped = wrap_subtitle_lines(seg.text.trim(), script, max_latin_chars, 2);
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_timestamp(seg.start_secs),
+            format_vtt_timestamp(seg.end_secs),
+            wrapped,
+        ));
+    }
+    out
+}
+
 pub fn format_txt(segments: &[TranscriptSegment]) -> String {
     segments
         .iter()
@@ -443,5 +626,45 @@ mod tests {
         );
         assert!(flt_vad.contains("vad_model='/models/ggml-silero-v6.2.0.bin'"));
         assert!(flt_vad.contains("vad_threshold=0.50"));
+    }
+
+    #[test]
+    fn detects_cjk_and_latin_scripts_and_wraps_subtitles() {
+        assert_eq!(
+            TranscriptScript::detect(Some("ja"), ""),
+            TranscriptScript::Japanese
+        );
+        assert_eq!(
+            TranscriptScript::detect(None, "これは日本語の字幕テストです。"),
+            TranscriptScript::Japanese
+        );
+        assert_eq!(
+            TranscriptScript::detect(None, "这是中文字幕测试内容。"),
+            TranscriptScript::Chinese
+        );
+        assert_eq!(
+            TranscriptScript::detect(None, "한국어 자막 테스트 문장입니다."),
+            TranscriptScript::Korean
+        );
+        assert_eq!(TranscriptScript::Japanese.line_length(42), 13);
+        assert_eq!(TranscriptScript::Chinese.line_length(42), 16);
+        assert_eq!(TranscriptScript::Spaced.line_length(42), 42);
+
+        let wrapped_jp = wrap_subtitle_lines(
+            "今日はとても良い天気なので散歩に行きましょう",
+            TranscriptScript::Japanese,
+            42,
+            2,
+        );
+        assert!(wrapped_jp.contains('\n'));
+        assert_eq!(wrapped_jp.lines().count(), 2);
+
+        let wrapped_en = wrap_subtitle_lines(
+            "This is a longer English subtitle cue that should break cleanly into two balanced lines.",
+            TranscriptScript::Spaced,
+            42,
+            2,
+        );
+        assert_eq!(wrapped_en.lines().count(), 2);
     }
 }

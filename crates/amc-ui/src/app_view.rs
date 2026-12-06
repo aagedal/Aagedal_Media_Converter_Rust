@@ -30,10 +30,11 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, PowerAssertionGuard, WatchFolderScanner,
-    WatchPollOptions, analyze_loudness, capture_frame_screenshot, check_conversion_preflight,
-    cleanup_old_outputs, extract_thumbnail_png, is_supported_media_file, probe_file,
-    probe_file_with_bmx, rewrap_mxf_in_place, run_conversion, run_dcp_package,
-    run_image_sequence_export, run_imf_package, run_merge_with_bmx, send_desktop_notification,
+    WatchPollOptions, analyze_loudness, apply_preview_cache_policy, capture_frame_screenshot,
+    check_conversion_preflight, cleanup_old_outputs, extract_thumbnail_png,
+    is_supported_media_file, probe_file, probe_file_with_bmx, rewrap_mxf_in_place,
+    rewrap_mxf_in_place_with_mca, run_conversion, run_dcp_package, run_image_sequence_export,
+    run_imf_package, run_merge_with_bmx, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -48,6 +49,23 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+
+const WORKFLOW_TIPS: &[&str] = &[
+    "Tip: Press Ctrl/Cmd+P to open the Preset Quick-Select overlay.",
+    "Tip: Press Ctrl/Cmd+O to add files, and Ctrl/Cmd+Enter to start or cancel conversion.",
+    "Tip: In Preview, use J / K / L for reverse, pause, and fast-forward scrubbing.",
+    "Tip: Press [ and ] in Preview to jump between keyframes, or Shift+K to snap trim points for lossless Stream Copy.",
+    "Tip: Press S in Preview or Fullscreen to save a high-bit-depth still-frame screenshot.",
+    "Tip: Toggle VU / FFT in the Preview audio meter to inspect live 24-band frequency spectrum.",
+    "Tip: Press Ctrl/Cmd+D to toggle the automatic Date Tag on the selected clip's metadata comment.",
+    "Tip: Drop a Sony XAVC, Panasonic P2, or cinema camera folder onto the window to open Memory Card Import.",
+    "Tip: Drop a folder of numbered PNG/TIFF/EXR/DPX frames to automatically import it as an Image Sequence.",
+    "Tip: Drag finished queue cards directly out into your NLE or file manager.",
+    "Tip: In Merge & Timeline, click 'Conform & Merge' to transcode only mismatched clips and keep matching clips lossless.",
+    "Tip: Customize all Main, Preview, and Fullscreen shortcuts in Settings → Shortcuts (with .amckeys import/export).",
+    "Tip: Set up a Watch Folder in Settings → Watch Folder to auto-import and convert incoming media files.",
+    "Tip: Press Ctrl/Cmd+R anytime to cycle to another tip.",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
@@ -110,6 +128,7 @@ pub struct ConverterAppView {
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,
     syncing_output_input: bool,
+    tip_index: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -830,6 +849,7 @@ impl ConverterAppView {
             meta_timecode_input,
             metadata_search_input,
             syncing_output_input: false,
+            tip_index: (now_utc_secs() as usize) % WORKFLOW_TIPS.len(),
             _subscriptions: vec![
                 mpv_sub,
                 settings_sub,
@@ -857,6 +877,12 @@ impl ConverterAppView {
         if view.settings.output_cleanup_enabled {
             view.run_output_folder_cleanup(cx);
         }
+        let cache_policy = view.settings.preview_cache_policy;
+        cx.background_executor()
+            .spawn(async move {
+                let _ = apply_preview_cache_policy(cache_policy);
+            })
+            .detach();
 
         if !initial_files.is_empty() {
             view.enqueue_paths(initial_files, cx);
@@ -1383,21 +1409,77 @@ impl ConverterAppView {
     }
 
     pub fn enqueue_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        // Expand dropped folders into supported media files (up to depth 6) while keeping direct files as-is.
-        fn collect_media_paths(path: PathBuf, depth: usize, out: &mut Vec<PathBuf>) {
+        fn is_hidden_or_package(path: &std::path::Path) -> bool {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            if name.starts_with('.') {
+                return true;
+            }
+            if path.is_dir() {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".app")
+                    || lower.ends_with(".bundle")
+                    || lower.ends_with(".photoslibrary")
+                    || lower.ends_with(".fcpbundle")
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        // Expand dropped folders into supported media files (up to depth 6), skipping hidden/package
+        // entries and automatically recognizing numbered image-sequence folders.
+        fn collect_media_paths(
+            path: PathBuf,
+            depth: usize,
+            out: &mut Vec<(PathBuf, Option<amc_core::ImageSequenceImport>)>,
+        ) {
+            if depth > 0 && is_hidden_or_package(&path) {
+                return;
+            }
             if path.is_file() {
-                out.push(path);
+                let seq = detect_image_sequence(&path);
+                out.push((path, seq));
             } else if path.is_dir()
                 && depth < 6
                 && let Ok(entries) = std::fs::read_dir(&path)
             {
-                let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                let mut children: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| !is_hidden_or_package(p))
+                    .collect();
                 children.sort();
+
+                // Check if this folder holds a numbered image sequence (e.g. PNG/EXR/DPX/TIFF/JPG frames)
+                if let Some(first_seq_frame) = children.iter().find(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| {
+                                matches!(
+                                    e.to_ascii_lowercase().as_str(),
+                                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "exr" | "dpx" | "tga"
+                                )
+                            })
+                }) && let Some(seq) = detect_image_sequence(first_seq_frame)
+                    && seq.frame_count >= 2
+                {
+                    out.push((first_seq_frame.clone(), Some(seq)));
+                    // Still recurse into subdirectories if any exist
+                    for child in children.into_iter().filter(|c| c.is_dir()) {
+                        collect_media_paths(child, depth + 1, out);
+                    }
+                    return;
+                }
+
                 for child in children {
                     if child.is_dir() {
                         collect_media_paths(child, depth + 1, out);
                     } else if child.is_file() && is_supported_media_file(&child) {
-                        out.push(child);
+                        out.push((child, None));
                     }
                 }
             }
@@ -1408,15 +1490,18 @@ impl ConverterAppView {
             collect_media_paths(path, 0, &mut expanded);
         }
 
+        let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
         let mut added_ids = Vec::new();
-        for path in expanded {
+        for (path, detected_seq) in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
                 continue;
             }
             if let Ok(mut guard) = self.watch_scanner.lock() {
                 guard.mark_processed(path.clone());
             }
-            let item = QueueItem::new(path);
+            let mut item = QueueItem::new(path);
+            item.include_date_tag = default_date_tag;
+            item.image_sequence = detected_seq;
             let id = item.id;
             self.items.push(item);
             added_ids.push(id);
@@ -2267,6 +2352,7 @@ impl ConverterAppView {
                             (id, global_preset, false)
                         };
 
+                        let comment_settings = view.settings.comment_settings.clone();
                         let item = view.find_item_mut(next_id)?;
                         let preset = item.effective_preset(base_preset);
                         let output_path = item.expected_output_path_with_template(
@@ -2282,8 +2368,19 @@ impl ConverterAppView {
                         let adjustments = item.adjustments.clone();
                         let audio_routing = item.audio_routing.clone();
                         let loudness = item.effective_loudness(&opts.loudness).clone();
-                        let metadata_edits = item.metadata_edits.clone();
+                        let mut metadata_edits = item.metadata_edits.clone();
                         let comment = item.comment.clone();
+                        let date_ymd = amc_core::format_utc_timestamp(now_utc_secs())
+                            .chars()
+                            .take(10)
+                            .collect::<String>();
+                        if let Some(formatted_comment) = comment_settings
+                            .format_comment(comment.as_deref(), item.include_date_tag, &date_ymd)
+                        {
+                            metadata_edits
+                                .get_or_insert_with(MetadataEdits::default)
+                                .comment = Some(formatted_comment);
+                        }
                         let subtitle = item.subtitle.clone();
                         let image_sequence = item.image_sequence.clone();
                         let source_meta = item.metadata.clone();
@@ -2546,6 +2643,31 @@ impl ConverterAppView {
                                 .and_then(|s| s.to_str())
                                 .map(str::to_string)
                         });
+                    let needs_mxf_gop_fix = preset == ExportPreset::StreamCopy
+                        && trim.start.is_some_and(|s| s > 0.0005)
+                        && out_path_worker
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
+                    let mca_labels_text = source_meta.as_ref().and_then(|m| {
+                        let streams: Vec<amc_core::McaInputStream> = m
+                            .audio_streams
+                            .iter()
+                            .filter_map(|a| {
+                                let ch = a.channels.unwrap_or(0) as usize;
+                                if ch == 0 {
+                                    return None;
+                                }
+                                Some(amc_core::McaInputStream {
+                                    channels: ch,
+                                    channel_layout: a.channel_layout.clone(),
+                                    explicit_soundfield: None,
+                                })
+                            })
+                            .collect();
+                        let total_ch: usize = streams.iter().map(|s| s.channels).sum();
+                        amc_core::build_mca_labels_file(&streams, total_ch)
+                    });
                     cx.background_executor().spawn(async move {
                         run_conversion(
                             &ffmpeg_for_worker,
@@ -2561,22 +2683,59 @@ impl ConverterAppView {
                             },
                         )?;
 
+                        if needs_mxf_gop_fix {
+                            let _ = amc_core::renumber_mxf_mpeg2_first_gop(&out_path_worker);
+                        }
+
                         if let (Some(clip_type), Some(bmx_exe)) = (bmx_clip_type, bmx_bin) {
-                            match rewrap_mxf_in_place(
-                                &bmx_exe,
-                                &out_path_worker,
-                                clip_type,
-                                tc_override.as_deref(),
-                                clip_name.as_deref(),
-                                cancel_for_worker,
-                                |frac| {
-                                    let _ = tx.send(amc_core::FfmpegProgress {
-                                        fraction: 0.90 + frac * 0.10,
-                                        finished: frac >= 1.0,
-                                        ..Default::default()
-                                    });
-                                },
-                            ) {
+                            let mca_attempt = if mca_labels_text.is_some() {
+                                rewrap_mxf_in_place_with_mca(
+                                    &bmx_exe,
+                                    &out_path_worker,
+                                    clip_type,
+                                    tc_override.as_deref(),
+                                    clip_name.as_deref(),
+                                    mca_labels_text.as_deref(),
+                                    cancel_for_worker.clone(),
+                                    |frac| {
+                                        let _ = tx.send(amc_core::FfmpegProgress {
+                                            fraction: 0.90 + frac * 0.10,
+                                            finished: frac >= 1.0,
+                                            ..Default::default()
+                                        });
+                                    },
+                                )
+                            } else {
+                                Err(amc_media::BmxError::ToolFailed {
+                                    tool: "bmxtranswrap",
+                                    code: None,
+                                    stderr: String::new(),
+                                })
+                            };
+
+                            let final_res = match mca_attempt {
+                                Ok(p) => Ok(p),
+                                Err(amc_media::BmxError::Cancelled) => {
+                                    Err(amc_media::BmxError::Cancelled)
+                                }
+                                Err(_) => rewrap_mxf_in_place(
+                                    &bmx_exe,
+                                    &out_path_worker,
+                                    clip_type,
+                                    tc_override.as_deref(),
+                                    clip_name.as_deref(),
+                                    cancel_for_worker,
+                                    |frac| {
+                                        let _ = tx.send(amc_core::FfmpegProgress {
+                                            fraction: 0.90 + frac * 0.10,
+                                            finished: frac >= 1.0,
+                                            ..Default::default()
+                                        });
+                                    },
+                                ),
+                            };
+
+                            match final_res {
                                 Ok(final_path) => return Ok(final_path),
                                 Err(amc_media::BmxError::Cancelled) => {
                                     return Err(ConversionError::Cancelled);
@@ -5508,6 +5667,23 @@ impl ConverterAppView {
                         });
                     }
                 }
+                ShortcutCommand::ToggleDateTag => {
+                    if let Some(sel_id) = self.selected_item_id
+                        && let Some(item) = self.items.iter_mut().find(|i| i.id == sel_id)
+                    {
+                        item.include_date_tag = !item.include_date_tag;
+                        let state = if item.include_date_tag { "On" } else { "Off" };
+                        self.status_notice = Some(format!(
+                            "Date tag {state} for {}",
+                            item.file_name()
+                        ));
+                        cx.notify();
+                    }
+                }
+                ShortcutCommand::NextTip => {
+                    self.tip_index = (self.tip_index + 1) % WORKFLOW_TIPS.len();
+                    cx.notify();
+                }
                 _ => return,
             }
             cx.stop_propagation();
@@ -6707,6 +6883,39 @@ impl Render for ConverterAppView {
                                                                     )),
                                                             )
                                                         },
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt_2()
+                                                    .pt_2()
+                                                    .w_full()
+                                                    .border_t_1()
+                                                    .border_color(rgba(0xffffff14))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child(
+                                                                WORKFLOW_TIPS
+                                                                    [self.tip_index % WORKFLOW_TIPS.len()],
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new("empty-next-tip")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Next Tip")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.tip_index = (this.tip_index + 1)
+                                                                    % WORKFLOW_TIPS.len();
+                                                                cx.notify();
+                                                            })),
                                                     ),
                                             ),
                                     )

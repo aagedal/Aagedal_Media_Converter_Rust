@@ -1,8 +1,9 @@
+use crate::analytics::ffmpeg_supports_filter;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
     DcpConfig, FfmpegCommand, FfmpegProgress, ImageSequenceFormat, ImfConfig, ImfProfile,
     Sha1Hasher, SmptePackageAsset, TrimPlan, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
-    build_volindex_xml,
+    build_volindex_xml, dcp_lut_filter_chain, ensure_dcp_lut_file,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -168,13 +169,23 @@ where
         "0.25".into(),
     ];
     push_trim_input(&mut v_args, input, trim);
+    // Use BT.1886 (2.4) -> DCI X'Y'Z' (2.6, 48/52.37) 3D LUT when FFmpeg has `lut3d`
+    // (avoids FFmpeg's implicit xyz12le D65 white highlight clipping), falling back to xyz12le.
+    let color_filter = if ffmpeg_supports_filter(ffmpeg_path, "lut3d")
+        && let Ok(lut_path) = ensure_dcp_lut_file(&std::env::temp_dir())
+    {
+        dcp_lut_filter_chain(&lut_path)
+    } else {
+        "format=xyz12le".to_string()
+    };
+
     v_args.extend([
         "-map".into(),
         "0:v:0".into(),
         "-an".into(),
         "-vf".into(),
         format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=xyz12le"
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},{color_filter}"
         ),
         "-c:v".into(),
         "jpeg2000".into(),
