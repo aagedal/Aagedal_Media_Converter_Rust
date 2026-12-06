@@ -161,7 +161,7 @@ pub fn detect_format(header: &[u8], path: Option<&Path>) -> Option<MediaFormat> 
             return Some(MediaFormat::Image(ImageFormat::JpegXl));
         }
 
-        // RIFF containers (WebP, AVI, WAV)
+        // RIFF / RF64 containers (WebP, AVI, WAV / Broadcast WAVE)
         if &header[0..4] == b"RIFF" {
             return match &header[8..12] {
                 b"WEBP" => Some(MediaFormat::Image(ImageFormat::Webp)),
@@ -169,6 +169,9 @@ pub fn detect_format(header: &[u8], path: Option<&Path>) -> Option<MediaFormat> 
                 b"WAVE" => Some(MediaFormat::Audio(AudioFormat::Wav)),
                 _ => None,
             };
+        }
+        if &header[0..4] == b"RF64" && &header[8..12] == b"WAVE" {
+            return Some(MediaFormat::Audio(AudioFormat::Wav));
         }
 
         // AIFF / AIFC

@@ -40,6 +40,28 @@ impl ConversionStatus {
     }
 }
 
+/// Lifecycle state for an automatic post-conversion follow-up task (quality analytics,
+/// Whisper subtitle generation + embedding, or rclone cloud upload).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FollowUpStatus {
+    #[default]
+    Idle,
+    Pending,
+    Running(String),
+    Done(String),
+    Failed(String),
+}
+
+impl FollowUpStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Pending | Self::Running(_))
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QueueItem {
     pub id: QueueItemId,
@@ -68,6 +90,17 @@ pub struct QueueItem {
     pub speed_label: Option<String>,
     pub eta_label: Option<String>,
     pub error_message: Option<String>,
+    /// Automatically run quality analytics comparing source and encoded output after conversion.
+    pub auto_analytics: bool,
+    /// Automatically transcribe encoded output with Whisper after conversion.
+    pub auto_transcribe: bool,
+    /// Embed generated SRT subtitles into the encoded output container (`mov_text`/`subrip`).
+    pub embed_subtitles: bool,
+    /// Automatically upload encoded output via rclone after conversion (overrides global toggle when true).
+    pub auto_upload: bool,
+    pub analytics_status: FollowUpStatus,
+    pub subtitle_status: FollowUpStatus,
+    pub upload_status: FollowUpStatus,
 }
 
 impl QueueItem {
@@ -97,6 +130,13 @@ impl QueueItem {
             speed_label: None,
             eta_label: None,
             error_message: None,
+            auto_analytics: false,
+            auto_transcribe: false,
+            embed_subtitles: false,
+            auto_upload: false,
+            analytics_status: FollowUpStatus::Idle,
+            subtitle_status: FollowUpStatus::Idle,
+            upload_status: FollowUpStatus::Idle,
         }
     }
 
@@ -174,6 +214,9 @@ impl QueueItem {
         self.error_message = None;
         self.output_path = None;
         self.output_metadata = None;
+        self.analytics_status = FollowUpStatus::Idle;
+        self.subtitle_status = FollowUpStatus::Idle;
+        self.upload_status = FollowUpStatus::Idle;
     }
 }
 

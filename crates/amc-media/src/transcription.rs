@@ -516,6 +516,131 @@ where
     })
 }
 
+/// Container-appropriate FFmpeg subtitle codec for embedding an external `.srt` file.
+pub fn subtitle_embed_codec_for_video(video_path: &Path) -> Option<&'static str> {
+    let ext = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" => Some("mov_text"),
+        "mkv" | "mks" => Some("subrip"),
+        "webm" => Some("webvtt"),
+        _ => None,
+    }
+}
+
+/// Atomically muxes an external `.srt` subtitle track into `video_path` without re-encoding
+/// video or audio (Swift 4.8 `ConversionManager+SubtitleEmbedding.swift`).
+///
+/// Stages the remuxed file next to `video_path` and replaces `video_path` only after FFmpeg
+/// exits cleanly so cancellation or failure never corrupts the encoded output.
+pub fn embed_subtitle_into_video(
+    ffmpeg_path: &Path,
+    video_path: &Path,
+    srt_path: &Path,
+    language: Option<&str>,
+    cancel: CancelFlag,
+) -> Result<&'static str, TranscriptionError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TranscriptionError::Cancelled);
+    }
+    let Some(sub_codec) = subtitle_embed_codec_for_video(video_path) else {
+        return Err(TranscriptionError::WhisperFailed {
+            code: None,
+            stderr: format!(
+                "Container '{}' does not support soft subtitle embedding (use MP4, MOV, MKV, or WebM).",
+                video_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("unknown")
+            ),
+        });
+    };
+    if !video_path.is_file() || !srt_path.is_file() {
+        return Err(TranscriptionError::WhisperFailed {
+            code: None,
+            stderr: "Video or SRT subtitle file does not exist.".to_string(),
+        });
+    }
+
+    let parent = video_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4");
+    let staged = parent.join(format!(
+        ".{stem}.amc-sub-embed-{}.{ext}",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-nostdin",
+        "-i",
+    ])
+    .arg(video_path)
+    .arg("-i")
+    .arg(srt_path)
+    .args([
+        "-map", "0", "-map", "1:0", "-c", "copy", "-c:s", sub_codec,
+    ]);
+
+    if matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov") {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    if let Some(lang) = language
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        cmd.args(["-metadata:s:s:0", &format!("language={lang}")]);
+    }
+    cmd.arg(&staged)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            use std::io::Read as _;
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(TranscriptionError::Cancelled);
+    }
+
+    if !status.success() || !staged.is_file() {
+        let _ = std::fs::remove_file(&staged);
+        return Err(TranscriptionError::WhisperFailed {
+            code: status.code(),
+            stderr: stderr_text.trim().to_string(),
+        });
+    }
+
+    std::fs::rename(&staged, video_path)?;
+    Ok(sub_codec)
+}
+
 #[cfg(unix)]
 fn terminate_pid(pid: u32) {
     unsafe extern "C" {
@@ -583,5 +708,57 @@ mod tests {
         assert_eq!(meta.audio_streams.len(), 1);
         assert_eq!(meta.audio_streams[0].channels, Some(1));
         assert_eq!(meta.audio_streams[0].sample_rate, Some(16000));
+    }
+
+    #[test]
+    fn embeds_srt_atomically_into_mp4_as_mov_text() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("clip.mp4");
+        let srt = dir.path().join("clip.srt");
+
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=160x90:r=25:d=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        std::fs::write(
+            &srt,
+            "1\n00:00:00,000 --> 00:00:00,800\nHello embedded world\n",
+        )
+        .unwrap();
+
+        let codec = embed_subtitle_into_video(
+            &ffmpeg,
+            &video,
+            &srt,
+            Some("eng"),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(codec, "mov_text");
+
+        let meta = probe_file(&ffprobe, &video).unwrap();
+        assert_eq!(meta.video_streams.len(), 1);
+        assert_eq!(meta.subtitle_streams.len(), 1);
+        assert_eq!(meta.subtitle_streams[0].codec.as_deref(), Some("mov_text"));
     }
 }

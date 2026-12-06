@@ -34,7 +34,7 @@ pub use av2::{
 };
 pub use binaries::{
     FfmpegCapabilities, MediaBinaries, probe_ffmpeg_capabilities, probe_tool_version,
-    resolve_silero_vad_model,
+    resolve_mcp_server_binary, resolve_silero_vad_model,
 };
 pub use bmx::{
     BmxError, MxfInspectSummary, inspect_mxf, parse_bmx_progress_line, parse_mxf2raw_info,
@@ -54,9 +54,9 @@ pub use converter::{
     CancelFlag, ConversionError, ConversionEvent, probe_stream_copy_clean_end_cut, run_conversion,
 };
 pub use diagnostics::{
-    ModelDiagnostic, ToolDiagnostic, diagnose_tool, format_diagnostics_report,
+    McpSelfTestReport, ModelDiagnostic, ToolDiagnostic, diagnose_tool, format_diagnostics_report,
     inspect_binary_architecture, inspect_binary_architecture_for_host, model_file_is_available,
-    run_model_diagnostics, run_tool_diagnostics,
+    probe_mcp_server, run_model_diagnostics, run_tool_diagnostics,
 };
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
@@ -84,9 +84,10 @@ pub use system::{
 };
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
-    TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,
-    extract_whisper_wav_track, ffmpeg_supports_whisper, find_local_whisper_model,
-    parse_whisper_progress_line, run_transcription,
+    TranscriptionError, TranscriptionResult, WhisperProgress, embed_subtitle_into_video,
+    extract_whisper_wav, extract_whisper_wav_track, ffmpeg_supports_whisper,
+    find_local_whisper_model, parse_whisper_progress_line, run_transcription,
+    subtitle_embed_codec_for_video,
 };
 pub use upload::{
     RcloneProgress, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,

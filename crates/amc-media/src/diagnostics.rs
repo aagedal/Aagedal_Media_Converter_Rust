@@ -295,6 +295,7 @@ pub fn run_tool_diagnostics(binaries: &MediaBinaries) -> Vec<ToolDiagnostic> {
         ("avmenc", "AV2 encoder (avmenc)", binaries.avmenc.as_deref(), None),
         ("avmdec", "AV2 decoder (avmdec)", binaries.avmdec.as_deref(), None),
         ("ssimulacra2", "SSIMULACRA2", binaries.ssimulacra2.as_deref(), Some("--version")),
+        ("amc-mcp", "MCP Agent Server", binaries.mcp_server.as_deref(), None),
     ];
 
     checks
@@ -429,6 +430,139 @@ pub fn format_diagnostics_report(tools: &[ToolDiagnostic], models: &[ModelDiagno
     out
 }
 
+/// Result of a live JSON-RPC handshake test against `aagedal-media-converter-mcp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSelfTestReport {
+    pub ok: bool,
+    pub binary_path: PathBuf,
+    pub protocol_version: Option<String>,
+    pub server_version: Option<String>,
+    pub tool_count: usize,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// Spawns `mcp_binary`, executes JSON-RPC `initialize` + `notifications/initialized` + `tools/list`,
+/// and verifies the server responds cleanly (Swift 4.8 `AgentAccessSettingsView` self-test).
+pub fn probe_mcp_server(mcp_binary: &Path) -> McpSelfTestReport {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let fail = |msg: String| McpSelfTestReport {
+        ok: false,
+        binary_path: mcp_binary.to_path_buf(),
+        protocol_version: None,
+        server_version: None,
+        tool_count: 0,
+        latency_ms: started.elapsed().as_millis() as u64,
+        message: msg,
+    };
+
+    if !is_executable_regular_file(mcp_binary) {
+        return fail("MCP binary is missing or not executable.".into());
+    }
+
+    let mut child = match Command::new(mcp_binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => return fail(format!("Failed to launch MCP server: {err}")),
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return fail("Failed to open MCP stdin pipe.".into());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return fail("Failed to open MCP stdout pipe.".into());
+    };
+
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"amc-diagnostics","version":"5.0"}}}"#;
+    let init_notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+
+    if writeln!(stdin, "{init_req}\n{init_notif}\n{list_req}").is_err() || stdin.flush().is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return fail("Failed to send JSON-RPC handshake to MCP server.".into());
+    }
+    drop(stdin);
+
+    let mut reader = BufReader::new(stdout);
+    let mut protocol_version = None;
+    let mut server_version = None;
+    let mut tool_count = 0usize;
+    let mut saw_init = false;
+    let mut saw_tools = false;
+
+    for _ in 0..8 {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let id = val.get("id").and_then(|v| v.as_i64());
+                    if id == Some(1)
+                        && let Some(res) = val.get("result")
+                    {
+                        saw_init = true;
+                        protocol_version = res
+                            .get("protocolVersion")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        server_version = res
+                            .get("serverInfo")
+                            .and_then(|s| s.get("version"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                    } else if id == Some(2)
+                        && let Some(tools) = val
+                            .get("result")
+                            .and_then(|r| r.get("tools"))
+                            .and_then(|t| t.as_array())
+                    {
+                        saw_tools = true;
+                        tool_count = tools.len();
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = child.wait();
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    if saw_init && saw_tools {
+        let message = format!(
+            "Connected (protocol {}, {tool_count} tools, {latency_ms} ms)",
+            protocol_version.as_deref().unwrap_or("unknown")
+        );
+        McpSelfTestReport {
+            ok: true,
+            binary_path: mcp_binary.to_path_buf(),
+            protocol_version,
+            server_version,
+            tool_count,
+            latency_ms,
+            message,
+        }
+    } else {
+        fail("MCP server did not complete initialize + tools/list handshake.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,7 +606,7 @@ mod tests {
     fn diagnoses_live_binaries_and_formats_report() {
         let bins = MediaBinaries::discover();
         let tools = run_tool_diagnostics(&bins);
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         let models = run_model_diagnostics(&AppSettings::default(), &bins);
         assert_eq!(models.len(), 3);
         let report = format_diagnostics_report(&tools, &models);

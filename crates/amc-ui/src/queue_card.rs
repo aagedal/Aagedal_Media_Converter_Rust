@@ -1,6 +1,6 @@
 use amc_core::{
-    ConversionStatus, ExportPreset, PresetOptions, QueueItem, QueueItemId, format_bytes,
-    format_duration,
+    ConversionStatus, ExportPreset, FollowUpStatus, PresetOptions, QueueItem, QueueItemId,
+    format_bytes, format_duration,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -283,6 +283,42 @@ pub fn render_queue_card(
     let sub_badge = item.subtitle.as_ref().map(|s| s.short_badge());
     let meta_badge = item.metadata_edits.as_ref().and_then(|m| m.short_badge());
     let seq_badge = item.image_sequence.as_ref().map(|s| s.short_badge());
+
+    let analytics_followup_badge: Option<(Rgba, Rgba, String)> = match &item.analytics_status {
+        FollowUpStatus::Pending => Some((rgba(0x0ea5e933), rgb(0x7dd3fc), "Analytics queued".into())),
+        FollowUpStatus::Running(s) => Some((rgba(0x2563eb44), rgb(0x93c5fd), s.clone())),
+        FollowUpStatus::Done(s) => Some((rgba(0x16a34a44), rgb(0x86efac), format!("✓ {s}"))),
+        FollowUpStatus::Failed(s) => Some((rgba(0xdc262644), rgb(0xfca5a5), format!("Analytics: {s}"))),
+        FollowUpStatus::Idle if item.auto_analytics => {
+            Some((rgba(0x0ea5e928), rgb(0x7dd3fc), "Auto Analytics".into()))
+        }
+        FollowUpStatus::Idle => None,
+    };
+    let subtitle_followup_badge: Option<(Rgba, Rgba, String)> = match &item.subtitle_status {
+        FollowUpStatus::Pending => Some((rgba(0xa855f733), rgb(0xd8b4fe), "SRT queued".into())),
+        FollowUpStatus::Running(s) => Some((rgba(0x9333ea44), rgb(0xe9d5ff), s.clone())),
+        FollowUpStatus::Done(s) => Some((rgba(0x16a34a44), rgb(0x86efac), format!("✓ {s}"))),
+        FollowUpStatus::Failed(s) => Some((rgba(0xdc262644), rgb(0xfca5a5), format!("SRT: {s}"))),
+        FollowUpStatus::Idle if item.auto_transcribe => {
+            let lbl = if item.embed_subtitles {
+                "Auto SRT+Embed"
+            } else {
+                "Auto SRT"
+            };
+            Some((rgba(0xa855f728), rgb(0xd8b4fe), lbl.into()))
+        }
+        FollowUpStatus::Idle => None,
+    };
+    let upload_followup_badge: Option<(Rgba, Rgba, String)> = match &item.upload_status {
+        FollowUpStatus::Pending => Some((rgba(0x06b6d433), rgb(0x67e8f9), "Upload queued".into())),
+        FollowUpStatus::Running(s) => Some((rgba(0x0891b244), rgb(0x67e8f9), s.clone())),
+        FollowUpStatus::Done(s) => Some((rgba(0x16a34a44), rgb(0x86efac), format!("✓ {s}"))),
+        FollowUpStatus::Failed(s) => Some((rgba(0xdc262644), rgb(0xfca5a5), format!("Upload: {s}"))),
+        FollowUpStatus::Idle if item.auto_upload => {
+            Some((rgba(0x06b6d428), rgb(0x67e8f9), "Auto Upload".into()))
+        }
+        FollowUpStatus::Idle => None,
+    };
 
     let progress_pct = match item.status {
         ConversionStatus::Done => 100.0,
@@ -570,6 +606,42 @@ pub fn render_queue_card(
                                             .bg(rgba(0x6366f133))
                                             .text_xs()
                                             .text_color(rgb(0xa5b4fc))
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(analytics_followup_badge, |el, (bg, fg, label)| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(bg)
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(subtitle_followup_badge, |el, (bg, fg, label)| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(bg)
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(upload_followup_badge, |el, (bg, fg, label)| {
+                                    el.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(bg)
+                                            .text_xs()
+                                            .text_color(fg)
                                             .child(label),
                                     )
                                 })

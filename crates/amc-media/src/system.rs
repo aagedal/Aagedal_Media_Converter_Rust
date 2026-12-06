@@ -574,6 +574,7 @@ mod tests {
             avmdec: None,
             ssimulacra2: None,
             silero_vad: None,
+            mcp_server: None,
         };
         assert!(check_conversion_preflight(ExportPreset::H264, &PresetOptions::default(), &empty).is_err());
 
