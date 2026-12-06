@@ -1133,6 +1133,122 @@ impl SettingsView {
             cx,
         );
 
+        let cache_policy = self.settings.preview_cache_policy;
+        let cache_bytes = amc_media::measure_preview_cache_bytes();
+        let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
+        let cache_and_comments_card = self.section_box(
+            "Preview Cache & Comment Date Tags",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(110.0))
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Cache Cleanup:"),
+                        )
+                        .children(
+                            amc_core::PreviewCacheCleanupPolicy::ALL
+                                .iter()
+                                .copied()
+                                .enumerate()
+                                .map(|(i, policy)| {
+                                    let b = Button::new(("s-cache-pol", i))
+                                        .xsmall()
+                                        .label(policy.label());
+                                    let b = if cache_policy == policy {
+                                        b.primary()
+                                    } else {
+                                        b.ghost()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preview_cache_policy = policy;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!(
+                                    "{} · Current cache size: {}",
+                                    cache_policy.description(),
+                                    amc_core::format_bytes(cache_bytes)
+                                )),
+                        )
+                        .child(
+                            Button::new("s-clear-preview-cache")
+                                .ghost()
+                                .xsmall()
+                                .label("Clear Preview Cache Now")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let rep = amc_media::clear_preview_cache();
+                                    this.settings_notice = Some(format!(
+                                        "Cleared {} cached file(s) ({} reclaimed).",
+                                        rep.removed_files,
+                                        amc_core::format_bytes(rep.reclaimed_bytes)
+                                    ));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let b = Button::new("s-comment-datetag")
+                                .xsmall()
+                                .label(if default_date_tag {
+                                    "Date Tag on New Clips (Ctrl+D): On"
+                                } else {
+                                    "Date Tag on New Clips (Ctrl+D): Off"
+                                });
+                            let b = if default_date_tag {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.comment_settings.include_date_tag_by_default =
+                                    !this.settings.comment_settings.include_date_tag_by_default;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!(
+                                    "Prefix: \"{}\" · Separator: \"{}\"",
+                                    self.settings.comment_settings.date_tag_prefix,
+                                    self.settings.comment_settings.separator
+                                )),
+                        ),
+                )
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -1142,6 +1258,7 @@ impl SettingsView {
             .child(naming_card)
             .child(post_card)
             .child(screenshot_card)
+            .child(cache_and_comments_card)
             .child(behavior_card)
             .into_any_element()
     }

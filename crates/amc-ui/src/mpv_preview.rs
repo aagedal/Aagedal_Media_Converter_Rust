@@ -1,11 +1,11 @@
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, CropAspectPreset, CropRect, KeyframeIndex, METER_FLOOR_DB,
-    QueueItemId, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, db_to_meter_fraction,
-    format_duration, format_timecode,
+    AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, CropAspectPreset, CropRect,
+    KeyframeIndex, METER_FLOOR_DB, QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap,
+    ShortcutScope, TrimPlan, db_to_meter_fraction, format_duration, format_timecode,
 };
 use amc_media::{
-    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track, extract_filmstrip_png,
-    extract_waveform_png, probe_keyframes,
+    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track, extract_audio_spectrum_track,
+    extract_filmstrip_png, extract_waveform_png, probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
@@ -216,6 +216,8 @@ pub struct MpvPreviewView {
     filmstrip: Option<Arc<RenderImage>>,
     waveform: Option<Arc<RenderImage>>,
     audio_meter: Option<AudioMeterTrack>,
+    audio_spectrum: Option<AudioSpectrumTrack>,
+    show_spectrum: bool,
     keyframes: KeyframeIndex,
     shortcuts: ShortcutMap,
     muted: bool,
@@ -251,6 +253,8 @@ impl MpvPreviewView {
             filmstrip: None,
             waveform: None,
             audio_meter: None,
+            audio_spectrum: None,
+            show_spectrum: false,
             keyframes: KeyframeIndex::default(),
             shortcuts: ShortcutMap::default(),
             muted: false,
@@ -307,6 +311,7 @@ impl MpvPreviewView {
         self.filmstrip = None;
         self.waveform = None;
         self.audio_meter = None;
+        self.audio_spectrum = None;
         self.keyframes = KeyframeIndex::default();
         self.peak_hold_l_db = METER_FLOOR_DB;
         self.peak_hold_r_db = METER_FLOOR_DB;
@@ -377,6 +382,8 @@ impl MpvPreviewView {
             .detach();
 
             let clip_meter = path.to_path_buf();
+            let ffmpeg_spec = ffmpeg.clone();
+            let clip_spec = path.to_path_buf();
             cx.spawn(async move |this, cx| {
                 let track = cx
                     .background_executor()
@@ -387,6 +394,26 @@ impl MpvPreviewView {
                     let _ = this.update(cx, |view, cx| {
                         if view.active_item_id == Some(item_id) {
                             view.audio_meter = Some(meter);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            cx.spawn(async move |this, cx| {
+                let spec = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_audio_spectrum_track(&ffmpeg_spec, &clip_spec, SPECTRUM_BANDS, 15.0)
+                            .ok()
+                    })
+                    .await;
+
+                if let Some(spectrum) = spec {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_item_id == Some(item_id) {
+                            view.audio_spectrum = Some(spectrum);
                             cx.notify();
                         }
                     });
@@ -879,21 +906,103 @@ impl Render for MpvPreviewView {
             "Keys: Space · J/K/L · I/O · S snap · ←/→".to_string()
         };
 
-        let live_meter = self.audio_meter.as_ref().map(|meter| {
-            let sample = if !self.state.paused {
-                meter.sample_at(self.state.position).unwrap_or_default()
-            } else {
-                AudioMeterSample::default()
-            };
-            render_stereo_audio_meter(
-                sample,
-                self.peak_hold_l_db,
-                self.peak_hold_r_db,
-                theme.mono_font_family.clone(),
-                theme.border,
-                theme.muted_foreground,
-            )
-        });
+        let has_spectrum = self.audio_spectrum.is_some();
+        let show_spectrum = self.show_spectrum && has_spectrum;
+        let live_meter = if show_spectrum {
+            self.audio_spectrum.as_ref().map(|spec| {
+                let bands: Vec<f32> = if !self.state.paused {
+                    spec.bands_at(self.state.position)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_else(|| vec![0.0; spec.band_count])
+                } else {
+                    vec![0.0; spec.band_count]
+                };
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(rgb(0x0d0e11))
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(28.0))
+                            .flex()
+                            .items_end()
+                            .gap(px(2.0))
+                            .children(bands.into_iter().enumerate().map(|(idx, mag)| {
+                                let h_px = (mag.clamp(0.0, 1.0) * 26.0).max(2.0);
+                                let color = if mag > 0.85 {
+                                    rgb(0xf43f5e)
+                                } else if mag > 0.6 {
+                                    rgb(0xf59e0b)
+                                } else if idx % 2 == 0 {
+                                    rgb(0x38bdf8)
+                                } else {
+                                    rgb(0x22d3ee)
+                                };
+                                div()
+                                    .flex_1()
+                                    .h(px(h_px))
+                                    .rounded_t(px(1.5))
+                                    .bg(color)
+                            })),
+                    )
+                    .child(
+                        Button::new("mpv-viz-to-vu")
+                            .ghost()
+                            .xsmall()
+                            .label("VU")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_spectrum = false;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            })
+        } else {
+            self.audio_meter.as_ref().map(|meter| {
+                let sample = if !self.state.paused {
+                    meter.sample_at(self.state.position).unwrap_or_default()
+                } else {
+                    AudioMeterSample::default()
+                };
+                let vu = render_stereo_audio_meter(
+                    sample,
+                    self.peak_hold_l_db,
+                    self.peak_hold_r_db,
+                    theme.mono_font_family.clone(),
+                    theme.border,
+                    theme.muted_foreground,
+                );
+                if has_spectrum {
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().child(vu))
+                        .child(
+                            Button::new("mpv-viz-to-fft")
+                                .ghost()
+                                .xsmall()
+                                .label("FFT")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_spectrum = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    vu
+                }
+            })
+        };
 
         div()
             .track_focus(&self.focus_handle)

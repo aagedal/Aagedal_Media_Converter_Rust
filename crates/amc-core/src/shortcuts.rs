@@ -32,6 +32,8 @@ pub enum ShortcutCommand {
     ToggleInspector,
     ToggleWatchDrawer,
     FocusSearch,
+    ToggleDateTag,
+    NextTip,
     // Preview & Trim commands
     PreviewPlayPause,
     PreviewStepBack,
@@ -65,6 +67,8 @@ impl ShortcutCommand {
         Self::ToggleInspector,
         Self::ToggleWatchDrawer,
         Self::FocusSearch,
+        Self::ToggleDateTag,
+        Self::NextTip,
         Self::PreviewPlayPause,
         Self::PreviewStepBack,
         Self::PreviewStepForward,
@@ -95,7 +99,9 @@ impl ShortcutCommand {
             | Self::ToggleSettings
             | Self::ToggleInspector
             | Self::ToggleWatchDrawer
-            | Self::FocusSearch => ShortcutScope::Global,
+            | Self::FocusSearch
+            | Self::ToggleDateTag
+            | Self::NextTip => ShortcutScope::Global,
             Self::PreviewPlayPause
             | Self::PreviewStepBack
             | Self::PreviewStepForward
@@ -128,6 +134,8 @@ impl ShortcutCommand {
             Self::ToggleInspector => "Toggle Clip Inspector",
             Self::ToggleWatchDrawer => "Toggle Watch Folder Drawer",
             Self::FocusSearch => "Search Metadata",
+            Self::ToggleDateTag => "Toggle Date Tag on Selected Clip",
+            Self::NextTip => "Show Next Workflow Tip",
             Self::PreviewPlayPause => "Play / Pause",
             Self::PreviewStepBack => "Step Frame Back",
             Self::PreviewStepForward => "Step Frame Forward",
@@ -160,6 +168,8 @@ impl ShortcutCommand {
             Self::ToggleInspector => KeyBinding::primary("i"),
             Self::ToggleWatchDrawer => KeyBinding::primary("w"),
             Self::FocusSearch => KeyBinding::primary("f"),
+            Self::ToggleDateTag => KeyBinding::primary("d"),
+            Self::NextTip => KeyBinding::primary("r"),
             Self::PreviewPlayPause => KeyBinding::plain("space"),
             Self::PreviewStepBack => KeyBinding::plain("left"),
             Self::PreviewStepForward => KeyBinding::plain("right"),

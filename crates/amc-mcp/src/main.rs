@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use amc_core::{
     AppSettings, CommandExtras, CropAspectPreset, CropRect, DcpConfig, ExportPreset,
     FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
@@ -487,6 +489,49 @@ fn tool_definitions() -> Value {
                     "url": { "type": "string", "description": "HTTP(S) video or playlist URL." }
                 },
                 "required": ["url"]
+            }
+        },
+        {
+            "name": "inspect_mxf_essence",
+            "description": "Pure-Rust SMPTE ST 377-1 MXF essence header, JPEG 2000 codestream, MCA audio label, encryption, and DCI peak frame bitrate inspector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Absolute path to an MXF essence file." }
+                },
+                "required": ["input"]
+            }
+        },
+        {
+            "name": "analyze_merge_conformance",
+            "description": "Probes 2 or more media clips and returns Stream Copy compatibility plus per-clip conformance mismatches relative to a reference clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "inputs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered list of media file paths to compare."
+                    },
+                    "reference_index": {
+                        "type": "integer",
+                        "description": "Zero-based index of the reference clip (default 0)."
+                    }
+                },
+                "required": ["inputs"]
+            }
+        },
+        {
+            "name": "cleanup_preview_cache",
+            "description": "Measures or cleans the managed preview/thumbnail cache according to a PreviewCacheCleanupPolicy ('measure', 'purge', 'keep_1_day', 'keep_3_days', 'keep_7_days').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "description": "One of 'measure' (default), 'purge', 'keep_1_day', 'keep_3_days', 'keep_7_days'."
+                    }
+                }
             }
         }
     ])
@@ -1686,6 +1731,104 @@ fn dispatch_tool(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
+        "inspect_mxf_essence" => {
+            let input = args
+                .get("input")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `input`")?;
+            let info = amc_core::inspect_mxf_essence(Path::new(input))
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "kind": info.kind,
+                "asset_uuid": info.asset_uuid,
+                "edit_rate": info.edit_rate,
+                "container_duration": info.container_duration,
+                "stored_width": info.stored_width,
+                "stored_height": info.stored_height,
+                "audio_sample_rate": info.audio_sample_rate,
+                "channel_count": info.channel_count,
+                "quantization_bits": info.quantization_bits,
+                "has_mca_labels": info.has_mca_labels,
+                "is_encrypted": info.is_encrypted,
+                "frame_count": info.frame_count(),
+                "max_frame_size": info.max_frame_size(),
+                "peak_bitrate_bps": info.peak_bitrate_bps(),
+                "first_j2k_frame": info.first_j2k_frame,
+            }))
+        }
+        "analyze_merge_conformance" => {
+            let ffprobe = binaries
+                .ffprobe
+                .as_deref()
+                .ok_or("ffprobe binary not found")?;
+            let inputs = args
+                .get("inputs")
+                .and_then(Value::as_array)
+                .ok_or("Missing required argument `inputs` array")?;
+            if inputs.len() < 2 {
+                return Err("At least 2 input paths are required".into());
+            }
+            let ref_idx = args
+                .get("reference_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let mut clips = Vec::with_capacity(inputs.len());
+            for val in inputs {
+                let p = val
+                    .as_str()
+                    .ok_or("Each entry in `inputs` must be a path string")?;
+                let pb = PathBuf::from(p);
+                let meta = probe_file(ffprobe, &pb).ok();
+                clips.push(MergeClip::from_metadata(
+                    uuid::Uuid::new_v4(),
+                    pb,
+                    TrimPlan::default(),
+                    meta.as_ref(),
+                ));
+            }
+            let compat = amc_core::check_stream_copy_compatibility(&clips);
+            let report = amc_core::analyze_conformance(&clips, ref_idx);
+            Ok(json!({
+                "stream_copy_compatible": compat.is_compatible(),
+                "compatibility_summary": compat.summary(),
+                "conformance_summary": report.summary(),
+                "conforming_count": report.conforming_count(),
+                "non_conforming_count": report.non_conforming_count(),
+                "target": report.target,
+                "clips": report.clips,
+            }))
+        }
+        "cleanup_preview_cache" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("measure");
+            let dir = amc_media::preview_cache_dir();
+            let policy = match mode {
+                "purge" => Some(amc_core::PreviewCacheCleanupPolicy::PurgeOnLaunch),
+                "keep_1_day" => Some(amc_core::PreviewCacheCleanupPolicy::Keep1Day),
+                "keep_3_days" => Some(amc_core::PreviewCacheCleanupPolicy::Keep3Days),
+                "keep_7_days" => Some(amc_core::PreviewCacheCleanupPolicy::Keep7Days),
+                _ => None,
+            };
+            if let Some(pol) = policy {
+                let rep = amc_media::apply_preview_cache_policy(pol);
+                Ok(json!({
+                    "cache_dir": dir,
+                    "policy": pol.label(),
+                    "removed_files": rep.removed_files,
+                    "reclaimed_bytes": rep.reclaimed_bytes,
+                    "remaining_bytes": rep.remaining_bytes,
+                }))
+            } else {
+                let bytes = amc_media::measure_preview_cache_bytes();
+                Ok(json!({
+                    "cache_dir": dir,
+                    "policy": "measure",
+                    "remaining_bytes": bytes,
+                }))
+            }
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -1717,7 +1860,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 30);
 
         // 3. list_presets tool call
         let presets_resp = handle_request(

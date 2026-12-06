@@ -1,6 +1,9 @@
 use crate::binaries::MediaBinaries;
-use amc_core::{ExportPreset, MxfWrapperMode, PresetOptions};
+use amc_core::{ExportPreset, MxfWrapperMode, PresetOptions, PreviewCacheCleanupPolicy};
+use directories::ProjectDirs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime};
 use std::sync::{Mutex, OnceLock};
 
 // ============================================================================
@@ -176,6 +179,117 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     }
 }
 
+// ============================================================================
+// Managed Preview Cache Cleanup Policy (Swift PreviewCacheCleanupPolicy.swift)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewCacheCleanupReport {
+    pub removed_files: usize,
+    pub reclaimed_bytes: u64,
+    pub remaining_bytes: u64,
+}
+
+/// Returns the managed preview/thumbnail/waveform cache directory for Aagedal Media Converter.
+pub fn preview_cache_dir() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("com", "aagedal", "AagedalMediaConverter") {
+        return dirs.cache_dir().join("previews");
+    }
+    std::env::temp_dir().join("aagedal-media-converter-previews")
+}
+
+/// Measures total disk usage in bytes under `dir` (recursively).
+pub fn measure_dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total = total.saturating_add(measure_dir_bytes(&p));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Measures total disk usage in bytes of the managed preview cache.
+pub fn measure_preview_cache_bytes() -> u64 {
+    measure_dir_bytes(&preview_cache_dir())
+}
+
+/// Applies `policy` to a cache directory, deleting files older than the policy window.
+pub fn apply_preview_cache_policy_in_dir(
+    dir: &Path,
+    policy: PreviewCacheCleanupPolicy,
+) -> PreviewCacheCleanupReport {
+    let mut report = PreviewCacheCleanupReport::default();
+    if !dir.is_dir() {
+        return report;
+    }
+    let Some(max_age_secs) = policy.max_age_secs() else {
+        report.remaining_bytes = measure_dir_bytes(dir);
+        return report;
+    };
+
+    let now = SystemTime::now();
+    let cutoff = Duration::from_secs(max_age_secs);
+
+    fn walk_clean(
+        dir: &Path,
+        now: SystemTime,
+        cutoff: Duration,
+        purge_all: bool,
+        report: &mut PreviewCacheCleanupReport,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk_clean(&p, now, cutoff, purge_all, report);
+                let _ = std::fs::remove_dir(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                let size = meta.len();
+                let expired = if purge_all {
+                    true
+                } else {
+                    let ts = meta
+                        .accessed()
+                        .ok()
+                        .or_else(|| meta.modified().ok())
+                        .unwrap_or(now);
+                    now.duration_since(ts).unwrap_or_default() >= cutoff
+                };
+                if expired {
+                    if std::fs::remove_file(&p).is_ok() {
+                        report.removed_files += 1;
+                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(size);
+                    }
+                } else {
+                    report.remaining_bytes = report.remaining_bytes.saturating_add(size);
+                }
+            }
+        }
+    }
+
+    walk_clean(dir, now, cutoff, max_age_secs == 0, &mut report);
+    report
+}
+
+/// Applies the configured `PreviewCacheCleanupPolicy` to the default managed preview cache.
+pub fn apply_preview_cache_policy(policy: PreviewCacheCleanupPolicy) -> PreviewCacheCleanupReport {
+    apply_preview_cache_policy_in_dir(&preview_cache_dir(), policy)
+}
+
+/// Immediately clears all files in the managed preview cache.
+pub fn clear_preview_cache() -> PreviewCacheCleanupReport {
+    apply_preview_cache_policy(PreviewCacheCleanupPolicy::PurgeOnLaunch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +329,26 @@ mod tests {
             ..ffmpeg_only
         };
         assert!(check_conversion_preflight(ExportPreset::XdcamHd422, &rdd9_opts, &with_bmx).is_ok());
+    }
+
+    #[test]
+    fn preview_cache_policy_measures_and_purges_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("thumb1.png"), vec![1u8; 256]).unwrap();
+        std::fs::write(dir.path().join("thumb2.png"), vec![2u8; 512]).unwrap();
+        assert_eq!(measure_dir_bytes(dir.path()), 768);
+
+        let manual = apply_preview_cache_policy_in_dir(dir.path(), PreviewCacheCleanupPolicy::Manual);
+        assert_eq!(manual.removed_files, 0);
+        assert_eq!(manual.remaining_bytes, 768);
+
+        let keep = apply_preview_cache_policy_in_dir(dir.path(), PreviewCacheCleanupPolicy::Keep3Days);
+        assert_eq!(keep.removed_files, 0);
+        assert_eq!(keep.remaining_bytes, 768);
+
+        let purge = apply_preview_cache_policy_in_dir(dir.path(), PreviewCacheCleanupPolicy::PurgeOnLaunch);
+        assert_eq!(purge.removed_files, 2);
+        assert_eq!(purge.reclaimed_bytes, 768);
+        assert_eq!(purge.remaining_bytes, 0);
     }
 }

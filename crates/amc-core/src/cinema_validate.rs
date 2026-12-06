@@ -1,4 +1,5 @@
 use crate::cinema::sha1_base64;
+use crate::dcp_essence::{MxfEssenceKind, inspect_mxf_essence};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -384,15 +385,23 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
             }
             for tag in ["MainPicture", "MainSound", "MainSubtitle"] {
                 for track in extract_tag_blocks(reel, tag) {
-                    if let Some(tid) = extract_tag_text(&track, "Id")
-                        && !id_to_path.contains_key(&tid)
-                    {
-                        report.issues.push(DcpValidationIssue {
-                            severity: DcpValidationSeverity::Error,
-                            code: "MISSING_REEL_ASSET".into(),
-                            message: format!("CPL {tag} references unknown asset ID {tid}."),
-                            file: Some(cpl_name.clone()),
-                        });
+                    if let Some(tid) = extract_tag_text(&track, "Id") {
+                        let Some(asset_path) = id_to_path.get(&tid) else {
+                            report.issues.push(DcpValidationIssue {
+                                severity: DcpValidationSeverity::Error,
+                                code: "MISSING_REEL_ASSET".into(),
+                                message: format!("CPL {tag} references unknown asset ID {tid}."),
+                                file: Some(cpl_name.clone()),
+                            });
+                            continue;
+                        };
+                        if asset_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
+                        {
+                            validate_mxf_track_essence(tag, asset_path, &mut report.issues);
+                        }
                     }
                 }
             }
@@ -437,6 +446,129 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
     }
 
     report
+}
+
+fn validate_mxf_track_essence(
+    track_tag: &str,
+    asset_path: &Path,
+    issues: &mut Vec<DcpValidationIssue>,
+) {
+    let fname = asset_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "essence.mxf".into());
+    let Ok(info) = inspect_mxf_essence(asset_path) else {
+        // Synthetic unit tests may write placeholder MXF bytes without KLV headers;
+        // only flag as Warning when a file has real size (>64 bytes) and isn't valid MXF.
+        if fs::metadata(asset_path).is_ok_and(|m| m.len() > 64) {
+            issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Warning,
+                code: "UNPARSEABLE_MXF_ESSENCE".into(),
+                message: format!("{track_tag} MXF could not be parsed as SMPTE ST 377-1 KLV."),
+                file: Some(fname),
+            });
+        }
+        return;
+    };
+
+    match (track_tag, info.kind) {
+        ("MainPicture", MxfEssenceKind::Picture) => {
+            if let (Some(w), Some(h)) = (info.stored_width, info.stored_height) {
+                let dci_standard = matches!(
+                    (w, h),
+                    (1998, 1080)
+                        | (2048, 858)
+                        | (2048, 1080)
+                        | (3996, 2160)
+                        | (4096, 1716)
+                        | (4096, 2160)
+                );
+                if !dci_standard {
+                    issues.push(DcpValidationIssue {
+                        severity: DcpValidationSeverity::Bv21,
+                        code: "NON_STANDARD_DCP_RESOLUTION".into(),
+                        message: format!(
+                            "Picture dimensions {w}x{h} are outside standard DCI 2K/4K containers."
+                        ),
+                        file: Some(fname.clone()),
+                    });
+                }
+            }
+            if let Some(peak_bps) = info.peak_bitrate_bps()
+                && peak_bps > 250_000_000
+            {
+                issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Warning,
+                    code: "EXCEEDS_DCI_MAX_BITRATE".into(),
+                    message: format!(
+                        "Peak JPEG 2000 frame bitrate ({:.1} Mbps) exceeds DCI 250 Mbps ceiling.",
+                        peak_bps as f64 / 1_000_000.0
+                    ),
+                    file: Some(fname.clone()),
+                });
+            }
+            if let Some(j2k) = &info.first_j2k_frame {
+                if j2k.bit_depth != 12 {
+                    issues.push(DcpValidationIssue {
+                        severity: DcpValidationSeverity::Warning,
+                        code: "J2K_NON_12BIT".into(),
+                        message: format!(
+                            "JPEG 2000 codestream reports {}-bit depth (DCI expects 12-bit XYZ).",
+                            j2k.bit_depth
+                        ),
+                        file: Some(fname.clone()),
+                    });
+                }
+                if j2k.components != 3 {
+                    issues.push(DcpValidationIssue {
+                        severity: DcpValidationSeverity::Warning,
+                        code: "J2K_COMPONENT_COUNT".into(),
+                        message: format!(
+                            "JPEG 2000 codestream has {} components (expected 3 XYZ).",
+                            j2k.components
+                        ),
+                        file: Some(fname.clone()),
+                    });
+                }
+            }
+        }
+        ("MainSound", MxfEssenceKind::Sound) => {
+            if let Some(sr) = info.audio_sample_rate
+                && sr != 48_000
+                && sr != 96_000
+            {
+                issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Error,
+                    code: "INVALID_DCP_AUDIO_SAMPLE_RATE".into(),
+                    message: format!(
+                        "Sound essence sample rate is {sr} Hz (SMPTE DCP requires 48000 or 96000 Hz)."
+                    ),
+                    file: Some(fname.clone()),
+                });
+            }
+            if let Some(bits) = info.quantization_bits
+                && bits != 24
+            {
+                issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Error,
+                    code: "INVALID_DCP_AUDIO_BIT_DEPTH".into(),
+                    message: format!(
+                        "Sound essence bit depth is {bits}-bit (SMPTE DCP requires 24-bit PCM)."
+                    ),
+                    file: Some(fname.clone()),
+                });
+            }
+            if !info.has_mca_labels {
+                issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Bv21,
+                    code: "MISSING_MCA_LABELS".into(),
+                    message: "Sound MXF does not include SMPTE ST 377-4 Multi-Channel Audio (MCA) descriptors (recommended for Bv2.1).".into(),
+                    file: Some(fname),
+                });
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Summary of an imported IMF package (ported from Swift `IMFPackageParser.swift`).

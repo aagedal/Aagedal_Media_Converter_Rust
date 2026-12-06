@@ -8,6 +8,8 @@ pub mod cinema;
 pub mod cinema_validate;
 pub mod command;
 pub mod crop;
+pub mod dcp_color;
+pub mod dcp_essence;
 pub mod downloads;
 pub mod filename;
 pub mod group;
@@ -18,12 +20,14 @@ pub mod marker_export;
 pub mod merge;
 pub mod metadata;
 pub mod metadata_edit;
+pub mod mxf_broadcast;
 pub mod preset;
 pub mod progress;
 pub mod queue;
 pub mod screenshot;
 pub mod settings;
 pub mod shortcuts;
+pub mod spectrum;
 pub mod subtitle_ocr;
 pub mod subtitles;
 pub mod transcription;
@@ -63,6 +67,15 @@ pub use command::{
     resolve_output_path_with_comment, resolve_output_path_with_template, shell_quote_arg,
 };
 pub use crop::{CropAspectPreset, CropRect};
+pub use dcp_color::{
+    DCI_GAMMA, DCI_NORMALIZATION, DEFAULT_LUT_SIZE, REC709_TO_XYZ, SOURCE_GAMMA,
+    dcp_lut_filter_chain, ensure_dcp_lut_file, escape_ffmpeg_filter_path, generate_dcp_cube_lut,
+    rec709_to_dci_xyz_prime,
+};
+pub use dcp_essence::{
+    J2kCodestreamInfo, MxfEssenceError, MxfEssenceInfo, MxfEssenceKind, decode_ber_length,
+    inspect_mxf_essence,
+};
 pub use downloads::{
     DOWNLOAD_HISTORY_MAX_ITEMS, DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem,
     ScheduledDownloadQueue,
@@ -85,9 +98,10 @@ pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
 };
 pub use merge::{
-    MergeClip, MergeCompatibility, MergeMode, MergePlan, MergePlanError, MergeResolution,
-    MergeTransition, StitchingTimeline, TimelineEditHistory, TimelineLocation, TimelineMarker,
-    check_stream_copy_compatibility,
+    ClipConformanceDiff, ConformanceReport, ConformanceTarget, MergeClip, MergeCompatibility,
+    MergeMode, MergePlan, MergePlanError, MergeResolution, MergeTransition, StitchingTimeline,
+    TimelineEditHistory, TimelineLocation, TimelineMarker, analyze_conformance,
+    build_clip_conformance_command, check_stream_copy_compatibility,
 };
 pub use amc_metadata::{
     AscCdl, C2paAction, C2paClaim, C2paData, C2paManifest, C2paSignatureInfo, CameraMetadata,
@@ -102,11 +116,17 @@ pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, render_metadata_plain_text, render_metadata_report_html,
     render_metadata_sidecar, sidecar_path_for, validate_timecode,
 };
+pub use mxf_broadcast::{
+    McaInputStream, McaStandardSoundfield, build_mca_labels_file, compute_mxf_temporal_offsets,
+    renumber_mxf_mpeg2_first_gop,
+};
 pub use subtitles::{SubtitleAttachment, SubtitleBurnStyle, SubtitleMode};
 pub use transcription::{
-    TranscriptFormat, TranscriptSegment, WhisperConfig, WhisperModel, build_ffmpeg_whisper_filter,
-    build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
-    format_srt, format_srt_timestamp, format_txt, format_vtt, format_vtt_timestamp, parse_srt,
+    TranscriptFormat, TranscriptScript, TranscriptSegment, WhisperConfig, WhisperModel,
+    build_ffmpeg_whisper_filter, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args,
+    build_whisper_cpp_args_with_vad, format_srt, format_srt_timestamp, format_srt_wrapped,
+    format_txt, format_vtt, format_vtt_timestamp, format_vtt_wrapped, parse_srt,
+    wrap_subtitle_lines,
 };
 pub use upload::{
     FileZillaServer, RcloneConfig, discover_sidecar_files, parse_filezilla_sitemanager_xml,
@@ -125,10 +145,14 @@ pub use screenshot::{
     ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
 };
 pub use settings::{
-    AppSettings, PostConversionSettings, YtDlpCookieSource, YtDlpQuality, default_capture_dir,
+    AppSettings, CommentSettings, PostConversionSettings, PreviewCacheCleanupPolicy,
+    YtDlpCookieSource, YtDlpQuality, default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope, normalize_key,
+};
+pub use spectrum::{
+    AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,
 };
 pub use subtitle_ocr::{
     BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,

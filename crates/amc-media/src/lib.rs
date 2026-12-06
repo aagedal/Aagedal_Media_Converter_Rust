@@ -31,7 +31,7 @@ pub use binaries::{
 };
 pub use bmx::{
     BmxError, MxfInspectSummary, inspect_mxf, parse_bmx_progress_line, parse_mxf2raw_info,
-    rewrap_mxf_in_place, transwrap_mxf,
+    rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca, transwrap_mxf, transwrap_mxf_with_mca,
 };
 pub use camera_card::{
     CameraCardError, CameraCardScanResult, prepare_p2_shot, probe_card_entries, scan_camera_card,
@@ -46,18 +46,25 @@ pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
 pub use converter::{CancelFlag, ConversionError, ConversionEvent, run_conversion};
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
-pub use merge::{MergeError, run_merge, run_merge_with_bmx};
+pub use merge::{MergeError, run_conformance_merge, run_merge, run_merge_with_bmx};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,
     probe_file_with_bmx,
 };
-pub use screenshot::{ScreenshotError, capture_frame_screenshot, extract_audio_meter_track};
+pub use screenshot::{
+    ScreenshotError, capture_frame_screenshot, extract_audio_meter_track,
+    extract_audio_spectrum_track,
+};
 pub use subtitle_ocr::{
     SubtitleOcrError, SubtitleOcrProgress, SubtitleOcrResult, encode_frame_for_ocr_png,
     list_bitmap_subtitle_tracks, list_tesseract_languages, run_bitmap_subtitle_ocr,
 };
-pub use system::{PowerAssertionGuard, check_conversion_preflight, send_desktop_notification};
+pub use system::{
+    PowerAssertionGuard, PreviewCacheCleanupReport, apply_preview_cache_policy,
+    apply_preview_cache_policy_in_dir, check_conversion_preflight, clear_preview_cache,
+    measure_dir_bytes, measure_preview_cache_bytes, preview_cache_dir, send_desktop_notification,
+};
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
     TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,
