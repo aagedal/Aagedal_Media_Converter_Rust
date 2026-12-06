@@ -1,36 +1,102 @@
 #![recursion_limit = "256"]
 
 use amc_core::{
-    AppSettings, CommandExtras, CropAspectPreset, CropRect, DcpConfig, ExportPreset,
-    FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
-    MergeMode, MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode,
-    NativeWaveformRenderConfig, PresetOptions, RcloneConfig, Rgb, ScreenshotAlphaHandling,
+    AppSettings, CommandExtras, CropAspectPreset, CropRect, DcpConfig, DownloadRequestOptions,
+    DownloadSection, ExportPreset, FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget,
+    MediaAdjustments, MergeClip, MergeMode, MergePlan, MergeResolution, MergeTransition,
+    MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, OutputDestinationSettings,
+    OutputSubfolderMode, PresetOptions, RcloneConfig, Rgb, ScreenshotAlphaHandling,
     ScreenshotFormat, ScreenshotSettings, SubtitleAttachment, SubtitleMode, SubtitleOcrConfig,
     TranscriptFormat, TrimPlan, UploadSidecarFilter, VideoRotation, WaveformColor, WaveformStyle,
-    WhisperConfig,
-    WhisperModel, YtDlpQuality, parse_imf_package, parse_ivf_header_file,
+    WhisperConfig, WhisperModel, YtDlpQuality, assign_speaker_segments_to_words, now_utc_secs,
+    parse_diarization_auto, parse_imf_package, parse_ivf_header_file,
     resolve_output_path_with_template, scan_ivf_frame_records, suggest_non_silent_trim,
     validate_dcp_directory,
 };
 use amc_media::{
-    MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks, analyze_audio_phase,
-    analyze_bitrate, analyze_loudness, capture_frame_screenshot, detect_silence,
-    detect_video_events, ffmpeg_supports_filter, ffmpeg_supports_whisper,
-    find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url, list_bitmap_subtitle_tracks,
-    list_rclone_remotes, measure_video_quality_extended, probe_ffmpeg_capabilities, probe_file,
-    probe_file_native, probe_file_with_bmx, probe_keyframes, render_native_waveform_video,
-    rewrap_mxf_in_place, run_bitmap_subtitle_ocr, run_conversion, run_dcp_package, run_download,
+    CancelFlag, MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks,
+    analyze_audio_phase, analyze_bitrate, analyze_loudness, capture_frame_screenshot,
+    check_conversion_preflight, detect_silence, detect_video_events, ffmpeg_supports_filter,
+    ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url,
+    list_bitmap_subtitle_tracks, list_rclone_remotes, measure_video_quality_extended,
+    probe_ffmpeg_capabilities, probe_file, probe_file_native, probe_file_with_bmx, probe_keyframes,
+    probe_stream_copy_clean_end_cut, render_native_waveform_video, rewrap_mxf_in_place,
+    run_bitmap_subtitle_ocr, run_conversion, run_dcp_package, run_download_routed_with_options,
     run_image_sequence_export, run_imf_package, run_merge, run_rclone_upload_with_sidecars,
     run_transcription, transwrap_mxf,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpJobState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl McpJobState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct McpJobRecord {
+    id: Uuid,
+    input_path: PathBuf,
+    output_path: PathBuf,
+    preset: String,
+    state: McpJobState,
+    progress: f64,
+    speed: Option<String>,
+    eta: Option<String>,
+    warnings: Vec<String>,
+    error: Option<String>,
+    created_at_utc: u64,
+    finished_at_utc: Option<u64>,
+    cancel_flag: CancelFlag,
+}
+
+impl McpJobRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "job_id": self.id.to_string(),
+            "input_path": self.input_path.display().to_string(),
+            "output_path": self.output_path.display().to_string(),
+            "preset": self.preset,
+            "state": self.state.as_str(),
+            "progress": self.progress,
+            "speed": self.speed,
+            "eta": self.eta,
+            "warnings": self.warnings,
+            "error": self.error,
+            "created_at_utc": self.created_at_utc,
+            "finished_at_utc": self.finished_at_utc,
+        })
+    }
+}
+
+static MCP_JOBS: OnceLock<Mutex<HashMap<Uuid, McpJobRecord>>> = OnceLock::new();
+
+fn mcp_jobs() -> &'static Mutex<HashMap<Uuid, McpJobRecord>> {
+    MCP_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn main() {
     let settings = AppSettings::load();
@@ -306,20 +372,23 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "download_url",
-            "description": "Download a video or audio stream from a URL using yt-dlp.",
+            "description": "Download a video or audio stream from a URL using smart-routed yt-dlp-rs / yt-dlp with optional clip section (--download-sections) and --live-from-start.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string" },
                     "output_dir": { "type": "string" },
-                    "quality": { "type": "string", "description": "best, 1080p, 720p, mp3, m4a, or opus" }
+                    "quality": { "type": "string", "description": "best, 1080p, 720p, mp3, m4a, or opus" },
+                    "section_start": { "type": "string", "description": "Optional clip start timestamp (SS, MM:SS, or HH:MM:SS)" },
+                    "section_end": { "type": "string", "description": "Optional clip end timestamp (SS, MM:SS, or HH:MM:SS)" },
+                    "live_from_start": { "type": "boolean", "description": "Record live streams from the beginning (--live-from-start)" }
                 },
                 "required": ["url"]
             }
         },
         {
             "name": "transcribe_media",
-            "description": "Transcribe speech from a media file using local Whisper (built-in FFmpeg af_whisper + Silero VAD or Whisper CLI) with optional wav2vec2 CTC word-level forced alignment.",
+            "description": "Transcribe speech from a media file using local Whisper (built-in FFmpeg af_whisper + Silero VAD or Whisper CLI) with optional multi-track audio selection and wav2vec2 CTC word-level forced alignment.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -330,6 +399,7 @@ fn tool_definitions() -> Value {
                     "language": { "type": "string" },
                     "format": { "type": "string", "description": "srt, vtt, or txt" },
                     "translate_to_english": { "type": "boolean" },
+                    "audio_stream_index": { "type": "integer", "description": "Optional 0-based audio track index (0:a:<n>) for multi-track media" },
                     "vad_enabled": { "type": "boolean", "description": "Enable bundled Silero VAD speech gating (default true)." },
                     "vad_threshold": { "type": "number", "description": "Silero VAD probability threshold 0.05-0.95 (default 0.5)." },
                     "wav2vec2_align": { "type": "boolean", "description": "Run pure-Rust Candle wav2vec2 CTC forced alignment for word-level timestamps." },
@@ -590,17 +660,105 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "format_subtitle_cues",
-            "description": "Re-formats an SRT subtitle text or file into broadcast-grade SRT or WebVTT cues with script-scaled CJK/Latin line lengths, reading-speed timing, balanced 2-line wrapping, and optional speaker attribution ('off', 'dashes', 'names').",
+            "description": "Re-formats an SRT subtitle text or file into broadcast-grade SRT or WebVTT cues with script-scaled CJK/Latin line lengths, reading-speed timing, balanced 2-line wrapping, and optional speaker attribution ('off', 'dashes', 'names') from JSON or RTTM diarization.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "srt_text": { "type": "string", "description": "Inline SRT subtitle text (provide either srt_text or srt_path)" },
                     "srt_path": { "type": "string", "description": "Path to input .srt file" },
+                    "diarization_text": { "type": "string", "description": "Optional inline JSON or NIST RTTM speaker diarization segments" },
+                    "diarization_path": { "type": "string", "description": "Optional path to JSON or NIST RTTM speaker diarization file" },
                     "language": { "type": "string", "description": "Optional ISO language code (e.g. en, ja, zh, ko)" },
                     "max_line_length": { "type": "integer", "description": "Max Latin characters per line (default 42; auto-scaled for CJK)" },
                     "speaker_style": { "type": "string", "description": "off | dashes | names (default: off)" },
                     "format": { "type": "string", "description": "srt | vtt (default: srt)" }
                 }
+            }
+        },
+        {
+            "name": "plan_conversion",
+            "description": "Dry-run planner for a media conversion: resolves output destination (including save_next_to_original/subfolder), probes source metadata, runs preflight checks, and returns the exact FFmpeg command without writing files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string" },
+                    "output_dir": { "type": "string" },
+                    "save_next_to_original": { "type": "boolean", "description": "Save next to source file (overrides settings.output_destination)" },
+                    "subfolder": { "type": "string", "description": "Optional subfolder name when save_next_to_original is true" },
+                    "preset": { "type": "string" },
+                    "trim_start": { "type": "number" },
+                    "trim_end": { "type": "number" },
+                    "crop_aspect": { "type": "string" },
+                    "loudness_target": { "type": "string" },
+                    "two_pass_loudness": { "type": "boolean" },
+                    "rotation": { "type": "integer" },
+                    "speed": { "type": "number" },
+                    "deinterlace": { "type": "boolean" },
+                    "keep_subtitles": { "type": "boolean" },
+                    "overwrite": { "type": "boolean" }
+                },
+                "required": ["input_path"]
+            }
+        },
+        {
+            "name": "submit_conversion",
+            "description": "Starts an asynchronous background conversion job and returns a job_id immediately. Poll with get_job or list_jobs, and cancel with cancel_job.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string" },
+                    "output_dir": { "type": "string" },
+                    "save_next_to_original": { "type": "boolean" },
+                    "subfolder": { "type": "string" },
+                    "preset": { "type": "string" },
+                    "trim_start": { "type": "number" },
+                    "trim_end": { "type": "number" },
+                    "crop_aspect": { "type": "string" },
+                    "loudness_target": { "type": "string" },
+                    "two_pass_loudness": { "type": "boolean" },
+                    "rotation": { "type": "integer" },
+                    "speed": { "type": "number" },
+                    "deinterlace": { "type": "boolean" },
+                    "title": { "type": "string" },
+                    "artist": { "type": "string" },
+                    "comment": { "type": "string" },
+                    "timecode": { "type": "string" },
+                    "subtitle_path": { "type": "string" },
+                    "subtitle_mode": { "type": "string" },
+                    "keep_subtitles": { "type": "boolean" },
+                    "overwrite": { "type": "boolean" }
+                },
+                "required": ["input_path"]
+            }
+        },
+        {
+            "name": "get_job",
+            "description": "Reads the live status, progress fraction, speed, ETA, output path, and any error for an asynchronous conversion job started by submit_conversion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "UUID returned by submit_conversion" }
+                },
+                "required": ["job_id"]
+            }
+        },
+        {
+            "name": "list_jobs",
+            "description": "Lists all asynchronous conversion jobs created in this MCP session, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "cancel_job",
+            "description": "Cancels a running asynchronous conversion job by job_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "UUID returned by submit_conversion" }
+                },
+                "required": ["job_id"]
             }
         }
     ])
@@ -645,6 +803,33 @@ fn parse_crop_aspect(raw: &str) -> Option<CropAspectPreset> {
         "2.39:1" | "2.39" => Some(CropAspectPreset::Ratio239x1),
         _ => None,
     }
+}
+
+fn resolve_mcp_output_dir(
+    args: &Value,
+    input_path: &Path,
+    preset: ExportPreset,
+    settings: &AppSettings,
+) -> PathBuf {
+    if let Some(dir) = args.get("output_dir").and_then(Value::as_str) {
+        return PathBuf::from(dir);
+    }
+    if let Some(save_next) = args.get("save_next_to_original").and_then(Value::as_bool) {
+        let subfolder = args
+            .get("subfolder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let dest = OutputDestinationSettings {
+            save_next_to_original: save_next,
+            use_subfolder: subfolder.is_some(),
+            subfolder_mode: OutputSubfolderMode::CustomName,
+            custom_subfolder_name: subfolder.unwrap_or("Converted").to_string(),
+        };
+        let suffix = preset.file_suffix(&settings.preset_options);
+        return dest.resolve_dir_for_source(input_path, &settings.output_dir, &suffix);
+    }
+    settings.resolved_output_dir_for(input_path, preset)
 }
 
 fn dispatch_tool(
@@ -862,11 +1047,7 @@ fn dispatch_tool(
                 .transpose()?
                 .unwrap_or(settings.default_preset);
 
-            let out_dir = args
-                .get("output_dir")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| settings.output_dir.clone());
+            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
             let overwrite = args
                 .get("overwrite")
                 .and_then(Value::as_bool)
@@ -1091,6 +1272,29 @@ fn dispatch_tool(
             };
             let adjustments_opt = adjustments_val.is_active().then_some(adjustments_val);
 
+            let stream_copy_end_cut = if preset == ExportPreset::StreamCopy
+                && let Some(end) = trim.end
+            {
+                let req_end = end - trim.start.unwrap_or(0.0);
+                if req_end.is_finite() && req_end > 0.0 {
+                    let seek_args = trim
+                        .start
+                        .map(|s| vec!["-ss".to_string(), format!("{s:.3}")])
+                        .unwrap_or_default();
+                    Some(probe_stream_copy_clean_end_cut(
+                        ffmpeg,
+                        &input_path,
+                        &seek_args,
+                        req_end,
+                        &cancel,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let cmd = FfmpegCommandBuilder::build_with_extras(
                 &input_path,
                 &output_path,
@@ -1120,6 +1324,7 @@ fn dispatch_tool(
                         .and_then(|m| m.primary_video())
                         .and_then(|v| v.frame_rate.as_ref())
                         .map(|f| f.as_f64()),
+                    stream_copy_end_cut,
                 },
                 dims,
                 duration,
@@ -1349,10 +1554,9 @@ fn dispatch_tool(
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or("Missing `url`")?;
-            let ytdlp = binaries
-                .yt_dlp
-                .as_deref()
-                .ok_or("yt-dlp binary not found")?;
+            if binaries.yt_dlp.is_none() && binaries.yt_dlp_rs.is_none() {
+                return Err("Neither yt-dlp nor yt-dlp-rs binary was found".into());
+            }
             let out_dir = args
                 .get("output_dir")
                 .and_then(Value::as_str)
@@ -1372,17 +1576,39 @@ fn dispatch_tool(
                     ));
                 }
             };
-            let saved = run_download(
-                ytdlp,
-                binaries.ffmpeg.as_deref(),
+            let section_start = args
+                .get("section_start")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let section_end = args.get("section_end").and_then(Value::as_str).unwrap_or("");
+            let section = DownloadSection::from_text_fields(section_start, section_end)?;
+            let dl_opts = DownloadRequestOptions {
+                section,
+                live_from_start: args
+                    .get("live_from_start")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let (saved, engine) = run_download_routed_with_options(
+                binaries.yt_dlp.as_deref(),
+                binaries.yt_dlp_rs.as_deref(),
+                settings.prefer_ytdlp_rs,
                 url,
                 &out_dir,
                 quality,
+                settings.ytdlp_cookie_source,
+                binaries.ffmpeg.as_deref(),
+                binaries.ffprobe.as_deref(),
+                &dl_opts,
                 cancel,
                 |_| {},
             )
             .map_err(|e| e.to_string())?;
-            Ok(json!({ "status": "done", "path": saved.display().to_string() }))
+            Ok(json!({
+                "status": "done",
+                "engine": engine.label(),
+                "path": saved.display().to_string(),
+            }))
         }
         "transcribe_media" => {
             let input_str = args
@@ -1456,6 +1682,10 @@ fn dispatch_tool(
                     .unwrap_or(settings.whisper_vad_threshold),
                 vad_min_speech_ms: 100,
                 vad_min_silence_ms: 500,
+                audio_stream_index: args
+                    .get("audio_stream_index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
                 wav2vec2_enabled: args
                     .get("wav2vec2_align")
                     .and_then(Value::as_bool)
@@ -2136,7 +2366,25 @@ fn dispatch_tool(
                 speaker_style,
                 ..Default::default()
             };
-            let words = amc_core::words_from_segments(&segs);
+            let mut words = amc_core::words_from_segments(&segs);
+            let diarization_raw = if let Some(txt) =
+                args.get("diarization_text").and_then(Value::as_str)
+            {
+                Some(txt.to_string())
+            } else if let Some(path) = args.get("diarization_path").and_then(Value::as_str) {
+                Some(
+                    std::fs::read_to_string(path)
+                        .map_err(|e| format!("Failed to read diarization file: {e}"))?,
+                )
+            } else {
+                None
+            };
+            let mut speaker_turns = 0usize;
+            if let Some(raw) = diarization_raw {
+                let speaker_segs = parse_diarization_auto(&raw)?;
+                speaker_turns = speaker_segs.len();
+                assign_speaker_segments_to_words(&mut words, &speaker_segs, 0.5);
+            }
             let cues = builder.build_cues(&words);
             let formatted = match fmt {
                 "vtt" => amc_core::SubtitleCueBuilder::format_cues_vtt(&cues),
@@ -2145,9 +2393,459 @@ fn dispatch_tool(
             Ok(json!({
                 "script": format!("{script:?}"),
                 "cue_count": cues.len(),
+                "speaker_turns_applied": speaker_turns,
                 "format": fmt,
                 "output": formatted,
             }))
+        }
+        "plan_conversion" => {
+            let input_str = args
+                .get("input_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `input_path`")?;
+            let input_path = PathBuf::from(input_str);
+            let options = settings.preset_options.clone();
+            let preset = args
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
+                .transpose()?
+                .unwrap_or(settings.default_preset);
+            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
+            let overwrite = args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(settings.overwrite_existing);
+            let meta = binaries
+                .ffprobe
+                .as_deref()
+                .and_then(|p| probe_file(p, &input_path).ok());
+            let dims = meta
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.oriented_dimensions());
+            let duration = meta.as_ref().and_then(|m| m.duration);
+            let trim = TrimPlan::normalized(
+                args.get("trim_start").and_then(Value::as_f64),
+                args.get("trim_end").and_then(Value::as_f64),
+            )
+            .map_err(|e| e.to_string())?;
+            let crop = if let Some(raw_asp) = args.get("crop_aspect").and_then(Value::as_str) {
+                let asp = parse_crop_aspect(raw_asp).ok_or_else(|| {
+                    format!("Unknown crop_aspect `{raw_asp}` (expected 16:9, 9:16, 4:5, 1:1, 4:3, or 2.39:1)")
+                })?;
+                let (w, h) = dims.ok_or("Cannot compute crop_aspect: failed to probe source video dimensions")?;
+                CropRect::centered_for_aspect(w, h, asp)
+            } else {
+                None
+            };
+            let mut loudness = options.loudness.clone();
+            if let Some(lt) = args.get("loudness_target").and_then(Value::as_str) {
+                let parsed = parse_loudness_target(lt)
+                    .ok_or_else(|| format!("Unknown loudness_target `{lt}`"))?;
+                loudness = LoudnessConfig::for_target(parsed);
+            }
+            if let Some(tp) = args.get("two_pass_loudness").and_then(Value::as_bool) {
+                loudness.two_pass = tp;
+            }
+            let rotation = match args.get("rotation").and_then(Value::as_u64) {
+                None | Some(0) => VideoRotation::None,
+                Some(90) => VideoRotation::Clockwise90,
+                Some(180) => VideoRotation::Rotate180,
+                Some(270) => VideoRotation::CounterClockwise90,
+                Some(other) => {
+                    return Err(format!("Invalid `rotation` `{other}` (valid: 0, 90, 180, 270)"));
+                }
+            };
+            let adjustments_val = MediaAdjustments {
+                rotation,
+                speed: args.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
+                deinterlace: args
+                    .get("deinterlace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ..Default::default()
+            };
+            let adjustments_opt = adjustments_val.is_active().then_some(adjustments_val);
+            let output_path = resolve_output_path_with_template(
+                &input_path,
+                &out_dir,
+                preset,
+                &options,
+                &settings.filename_template,
+                None,
+                overwrite,
+            );
+            let preflight_error = check_conversion_preflight(preset, &options, binaries).err();
+            let cmd = FfmpegCommandBuilder::build_with_extras(
+                &input_path,
+                &output_path,
+                preset,
+                &options,
+                &trim,
+                &CommandExtras {
+                    crop: crop.as_ref(),
+                    adjustments: adjustments_opt.as_ref(),
+                    loudness: Some(&loudness),
+                    keep_subtitles: args
+                        .get("keep_subtitles")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(settings.keep_subtitles),
+                    source_attachment_count: meta
+                        .as_ref()
+                        .map(|m| m.ffmpeg_attachment_stream_count())
+                        .filter(|&n| n > 0),
+                    source_fps: meta
+                        .as_ref()
+                        .and_then(|m| m.primary_video())
+                        .and_then(|v| v.frame_rate.as_ref())
+                        .map(|f| f.as_f64()),
+                    ..Default::default()
+                },
+                dims,
+                duration,
+            )
+            .map_err(|e| e.to_string())?;
+            let ffmpeg_bin = binaries
+                .ffmpeg
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or("ffmpeg");
+            Ok(json!({
+                "input_path": input_path.display().to_string(),
+                "output_dir": out_dir.display().to_string(),
+                "output_path": output_path.display().to_string(),
+                "preset": format!("{preset:?}"),
+                "preset_display_name": preset.resolved_display_name(&options),
+                "effective_duration_secs": cmd.effective_duration,
+                "preflight_ok": preflight_error.is_none(),
+                "preflight_error": preflight_error,
+                "ffmpeg_args": cmd.args,
+                "shell_command": cmd.to_shell_string(ffmpeg_bin),
+            }))
+        }
+        "submit_conversion" => {
+            let input_str = args
+                .get("input_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `input_path`")?;
+            let input_path = PathBuf::from(input_str);
+            let ffmpeg = binaries
+                .ffmpeg
+                .clone()
+                .ok_or("ffmpeg binary not found")?;
+            let options = settings.preset_options.clone();
+            let preset = args
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
+                .transpose()?
+                .unwrap_or(settings.default_preset);
+            if let Err(reason) = check_conversion_preflight(preset, &options, binaries) {
+                return Err(format!("Preflight check failed: {reason}"));
+            }
+            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
+            let overwrite = args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(settings.overwrite_existing);
+            let meta = binaries
+                .ffprobe
+                .as_deref()
+                .and_then(|p| probe_file(p, &input_path).ok());
+            let dims = meta
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| v.oriented_dimensions());
+            let duration = meta.as_ref().and_then(|m| m.duration);
+            let trim = TrimPlan::normalized(
+                args.get("trim_start").and_then(Value::as_f64),
+                args.get("trim_end").and_then(Value::as_f64),
+            )
+            .map_err(|e| e.to_string())?;
+            let crop = if let Some(raw_asp) = args.get("crop_aspect").and_then(Value::as_str) {
+                let asp = parse_crop_aspect(raw_asp).ok_or_else(|| {
+                    format!("Unknown crop_aspect `{raw_asp}` (expected 16:9, 9:16, 4:5, 1:1, 4:3, or 2.39:1)")
+                })?;
+                let (w, h) = dims.ok_or("Cannot compute crop_aspect: failed to probe source video dimensions")?;
+                CropRect::centered_for_aspect(w, h, asp)
+            } else {
+                None
+            };
+            let mut loudness = options.loudness.clone();
+            if let Some(lt) = args.get("loudness_target").and_then(Value::as_str) {
+                let parsed = parse_loudness_target(lt)
+                    .ok_or_else(|| format!("Unknown loudness_target `{lt}`"))?;
+                loudness = LoudnessConfig::for_target(parsed);
+            }
+            if let Some(tp) = args.get("two_pass_loudness").and_then(Value::as_bool) {
+                loudness.two_pass = tp;
+            }
+            let meta_edits = MetadataEdits {
+                title: args.get("title").and_then(Value::as_str).map(str::to_string),
+                artist: args.get("artist").and_then(Value::as_str).map(str::to_string),
+                comment: args.get("comment").and_then(Value::as_str).map(str::to_string),
+                timecode_override: args.get("timecode").and_then(Value::as_str).map(str::to_string),
+                ..Default::default()
+            };
+            let meta_edits_opt = (!meta_edits.is_empty()).then_some(meta_edits);
+            let subtitle = if let Some(p) = args.get("subtitle_path").and_then(Value::as_str) {
+                let mut s = SubtitleAttachment::new(PathBuf::from(p));
+                if let Some(m) = args.get("subtitle_mode").and_then(Value::as_str) {
+                    if m.eq_ignore_ascii_case("burn") {
+                        s.mode = SubtitleMode::BurnIn;
+                    } else if m.eq_ignore_ascii_case("mux") {
+                        s.mode = SubtitleMode::SoftMux;
+                    } else {
+                        return Err(format!("Unknown subtitle_mode `{m}` (expected `mux` or `burn`)"));
+                    }
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let rotation = match args.get("rotation").and_then(Value::as_u64) {
+                None | Some(0) => VideoRotation::None,
+                Some(90) => VideoRotation::Clockwise90,
+                Some(180) => VideoRotation::Rotate180,
+                Some(270) => VideoRotation::CounterClockwise90,
+                Some(other) => {
+                    return Err(format!("Invalid `rotation` `{other}` (valid: 0, 90, 180, 270)"));
+                }
+            };
+            let adjustments_val = MediaAdjustments {
+                rotation,
+                speed: args.get("speed").and_then(Value::as_f64).unwrap_or(1.0),
+                deinterlace: args
+                    .get("deinterlace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ..Default::default()
+            };
+            let adjustments_opt = adjustments_val.is_active().then_some(adjustments_val);
+            let keep_subtitles = args
+                .get("keep_subtitles")
+                .and_then(Value::as_bool)
+                .unwrap_or(settings.keep_subtitles);
+            let comment = args.get("comment").and_then(Value::as_str).map(str::to_string);
+            let output_path = resolve_output_path_with_template(
+                &input_path,
+                &out_dir,
+                preset,
+                &options,
+                &settings.filename_template,
+                None,
+                overwrite,
+            );
+
+            let job_id = Uuid::new_v4();
+            let job_cancel = Arc::new(AtomicBool::new(false));
+            let record = McpJobRecord {
+                id: job_id,
+                input_path: input_path.clone(),
+                output_path: output_path.clone(),
+                preset: format!("{preset:?}"),
+                state: McpJobState::Queued,
+                progress: 0.0,
+                speed: None,
+                eta: None,
+                warnings: Vec::new(),
+                error: None,
+                created_at_utc: now_utc_secs(),
+                finished_at_utc: None,
+                cancel_flag: job_cancel.clone(),
+            };
+            let initial_json = record.to_json();
+            if let Ok(mut guard) = mcp_jobs().lock() {
+                guard.insert(job_id, record);
+            }
+
+            let bmx_bin = binaries.bmxtranswrap.clone();
+            std::thread::spawn(move || {
+                if let Ok(mut guard) = mcp_jobs().lock()
+                    && let Some(rec) = guard.get_mut(&job_id)
+                    && rec.state == McpJobState::Queued
+                {
+                    rec.state = McpJobState::Running;
+                }
+                let mut warnings = Vec::new();
+                let measured = if loudness.is_enabled() && loudness.two_pass {
+                    match analyze_loudness(&ffmpeg, &input_path, &loudness, Some(&trim), job_cancel.clone()) {
+                        Ok(m) => Some(m),
+                        Err(err) => {
+                            warnings.push(format!("Pass-1 loudness failed ({err}); used single-pass."));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let stream_copy_end_cut = if preset == ExportPreset::StreamCopy
+                    && let Some(end) = trim.end
+                {
+                    let req_end = end - trim.start.unwrap_or(0.0);
+                    if req_end.is_finite() && req_end > 0.0 {
+                        let seek_args = trim
+                            .start
+                            .map(|s| vec!["-ss".to_string(), format!("{s:.3}")])
+                            .unwrap_or_default();
+                        Some(probe_stream_copy_clean_end_cut(
+                            &ffmpeg,
+                            &input_path,
+                            &seek_args,
+                            req_end,
+                            &job_cancel,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let build_res = FfmpegCommandBuilder::build_with_extras(
+                    &input_path,
+                    &output_path,
+                    preset,
+                    &options,
+                    &trim,
+                    &CommandExtras {
+                        crop: crop.as_ref(),
+                        adjustments: adjustments_opt.as_ref(),
+                        loudness: Some(&loudness),
+                        loudness_measurement: measured.as_ref(),
+                        metadata_edits: meta_edits_opt.as_ref(),
+                        comment: comment.as_deref(),
+                        subtitle: subtitle.as_ref(),
+                        keep_subtitles,
+                        source_attachment_count: meta
+                            .as_ref()
+                            .map(|m| m.ffmpeg_attachment_stream_count())
+                            .filter(|&n| n > 0),
+                        source_fps: meta
+                            .as_ref()
+                            .and_then(|m| m.primary_video())
+                            .and_then(|v| v.frame_rate.as_ref())
+                            .map(|f| f.as_f64()),
+                        stream_copy_end_cut,
+                        ..Default::default()
+                    },
+                    dims,
+                    duration,
+                );
+                let run_res: Result<PathBuf, String> = match build_res {
+                    Err(e) => Err(e.to_string()),
+                    Ok(cmd) => match run_conversion(&ffmpeg, &cmd, job_cancel.clone(), |p| {
+                        if let Ok(mut guard) = mcp_jobs().lock()
+                            && let Some(rec) = guard.get_mut(&job_id)
+                        {
+                            rec.progress = p.fraction;
+                            rec.speed = p.speed_label();
+                            rec.eta = p.eta_label();
+                        }
+                    }) {
+                        Ok(()) => {
+                            let mut final_out = output_path;
+                            let is_mxf = final_out
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
+                            if is_mxf
+                                && let Some(clip_type) = options.mxf_wrapper.bmx_type_for_preset(preset)
+                                && let Some(bmx_exe) = bmx_bin.as_deref()
+                            {
+                                let tc = meta_edits_opt.as_ref().and_then(|e| e.timecode_override.as_deref());
+                                let clip_name = meta_edits_opt.as_ref().and_then(|e| e.title.as_deref());
+                                match rewrap_mxf_in_place(bmx_exe, &final_out, clip_type, tc, clip_name, job_cancel.clone(), |_| {}) {
+                                    Ok(p) => final_out = p,
+                                    Err(err) if options.mxf_wrapper != MxfWrapperMode::AutoBmx => {
+                                        return {
+                                            if let Ok(mut guard) = mcp_jobs().lock()
+                                                && let Some(rec) = guard.get_mut(&job_id)
+                                            {
+                                                rec.state = McpJobState::Failed;
+                                                rec.error = Some(err.to_string());
+                                                rec.finished_at_utc = Some(now_utc_secs());
+                                            }
+                                        };
+                                    }
+                                    Err(err) => warnings.push(format!("bmxtranswrap failed ({err}); kept FFmpeg MXF.")),
+                                }
+                            }
+                            Ok(final_out)
+                        }
+                        Err(amc_media::ConversionError::Cancelled) => Err("__CANCELLED__".into()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                };
+
+                if let Ok(mut guard) = mcp_jobs().lock()
+                    && let Some(rec) = guard.get_mut(&job_id)
+                {
+                    rec.warnings = warnings;
+                    rec.finished_at_utc = Some(now_utc_secs());
+                    match run_res {
+                        Ok(final_path) => {
+                            rec.output_path = final_path;
+                            rec.progress = 1.0;
+                            rec.eta = None;
+                            rec.state = McpJobState::Done;
+                        }
+                        Err(msg) if msg == "__CANCELLED__" => {
+                            rec.state = McpJobState::Cancelled;
+                            rec.eta = None;
+                        }
+                        Err(err) => {
+                            rec.state = McpJobState::Failed;
+                            rec.error = Some(err);
+                            rec.eta = None;
+                        }
+                    }
+                }
+            });
+
+            Ok(initial_json)
+        }
+        "get_job" => {
+            let raw_id = args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `job_id`")?;
+            let id = Uuid::parse_str(raw_id).map_err(|_| format!("Invalid job_id `{raw_id}`"))?;
+            let guard = mcp_jobs()
+                .lock()
+                .map_err(|_| "Job registry lock poisoned".to_string())?;
+            let rec = guard
+                .get(&id)
+                .ok_or_else(|| format!("Unknown job_id `{raw_id}`"))?;
+            Ok(rec.to_json())
+        }
+        "list_jobs" => {
+            let guard = mcp_jobs()
+                .lock()
+                .map_err(|_| "Job registry lock poisoned".to_string())?;
+            let mut records: Vec<&McpJobRecord> = guard.values().collect();
+            records.sort_by_key(|a| std::cmp::Reverse(a.created_at_utc));
+            let jobs: Vec<Value> = records.into_iter().map(McpJobRecord::to_json).collect();
+            Ok(json!({ "count": jobs.len(), "jobs": jobs }))
+        }
+        "cancel_job" => {
+            let raw_id = args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `job_id`")?;
+            let id = Uuid::parse_str(raw_id).map_err(|_| format!("Invalid job_id `{raw_id}`"))?;
+            let mut guard = mcp_jobs()
+                .lock()
+                .map_err(|_| "Job registry lock poisoned".to_string())?;
+            let rec = guard
+                .get_mut(&id)
+                .ok_or_else(|| format!("Unknown job_id `{raw_id}`"))?;
+            if matches!(rec.state, McpJobState::Queued | McpJobState::Running) {
+                rec.cancel_flag.store(true, Ordering::Relaxed);
+                rec.state = McpJobState::Cancelled;
+                rec.finished_at_utc = Some(now_utc_secs());
+            }
+            Ok(rec.to_json())
         }
         other => Err(format!("Unknown tool: {other}")),
     }
@@ -2180,7 +2878,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 35);
+        assert_eq!(tools.len(), 40);
 
         // 2b. diagnose_tools + route_download_url + format_subtitle_cues
         let diag_resp = handle_request(
@@ -2217,7 +2915,9 @@ mod tests {
                 "params": {
                     "name": "format_subtitle_cues",
                     "arguments": {
-                        "srt_text": "1\n00:00:00,000 --> 00:00:02,000\nHello world from broadcast subtitle cue builder!\n",
+                        "srt_text": "1\n00:00:00,000 --> 00:00:01,000\nAre you ready?\n\n2\n00:00:01,100 --> 00:00:02,000\nYes let us go.\n",
+                        "diarization_text": "{\"segments\":[{\"start\":0.0,\"end\":1.0,\"speaker\":0},{\"start\":1.05,\"end\":2.1,\"speaker\":1}]}",
+                        "speaker_style": "dashes",
                         "format": "vtt"
                     }
                 }
@@ -2227,6 +2927,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cue_resp["result"]["isError"], false);
+        let cue_payload: Value =
+            serde_json::from_str(cue_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(cue_payload["speaker_turns_applied"], 2);
+        assert!(cue_payload["output"].as_str().unwrap().contains("– "));
 
         // 3. list_presets tool call
         let presets_resp = handle_request(
@@ -2415,5 +3120,102 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev_resp["result"]["isError"], false);
+
+        // 9. plan_conversion (with save_next_to_original + subfolder) & async job lifecycle
+        let plan_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_conversion",
+                    "arguments": {
+                        "input_path": src.to_string_lossy(),
+                        "save_next_to_original": true,
+                        "subfolder": "Exports",
+                        "preset": "H264",
+                        "overwrite": true
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(plan_resp["result"]["isError"], false);
+        let plan_json: Value =
+            serde_json::from_str(plan_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(plan_json["preflight_ok"], true);
+        assert!(plan_json["output_dir"].as_str().unwrap().ends_with("Exports"));
+        assert!(plan_json["shell_command"].as_str().unwrap().contains("libx264"));
+
+        let submit_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_conversion",
+                    "arguments": {
+                        "input_path": src.to_string_lossy(),
+                        "save_next_to_original": true,
+                        "subfolder": "AsyncExports",
+                        "preset": "H264",
+                        "overwrite": true
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(submit_resp["result"]["isError"], false);
+        let submit_json: Value =
+            serde_json::from_str(submit_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let job_id = submit_json["job_id"].as_str().unwrap().to_string();
+
+        let list_jobs_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "list_jobs", "arguments": {} }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(list_jobs_resp["result"]["isError"], false);
+
+        // Poll get_job until completion (1s test clip encodes in < 2s)
+        let mut final_state = String::new();
+        let mut final_out = String::new();
+        for _ in 0..100 {
+            let job_resp = handle_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "tools/call",
+                    "params": { "name": "get_job", "arguments": { "job_id": job_id } }
+                }),
+                &settings,
+                &binaries,
+            )
+            .unwrap();
+            assert_eq!(job_resp["result"]["isError"], false);
+            let j: Value =
+                serde_json::from_str(job_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            final_state = j["state"].as_str().unwrap_or("").to_string();
+            final_out = j["output_path"].as_str().unwrap_or("").to_string();
+            if final_state == "done" || final_state == "failed" || final_state == "cancelled" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(final_state, "done");
+        assert!(Path::new(&final_out).is_file());
     }
 }

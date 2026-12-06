@@ -1,8 +1,9 @@
 use crate::binaries::probe_tool_version;
 use crate::converter::CancelFlag;
 use amc_core::{
-    YtDlpCookieSource, YtDlpDownloadOptions, YtDlpEngine, YtDlpEngineFailureMemory,
-    YtDlpOperation, YtDlpPreviewStream, YtDlpQuality, decide_ytdlp_engine, ytdlp_leftover_stem,
+    DownloadRequestOptions, YtDlpCookieSource, YtDlpDownloadOptions, YtDlpEngine,
+    YtDlpEngineFailureMemory, YtDlpOperation, YtDlpPreviewStream, YtDlpQuality,
+    decide_ytdlp_engine, ytdlp_leftover_stem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -313,6 +314,39 @@ pub fn build_ytdlp_args_with_cookies(
     args
 }
 
+/// Builds `yt-dlp` CLI arguments with optional browser cookie extraction,
+/// clip section (`--download-sections`), and `--live-from-start`.
+pub fn build_ytdlp_args_with_options(
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    ffmpeg_path: Option<&Path>,
+    options: &DownloadRequestOptions,
+) -> Vec<String> {
+    let mut args = build_ytdlp_args_with_cookies(
+        url,
+        download_dir,
+        quality,
+        cookie_source,
+        ffmpeg_path,
+    );
+    // Insert modifiers right before the `"--", url` tail.
+    let insert_at = args.len().saturating_sub(2);
+    let mut extra: Vec<String> = Vec::new();
+    if let Some(section_arg) = options.section.as_ref().and_then(|s| s.ytdlp_section_arg()) {
+        extra.push("--download-sections".into());
+        extra.push(section_arg);
+    }
+    if options.live_from_start {
+        extra.push("--live-from-start".into());
+    }
+    if !extra.is_empty() {
+        args.splice(insert_at..insert_at, extra);
+    }
+    args
+}
+
 /// Parses a single stdout line from `yt-dlp --newline --progress`.
 pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtDlpProgress> {
     let trimmed = line.trim();
@@ -397,6 +431,34 @@ pub fn run_download_with_cookies<F>(
     quality: YtDlpQuality,
     cookie_source: YtDlpCookieSource,
     cancel: CancelFlag,
+    on_progress: F,
+) -> Result<PathBuf, YtDlpError>
+where
+    F: FnMut(YtDlpProgress),
+{
+    run_download_with_options(
+        ytdlp_path,
+        ffmpeg_path,
+        url,
+        download_dir,
+        quality,
+        cookie_source,
+        &DownloadRequestOptions::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_download_with_options<F>(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    options: &DownloadRequestOptions,
+    cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<PathBuf, YtDlpError>
 where
@@ -412,12 +474,13 @@ where
     }
 
     std::fs::create_dir_all(download_dir)?;
-    let args = build_ytdlp_args_with_cookies(
+    let args = build_ytdlp_args_with_options(
         clean_url,
         download_dir,
         quality,
         cookie_source,
         ffmpeg_path,
+        options,
     );
 
     let mut child = Command::new(ytdlp_path)
@@ -636,6 +699,42 @@ pub fn run_download_routed<F>(
     ffmpeg_path: Option<&Path>,
     ffprobe_path: Option<&Path>,
     cancel: CancelFlag,
+    on_progress: F,
+) -> Result<(PathBuf, YtDlpEngine), YtDlpError>
+where
+    F: FnMut(YtDlpProgress),
+{
+    run_download_routed_with_options(
+        ytdlp_path,
+        ytdlp_rs_path,
+        prefer_rs,
+        url,
+        download_dir,
+        quality,
+        cookie_source,
+        ffmpeg_path,
+        ffprobe_path,
+        &DownloadRequestOptions::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+/// Runs a download with clip-section and live-from-start options, routing between
+/// `yt-dlp-rs` and `yt-dlp` and automatically falling back on failure.
+#[allow(clippy::too_many_arguments)]
+pub fn run_download_routed_with_options<F>(
+    ytdlp_path: Option<&Path>,
+    ytdlp_rs_path: Option<&Path>,
+    prefer_rs: bool,
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    ffmpeg_path: Option<&Path>,
+    ffprobe_path: Option<&Path>,
+    options: &DownloadRequestOptions,
+    cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<(PathBuf, YtDlpEngine), YtDlpError>
 where
@@ -648,12 +747,17 @@ where
         quality,
         YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
     );
+    let has_section = options
+        .section
+        .as_ref()
+        .and_then(|s| s.ytdlp_section_arg())
+        .is_some();
     let decision = decide_ytdlp_engine(
         url,
         YtDlpOperation::Download(YtDlpDownloadOptions {
-            section: false,
+            section: has_section,
             audio_only,
-            live_from_start: false,
+            live_from_start: options.live_from_start,
             has_ffmpeg: ffmpeg_path.is_some(),
             has_ffprobe: ffprobe_path.is_some(),
         }),
@@ -666,13 +770,14 @@ where
         && let Some(rs_bin) = ytdlp_rs_path
     {
         let preexisting = snapshot_download_dir(download_dir);
-        match run_download_with_cookies(
+        match run_download_with_options(
             rs_bin,
             ffmpeg_path,
             url,
             download_dir,
             quality,
             cookie_source,
+            options,
             Arc::clone(&cancel),
             &mut on_progress,
         ) {
@@ -700,13 +805,14 @@ where
     } else {
         YtDlpEngine::YtDlpRs
     };
-    let path = run_download_with_cookies(
+    let path = run_download_with_options(
         bin,
         ffmpeg_path,
         url,
         download_dir,
         quality,
         cookie_source,
+        options,
         cancel,
         on_progress,
     )?;
@@ -757,6 +863,32 @@ mod tests {
         assert!(args.contains(&"--ffmpeg-location".to_string()));
         assert!(args.contains(&"/usr/bin".to_string()));
         assert!(args.iter().any(|a| a.contains("height<=1080")));
+
+        let opts = DownloadRequestOptions {
+            section: Some(amc_core::DownloadSection {
+                start_secs: Some(30.0),
+                end_secs: Some(95.5),
+            }),
+            live_from_start: true,
+        };
+        let sec_args = build_ytdlp_args_with_options(
+            "https://example.com/watch?v=1",
+            Path::new("/tmp/dl"),
+            YtDlpQuality::Best,
+            YtDlpCookieSource::None,
+            None,
+            &opts,
+        );
+        let idx_sec = sec_args
+            .iter()
+            .position(|a| a == "--download-sections")
+            .expect("--download-sections present");
+        assert_eq!(sec_args[idx_sec + 1], "*00:00:30-00:01:35.500");
+        assert!(sec_args.contains(&"--live-from-start".to_string()));
+        assert_eq!(
+            sec_args[sec_args.len() - 2..],
+            ["--".to_string(), "https://example.com/watch?v=1".to_string()]
+        );
     }
 
     #[test]

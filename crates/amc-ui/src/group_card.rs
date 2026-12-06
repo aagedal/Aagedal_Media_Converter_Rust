@@ -36,6 +36,7 @@ pub struct GroupCardCallbacks {
     pub on_drop_external_paths: GroupDropPathsAction,
     // Child item actions when expanded
     pub on_child_preview: GroupItemAction,
+    pub on_child_reset: GroupItemAction,
     pub on_child_extract: GroupItemAction,
     pub on_child_remove: GroupItemAction,
     pub on_child_move: GroupMoveItemAction,
@@ -175,6 +176,7 @@ pub fn render_group_card(
     let on_drop_queue_card = callbacks.on_drop_queue_card;
     let on_drop_external_paths = callbacks.on_drop_external_paths;
     let on_child_preview = callbacks.on_child_preview;
+    let on_child_reset = callbacks.on_child_reset;
     let on_child_extract = callbacks.on_child_extract;
     let on_child_remove = callbacks.on_child_remove;
     let on_child_move = callbacks.on_child_move;
@@ -680,6 +682,8 @@ pub fn render_group_card(
                         let on_rm = on_child_remove.clone();
                         let on_mv = on_child_move.clone();
                         let on_rev = on_child_reveal.clone();
+                        let on_crst = on_child_reset.clone();
+                        let child_can_reset = child.status.is_terminal() && !group.concat_enabled;
 
                         let mut parts = Vec::new();
                         if let Some(meta) = &child.metadata {
@@ -805,6 +809,19 @@ pub fn render_group_card(
                                             .label("Folder")
                                             .on_click(move |_, window, cx| {
                                                 on_rev_c(gid, cid, window, cx);
+                                            }),
+                                        )
+                                    })
+                                    .when(child_can_reset, |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "gchild-rst-{cid}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset")
+                                            .on_click(move |_, window, cx| {
+                                                on_crst(gid, cid, window, cx);
                                             }),
                                         )
                                     })

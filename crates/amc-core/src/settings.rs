@@ -307,9 +307,136 @@ impl PackageMetadataSettings {
     ];
 }
 
+/// Subfolder naming mode when saving outputs next to the original source file.
+/// Ported from Swift `OutputDestinationSettings` (`ConversionPreparationSettings.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OutputSubfolderMode {
+    #[default]
+    CustomName,
+    PresetSuffix,
+}
+
+impl OutputSubfolderMode {
+    pub const ALL: &'static [Self] = &[Self::CustomName, Self::PresetSuffix];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CustomName => "Custom Subfolder",
+            Self::PresetSuffix => "Preset Suffix",
+        }
+    }
+}
+
+/// Output destination policy controlling whether encoded files go into the global
+/// output folder or next to each source file (with an optional subfolder).
+/// Ported from Swift `OutputDestinationSettings` (`ConversionPreparationSettings.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDestinationSettings {
+    #[serde(default)]
+    pub save_next_to_original: bool,
+    #[serde(default)]
+    pub use_subfolder: bool,
+    #[serde(default)]
+    pub subfolder_mode: OutputSubfolderMode,
+    #[serde(default = "default_output_subfolder_name")]
+    pub custom_subfolder_name: String,
+}
+
+fn default_output_subfolder_name() -> String {
+    "Converted".to_string()
+}
+
+impl Default for OutputDestinationSettings {
+    fn default() -> Self {
+        Self {
+            save_next_to_original: false,
+            use_subfolder: false,
+            subfolder_mode: OutputSubfolderMode::CustomName,
+            custom_subfolder_name: default_output_subfolder_name(),
+        }
+    }
+}
+
+impl OutputDestinationSettings {
+    /// Sidecar filename extension storing the original P2 card root next to cached rewraps.
+    pub const P2_CARD_ROOT_MARKER_EXT: &'static str = "amc-p2-card-root";
+
+    /// Resolves the output directory for a single source file.
+    ///
+    /// When `save_next_to_original` is disabled, returns `default_output_dir`.
+    /// When enabled, saves in the source's parent folder (or the original P2 card root
+    /// if a `.amc-p2-card-root` pointer exists next to a cached P2 rewrap), optionally
+    /// appending a sanitized subfolder.
+    pub fn resolve_dir_for_source(
+        &self,
+        source: &std::path::Path,
+        default_output_dir: &std::path::Path,
+        preset_suffix: &str,
+    ) -> PathBuf {
+        if !self.save_next_to_original {
+            return default_output_dir.to_path_buf();
+        }
+        let base_dir = Self::resolve_p2_card_root(source)
+            .or_else(|| {
+                source
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+            })
+            .unwrap_or_else(|| default_output_dir.to_path_buf());
+
+        if !self.use_subfolder {
+            return base_dir;
+        }
+        let raw_sub = match self.subfolder_mode {
+            OutputSubfolderMode::PresetSuffix => preset_suffix.trim_start_matches('_'),
+            OutputSubfolderMode::CustomName => self.custom_subfolder_name.trim(),
+        };
+        let sanitized = sanitize_subfolder_name(raw_sub);
+        if sanitized.is_empty() {
+            base_dir
+        } else {
+            base_dir.join(sanitized)
+        }
+    }
+
+    fn resolve_p2_card_root(source: &std::path::Path) -> Option<PathBuf> {
+        let mut marker_os = source.as_os_str().to_os_string();
+        marker_os.push(".");
+        marker_os.push(Self::P2_CARD_ROOT_MARKER_EXT);
+        let marker = PathBuf::from(marker_os);
+        let raw = fs::read_to_string(&marker).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+}
+
+fn sanitize_subfolder_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '\0' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub output_dir: PathBuf,
+    #[serde(default)]
+    pub output_destination: OutputDestinationSettings,
     #[serde(default = "default_download_dir")]
     pub download_dir: PathBuf,
     #[serde(default = "default_filename_template")]
@@ -443,6 +570,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             output_dir: default_output_dir(),
+            output_destination: OutputDestinationSettings::default(),
             download_dir: default_download_dir(),
             filename_template: default_filename_template(),
             default_preset: ExportPreset::H264,
@@ -527,6 +655,14 @@ impl AppSettings {
         fs::write(path, encoded)
     }
 
+    /// Resolves the output directory for a source clip, honoring "Save Next to Original"
+    /// and optional subfolder settings.
+    pub fn resolved_output_dir_for(&self, source: &std::path::Path, preset: ExportPreset) -> PathBuf {
+        let suffix = preset.file_suffix(&self.preset_options);
+        self.output_destination
+            .resolve_dir_for_source(source, &self.output_dir, &suffix)
+    }
+
     /// Exports a portable JSON settings snapshot (Swift `SettingsSnapshot.swift`).
     pub fn export_snapshot_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
@@ -573,4 +709,69 @@ pub fn default_capture_dir() -> PathBuf {
         return user_dirs.home_dir().join("Aagedal Screen Captures");
     }
     PathBuf::from("./captures")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_destination_resolves_default_next_to_source_and_subfolders() {
+        let default_dir = PathBuf::from("/exports/default");
+        let source = PathBuf::from("/media/shoot_day1/A001C001.MOV");
+
+        let mut dest = OutputDestinationSettings::default();
+        assert_eq!(
+            dest.resolve_dir_for_source(&source, &default_dir, "_h264"),
+            default_dir
+        );
+
+        dest.save_next_to_original = true;
+        assert_eq!(
+            dest.resolve_dir_for_source(&source, &default_dir, "_h264"),
+            PathBuf::from("/media/shoot_day1")
+        );
+
+        dest.use_subfolder = true;
+        dest.subfolder_mode = OutputSubfolderMode::CustomName;
+        dest.custom_subfolder_name = "Proxies".to_string();
+        assert_eq!(
+            dest.resolve_dir_for_source(&source, &default_dir, "_h264"),
+            PathBuf::from("/media/shoot_day1/Proxies")
+        );
+
+        dest.subfolder_mode = OutputSubfolderMode::PresetSuffix;
+        assert_eq!(
+            dest.resolve_dir_for_source(&source, &default_dir, "_prores"),
+            PathBuf::from("/media/shoot_day1/prores")
+        );
+
+        // Path traversal characters in custom subfolder are safely neutralized
+        dest.subfolder_mode = OutputSubfolderMode::CustomName;
+        dest.custom_subfolder_name = "../escape/me".to_string();
+        let resolved = dest.resolve_dir_for_source(&source, &default_dir, "_h264");
+        assert_eq!(resolved.parent(), Some(std::path::Path::new("/media/shoot_day1")));
+    }
+
+    #[test]
+    fn output_destination_resolves_p2_card_root_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rewrap = tmp.path().join("P2-0001AA-1.mxf");
+        fs::write(&rewrap, b"fake").unwrap();
+        let mut marker_os = rewrap.as_os_str().to_os_string();
+        marker_os.push(".");
+        marker_os.push(OutputDestinationSettings::P2_CARD_ROOT_MARKER_EXT);
+        fs::write(PathBuf::from(marker_os), "/mnt/cards/P2_ROLL_01\n").unwrap();
+
+        let dest = OutputDestinationSettings {
+            save_next_to_original: true,
+            use_subfolder: true,
+            subfolder_mode: OutputSubfolderMode::PresetSuffix,
+            custom_subfolder_name: "Converted".into(),
+        };
+        assert_eq!(
+            dest.resolve_dir_for_source(&rewrap, std::path::Path::new("/fallback"), "_prores"),
+            PathBuf::from("/mnt/cards/P2_ROLL_01/prores")
+        );
+    }
 }

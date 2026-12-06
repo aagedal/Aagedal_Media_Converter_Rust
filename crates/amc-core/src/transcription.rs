@@ -119,6 +119,9 @@ pub struct WhisperConfig {
     /// Maximum Latin characters per subtitle line (auto-scaled for CJK; default `42`).
     #[serde(default = "default_max_line_length")]
     pub max_line_length: usize,
+    /// Optional 0-based audio track index (`0:a:<n>`) for multi-track media. `None` uses default audio track.
+    #[serde(default)]
+    pub audio_stream_index: Option<usize>,
 }
 
 fn default_max_line_length() -> usize {
@@ -158,6 +161,7 @@ impl Default for WhisperConfig {
             wav2vec2_model_dir: None,
             speaker_style: SubtitleSpeakerStyle::Off,
             max_line_length: 42,
+            audio_stream_index: None,
         }
     }
 }
@@ -829,6 +833,166 @@ pub fn words_from_segments(segments: &[TranscriptSegment]) -> Vec<TranscriptWord
     out
 }
 
+/// A speaker turn interval produced by diarization (NeMo/Sortformer JSON or NIST RTTM).
+/// Ported from Swift `SpeakerSegment` (`SpeakerDiarizer.swift`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerSegment {
+    pub start: f64,
+    pub end: f64,
+    pub speaker: usize,
+}
+
+/// Parses speaker diarization JSON (`{"segments":[{"start":s,"end":e,"speaker":n}]}` or array of
+/// segment objects where `speaker` may be an integer or a string label like `"SPEAKER_00"`).
+/// Ported from Swift `SpeakerDiarizer.parse`.
+pub fn parse_diarization_json(raw: &str) -> Result<Vec<SpeakerSegment>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid diarization JSON: {e}"))?;
+    let items = if let Some(arr) = val.get("segments").and_then(serde_json::Value::as_array) {
+        arr
+    } else if let Some(arr) = val.as_array() {
+        arr
+    } else {
+        return Err("Diarization JSON must contain a `segments` array or top-level array.".into());
+    };
+
+    let mut label_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut next_label_id = 0usize;
+    let mut out = Vec::with_capacity(items.len());
+
+    for item in items {
+        let Some(start) = item.get("start").and_then(serde_json::Value::as_f64) else {
+            continue;
+        };
+        let Some(end) = item.get("end").and_then(serde_json::Value::as_f64) else {
+            continue;
+        };
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            continue;
+        }
+        let speaker = if let Some(n) = item.get("speaker").and_then(serde_json::Value::as_u64) {
+            n as usize
+        } else if let Some(s) = item.get("speaker").and_then(serde_json::Value::as_str) {
+            let key = s.trim().to_string();
+            *label_map.entry(key).or_insert_with(|| {
+                let id = next_label_id;
+                next_label_id += 1;
+                id
+            })
+        } else {
+            continue;
+        };
+        out.push(SpeakerSegment {
+            start: start.max(0.0),
+            end,
+            speaker,
+        });
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(out)
+}
+
+/// Parses NIST RTTM speaker diarization lines:
+/// `SPEAKER <file> <chnl> <tbeg> <tdur> <ortho> <stype> <name> <conf> <slat>`
+pub fn parse_diarization_rttm(raw: &str) -> Vec<SpeakerSegment> {
+    let mut label_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut next_id = 0usize;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 8 || !cols[0].eq_ignore_ascii_case("SPEAKER") {
+            continue;
+        }
+        let Ok(start) = cols[3].parse::<f64>() else {
+            continue;
+        };
+        let Ok(dur) = cols[4].parse::<f64>() else {
+            continue;
+        };
+        if !start.is_finite() || !dur.is_finite() || dur <= 0.0 {
+            continue;
+        }
+        let spk_key = cols[7].to_string();
+        let speaker = *label_map.entry(spk_key).or_insert_with(|| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        out.push(SpeakerSegment {
+            start: start.max(0.0),
+            end: start.max(0.0) + dur,
+            speaker,
+        });
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
+/// Parses either JSON or RTTM speaker diarization text automatically.
+pub fn parse_diarization_auto(raw: &str) -> Result<Vec<SpeakerSegment>, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        parse_diarization_json(trimmed)
+    } else {
+        let segs = parse_diarization_rttm(trimmed);
+        if segs.is_empty() {
+            Err("No valid SPEAKER segments found in diarization file (expected JSON or RTTM).".into())
+        } else {
+            Ok(segs)
+        }
+    }
+}
+
+/// Assigns speakers from `SpeakerSegment` turns to words by maximum overlap (falling back to the
+/// nearest segment within `tolerance` seconds) and renumbers speakers 0, 1, … in order of first
+/// appearance (matching Swift `SpeakerDiarizer.assignSpeakers`).
+pub fn assign_speaker_segments_to_words(
+    words: &mut [TranscriptWord],
+    segments: &[SpeakerSegment],
+    tolerance: f64,
+) {
+    if segments.is_empty() {
+        return;
+    }
+    let tol = tolerance.max(0.0);
+    let mut order: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut next_speaker = 0usize;
+
+    for word in words {
+        let mut best_overlap: Option<(f64, usize)> = None;
+        let mut best_nearest: Option<(f64, usize)> = None;
+        for seg in segments {
+            let overlap = (word.end.min(seg.end) - word.start.max(seg.start)).max(0.0);
+            if overlap > 0.0 {
+                if best_overlap.is_none_or(|(b, _)| overlap > b) {
+                    best_overlap = Some((overlap, seg.speaker));
+                }
+            } else {
+                let dist = if word.end < seg.start {
+                    seg.start - word.end
+                } else {
+                    word.start - seg.end
+                };
+                if dist <= tol && best_nearest.is_none_or(|(d, _)| dist < d) {
+                    best_nearest = Some((dist, seg.speaker));
+                }
+            }
+        }
+        if let Some((_, raw_speaker)) = best_overlap.or(best_nearest) {
+            let normalized = *order.entry(raw_speaker).or_insert_with(|| {
+                let id = next_speaker;
+                next_speaker += 1;
+                id
+            });
+            word.speaker = Some(normalized);
+        }
+    }
+}
+
 /// Assigns speaker IDs to words by maximum time overlap with `(start, end, speaker_id)` turns.
 pub fn assign_speakers_to_words(
     words: &mut [TranscriptWord],
@@ -1246,5 +1410,39 @@ mod tests {
         assign_speakers_to_words(&mut words, &[(0.0, 1.0, 0), (1.0, 2.0, 1)]);
         assert_eq!(words[0].speaker, Some(0));
         assert_eq!(words[3].speaker, Some(1));
+    }
+
+    #[test]
+    fn parses_nemo_json_and_rttm_diarization_and_renumbers_speakers() {
+        let json = r#"{
+            "segments": [
+                { "start": 0.0, "end": 1.2, "speaker": 4 },
+                { "start": 1.3, "end": 2.5, "speaker": 2 }
+            ]
+        }"#;
+        let segs = parse_diarization_auto(json).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].speaker, 4);
+
+        let mut words = vec![
+            TranscriptWord { text: "Hello".into(), start: 0.1, end: 0.5, speaker: None },
+            TranscriptWord { text: "world".into(), start: 1.25, end: 1.28, speaker: None }, // in gap, nearest 0.02s -> speaker 2
+            TranscriptWord { text: "there".into(), start: 1.5, end: 2.0, speaker: None },
+        ];
+        assign_speaker_segments_to_words(&mut words, &segs, 0.5);
+        // Speaker 4 appeared first -> 0; speaker 2 appeared second -> 1
+        assert_eq!(words[0].speaker, Some(0));
+        assert_eq!(words[1].speaker, Some(1));
+        assert_eq!(words[2].speaker, Some(1));
+
+        let rttm = "\
+SPEAKER interview 1 0.000 1.500 <NA> <NA> SPEAKER_01 <NA> <NA>
+SPEAKER interview 1 1.600 2.000 <NA> <NA> SPEAKER_00 <NA> <NA>
+";
+        let rttm_segs = parse_diarization_auto(rttm).unwrap();
+        assert_eq!(rttm_segs.len(), 2);
+        assert_eq!(rttm_segs[0].speaker, 0);
+        assert_eq!(rttm_segs[1].speaker, 1);
+        assert!((rttm_segs[1].end - 3.6).abs() < 1e-6);
     }
 }

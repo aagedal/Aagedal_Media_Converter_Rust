@@ -95,8 +95,8 @@ pub use dcp_essence::{
     inspect_mxf_essence,
 };
 pub use downloads::{
-    DOWNLOAD_HISTORY_MAX_ITEMS, DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem,
-    ScheduledDownloadQueue,
+    DOWNLOAD_HISTORY_MAX_ITEMS, DownloadHistoryEntry, DownloadHistoryStore, DownloadRequestOptions,
+    DownloadSection, ScheduledDownloadItem, ScheduledDownloadQueue,
 };
 pub use error_reasons::{
     clean_ffmpeg_error_message, extract_avmdec_error_reason, extract_avmenc_error_reason,
@@ -149,12 +149,13 @@ pub use subtitles::{
     SubtitleMode, SubtitleSrtMethod, SubtitleSrtOwnershipEntry, SubtitleSrtOwnershipLedger,
 };
 pub use transcription::{
-    SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript,
-    TranscriptSegment, TranscriptWord, WhisperConfig, WhisperModel, assign_speakers_to_words,
-    build_ffmpeg_whisper_filter, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args,
-    build_whisper_cpp_args_with_vad, format_srt, format_srt_timestamp, format_srt_wrapped,
-    format_txt, format_vtt, format_vtt_timestamp, format_vtt_wrapped, parse_srt,
-    words_from_segments, wrap_subtitle_lines,
+    SpeakerSegment, SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat,
+    TranscriptScript, TranscriptSegment, TranscriptWord, WhisperConfig, WhisperModel,
+    assign_speaker_segments_to_words, assign_speakers_to_words, build_ffmpeg_whisper_filter,
+    build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
+    format_srt, format_srt_timestamp, format_srt_wrapped, format_txt, format_vtt,
+    format_vtt_timestamp, format_vtt_wrapped, parse_diarization_auto, parse_diarization_json,
+    parse_diarization_rttm, parse_srt, words_from_segments, wrap_subtitle_lines,
 };
 pub use upload::{
     FileZillaServer, RcloneConfig, UploadSidecarFilter, UploadSidecarKind, classify_sidecar_kind,
@@ -174,8 +175,9 @@ pub use screenshot::{
     ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
 };
 pub use settings::{
-    AppSettings, CommentSettings, PackageMetadataSettings, PostConversionSettings,
-    PreviewCacheCleanupPolicy, YtDlpCookieSource, YtDlpQuality, default_capture_dir,
+    AppSettings, CommentSettings, OutputDestinationSettings, OutputSubfolderMode,
+    PackageMetadataSettings, PostConversionSettings, PreviewCacheCleanupPolicy, YtDlpCookieSource,
+    YtDlpQuality, default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,

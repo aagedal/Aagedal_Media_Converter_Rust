@@ -85,8 +85,8 @@ pub use system::{
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
     TranscriptionError, TranscriptionResult, WhisperProgress, extract_whisper_wav,
-    ffmpeg_supports_whisper, find_local_whisper_model, parse_whisper_progress_line,
-    run_transcription,
+    extract_whisper_wav_track, ffmpeg_supports_whisper, find_local_whisper_model,
+    parse_whisper_progress_line, run_transcription,
 };
 pub use upload::{
     RcloneProgress, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
@@ -106,7 +106,9 @@ pub use waveform::{
 };
 pub use ytdlp::{
     YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,
-    build_ytdlp_args_with_cookies, cleanup_failed_ytdlp_leftovers, inspect_ytdlp_url,
-    inspect_ytdlp_url_routed, parse_ytdlp_inspect_json, parse_ytdlp_progress_line, run_download,
-    run_download_routed, run_download_with_cookies, snapshot_download_dir, ytdlp_rs_failure_memory,
+    build_ytdlp_args_with_cookies, build_ytdlp_args_with_options, cleanup_failed_ytdlp_leftovers,
+    inspect_ytdlp_url, inspect_ytdlp_url_routed, parse_ytdlp_inspect_json,
+    parse_ytdlp_progress_line, run_download, run_download_routed,
+    run_download_routed_with_options, run_download_with_cookies, run_download_with_options,
+    snapshot_download_dir, ytdlp_rs_failure_memory,
 };
