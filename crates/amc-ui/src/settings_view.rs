@@ -2,16 +2,18 @@ use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
-    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, MxfWrapperMode, ProResProfile,
-    ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand,
-    ShortcutMap, ShortcutScope, StreamCopyContainer, TranscriptFormat, TvFramerateMode,
-    TvResolutionLimit, WaveformColor, WaveformResolution, WaveformStyle, WhisperModel,
-    YtDlpQuality, render_filename_stem,
+    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, MxfWrapperMode,
+    PackageMetadataSettings, ProResProfile, ProxyCodec, ProxyResolutionLimit,
+    ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand, ShortcutMap, ShortcutScope,
+    StreamCopyContainer, TranscriptFormat, TvFramerateMode, TvResolutionLimit, WaveformColor,
+    WaveformResolution, WaveformStyle, WhisperModel, YtDlpQuality, format_bytes,
+    render_filename_stem,
 };
 use amc_media::{
-    CaptureCapabilities, FfmpegCapabilities, MediaBinaries, ffmpeg_supports_filter,
-    ffmpeg_supports_whisper, find_local_wav2vec2_model, probe_ffmpeg_capabilities,
-    probe_tool_version,
+    CaptureCapabilities, FfmpegCapabilities, MediaBinaries, ModelDiagnostic, ToolDiagnostic,
+    ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model,
+    format_diagnostics_report, probe_ffmpeg_capabilities, probe_tool_version,
+    run_model_diagnostics, run_tool_diagnostics,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -72,6 +74,7 @@ pub struct ToolVersions {
     pub bmxtranswrap: Option<String>,
     pub mxf2raw: Option<String>,
     pub ytdlp: Option<String>,
+    pub ytdlp_rs: Option<String>,
     pub mpv: Option<String>,
     pub whisper: Option<String>,
     pub rclone: Option<String>,
@@ -93,6 +96,7 @@ enum BinaryOverrideTarget {
     Bmxtranswrap,
     Mxf2raw,
     YtDlp,
+    YtDlpRs,
     Whisper,
     Rclone,
     Tesseract,
@@ -120,6 +124,8 @@ pub struct SettingsView {
     binaries: MediaBinaries,
     libmpv_ok: bool,
     versions: ToolVersions,
+    tool_diagnostics: Vec<ToolDiagnostic>,
+    model_diagnostics: Vec<ModelDiagnostic>,
     active_slot: usize,
     syncing_inputs: bool,
     watch_warning: Option<String>,
@@ -313,6 +319,8 @@ impl SettingsView {
             binaries,
             libmpv_ok,
             versions: ToolVersions::default(),
+            tool_diagnostics: Vec::new(),
+            model_diagnostics: Vec::new(),
             active_slot: 0,
             syncing_inputs: false,
             watch_warning: None,
@@ -432,8 +440,9 @@ impl SettingsView {
 
     fn refresh_versions(&mut self, cx: &mut Context<Self>) {
         let bins = self.binaries.clone();
+        let settings_snap = self.settings.clone();
         cx.spawn(async move |this, cx| {
-            let versions = cx
+            let (versions, tool_diags, model_diags) = cx
                 .background_executor()
                 .spawn(async move {
                     let ffmpeg_caps = bins
@@ -451,68 +460,50 @@ impl SettingsView {
                             .ffmpeg
                             .as_deref()
                             .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
-                    ToolVersions {
-                        ffmpeg: bins
-                            .ffmpeg
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "-version")),
-                        ffprobe: bins
-                            .ffprobe
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "-version")),
-                        raw2bmx: bins
-                            .raw2bmx
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
-                        bmxtranswrap: bins
-                            .bmxtranswrap
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
-                        mxf2raw: bins
-                            .mxf2raw
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
-                        ytdlp: bins
-                            .yt_dlp
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
-                        mpv: bins
-                            .mpv
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
+                    let tool_diags = run_tool_diagnostics(&bins);
+                    let model_diags = run_model_diagnostics(&settings_snap, &bins);
+                    let diag_detail = |id: &str| -> Option<String> {
+                        tool_diags
+                            .iter()
+                            .find(|d| d.id == id)
+                            .and_then(|d| {
+                                d.version
+                                    .clone()
+                                    .or_else(|| d.note.clone())
+                                    .or_else(|| d.failure.clone())
+                            })
+                    };
+                    let versions = ToolVersions {
+                        ffmpeg: diag_detail("ffmpeg"),
+                        ffprobe: diag_detail("ffprobe"),
+                        raw2bmx: diag_detail("raw2bmx"),
+                        bmxtranswrap: diag_detail("bmxtranswrap"),
+                        mxf2raw: diag_detail("mxf2raw"),
+                        ytdlp: diag_detail("yt-dlp"),
+                        ytdlp_rs: diag_detail("yt-dlp-rs"),
+                        mpv: diag_detail("mpv"),
                         whisper: bins
                             .whisper
                             .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
-                        rclone: bins
-                            .rclone
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
-                        tesseract: bins
-                            .tesseract
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
-                        avmenc: bins
-                            .avmenc
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--help")),
-                        avmdec: bins
-                            .avmdec
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--help")),
-                        ssimulacra2: bins
-                            .ssimulacra2
-                            .as_deref()
-                            .and_then(|p| probe_tool_version(p, "--version")),
+                            .and_then(|p| probe_tool_version(p, "--version"))
+                            .or_else(|| diag_detail("whisper")),
+                        rclone: diag_detail("rclone"),
+                        tesseract: diag_detail("tesseract"),
+                        avmenc: diag_detail("avmenc"),
+                        avmdec: diag_detail("avmdec"),
+                        ssimulacra2: diag_detail("ssimulacra2"),
                         ffmpeg_whisper_ok,
                         ffmpeg_vmaf_ok,
                         ffmpeg_caps,
-                    }
+                    };
+                    (versions, tool_diags, model_diags)
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 view.versions = versions;
+                view.tool_diagnostics = tool_diags;
+                view.model_diagnostics = model_diags;
                 cx.notify();
             });
         })
@@ -624,6 +615,7 @@ impl SettingsView {
             BinaryOverrideTarget::Bmxtranswrap => self.settings.bmxtranswrap_path_override = path,
             BinaryOverrideTarget::Mxf2raw => self.settings.mxf2raw_path_override = path,
             BinaryOverrideTarget::YtDlp => self.settings.ytdlp_path_override = path,
+            BinaryOverrideTarget::YtDlpRs => self.settings.ytdlp_rs_path_override = path,
             BinaryOverrideTarget::Whisper => self.settings.whisper_path_override = path,
             BinaryOverrideTarget::Rclone => self.settings.rclone_path_override = path,
             BinaryOverrideTarget::Tesseract => self.settings.tesseract_path_override = path,
@@ -892,7 +884,64 @@ impl SettingsView {
                                         this.commit(cx);
                                     }))
                                 }),
-                        ),
+                        )
+                        .child({
+                            let keep_subs = self.settings.keep_subtitles;
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Source Subtitles & Fonts:"),
+                                )
+                                .child({
+                                    let b = Button::new("s-keep-subs-on")
+                                        .xsmall()
+                                        .label("Preserve (MKV/MP4/MOV)");
+                                    let b = if keep_subs { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.keep_subtitles = true;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let b = Button::new("s-keep-subs-off").xsmall().label("Omit");
+                                    let b = if !keep_subs { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.keep_subtitles = false;
+                                        this.commit(cx);
+                                    }))
+                                })
+                        })
+                        .child({
+                            let current_kind = self.settings.package_metadata.dcp_content_kind.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("DCP/IMF Default Kind:"),
+                                )
+                                .children(PackageMetadataSettings::CONTENT_KINDS.iter().map(|&kind| {
+                                    let active = current_kind == kind;
+                                    let b = Button::new(SharedString::from(format!("s-pkg-kind-{kind}")))
+                                        .xsmall()
+                                        .label(kind);
+                                    let b = if active { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.package_metadata.dcp_content_kind = kind.to_string();
+                                        this.settings.package_metadata.imf_content_kind = kind.to_string();
+                                        this.commit(cx);
+                                    }))
+                                }))
+                        }),
                 )
                 .child(
                     Button::new("s-reset-all")
@@ -2861,20 +2910,36 @@ impl SettingsView {
                 ))
                 .child(self.pill_row(
                     "After Download",
-                    vec![{
-                        let auto = self.settings.ytdlp_auto_enqueue;
-                        let b = Button::new("si-yt-auto").xsmall().label(if auto {
-                            "Auto-Add to Convert Queue: On"
-                        } else {
-                            "Auto-Add to Convert Queue: Off"
-                        });
-                        let b = if auto { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.ytdlp_auto_enqueue = !this.settings.ytdlp_auto_enqueue;
-                            this.commit(cx);
-                        }))
-                        .into_any_element()
-                    }],
+                    vec![
+                        {
+                            let auto = self.settings.ytdlp_auto_enqueue;
+                            let b = Button::new("si-yt-auto").xsmall().label(if auto {
+                                "Auto-Add to Convert Queue: On"
+                            } else {
+                                "Auto-Add to Convert Queue: Off"
+                            });
+                            let b = if auto { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.ytdlp_auto_enqueue = !this.settings.ytdlp_auto_enqueue;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        {
+                            let prefer_rs = self.settings.prefer_ytdlp_rs;
+                            let b = Button::new("si-yt-rs").xsmall().label(if prefer_rs {
+                                "Prefer yt-dlp-rs Router: On"
+                            } else {
+                                "Prefer yt-dlp-rs Router: Off"
+                            });
+                            let b = if prefer_rs { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.prefer_ytdlp_rs = !this.settings.prefer_ytdlp_rs;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                    ],
                     cx,
                 ))
                 .into_any_element(),
@@ -3460,6 +3525,18 @@ impl SettingsView {
                 is_overridden: self.settings.ytdlp_path_override.is_some(),
             },
             ToolRow {
+                id: "ytdlp-rs",
+                name: "yt-dlp-rs (native Rust downloader)",
+                path: self
+                    .binaries
+                    .yt_dlp_rs
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.ytdlp_rs.clone(),
+                override_target: Some(BinaryOverrideTarget::YtDlpRs),
+                is_overridden: self.settings.ytdlp_rs_path_override.is_some(),
+            },
+            ToolRow {
                 id: "whisper",
                 name: "whisper (speech-to-text)",
                 path: whisper_status_path,
@@ -3760,6 +3837,24 @@ impl SettingsView {
                                         })),
                                 )
                                 .child(
+                                    Button::new("copy-diag-report")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Copy Diagnostics")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let report = format_diagnostics_report(
+                                                &this.tool_diagnostics,
+                                                &this.model_diagnostics,
+                                            );
+                                            cx.write_to_clipboard(ClipboardItem::new_string(report));
+                                            this.settings_notice = Some(
+                                                "Copied tool & model diagnostics report to clipboard."
+                                                    .into(),
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     Button::new("redetect-tools")
                                         .outline()
                                         .xsmall()
@@ -3776,6 +3871,67 @@ impl SettingsView {
                 )
                 .when_some(self.settings_notice.clone(), |el, msg| {
                     el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
+                })
+                .when(!self.model_diagnostics.is_empty(), |el| {
+                    let models = self.model_diagnostics.clone();
+                    el.child(
+                        div()
+                            .mt_2()
+                            .p_2p5()
+                            .rounded(px(6.0))
+                            .bg(rgb(0x13151a))
+                            .border_1()
+                            .border_color(rgba(0xffffff12))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Local AI / Speech Model Diagnostics"),
+                            )
+                            .children(models.into_iter().map(|m| {
+                                let size_lbl = m
+                                    .size_bytes
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| "—".to_string());
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(div().text_color(fg).child(m.name))
+                                            .child(
+                                                div()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(m.message),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(if m.available {
+                                                rgb(0x86efac)
+                                            } else {
+                                                rgb(0xfca5a5)
+                                            })
+                                            .child(if m.available {
+                                                format!("Ready ({size_lbl})")
+                                            } else {
+                                                "Missing".to_string()
+                                            }),
+                                    )
+                            })),
+                    )
                 })
                 .child({
                     let caps = &self.versions.ffmpeg_caps;

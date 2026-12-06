@@ -1,6 +1,7 @@
 use amc_core::{
-    BitmapSubtitleTrack, QueueItemId, SubtitleOcrConfig, TranscriptFormat, TranscriptSegment,
-    WhisperConfig, WhisperModel, format_duration, format_txt, format_vtt,
+    BitmapSubtitleTrack, QueueItemId, SubtitleCueBuilder, SubtitleOcrConfig, SubtitleSpeakerStyle,
+    TranscriptFormat, TranscriptScript, TranscriptSegment, WhisperConfig, WhisperModel,
+    format_duration, format_txt, format_vtt, words_from_segments,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError, align_segments_with_wav2vec2,
@@ -511,15 +512,26 @@ impl TranscriptionView {
                         let _ = tx.send((frac, stage));
                     },
                 )?;
+                let sample: String = segs
+                    .iter()
+                    .take(20)
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cue_builder = SubtitleCueBuilder {
+                    script: TranscriptScript::detect(None, &sample),
+                    ..Default::default()
+                };
+                let words = words_from_segments(&segs);
                 if let Some(p) = srt_path.as_deref() {
-                    std::fs::write(p, amc_core::format_srt(&segs))?;
+                    std::fs::write(p, cue_builder.build_srt(&words))?;
                 }
                 if let Some(out_p) = output_path.as_deref()
                     && srt_path.as_deref() != Some(out_p)
                 {
                     match format {
                         TranscriptFormat::Vtt => {
-                            std::fs::write(out_p, format_vtt(&segs))?;
+                            std::fs::write(out_p, cue_builder.build_vtt(&words))?;
                         }
                         TranscriptFormat::Txt => {
                             std::fs::write(out_p, format_txt(&segs))?;
@@ -1379,6 +1391,45 @@ impl Render for TranscriptionView {
                                                 },
                                             )),
                                     )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w(px(90.0))
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Speaker Style:"),
+                                            )
+                                            .children(SubtitleSpeakerStyle::ALL.iter().copied().map(
+                                                |style| {
+                                                    let active = self.config.speaker_style == style;
+                                                    let btn = Button::new(SharedString::from(
+                                                        format!("wsp-{style:?}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .label(style.label());
+                                                    let btn = if active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.config.speaker_style = style;
+                                                            cx.emit(
+                                                                TranscriptionEvent::ConfigChanged(
+                                                                    this.config.clone(),
+                                                                ),
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                },
+                                            )),
+                                    )
                                     .child(if self.is_running {
                                         Button::new("tr-cancel")
                                             .danger()
@@ -1509,6 +1560,39 @@ impl Render for TranscriptionView {
                                                             );
                                                             this.notice = Some(
                                                                 "Copied transcript to clipboard."
+                                                                    .into(),
+                                                            );
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("tr-copy-broadcast-srt")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Copy Broadcast SRT")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let sample: String = this
+                                                                .segments
+                                                                .iter()
+                                                                .take(20)
+                                                                .map(|s| s.text.as_str())
+                                                                .collect::<Vec<_>>()
+                                                                .join(" ");
+                                                            let lang = (this.config.language != "auto")
+                                                                .then_some(this.config.language.as_str());
+                                                            let builder = SubtitleCueBuilder {
+                                                                max_line_length: this.config.max_line_length,
+                                                                script: TranscriptScript::detect(lang, &sample),
+                                                                speaker_style: this.config.speaker_style,
+                                                                ..Default::default()
+                                                            };
+                                                            let words = words_from_segments(&this.segments);
+                                                            let srt = builder.build_srt(&words);
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(srt),
+                                                            );
+                                                            this.notice = Some(
+                                                                "Copied broadcast-timed SRT to clipboard."
                                                                     .into(),
                                                             );
                                                             cx.notify();

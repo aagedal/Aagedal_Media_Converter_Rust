@@ -17,6 +17,7 @@ pub struct MediaBinaries {
     pub bmxtranswrap: Option<PathBuf>,
     pub mxf2raw: Option<PathBuf>,
     pub yt_dlp: Option<PathBuf>,
+    pub yt_dlp_rs: Option<PathBuf>,
     pub whisper: Option<PathBuf>,
     pub rclone: Option<PathBuf>,
     pub tesseract: Option<PathBuf>,
@@ -68,6 +69,11 @@ impl MediaBinaries {
                 "AMC_YTDLP_PATH",
                 settings.ytdlp_path_override.as_deref(),
             ),
+            yt_dlp_rs: resolve_binary(
+                "yt-dlp-rs",
+                "AMC_YTDLP_RS_PATH",
+                settings.ytdlp_rs_path_override.as_deref(),
+            ),
             whisper: resolve_first_binary(
                 &["whisper-cli", "whisper-cpp", "whisper"],
                 "AMC_WHISPER_PATH",
@@ -115,6 +121,7 @@ impl MediaBinaries {
             bmxtranswrap: resolve_binary("bmxtranswrap", "AMC_BMXTRANSWRAP_PATH", None),
             mxf2raw: resolve_binary("mxf2raw", "AMC_MXF2RAW_PATH", None),
             yt_dlp: resolve_binary("yt-dlp", "AMC_YTDLP_PATH", ytdlp_override),
+            yt_dlp_rs: resolve_binary("yt-dlp-rs", "AMC_YTDLP_RS_PATH", None),
             whisper: resolve_first_binary(
                 &["whisper-cli", "whisper-cpp", "whisper"],
                 "AMC_WHISPER_PATH",

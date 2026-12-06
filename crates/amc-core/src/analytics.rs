@@ -387,32 +387,152 @@ impl VideoEventReport {
         out
     }
 
-    /// Exports detected video events as a CMX 3600 EDL marker list.
+    /// Exports detected video events as a CMX 3600 DaVinci Resolve marker EDL.
+    /// Events landing on the exact same video frame are coalesced because Resolve keeps only one
+    /// marker per frame (ported from Swift `VideoEventExport.swift`).
     pub fn export_edl(&self, title: &str, fps: f64) -> String {
         let rate = if fps.is_finite() && fps > 0.0 {
             fps
         } else {
             25.0
         };
-        let mut out = format!("TITLE: {title}\nFCM: NON-DROP FRAME\n\n");
-        for (idx, ev) in self.events.iter().enumerate() {
-            let tc_in = format_timecode(ev.start_secs, rate);
-            let tc_out = format_timecode(ev.end_secs.unwrap_or(ev.start_secs + (1.0 / rate)), rate);
+        struct CoalescedMarker {
+            frame: i64,
+            start_secs: f64,
+            end_secs: f64,
+            color: &'static str,
+            labels: Vec<String>,
+        }
+        let mut coalesced: Vec<CoalescedMarker> = Vec::new();
+        for ev in &self.events {
+            let frame = (ev.start_secs * rate).round() as i64;
+            let end_secs = ev.end_secs.unwrap_or(ev.start_secs + (1.0 / rate));
             let color = match ev.kind {
                 VideoEventKind::BlackFrame => "ResolveColorRed",
                 VideoEventKind::FreezeFrame => "ResolveColorYellow",
                 VideoEventKind::SceneCut => "ResolveColorCyan",
             };
+            let label = match (ev.kind, ev.score) {
+                (VideoEventKind::SceneCut, Some(sc)) => format!("Scene Cut ({sc:.1})"),
+                (VideoEventKind::BlackFrame, _) if ev.duration_secs() > 0.0 => {
+                    format!("Black ({:.2}s)", ev.duration_secs())
+                }
+                (VideoEventKind::FreezeFrame, _) if ev.duration_secs() > 0.0 => {
+                    format!("Freeze ({:.2}s)", ev.duration_secs())
+                }
+                _ => ev.kind.label().to_string(),
+            };
+            if let Some(last) = coalesced.last_mut()
+                && last.frame == frame
+            {
+                if !last.labels.contains(&label) {
+                    last.labels.push(label);
+                }
+                last.end_secs = last.end_secs.max(end_secs);
+            } else {
+                coalesced.push(CoalescedMarker {
+                    frame,
+                    start_secs: ev.start_secs,
+                    end_secs,
+                    color,
+                    labels: vec![label],
+                });
+            }
+        }
+
+        let mut out = format!("TITLE: {title}\nFCM: NON-DROP FRAME\n\n");
+        for (idx, m) in coalesced.iter().enumerate() {
+            let tc_in = format_timecode(m.start_secs, rate);
+            let tc_out = format_timecode(m.end_secs, rate);
+            let duration_frames = (((m.end_secs - m.start_secs) * rate).round() as i64).max(1);
             out.push_str(&format!(
                 "{:03}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}\n",
                 idx + 1
             ));
             out.push_str(&format!(
-                " |C:{color} |M:{} |D:1\n\n",
-                ev.kind.label()
+                " |C:{} |M:{} |D:{duration_frames}\n\n",
+                m.color,
+                m.labels.join(" / ")
             ));
         }
         out
+    }
+
+    /// Exports black-frame detection intervals in Swift `VideoEventExport` schemaVersion 1 JSON.
+    pub fn export_black_semantic_json(&self, source_file_name: &str, timestamp_iso: &str) -> String {
+        let intervals: Vec<serde_json::Value> = self
+            .events
+            .iter()
+            .filter(|e| e.kind == VideoEventKind::BlackFrame)
+            .map(|e| {
+                let end = e.end_secs.unwrap_or(e.start_secs);
+                serde_json::json!({
+                    "start": e.start_secs,
+                    "end": end,
+                    "duration": e.duration_secs(),
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "analysis": "source_video_black",
+            "sourceFileName": source_file_name,
+            "timestamp": timestamp_iso,
+            "semantics": {
+                "detector": "ffmpeg_blackdetect",
+                "videoStream": "first_video_stream_excluding_attached_pictures_matching_0:V:0",
+                "timeUnit": "seconds",
+                "timeline": "file_relative",
+                "intervalBoundaries": "first_black_frame_to_first_following_non_black_frame_or_last_frame_at_end_of_stream",
+                "intervalDuration": "end_minus_start_seconds",
+                "emptyIntervals": "complete_analysis_found_no_qualifying_black",
+                "scope": "complete_source_video_independent_of_conversion_trims",
+            },
+            "result": {
+                "intervals": intervals,
+            }
+        });
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Exports scene-cut timestamps in Swift `VideoEventExport` schemaVersion 1 JSON.
+    pub fn export_scene_cut_semantic_json(
+        &self,
+        source_file_name: &str,
+        timestamp_iso: &str,
+    ) -> String {
+        let cuts: Vec<serde_json::Value> = self
+            .events
+            .iter()
+            .filter(|e| e.kind == VideoEventKind::SceneCut)
+            .map(|e| {
+                serde_json::json!({
+                    "time": e.start_secs,
+                    "score": e.score.unwrap_or(0.0),
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "analysis": "source_video_scene_cuts",
+            "sourceFileName": source_file_name,
+            "timestamp": timestamp_iso,
+            "semantics": {
+                "detector": "ffmpeg_scdet",
+                "videoStream": "first_video_stream_excluding_attached_pictures_matching_0:V:0",
+                "timeUnit": "seconds",
+                "timeline": "file_relative",
+                "cutTime": "presentation_time_of_first_frame_after_cut",
+                "score": "scdet_scene_change_score_0_to_100",
+                "thresholdComparison": "greater_than_or_equal",
+                "emptyCuts": "complete_analysis_found_no_qualifying_cuts",
+                "scope": "complete_source_video_independent_of_conversion_trims",
+            },
+            "result": {
+                "cuts": cuts,
+            }
+        });
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
     }
 }
 

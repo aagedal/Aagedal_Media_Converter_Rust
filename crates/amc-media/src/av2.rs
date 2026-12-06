@@ -1,20 +1,36 @@
 //! Subprocess runner for experimental AV2 (`avmenc`) encoding via `ffmpeg (y4m) | avmenc (.ivf)`,
-//! supporting parallel frame-range chunked encoding, IVF concatenation, and streaming Matroska
-//! (`.mkv`) muxing (ported from Swift `FFMPEGConverter+AV2*.swift`).
+//! supporting memory-bounded parallel frame-range chunked encoding, crash-safe SHA-256 chunk
+//! recovery (`Av2RecoveryStore`), IVF concatenation, Opus/AAC audio staging with Matroska
+//! `DiscardPadding` + `framecrc` packet timing restoration, and streaming Matroska (`.mkv`) muxing
+//! (ported from Swift `FFMPEGConverter+AV2*.swift`, `AV2RecoveryStore.swift`, and
+//! `AV2ResourcePolicy.swift`).
 
 use crate::converter::{CancelFlag, wait_child_cancellable};
 use amc_core::{
-    Av2Container, Av2Settings, Av2SourceGeometry, Av2TrimPlan, CropRect, FfmpegProgress,
-    MatroskaMetadata, MatroskaVideoTrack, build_av2_command, build_av2_segment_plan,
-    concatenate_ivf_segments, extract_avmenc_error_reason, extract_ffmpeg_error_reason,
-    write_matroska_from_ivf,
+    Av2AudioCodec, Av2Container, Av2MemoryPressure, Av2MemorySnapshot, Av2SegmentCommand,
+    Av2SegmentPlan, Av2Settings, Av2SourceGeometry, Av2TrimPlan, CropRect, FfmpegProgress,
+    MatroskaAudioTrack, MatroskaMetadata, MatroskaVideoTrack, apply_audio_packet_timing,
+    build_av2_command, build_av2_segment_plan, concatenate_ivf_segments,
+    extract_avmenc_error_reason, extract_ffmpeg_error_reason, extract_matroska_discard_padding,
+    parse_aac_adts, parse_ivf_header_file, parse_ogg_opus, scan_ivf_frame_records,
+    sha256_file_hex, sha256_hex, write_matroska_from_ivf,
 };
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::{
+    Mutex,
+    atomic::Ordering,
+};
 use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+const RECOVERY_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+const RECOVERY_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum Av2RunError {
@@ -22,6 +38,8 @@ pub enum Av2RunError {
     MissingAvmenc,
     #[error("Invalid AV2 plan: {0}")]
     Plan(String),
+    #[error("The source file changed during AV2 encoding. Retry to start a compatible encode.")]
+    SourceChanged,
     #[error("AV2 conversion cancelled")]
     Cancelled,
     #[error("I/O error: {0}")]
@@ -33,6 +51,641 @@ pub enum Av2RunError {
     #[error("Matroska muxing failed: {0}")]
     Matroska(#[from] amc_core::MatroskaMuxError),
 }
+
+// ---------------------------------------------------------------------------
+// System Memory Snapshot (AV2ResourcePolicy)
+// ---------------------------------------------------------------------------
+
+/// Reads current host physical and available RAM to bound concurrent `avmenc` chunk workers.
+pub fn read_system_memory_snapshot() -> Av2MemorySnapshot {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = fs::read_to_string("/proc/meminfo")
+        && let Some(snap) = Av2MemorySnapshot::from_linux_meminfo(&text)
+    {
+        return snap;
+    }
+
+    // Portable conservative fallback (16 GiB physical, 8 GiB available) when `/proc/meminfo` is absent.
+    Av2MemorySnapshot {
+        physical_bytes: 16 * 1024 * 1024 * 1024,
+        available_bytes: 8 * 1024 * 1024 * 1024,
+        pressure: Av2MemoryPressure::Normal,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crash-Safe Chunk Recovery Store (AV2RecoveryStore)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceStamp {
+    size: u64,
+    modified_nanos: u128,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+impl SourceStamp {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        let meta = fs::metadata(path)?;
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                size: meta.len(),
+                modified_nanos,
+                ino: meta.ino(),
+                dev: meta.dev(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                size: meta.len(),
+                modified_nanos,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryArtifact {
+    sha256: String,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryManifest {
+    version: u32,
+    identity: String,
+    completed: BTreeMap<String, RecoveryArtifact>,
+}
+
+#[derive(Debug, Serialize)]
+struct RecoveryIdentity {
+    version: u32,
+    source_path: String,
+    source_digest: String,
+    ffmpeg_digest: String,
+    encoder_digest: String,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    frames: usize,
+    commands: Vec<Vec<String>>,
+}
+
+/// Content-addressed, exclusively leased checkpoint directory for chunked AV2 encodes.
+/// Completed chunks are validated (IVF header, dimensions, fps, frame count, SHA-256) and
+/// installed atomically so crashed or cancelled runs resume without redoing finished work.
+pub struct Av2RecoveryStore {
+    directory: PathBuf,
+    _lease_lock: File,
+    manifest: RecoveryManifest,
+    source_path: PathBuf,
+    source_stamp: SourceStamp,
+    output_width: u32,
+    output_height: u32,
+    fps: f64,
+}
+
+impl Av2RecoveryStore {
+    pub fn default_root() -> PathBuf {
+        if let Some(proj) = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        {
+            proj.cache_dir().join("AV2Recovery")
+        } else {
+            std::env::temp_dir().join("amc-av2-recovery")
+        }
+    }
+
+    /// Opens or creates an exclusively locked recovery checkpoint for `plan`.
+    /// Returns `Ok(None)` if another conversion currently holds the lease for the exact same job.
+    pub fn open(
+        source: &Path,
+        plan: &Av2SegmentPlan,
+        ffmpeg_path: &Path,
+        avmenc_path: &Path,
+        root: &Path,
+    ) -> Result<Option<Self>, Av2RunError> {
+        let stamp = SourceStamp::capture(source)?;
+        let mut commands = Vec::with_capacity(plan.segments.len() * 3);
+        for seg in &plan.segments {
+            let mut av = seg.avmenc_args.clone();
+            if let Some(pos) = av.iter().position(|a| a == "-o")
+                && pos + 1 < av.len()
+            {
+                av[pos + 1] = "OUTPUT".to_string();
+            }
+            commands.push(seg.ffmpeg_args.clone());
+            commands.push(av);
+            commands.push(vec![seg.index.to_string(), seg.frame_count.to_string()]);
+        }
+
+        let canonical_source = fs::canonicalize(source)
+            .unwrap_or_else(|_| source.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let identity = RecoveryIdentity {
+            version: 1,
+            source_path: canonical_source,
+            source_digest: sha256_file_hex(source)?,
+            ffmpeg_digest: sha256_file_hex(ffmpeg_path)?,
+            encoder_digest: sha256_file_hex(avmenc_path)?,
+            width: plan.output_width,
+            height: plan.output_height,
+            bit_depth: plan.bit_depth,
+            frames: plan.total_frames,
+            commands,
+        };
+        if SourceStamp::capture(source).ok().as_ref() != Some(&stamp) {
+            return Err(Av2RunError::SourceChanged);
+        }
+
+        let encoded_id = serde_json::to_vec(&identity)
+            .map_err(|e| Av2RunError::Plan(format!("Recovery identity serialization failed: {e}")))?;
+        let key = sha256_hex(&encoded_id);
+
+        create_private_dir(root)?;
+        let directory = root.join(&key);
+        create_private_dir(&directory)?;
+
+        let Some(lease_lock) = acquire_lease(&directory) else {
+            return Ok(None);
+        };
+
+        let manifest_path = directory.join("manifest.json");
+        let mut manifest = RecoveryManifest {
+            version: 1,
+            identity: key.clone(),
+            completed: BTreeMap::new(),
+        };
+
+        let expired = fs::metadata(&directory)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs() > RECOVERY_MAX_AGE_SECS)
+            .unwrap_or(false);
+
+        if !expired
+            && is_regular_non_symlink(&manifest_path)
+            && fs::metadata(&manifest_path).map(|m| m.len() < 1024 * 1024).unwrap_or(false)
+            && let Ok(bytes) = fs::read(&manifest_path)
+            && let Ok(existing) = serde_json::from_slice::<RecoveryManifest>(&bytes)
+            && existing.version == 1
+            && existing.identity == key
+        {
+            manifest = existing;
+        }
+
+        let fps = if plan.fps_denominator == 0 {
+            30.0
+        } else {
+            plan.fps_numerator as f64 / plan.fps_denominator as f64
+        };
+        let store = Self {
+            directory,
+            _lease_lock: lease_lock,
+            manifest,
+            source_path: source.to_path_buf(),
+            source_stamp: stamp,
+            output_width: plan.output_width,
+            output_height: plan.output_height,
+            fps,
+        };
+        store.save_manifest()?;
+        store.remove_uncommitted_files();
+        Self::prune(root, Some(&store.directory), RECOVERY_MAX_AGE_SECS, RECOVERY_MAX_BYTES);
+        Ok(Some(store))
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn validate_source(&self) -> Result<(), Av2RunError> {
+        let current = SourceStamp::capture(&self.source_path).map_err(|_| Av2RunError::SourceChanged)?;
+        if current != self.source_stamp {
+            return Err(Av2RunError::SourceChanged);
+        }
+        Ok(())
+    }
+
+    /// Restores a previously checkpointed segment into `seg.output_ivf` if its IVF structure,
+    /// dimensions, frame count, byte size, and SHA-256 all match the manifest.
+    pub fn restore(&mut self, seg: &Av2SegmentCommand) -> Result<bool, Av2RunError> {
+        self.validate_source()?;
+        let key = seg.index.to_string();
+        let Some(artifact) = self.manifest.completed.get(&key).cloned() else {
+            return Ok(false);
+        };
+        let file = self.chunk_path(seg.index);
+        let accepted = is_regular_non_symlink(&file)
+            && self.validate_chunk_ivf(&file, seg.frame_count)
+            && fs::metadata(&file).map(|m| m.len() == artifact.bytes).unwrap_or(false)
+            && sha256_file_hex(&file).ok().as_deref() == Some(artifact.sha256.as_str());
+
+        if !accepted {
+            self.manifest.completed.remove(&key);
+            let _ = fs::remove_file(&file);
+            let _ = self.save_manifest();
+            return Ok(false);
+        }
+
+        fs::copy(&file, &seg.output_ivf)?;
+        self.validate_source()?;
+        Ok(true)
+    }
+
+    /// Validates, hashes, and atomically commits a freshly encoded segment into the recovery store.
+    pub fn store(&mut self, seg: &Av2SegmentCommand) -> Result<(), Av2RunError> {
+        self.validate_source()?;
+        if !self.validate_chunk_ivf(&seg.output_ivf, seg.frame_count) {
+            return Ok(());
+        }
+        let bytes = fs::metadata(&seg.output_ivf)?.len();
+        let sha = sha256_file_hex(&seg.output_ivf)?;
+        let key = seg.index.to_string();
+        let retained_bytes: u64 = self
+            .manifest
+            .completed
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(_, a)| a.bytes)
+            .sum();
+        if bytes > RECOVERY_MAX_BYTES || retained_bytes > RECOVERY_MAX_BYTES - bytes {
+            return Ok(());
+        }
+
+        let dest = self.chunk_path(seg.index);
+        let temp = self
+            .directory
+            .join(format!("pending_{}", uuid::Uuid::new_v4()));
+        let copy_res = fs::copy(&seg.output_ivf, &temp);
+        if let Err(e) = copy_res {
+            let _ = fs::remove_file(&temp);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&temp, &dest) {
+            let _ = fs::remove_file(&temp);
+            return Err(e.into());
+        }
+        self.validate_source()?;
+        self.manifest
+            .completed
+            .insert(key, RecoveryArtifact { sha256: sha, bytes });
+        self.save_manifest()?;
+        if let Some(root) = self.directory.parent() {
+            Self::prune(root, Some(&self.directory), RECOVERY_MAX_AGE_SECS, RECOVERY_MAX_BYTES);
+        }
+        Ok(())
+    }
+
+    /// Removes the recovery directory once final IVF/MKV output succeeds.
+    pub fn discard(directory: &Path) {
+        if !is_cache_dir_name(directory) {
+            return;
+        }
+        if let Some(_lock) = acquire_lease(directory) {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
+
+    /// Evicts expired or over-budget idle recovery directories (oldest first).
+    pub fn prune(root: &Path, excluding: Option<&Path>, max_age_secs: u64, max_bytes: u64) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        let mut jobs: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || !is_cache_dir_name(&path) {
+                continue;
+            }
+            let modified = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let bytes: u64 = fs::read_dir(&path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|f| {
+                    let p = f.path();
+                    is_regular_non_symlink(&p)
+                        .then(|| fs::metadata(&p).ok().map(|m| m.len()))
+                        .flatten()
+                })
+                .sum();
+            jobs.push((path, modified, bytes));
+        }
+
+        jobs.sort_by_key(|(_, modified, _)| *modified);
+        let mut total: u64 = jobs.iter().map(|(_, _, b)| *b).sum();
+        let now = SystemTime::now();
+
+        for (dir, modified, bytes) in jobs {
+            if excluding.is_some_and(|ex| ex == dir.as_path()) {
+                continue;
+            }
+            let age_secs = now
+                .duration_since(modified)
+                .unwrap_or(Duration::ZERO)
+                .as_secs();
+            if age_secs <= max_age_secs && total <= max_bytes {
+                continue;
+            }
+            if let Some(_lock) = acquire_lease(&dir)
+                && fs::remove_dir_all(&dir).is_ok()
+            {
+                total = total.saturating_sub(bytes);
+            }
+        }
+    }
+
+    fn validate_chunk_ivf(&self, path: &Path, expected_frames: usize) -> bool {
+        if !is_regular_non_symlink(path) {
+            return false;
+        }
+        let Some(header) = parse_ivf_header_file(path) else {
+            return false;
+        };
+        if !header.is_av2()
+            || header.width as u32 != self.output_width
+            || header.height as u32 != self.output_height
+        {
+            return false;
+        }
+        let Some(fps) = header.fps() else {
+            return false;
+        };
+        if (fps - self.fps).abs() >= 0.001 {
+            return false;
+        }
+        scan_ivf_frame_records(path)
+            .map(|(_, records)| records.len() == expected_frames)
+            .unwrap_or(false)
+    }
+
+    fn chunk_path(&self, index: usize) -> PathBuf {
+        self.directory.join(format!("chunk_{index}.ivf"))
+    }
+
+    fn save_manifest(&self) -> std::io::Result<()> {
+        let data = serde_json::to_vec(&self.manifest)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let tmp = self
+            .directory
+            .join(format!("manifest_{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, self.directory.join("manifest.json"))?;
+        Ok(())
+    }
+
+    fn remove_uncommitted_files(&self) {
+        let keep: HashSet<String> = self
+            .manifest
+            .completed
+            .keys()
+            .map(|k| format!("chunk_{k}.ivf"))
+            .collect();
+        let Ok(entries) = fs::read_dir(&self.directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_regular_non_symlink(&path) {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && (name.starts_with("pending_")
+                    || (name.starts_with("chunk_") && !keep.contains(name)))
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn is_cache_dir_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn acquire_lease(directory: &Path) -> Option<File> {
+    let lock_path = directory.join("lease.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+// ---------------------------------------------------------------------------
+// AV2 Audio Staging & Timing Extraction (Opus / AAC -> MatroskaAudioTrack)
+// ---------------------------------------------------------------------------
+
+/// Stages source audio through FFmpeg into Opus or AAC-LC, extracts Matroska `DiscardPadding`
+/// and `framecrc` packet timestamps, and returns Matroska-ready audio track(s) for muxing.
+/// Returns `Ok(Vec::new())` when `audio_codec == Av2AudioCodec::None` or the source has no audio.
+pub fn extract_av2_audio_tracks(
+    ffmpeg_path: &Path,
+    input: &Path,
+    scratch_dir: &Path,
+    trim: Av2TrimPlan,
+    audio_codec: Av2AudioCodec,
+    audio_bitrate_kbps: u32,
+    cancel: &CancelFlag,
+) -> Result<Vec<MatroskaAudioTrack>, Av2RunError> {
+    if audio_codec == Av2AudioCodec::None {
+        return Ok(Vec::new());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Av2RunError::Cancelled);
+    }
+
+    // Step 1: Stage audio into a routed Matroska file with the requested codec & trim range.
+    let routed_mkv = scratch_dir.join("routed_audio.mkv");
+    let mut stage_args: Vec<String> = vec!["-y".into(), "-nostdin".into()];
+    stage_args.extend(trim.input_args());
+    stage_args.push("-i".into());
+    stage_args.push(input.to_string_lossy().into_owned());
+    stage_args.extend(trim.output_args());
+    stage_args.extend([
+        "-vn".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+    ]);
+    let kbps = format!("{}k", audio_bitrate_kbps.clamp(32, 512));
+    match audio_codec {
+        Av2AudioCodec::Opus => {
+            stage_args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), kbps]);
+        }
+        Av2AudioCodec::Aac => {
+            stage_args.extend([
+                "-c:a".into(),
+                "aac".into(),
+                "-profile:a".into(),
+                "aac_low".into(),
+                "-b:a".into(),
+                kbps,
+            ]);
+        }
+        Av2AudioCodec::None => return Ok(Vec::new()),
+    }
+    stage_args.push(routed_mkv.to_string_lossy().into_owned());
+
+    let stage_out = Command::new(ffmpeg_path)
+        .args(&stage_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Av2RunError::Cancelled);
+    }
+    // If source has no audio streams, FFmpeg exits non-zero saying output file does not contain any stream.
+    if !stage_out.status.success() {
+        let stderr = String::from_utf8_lossy(&stage_out.stderr);
+        if stderr.contains("does not contain any stream")
+            || stderr.contains("matches no streams")
+            || stderr.contains("Output file is empty")
+        {
+            return Ok(Vec::new());
+        }
+        return Err(Av2RunError::ProcessFailed(extract_ffmpeg_error_reason(
+            &stderr,
+            stage_out.status.code(),
+        )));
+    }
+    if !routed_mkv.exists() || fs::metadata(&routed_mkv).map(|m| m.len() == 0).unwrap_or(true) {
+        return Ok(Vec::new());
+    }
+
+    // Step 2: Read exact DiscardPadding values from the routed Matroska before elementary demux.
+    let routed_bytes = fs::read(&routed_mkv)?;
+    let discard_paddings = extract_matroska_discard_padding(&routed_bytes);
+    let track_padding = discard_paddings.as_ref().and_then(|v| v.first()).map(Vec::as_slice);
+
+    // Step 3: Capture packet-level framecrc timing manifest from routed_audio.mkv.
+    let crc_out = Command::new(ffmpeg_path)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            &routed_mkv.to_string_lossy(),
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "copy",
+            "-f",
+            "framecrc",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !crc_out.status.success() {
+        let stderr = String::from_utf8_lossy(&crc_out.stderr);
+        return Err(Av2RunError::ProcessFailed(extract_ffmpeg_error_reason(
+            &stderr,
+            crc_out.status.code(),
+        )));
+    }
+    let manifest = String::from_utf8_lossy(&crc_out.stdout);
+
+    // Step 4: Extract elementary audio stream (Ogg Opus or ADTS AAC) without re-encoding.
+    let (elem_path, elem_fmt) = match audio_codec {
+        Av2AudioCodec::Opus => (scratch_dir.join("audio.ogg"), "ogg"),
+        Av2AudioCodec::Aac => (scratch_dir.join("audio.aac"), "adts"),
+        Av2AudioCodec::None => return Ok(Vec::new()),
+    };
+    let elem_out = Command::new(ffmpeg_path)
+        .args([
+            "-y",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            &routed_mkv.to_string_lossy(),
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "copy",
+            "-f",
+            elem_fmt,
+            &elem_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !elem_out.status.success() {
+        let stderr = String::from_utf8_lossy(&elem_out.stderr);
+        return Err(Av2RunError::ProcessFailed(extract_ffmpeg_error_reason(
+            &stderr,
+            elem_out.status.code(),
+        )));
+    }
+    let elem_bytes = fs::read(&elem_path)?;
+
+    let raw_track = match audio_codec {
+        Av2AudioCodec::Opus => parse_ogg_opus(&elem_bytes)
+            .map(|t| t.to_matroska_track())
+            .ok_or_else(|| {
+                Av2RunError::ProcessFailed("Failed to parse staged Ogg Opus stream for AV2 MKV".into())
+            })?,
+        Av2AudioCodec::Aac => parse_aac_adts(&elem_bytes)
+            .map(|t| t.to_matroska_track())
+            .ok_or_else(|| {
+                Av2RunError::ProcessFailed("Failed to parse staged ADTS AAC stream for AV2 MKV".into())
+            })?,
+        Av2AudioCodec::None => return Ok(Vec::new()),
+    };
+
+    let timed_track = apply_audio_packet_timing(&manifest, &raw_track, track_padding)
+        .unwrap_or(raw_track);
+    Ok(vec![timed_track])
+}
+
+// ---------------------------------------------------------------------------
+// Single & Chunked Pipe Runner
+// ---------------------------------------------------------------------------
 
 /// Runs a single `ffmpeg (y4m) | avmenc (.ivf)` piped encode with cooperative cancellation.
 fn run_ffmpeg_to_avmenc_pipe(
@@ -117,8 +770,9 @@ fn run_ffmpeg_to_avmenc_pipe(
     Ok(())
 }
 
-/// Runs an end-to-end AV2 export (single or parallel chunked `ffmpeg | avmenc`, optional IVF
-/// concatenation, and optional pure-Rust Matroska `.mkv` muxing).
+/// Runs an end-to-end AV2 export (single or memory-bounded parallel chunked `ffmpeg | avmenc`
+/// with crash-safe `Av2RecoveryStore` checkpoints, IVF concatenation, Opus/AAC audio staging,
+/// and pure-Rust Matroska `.mkv` muxing).
 #[allow(clippy::too_many_arguments)]
 pub fn run_av2_conversion<F>(
     ffmpeg_path: &Path,
@@ -143,7 +797,7 @@ where
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)?;
     }
 
     let scratch = tempfile::tempdir()?;
@@ -152,51 +806,88 @@ where
         Av2Container::Mkv => scratch.path().join("encoded.ivf"),
     };
 
+    let mut recovery_dir_to_discard: Option<PathBuf> = None;
+
     let (out_w, out_h, fps_num, fps_den, keyframe_indices) = if let Some(plan) =
         build_av2_segment_plan(input, scratch.path(), geometry, trim, crop, settings)
             .map_err(Av2RunError::Plan)?
     {
         let total = plan.segments.len();
+        let recovery_root = Av2RecoveryStore::default_root();
+        let recovery = Av2RecoveryStore::open(input, &plan, ffmpeg_path, avmenc_path, &recovery_root)
+            .ok()
+            .flatten();
+        if let Some(ref store) = recovery {
+            recovery_dir_to_discard = Some(store.directory().to_path_buf());
+        }
+        let recovery_mutex = Mutex::new(recovery);
+
+        let mem_snap = read_system_memory_snapshot();
+        let max_workers = mem_snap
+            .worker_limit(plan.output_width, plan.output_height, plan.bit_depth, total, 0)
+            .max(1);
+
         let mut completed = 0usize;
-        let mut seg_paths = Vec::with_capacity(total);
+        let mut seg_paths = vec![PathBuf::new(); total];
 
-        // Run chunks in parallel batches bounded by segment count
-        let results: Vec<Result<PathBuf, Av2RunError>> = thread::scope(|scope| {
-            let handles: Vec<_> = plan
-                .segments
-                .iter()
-                .map(|seg| {
-                    let cancel_ref = &cancel;
-                    scope.spawn(move || {
-                        run_ffmpeg_to_avmenc_pipe(
-                            ffmpeg_path,
-                            avmenc_path,
-                            &seg.ffmpeg_args,
-                            &seg.avmenc_args,
-                            cancel_ref,
-                        )?;
-                        Ok(seg.output_ivf.clone())
+        // Process chunks in memory-bounded waves so peak RAM stays within `Av2MemorySnapshot`.
+        for wave in plan.segments.chunks(max_workers) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Av2RunError::Cancelled);
+            }
+            let wave_results: Vec<Result<(usize, PathBuf), Av2RunError>> = thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|seg| {
+                        let cancel_ref = &cancel;
+                        let rec_ref = &recovery_mutex;
+                        scope.spawn(move || {
+                            // Try restoring already-checkpointed chunk first.
+                            let restored = {
+                                let mut guard = rec_ref.lock().unwrap();
+                                if let Some(store) = guard.as_mut() {
+                                    store.restore(seg)?
+                                } else {
+                                    false
+                                }
+                            };
+                            if !restored {
+                                run_ffmpeg_to_avmenc_pipe(
+                                    ffmpeg_path,
+                                    avmenc_path,
+                                    &seg.ffmpeg_args,
+                                    &seg.avmenc_args,
+                                    cancel_ref,
+                                )?;
+                                let mut guard = rec_ref.lock().unwrap();
+                                if let Some(store) = guard.as_mut() {
+                                    let _ = store.store(seg);
+                                }
+                            }
+                            Ok((seg.index, seg.output_ivf.clone()))
+                        })
                     })
-                })
-                .collect();
+                    .collect();
 
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(Av2RunError::ProcessFailed("AV2 worker panicked".into())))
-                })
-                .collect()
-        });
-
-        for res in results {
-            let p = res?;
-            seg_paths.push(p);
-            completed += 1;
-            on_progress(FfmpegProgress {
-                fraction: (completed as f64 / total as f64) * 0.92,
-                ..Default::default()
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(Av2RunError::ProcessFailed("AV2 worker panicked".into()))
+                        })
+                    })
+                    .collect()
             });
+
+            for res in wave_results {
+                let (idx, path) = res?;
+                seg_paths[idx] = path;
+                completed += 1;
+                on_progress(FfmpegProgress {
+                    fraction: (completed as f64 / total as f64) * 0.88,
+                    ..Default::default()
+                });
+            }
         }
 
         let concat = concatenate_ivf_segments(&seg_paths, &target_ivf)?;
@@ -222,7 +913,7 @@ where
             &cancel,
         )?;
         on_progress(FfmpegProgress {
-            fraction: 0.92,
+            fraction: 0.88,
             ..Default::default()
         });
         (
@@ -235,15 +926,38 @@ where
     };
 
     if settings.container == Av2Container::Mkv {
+        let audio_bitrate_kbps = match settings.audio_bitrate {
+            amc_core::AudioBitrate::K128 => 128,
+            amc_core::AudioBitrate::K192 => 192,
+            amc_core::AudioBitrate::K256 => 256,
+            amc_core::AudioBitrate::K320 => 320,
+        };
+        let audio_tracks = extract_av2_audio_tracks(
+            ffmpeg_path,
+            input,
+            scratch.path(),
+            trim,
+            settings.audio_codec,
+            audio_bitrate_kbps,
+            &cancel,
+        )?;
+        on_progress(FfmpegProgress {
+            fraction: 0.94,
+            ..Default::default()
+        });
         let video_track = MatroskaVideoTrack::av2(out_w, out_h, fps_num, fps_den, None);
         write_matroska_from_ivf(
             output,
             &video_track,
             &target_ivf,
             &keyframe_indices,
-            &[],
+            &audio_tracks,
             metadata,
         )?;
+    }
+
+    if let Some(dir) = recovery_dir_to_discard {
+        Av2RecoveryStore::discard(&dir);
     }
 
     on_progress(FfmpegProgress {
@@ -252,4 +966,156 @@ where
         ..Default::default()
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binaries::MediaBinaries;
+    use amc_core::{IvfHeader, MatroskaVideoFrame, write_matroska_from_frames};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn write_synthetic_ivf(path: &Path, w: u16, h: u16, fps_num: u32, fps_den: u32, frames: &[&[u8]]) {
+        let hdr = IvfHeader {
+            fourcc: "AV02".to_string(),
+            width: w,
+            height: h,
+            fps_numerator: fps_num,
+            fps_denominator: fps_den,
+            frame_count: frames.len() as u32,
+        };
+        let mut buf = hdr.to_bytes().to_vec();
+        for (pts, payload) in frames.iter().enumerate() {
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(pts as u64).to_le_bytes());
+            buf.extend_from_slice(payload);
+        }
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn recovery_store_checkpoints_restores_and_rejects_corrupted_chunks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source.mp4");
+        let fake_ff = tmp.path().join("ffmpeg");
+        let fake_avm = tmp.path().join("avmenc");
+        fs::write(&src, b"source-bytes-v1").unwrap();
+        fs::write(&fake_ff, b"ffmpeg-bin").unwrap();
+        fs::write(&fake_avm, b"avmenc-bin").unwrap();
+
+        let seg_out = tmp.path().join("seg0.ivf");
+        let plan = Av2SegmentPlan {
+            segments: vec![Av2SegmentCommand {
+                index: 0,
+                ffmpeg_args: vec!["-i".into(), "src".into()],
+                avmenc_args: vec!["-o".into(), seg_out.to_string_lossy().into_owned()],
+                output_ivf: seg_out.clone(),
+                frame_count: 2,
+            }],
+            output_width: 320,
+            output_height: 180,
+            bit_depth: 10,
+            total_frames: 2,
+            effective_duration: Some(2.0 / 24.0),
+            fps_numerator: 24,
+            fps_denominator: 1,
+        };
+
+        let root = tmp.path().join("recovery");
+        let mut store = Av2RecoveryStore::open(&src, &plan, &fake_ff, &fake_avm, &root)
+            .unwrap()
+            .expect("lease acquired");
+
+        // Second concurrent open for same job returns None (leased).
+        assert!(
+            Av2RecoveryStore::open(&src, &plan, &fake_ff, &fake_avm, &root)
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(!store.restore(&plan.segments[0]).unwrap());
+        write_synthetic_ivf(&seg_out, 320, 180, 24, 1, &[&[1, 2, 3], &[4, 5, 6]]);
+        store.store(&plan.segments[0]).unwrap();
+
+        // Remove working segment and verify restore recovers it byte-for-byte.
+        fs::remove_file(&seg_out).unwrap();
+        assert!(store.restore(&plan.segments[0]).unwrap());
+        assert!(seg_out.exists());
+
+        // Corrupt cached chunk and verify restore rejects and cleans it up.
+        let cached = store.directory().join("chunk_0.ivf");
+        fs::write(&cached, b"corrupted").unwrap();
+        fs::remove_file(&seg_out).unwrap();
+        assert!(!store.restore(&plan.segments[0]).unwrap());
+        assert!(!cached.exists());
+
+        let dir = store.directory().to_path_buf();
+        drop(store);
+        Av2RecoveryStore::discard(&dir);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn stages_real_opus_and_aac_audio_into_matroska() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("tone.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=0.5:r=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "pcm_s16le",
+                &src.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        for codec in [Av2AudioCodec::Opus, Av2AudioCodec::Aac] {
+            let stage_dir = tmp.path().join(format!("stage_{codec:?}"));
+            fs::create_dir_all(&stage_dir).unwrap();
+            let tracks = extract_av2_audio_tracks(
+                &ffmpeg,
+                &src,
+                &stage_dir,
+                Av2TrimPlan::new(None, None),
+                codec,
+                128,
+                &cancel,
+            )
+            .expect("audio staging succeeds");
+            assert_eq!(tracks.len(), 1);
+            assert!(!tracks[0].frames.is_empty());
+
+            let out_mkv = stage_dir.join("muxed.mkv");
+            let vtrack = MatroskaVideoTrack::av2(64, 64, 24, 1, None);
+            write_matroska_from_frames(
+                &out_mkv,
+                &vtrack,
+                &[MatroskaVideoFrame {
+                    data: vec![0x12, 0x00, 0x0A],
+                    is_keyframe: true,
+                }],
+                &tracks,
+                None,
+            )
+            .expect("muxes with audio");
+            assert!(fs::metadata(&out_mkv).unwrap().len() > 200);
+        }
+    }
 }

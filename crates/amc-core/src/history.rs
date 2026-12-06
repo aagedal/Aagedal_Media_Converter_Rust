@@ -334,6 +334,132 @@ impl EncodeHistoryStore {
         }
         md
     }
+
+    /// Exports long-format summary statistics CSV (`section,key,value,completed,failed,other`)
+    /// matching Swift `EncodeStatisticsExport.summaryCSV`, with RFC 4180 + formula-injection safety.
+    pub fn export_summary_csv(&self) -> String {
+        let stats = self.statistics();
+        let mut out = String::from("section,key,value,completed,failed,other\r\n");
+        let mut add = |section: &str, key: &str, val: &str| {
+            out.push_str(&format!(
+                "{},{},{},,,\r\n",
+                csv_escape(section),
+                csv_escape(key),
+                csv_escape(val)
+            ));
+        };
+        add("report", "generated_at", &format_utc_timestamp(now_utc_secs()));
+        add("overview", "encodes", &stats.total_jobs.to_string());
+        add("overview", "succeeded", &stats.succeeded_jobs.to_string());
+        add("overview", "failed", &stats.failed_jobs.to_string());
+        add("overview", "cancelled", &stats.cancelled_jobs.to_string());
+        add(
+            "overview",
+            "media_seconds_encoded",
+            &format!("{:.3}", stats.total_media_duration_secs),
+        );
+        add(
+            "overview",
+            "encode_seconds",
+            &format!("{:.3}", stats.total_encode_duration_secs),
+        );
+        add(
+            "overview",
+            "average_speed",
+            &stats
+                .average_speed_factor()
+                .map(|s| format!("{s:.3}"))
+                .unwrap_or_default(),
+        );
+        add("overview", "source_bytes", &stats.total_input_bytes.to_string());
+        add("overview", "output_bytes", &stats.total_output_bytes.to_string());
+        add("overview", "net_bytes_saved", &stats.net_bytes_saved().to_string());
+
+        for row in &stats.by_preset {
+            add("preset", &row.preset_name, &row.count.to_string());
+        }
+        out
+    }
+
+    /// Generates a self-contained printable HTML/SVG encode statistics report (printable directly
+    /// to PDF from any browser on Linux/macOS, porting Swift `EncodeStatisticsPDF.swift`).
+    pub fn export_report_html(&self) -> String {
+        let stats = self.statistics();
+        let generated = format_utc_timestamp(now_utc_secs());
+        let saved = stats.net_bytes_saved();
+        let saved_str = if saved >= 0 {
+            format_bytes(saved as u64)
+        } else {
+            format!("+{}", format_bytes((-saved) as u64))
+        };
+        let speed_str = stats
+            .average_speed_factor()
+            .map(|s| format!("{s:.2}x"))
+            .unwrap_or_else(|| "—".to_string());
+
+        let max_count = stats.by_preset.iter().map(|r| r.count).max().unwrap_or(1).max(1);
+        let chart_h = (stats.by_preset.len().max(1) * 32 + 16) as u32;
+        let mut svg_bars = String::new();
+        for (idx, row) in stats.by_preset.iter().enumerate() {
+            let y = 10 + idx * 32;
+            let bar_w = ((row.count as f64 / max_count as f64) * 360.0).max(4.0);
+            let name = html_escape(&row.preset_name);
+            svg_bars.push_str(&format!(
+                "<text x=\"8\" y=\"{}\" fill=\"#cbd5e1\" font-size=\"12\">{name}</text>\
+                 <rect x=\"180\" y=\"{}\" width=\"{bar_w:.1}\" height=\"18\" rx=\"4\" fill=\"#38bdf8\"/>\
+                 <text x=\"{}\" y=\"{}\" fill=\"#f8fafc\" font-size=\"12\">{} ({})</text>",
+                y + 14,
+                y,
+                188.0 + bar_w,
+                y + 14,
+                row.count,
+                format_bytes(row.output_bytes)
+            ));
+        }
+
+        let mut table_rows = String::new();
+        for row in &stats.by_preset {
+            table_rows.push_str(&format!(
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                html_escape(&row.preset_name),
+                row.count,
+                format_bytes(row.input_bytes),
+                format_bytes(row.output_bytes)
+            ));
+        }
+
+        format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <title>Aagedal Media Converter — Encode Statistics</title>\
+             <style>\
+             body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:24px;}}\
+             @media print{{body{{background:#fff;color:#0f172a;}}.card{{border:1px solid #cbd5e1;background:#f8fafc;}}}}\
+             .grid{{display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:12px;margin:16px 0;}}\
+             .card{{background:#1e293b;border-radius:8px;padding:12px 14px;}}\
+             .k{{font-size:12px;color:#94a3b8;}}.v{{font-size:20px;font-weight:700;margin-top:4px;}}\
+             table{{width:100%;border-collapse:collapse;margin-top:16px;}}\
+             th,td{{padding:8px 10px;border-bottom:1px solid #334155;text-align:left;}}\
+             .num{{text-align:right;font-variant-numeric:tabular-nums;}}\
+             </style></head><body>\
+             <h1>Aagedal Media Converter — Encode Statistics</h1>\
+             <p class=\"k\">Generated {generated} UTC</p>\
+             <div class=\"grid\">\
+               <div class=\"card\"><div class=\"k\">Total Encodes</div><div class=\"v\">{} ({} ok / {} fail)</div></div>\
+               <div class=\"card\"><div class=\"k\">Space Saved</div><div class=\"v\">{saved_str}</div></div>\
+               <div class=\"card\"><div class=\"k\">Media Encoded</div><div class=\"v\">{}</div></div>\
+               <div class=\"card\"><div class=\"k\">Avg Speed</div><div class=\"v\">{speed_str}</div></div>\
+             </div>\
+             <h2>Presets</h2>\
+             <svg width=\"100%\" viewBox=\"0 0 680 {chart_h}\" xmlns=\"http://www.w3.org/2000/svg\">{svg_bars}</svg>\
+             <table><thead><tr><th>Preset</th><th class=\"num\">Files</th><th class=\"num\">Input</th><th class=\"num\">Output</th></tr></thead>\
+             <tbody>{table_rows}</tbody></table>\
+             </body></html>",
+            stats.total_jobs,
+            stats.succeeded_jobs,
+            stats.failed_jobs,
+            format_duration(stats.total_media_duration_secs),
+        )
+    }
 }
 
 /// Serializable queue item snapshot for Last Session restore (ported from Swift `LastSessionStore.swift`).
@@ -463,12 +589,28 @@ pub fn format_utc_timestamp(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hours:02}:{mins:02}")
 }
 
+/// RFC 4180 CSV escaping with spreadsheet formula-injection protection (`=+-@\t\r`).
 fn csv_escape(value: &str) -> String {
-    if value.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
+    let mut text = value.to_string();
+    if let Some(first) = text.chars().next()
+        && matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r')
+        && text.parse::<f64>().is_err()
+    {
+        text.insert(0, '\'');
     }
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    }
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 #[cfg(test)]
@@ -517,6 +659,14 @@ mod tests {
         let csv = store.export_csv();
         assert!(csv.contains("H.264"));
         assert!(csv.contains("Disk full"));
+        let summary_csv = store.export_summary_csv();
+        assert!(summary_csv.contains("overview,encodes,2"));
+        assert!(summary_csv.contains("preset,H.264,1"));
+        assert_eq!(csv_escape("=CMD()"), "'=CMD()");
+        assert_eq!(csv_escape("-42.5"), "-42.5");
+        let html = store.export_report_html();
+        assert!(html.contains("<svg"));
+        assert!(html.contains("H.264"));
         let md = store.export_markdown_report();
         assert!(md.contains("Space Saved"));
         assert!(md.contains("4.00x realtime"));

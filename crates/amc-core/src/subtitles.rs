@@ -103,6 +103,118 @@ impl SubtitleAttachment {
     }
 }
 
+/// Plans optional source subtitle stream preservation together with a container-compatible
+/// encoder (ported from Swift `SubtitleExportSettings.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleMappingPlan {
+    Omit,
+    Copy,
+    QuickTimeText,
+}
+
+impl SubtitleMappingPlan {
+    pub fn for_output(keep_subtitles: bool, output_extension: &str) -> Self {
+        if !keep_subtitles {
+            return Self::Omit;
+        }
+        match output_extension.to_ascii_lowercase().as_str() {
+            "mkv" => Self::Copy,
+            "mp4" | "mov" | "m4v" => Self::QuickTimeText,
+            _ => Self::Omit,
+        }
+    }
+
+    pub fn arguments(self) -> Vec<String> {
+        match self {
+            Self::Omit => Vec::new(),
+            Self::Copy => vec!["-map".into(), "0:s?".into(), "-c:s".into(), "copy".into()],
+            Self::QuickTimeText => vec![
+                "-map".into(),
+                "0:s?".into(),
+                "-c:s".into(),
+                "mov_text".into(),
+            ],
+        }
+    }
+}
+
+/// Preserves Matroska font attachments alongside ASS/SSA subtitles, restoring required
+/// `filename`/`mimetype` stream tags when `-map_metadata -1` is active (ported from Swift
+/// `SubtitleAttachmentPlan` in `SubtitleExportSettings.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleAttachmentPlan {
+    Omit,
+    /// Stream tags survive, so all attachment streams can be copied verbatim.
+    CopyAll,
+    /// `-map_metadata -1` drops required attachment tags; map and restore each probed index.
+    CopyRestoringTags { count: usize },
+}
+
+impl SubtitleAttachmentPlan {
+    const FFMPEG_ATTACHED_PICTURE_MIME_PREFIXES: &'static [&'static str] =
+        &["image/gif", "image/jpeg", "image/png", "image/tiff"];
+
+    pub fn new(
+        subtitle_plan: SubtitleMappingPlan,
+        strips_stream_metadata: bool,
+        attachment_count: Option<usize>,
+    ) -> Self {
+        if subtitle_plan != SubtitleMappingPlan::Copy {
+            return Self::Omit;
+        }
+        if !strips_stream_metadata {
+            return Self::CopyAll;
+        }
+        match attachment_count {
+            Some(count) if count > 0 => Self::CopyRestoringTags { count },
+            _ => Self::Omit,
+        }
+    }
+
+    /// Counts how many `0:t:<n>` streams FFmpeg exposes for Matroska attachments with these MIME
+    /// types (excluding image MIME prefixes that FFmpeg converts to attached-picture video streams).
+    pub fn ffmpeg_attachment_stream_count<S: AsRef<str>>(mime_types: &[S]) -> usize {
+        mime_types
+            .iter()
+            .filter(|mime| {
+                let lower = mime.as_ref().to_ascii_lowercase();
+                !Self::FFMPEG_ATTACHED_PICTURE_MIME_PREFIXES
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix))
+            })
+            .count()
+    }
+
+    /// Returns true if `arguments` already disable FFmpeg's automatic per-stream tag copying.
+    pub fn strips_stream_metadata(arguments: &[String]) -> bool {
+        arguments.windows(2).any(|pair| {
+            pair[1] == "-1"
+                && (pair[0] == "-map_metadata" || pair[0].starts_with("-map_metadata:s"))
+        })
+    }
+
+    pub fn arguments(self) -> Vec<String> {
+        match self {
+            Self::Omit => Vec::new(),
+            Self::CopyAll => vec!["-map".into(), "0:t?".into(), "-c:t".into(), "copy".into()],
+            Self::CopyRestoringTags { count } => {
+                let mut args = Vec::with_capacity(count * 4 + 2);
+                for idx in 0..count {
+                    args.push("-map".into());
+                    args.push(format!("0:t:{idx}"));
+                }
+                args.push("-c:t".into());
+                args.push("copy".into());
+                for idx in 0..count {
+                    args.push(format!("-map_metadata:s:t:{idx}"));
+                    args.push(format!("0:s:t:{idx}"));
+                }
+                args
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +229,61 @@ mod tests {
         assert_eq!(SubtitleAttachment::soft_codec_for_extension("mp4"), "mov_text");
         assert_eq!(SubtitleAttachment::soft_codec_for_extension("mkv"), "srt");
         assert_eq!(SubtitleAttachment::soft_codec_for_extension("webm"), "webvtt");
+    }
+
+    #[test]
+    fn plans_source_subtitle_preservation_and_matroska_font_attachments() {
+        assert_eq!(
+            SubtitleMappingPlan::for_output(false, "mkv"),
+            SubtitleMappingPlan::Omit
+        );
+        let mkv_plan = SubtitleMappingPlan::for_output(true, "MKV");
+        assert_eq!(mkv_plan, SubtitleMappingPlan::Copy);
+        assert_eq!(mkv_plan.arguments(), vec!["-map", "0:s?", "-c:s", "copy"]);
+
+        let mp4_plan = SubtitleMappingPlan::for_output(true, "mp4");
+        assert_eq!(mp4_plan, SubtitleMappingPlan::QuickTimeText);
+        assert_eq!(
+            mp4_plan.arguments(),
+            vec!["-map", "0:s?", "-c:s", "mov_text"]
+        );
+
+        assert_eq!(
+            SubtitleAttachmentPlan::ffmpeg_attachment_stream_count(&[
+                "application/x-truetype-font",
+                "font/otf",
+                "image/jpeg",
+                "image/png",
+            ]),
+            2
+        );
+
+        let args_strip: Vec<String> = vec!["-map_metadata".into(), "-1".into()];
+        assert!(SubtitleAttachmentPlan::strips_stream_metadata(&args_strip));
+
+        let restore = SubtitleAttachmentPlan::new(mkv_plan, true, Some(2));
+        assert_eq!(
+            restore.arguments(),
+            vec![
+                "-map",
+                "0:t:0",
+                "-map",
+                "0:t:1",
+                "-c:t",
+                "copy",
+                "-map_metadata:s:t:0",
+                "0:s:t:0",
+                "-map_metadata:s:t:1",
+                "0:s:t:1",
+            ]
+        );
+        assert_eq!(
+            SubtitleAttachmentPlan::new(mkv_plan, false, None).arguments(),
+            vec!["-map", "0:t?", "-c:t", "copy"]
+        );
+        assert_eq!(
+            SubtitleAttachmentPlan::new(mp4_plan, false, Some(2)),
+            SubtitleAttachmentPlan::Omit
+        );
     }
 }

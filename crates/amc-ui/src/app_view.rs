@@ -198,6 +198,7 @@ impl ConverterAppView {
             vad_min_silence_ms: 500,
             wav2vec2_enabled: settings.wav2vec2_enabled,
             wav2vec2_model_dir: settings.wav2vec2_model_dir.clone(),
+            ..Default::default()
         };
         let transcription_view = cx.new(|cx| {
             TranscriptionView::new(
@@ -1090,10 +1091,13 @@ impl ConverterAppView {
             vad_min_silence_ms: 500,
             wav2vec2_enabled: self.settings.wav2vec2_enabled,
             wav2vec2_model_dir: self.settings.wav2vec2_model_dir.clone(),
+            ..Default::default()
         };
         let cookie_src = self.settings.ytdlp_cookie_source;
+        let prefer_rs = self.settings.prefer_ytdlp_rs;
         self.download_view.update(cx, |dv, cx| {
             dv.sync_config(bins.clone(), dl_dir, q, cookie_src, auto, cx);
+            dv.set_prefer_ytdlp_rs(prefer_rs, cx);
         });
         self.merge_view.update(cx, |mv, cx| {
             mv.sync_config(bins.clone(), out_dir.clone(), preset_opts, cx);
@@ -2369,6 +2373,7 @@ impl ConverterAppView {
                         let opts = view.settings.preset_options.clone();
                         let tmpl = view.settings.filename_template.clone();
                         let overwrite = view.settings.overwrite_existing;
+                        let keep_subtitles = view.settings.keep_subtitles;
                         let global_preset = view.selected_preset;
 
                         let (next_id, base_preset, force_upload) = if let Some((item_id, gpreset, gupload)) =
@@ -2457,6 +2462,7 @@ impl ConverterAppView {
                             dims,
                             duration,
                             force_upload,
+                            keep_subtitles,
                         ))
                     })
                     .ok()
@@ -2482,6 +2488,7 @@ impl ConverterAppView {
                     dims,
                     duration,
                     force_upload,
+                    keep_subtitles,
                 )) = next_job
                 else {
                     break;
@@ -2733,6 +2740,8 @@ impl ConverterAppView {
                             comment: comment.as_deref(),
                             subtitle: subtitle.as_ref(),
                             image_sequence: image_sequence.as_ref(),
+                            keep_subtitles,
+                            source_attachment_count: None,
                         },
                         dims,
                         duration,
@@ -2996,6 +3005,13 @@ impl ConverterAppView {
                         view.sync_history_view(cx);
                     }
                     if let Some(out_path) = probed_output {
+                        {
+                            let ledger_path = amc_media::CompletedOutputLedger::default_path();
+                            let mut ledger = amc_media::CompletedOutputLedger::load_from(&ledger_path);
+                            if ledger.mark_completed(&out_path) {
+                                let _ = ledger.save_to(&ledger_path);
+                            }
+                        }
                         if (force_upload || view.settings.rclone.auto_upload_converted)
                             && view.settings.rclone.destination_spec().is_some()
                             && view.binaries.rclone.is_some()
@@ -4673,6 +4689,8 @@ impl ConverterAppView {
                     comment: item.comment.as_deref(),
                     subtitle: item.subtitle.as_ref(),
                     image_sequence: item.image_sequence.as_ref(),
+                    keep_subtitles: self.settings.keep_subtitles,
+                    source_attachment_count: None,
                 },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
@@ -6750,11 +6768,19 @@ impl Render for ConverterAppView {
                                     })),
                             )
                             .child({
+                                let pending_watch = self
+                                    .watch_scanner
+                                    .lock()
+                                    .ok()
+                                    .map(|g| g.pending_details().len())
+                                    .unwrap_or(0);
                                 let btn = Button::new("watch-drawer-toggle").small().label(
-                                    if watch_active {
-                                        "● Watch: Active"
+                                    if watch_active && pending_watch > 0 {
+                                        format!("● Watch ({pending_watch} Waiting)")
+                                    } else if watch_active {
+                                        "● Watch: Active".to_string()
                                     } else {
-                                        "Watch Folder"
+                                        "Watch Folder".to_string()
                                     },
                                 );
                                 let btn = if watch_active {

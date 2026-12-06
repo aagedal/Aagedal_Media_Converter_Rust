@@ -3,6 +3,7 @@ pub mod alignment;
 pub mod analytics;
 pub mod audio_routing;
 pub mod av2;
+pub mod av2_audio;
 pub mod camera_card;
 pub mod capture;
 pub mod cinema;
@@ -35,6 +36,7 @@ pub mod subtitles;
 pub mod transcription;
 pub mod upload;
 pub mod waveform_render;
+pub mod ytdlp_router;
 
 pub use adjustments::{MediaAdjustments, VideoRotation, chained_atempo_filters};
 pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
@@ -52,6 +54,11 @@ pub use av2::{
     MatroskaMetadata, MatroskaMuxError, MatroskaVideoFrame, MatroskaVideoTrack, build_av2_command,
     build_av2_segment_plan, concatenate_ivf_segments, parse_ivf_header, parse_ivf_header_file,
     scan_ivf_frame_records, write_matroska_from_frames, write_matroska_from_ivf,
+};
+pub use av2_audio::{
+    AacAdtsTrack, Av2MemoryPressure, Av2MemorySnapshot, OggOpusTrack, Sha256Hasher,
+    aac_channel_count, apply_audio_packet_timing, extract_matroska_discard_padding,
+    opus_packet_duration_samples, parse_aac_adts, parse_ogg_opus, sha256_file_hex, sha256_hex,
 };
 pub use camera_card::{
     CameraCardKind, CardClipEntry, CardGroupingMode, P2Clip, P2Shot, ProposedCardGroup,
@@ -137,13 +144,17 @@ pub use mxf_broadcast::{
     build_mca_labels_file, compute_mxf_temporal_offsets, find_clean_stream_copy_end_cut,
     parse_framecrc_packets, renumber_mxf_mpeg2_first_gop, write_mxf_index_temporal_offsets,
 };
-pub use subtitles::{SubtitleAttachment, SubtitleBurnStyle, SubtitleMode};
+pub use subtitles::{
+    SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnStyle, SubtitleMappingPlan,
+    SubtitleMode,
+};
 pub use transcription::{
-    TranscriptFormat, TranscriptScript, TranscriptSegment, WhisperConfig, WhisperModel,
+    SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript,
+    TranscriptSegment, TranscriptWord, WhisperConfig, WhisperModel, assign_speakers_to_words,
     build_ffmpeg_whisper_filter, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args,
     build_whisper_cpp_args_with_vad, format_srt, format_srt_timestamp, format_srt_wrapped,
     format_txt, format_vtt, format_vtt_timestamp, format_vtt_wrapped, parse_srt,
-    wrap_subtitle_lines,
+    words_from_segments, wrap_subtitle_lines,
 };
 pub use upload::{
     FileZillaServer, RcloneConfig, discover_sidecar_files, parse_filezilla_sitemanager_xml,
@@ -162,8 +173,8 @@ pub use screenshot::{
     ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
 };
 pub use settings::{
-    AppSettings, CommentSettings, PostConversionSettings, PreviewCacheCleanupPolicy,
-    YtDlpCookieSource, YtDlpQuality, default_capture_dir,
+    AppSettings, CommentSettings, PackageMetadataSettings, PostConversionSettings,
+    PreviewCacheCleanupPolicy, YtDlpCookieSource, YtDlpQuality, default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope, normalize_key,
@@ -177,4 +188,12 @@ pub use subtitle_ocr::{
 };
 pub use waveform_render::{
     BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState, render_waveform_frame,
+};
+pub use ytdlp_router::{
+    SUPPORTED_YTDLP_RS_SITES, YTDLP_RS_AUDIO_NO_FFPROBE_MIN_VERSION,
+    YTDLP_RS_DAILYMOTION_MIN_VERSION, YTDLP_RS_IGNORE_NO_FORMATS_MIN_VERSION,
+    YTDLP_RS_LIVE_RECORDING_MIN_VERSION, YTDLP_RS_SESSION_FAILURE_LIMIT, YtDlpDownloadOptions,
+    YtDlpEngine, YtDlpEngineDecision, YtDlpEngineFailureMemory, YtDlpOperation,
+    YtDlpPreviewStream, YtDlpSite, decide_ytdlp_engine, site_for_url, version_is_at_least,
+    ytdlp_leftover_stem,
 };

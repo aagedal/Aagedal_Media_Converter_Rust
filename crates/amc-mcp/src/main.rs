@@ -565,6 +565,42 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["input_path", "output_path"]
             }
+        },
+        {
+            "name": "diagnose_tools",
+            "description": "Runs read-only architecture, compatibility, and version diagnostics across all configured media tools (ffmpeg, ffprobe, bmxtools, yt-dlp, yt-dlp-rs, avmenc, avmdec, tesseract, rclone) and local AI models (Silero VAD, Whisper, wav2vec2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "route_download_url",
+            "description": "Determines whether a URL routes to native yt-dlp-rs or upstream yt-dlp (site matching, version rules, operation constraints) and returns the routing decision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP(S) media URL" },
+                    "operation": { "type": "string", "description": "metadata | playlist | post | upcoming | download (default: metadata)" },
+                    "audio_only": { "type": "boolean", "description": "When operation=download, whether audio-only extraction is requested" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "format_subtitle_cues",
+            "description": "Re-formats an SRT subtitle text or file into broadcast-grade SRT or WebVTT cues with script-scaled CJK/Latin line lengths, reading-speed timing, balanced 2-line wrapping, and optional speaker attribution ('off', 'dashes', 'names').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "srt_text": { "type": "string", "description": "Inline SRT subtitle text (provide either srt_text or srt_path)" },
+                    "srt_path": { "type": "string", "description": "Path to input .srt file" },
+                    "language": { "type": "string", "description": "Optional ISO language code (e.g. en, ja, zh, ko)" },
+                    "max_line_length": { "type": "integer", "description": "Max Latin characters per line (default 42; auto-scaled for CJK)" },
+                    "speaker_style": { "type": "string", "description": "off | dashes | names (default: off)" },
+                    "format": { "type": "string", "description": "srt | vtt (default: srt)" }
+                }
+            }
         }
     ])
 }
@@ -1070,6 +1106,11 @@ fn dispatch_tool(
                     comment: args.get("comment").and_then(Value::as_str),
                     subtitle: subtitle.as_ref(),
                     image_sequence: None,
+                    keep_subtitles: args
+                        .get("keep_subtitles")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(settings.keep_subtitles),
+                    source_attachment_count: None,
                 },
                 dims,
                 duration,
@@ -1415,6 +1456,7 @@ fn dispatch_tool(
                     .and_then(Value::as_str)
                     .map(PathBuf::from)
                     .or_else(|| settings.wav2vec2_model_dir.clone()),
+                ..Default::default()
             };
             let res = run_transcription(
                 ffmpeg,
@@ -1975,6 +2017,123 @@ fn dispatch_tool(
                 "height": cfg.height,
             }))
         }
+        "diagnose_tools" => {
+            let tools = amc_media::run_tool_diagnostics(binaries);
+            let models = amc_media::run_model_diagnostics(settings, binaries);
+            let report = amc_media::format_diagnostics_report(&tools, &models);
+            Ok(json!({
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "tools": tools,
+                "models": models,
+                "report": report,
+            }))
+        }
+        "route_download_url" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `url`")?;
+            let op_name = args
+                .get("operation")
+                .and_then(Value::as_str)
+                .unwrap_or("metadata");
+            let audio_only = args
+                .get("audio_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let op = match op_name {
+                "metadata" => amc_core::YtDlpOperation::Metadata,
+                "playlist" => amc_core::YtDlpOperation::PlaylistListing,
+                "post" => amc_core::YtDlpOperation::PostListing,
+                "upcoming" => amc_core::YtDlpOperation::UpcomingStreamInfo,
+                "download" => amc_core::YtDlpOperation::Download(amc_core::YtDlpDownloadOptions {
+                    section: false,
+                    audio_only,
+                    live_from_start: false,
+                    has_ffmpeg: binaries.ffmpeg.is_some(),
+                    has_ffprobe: binaries.ffprobe.is_some(),
+                }),
+                other => return Err(format!("Unknown operation `{other}`")),
+            };
+            let rs_ver = binaries
+                .yt_dlp_rs
+                .as_deref()
+                .and_then(|p| amc_media::probe_tool_version(p, "--version"));
+            let mem = amc_media::ytdlp_rs_failure_memory();
+            let decision = amc_core::decide_ytdlp_engine(
+                url,
+                op,
+                settings.prefer_ytdlp_rs && binaries.yt_dlp_rs.is_some() && !mem.is_disabled(),
+                rs_ver.as_deref(),
+                mem.is_skipped(url),
+            );
+            let site = amc_core::site_for_url(url).map(|s| s.id);
+            Ok(json!({
+                "url": url,
+                "site": site,
+                "engine": decision.engine.label(),
+                "reason": decision.reason,
+                "yt_dlp_available": binaries.yt_dlp.is_some(),
+                "yt_dlp_rs_available": binaries.yt_dlp_rs.is_some(),
+                "yt_dlp_rs_version": rs_ver,
+            }))
+        }
+        "format_subtitle_cues" => {
+            let raw_srt = if let Some(txt) = args.get("srt_text").and_then(Value::as_str) {
+                txt.to_string()
+            } else if let Some(path) = args.get("srt_path").and_then(Value::as_str) {
+                std::fs::read_to_string(path).map_err(|e| format!("Failed to read SRT: {e}"))?
+            } else {
+                return Err("Provide either `srt_text` or `srt_path`".to_string());
+            };
+            let segs = amc_core::parse_srt(&raw_srt);
+            let lang = args.get("language").and_then(Value::as_str);
+            let sample: String = segs
+                .iter()
+                .take(20)
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let script = amc_core::TranscriptScript::detect(lang, &sample);
+            let speaker_style = match args
+                .get("speaker_style")
+                .and_then(Value::as_str)
+                .unwrap_or("off")
+            {
+                "off" => amc_core::SubtitleSpeakerStyle::Off,
+                "dashes" => amc_core::SubtitleSpeakerStyle::Dashes,
+                "names" => amc_core::SubtitleSpeakerStyle::Names,
+                other => return Err(format!("Unknown speaker_style `{other}`")),
+            };
+            let max_line_length = args
+                .get("max_line_length")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(42);
+            let fmt = args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("srt");
+            let builder = amc_core::SubtitleCueBuilder {
+                max_line_length,
+                script,
+                speaker_style,
+                ..Default::default()
+            };
+            let words = amc_core::words_from_segments(&segs);
+            let cues = builder.build_cues(&words);
+            let formatted = match fmt {
+                "vtt" => amc_core::SubtitleCueBuilder::format_cues_vtt(&cues),
+                _ => amc_core::SubtitleCueBuilder::format_cues_srt(&cues),
+            };
+            Ok(json!({
+                "script": format!("{script:?}"),
+                "cue_count": cues.len(),
+                "format": fmt,
+                "output": formatted,
+            }))
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -2006,7 +2165,53 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 32);
+        assert_eq!(tools.len(), 35);
+
+        // 2b. diagnose_tools + route_download_url + format_subtitle_cues
+        let diag_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": { "name": "diagnose_tools", "arguments": {} }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(diag_resp["result"]["isError"], false);
+
+        let route_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": { "name": "route_download_url", "arguments": { "url": "https://youtu.be/dQw4w9WgXcQ" } }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(route_resp["result"]["isError"], false);
+
+        let cue_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "format_subtitle_cues",
+                    "arguments": {
+                        "srt_text": "1\n00:00:00,000 --> 00:00:02,000\nHello world from broadcast subtitle cue builder!\n",
+                        "format": "vtt"
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(cue_resp["result"]["isError"], false);
 
         // 3. list_presets tool call
         let presets_resp = handle_request(

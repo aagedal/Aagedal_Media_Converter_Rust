@@ -9,7 +9,9 @@ use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
     ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode, parse_shell_args,
 };
-use crate::subtitles::{SubtitleAttachment, SubtitleMode};
+use crate::subtitles::{
+    SubtitleAttachment, SubtitleAttachmentPlan, SubtitleMappingPlan, SubtitleMode,
+};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -90,6 +92,10 @@ pub struct CommandExtras<'a> {
     pub comment: Option<&'a str>,
     pub subtitle: Option<&'a SubtitleAttachment>,
     pub image_sequence: Option<&'a ImageSequenceImport>,
+    /// Preserve source subtitle tracks when no external subtitle attachment overrides them.
+    pub keep_subtitles: bool,
+    /// Number of non-image Matroska attachment streams (`0:t:<n>`) for tag restoration when stripping metadata.
+    pub source_attachment_count: Option<usize>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -203,6 +209,8 @@ impl FfmpegCommandBuilder {
                 comment: None,
                 subtitle: None,
                 image_sequence: None,
+                keep_subtitles: false,
+                source_attachment_count: None,
             },
             source_dimensions,
             source_duration,
@@ -464,6 +472,51 @@ impl FfmpegCommandBuilder {
         {
             args.push("-metadata".into());
             args.push(format!("comment={comment}"));
+        }
+
+        // Preserve source subtitle streams & Matroska font attachments when enabled
+        if soft_mux_sub.is_none()
+            && extras.keep_subtitles
+            && !matches!(
+                preset,
+                ExportPreset::AudioOnly
+                    | ExportPreset::AnimatedStill
+                    | ExportPreset::VideoLoop
+                    | ExportPreset::WaveformVideo
+            )
+        {
+            let ext = output
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4");
+            let sub_plan = SubtitleMappingPlan::for_output(true, ext);
+            if sub_plan != SubtitleMappingPlan::Omit {
+                if preset == ExportPreset::StreamCopy {
+                    // Remove StreamCopy's default `-map -0:s?` exclusion before applying plan.
+                    if let Some(pos) = args
+                        .windows(2)
+                        .position(|w| w[0] == "-map" && w[1] == "-0:s?")
+                    {
+                        args.drain(pos..pos + 2);
+                    }
+                    // For StreamCopy + MP4/MOV, transcode subtitles to mov_text while keeping video/audio copy.
+                    if sub_plan == SubtitleMappingPlan::QuickTimeText {
+                        args.extend(["-c:s".into(), "mov_text".into()]);
+                    }
+                } else {
+                    args.extend(sub_plan.arguments());
+                }
+                let attach_plan = SubtitleAttachmentPlan::new(
+                    sub_plan,
+                    SubtitleAttachmentPlan::strips_stream_metadata(&args),
+                    extras.source_attachment_count,
+                );
+                if preset != ExportPreset::StreamCopy
+                    || matches!(attach_plan, SubtitleAttachmentPlan::CopyRestoringTags { .. })
+                {
+                    args.extend(attach_plan.arguments());
+                }
+            }
         }
 
         args.push(output.to_string_lossy().into_owned());

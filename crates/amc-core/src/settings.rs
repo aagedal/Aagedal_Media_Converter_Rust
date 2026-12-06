@@ -256,6 +256,51 @@ impl YtDlpQuality {
     }
 }
 
+/// Remembered DCP & IMF packaging metadata defaults (ported from Swift `PackageMetadataSettings.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageMetadataSettings {
+    #[serde(default = "default_package_content_kind")]
+    pub dcp_content_kind: String,
+    #[serde(default = "default_package_content_kind")]
+    pub imf_content_kind: String,
+    #[serde(default = "default_package_issuer")]
+    pub issuer: String,
+    #[serde(default)]
+    pub annotation: String,
+}
+
+fn default_package_content_kind() -> String {
+    "feature".to_string()
+}
+
+fn default_package_issuer() -> String {
+    "Aagedal Media Converter".to_string()
+}
+
+impl Default for PackageMetadataSettings {
+    fn default() -> Self {
+        Self {
+            dcp_content_kind: default_package_content_kind(),
+            imf_content_kind: default_package_content_kind(),
+            issuer: default_package_issuer(),
+            annotation: String::new(),
+        }
+    }
+}
+
+impl PackageMetadataSettings {
+    pub const CONTENT_KINDS: &'static [&'static str] = &[
+        "feature",
+        "trailer",
+        "teaser",
+        "short",
+        "test",
+        "advertisement",
+        "psa",
+        "transitional",
+    ];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub output_dir: PathBuf,
@@ -286,6 +331,12 @@ pub struct AppSettings {
     pub ytdlp_cookie_source: YtDlpCookieSource,
     #[serde(default = "default_true")]
     pub ytdlp_auto_enqueue: bool,
+    /// Prefer native `yt-dlp-rs` for supported sites with automatic fallback to `yt-dlp`.
+    #[serde(default = "default_true")]
+    pub prefer_ytdlp_rs: bool,
+    /// Preserve source subtitle streams & Matroska font attachments when container supports them.
+    #[serde(default)]
+    pub keep_subtitles: bool,
     #[serde(default)]
     pub ffmpeg_path_override: Option<PathBuf>,
     #[serde(default)]
@@ -300,6 +351,8 @@ pub struct AppSettings {
     pub mxf2raw_path_override: Option<PathBuf>,
     #[serde(default)]
     pub ytdlp_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub ytdlp_rs_path_override: Option<PathBuf>,
     #[serde(default)]
     pub whisper_path_override: Option<PathBuf>,
     #[serde(default)]
@@ -346,6 +399,8 @@ pub struct AppSettings {
     pub comment_settings: CommentSettings,
     #[serde(default)]
     pub preview_cache_policy: PreviewCacheCleanupPolicy,
+    #[serde(default)]
+    pub package_metadata: PackageMetadataSettings,
     #[serde(default)]
     pub shortcuts: ShortcutMap,
 }
@@ -397,6 +452,8 @@ impl Default for AppSettings {
             ytdlp_quality: YtDlpQuality::Best,
             ytdlp_cookie_source: YtDlpCookieSource::None,
             ytdlp_auto_enqueue: true,
+            prefer_ytdlp_rs: true,
+            keep_subtitles: false,
             ffmpeg_path_override: None,
             ffprobe_path_override: None,
             mpv_path_override: None,
@@ -404,6 +461,7 @@ impl Default for AppSettings {
             bmxtranswrap_path_override: None,
             mxf2raw_path_override: None,
             ytdlp_path_override: None,
+            ytdlp_rs_path_override: None,
             whisper_path_override: None,
             whisper_model_path: None,
             whisper_model: WhisperModel::default(),
@@ -427,6 +485,7 @@ impl Default for AppSettings {
             post_conversion: PostConversionSettings::default(),
             comment_settings: CommentSettings::default(),
             preview_cache_policy: PreviewCacheCleanupPolicy::default(),
+            package_metadata: PackageMetadataSettings::default(),
             shortcuts: ShortcutMap::default(),
         }
     }
