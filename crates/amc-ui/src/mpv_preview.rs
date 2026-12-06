@@ -1,10 +1,11 @@
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, CropAspectPreset, CropRect, METER_FLOOR_DB, QueueItemId,
-    TrimPlan, db_to_meter_fraction, format_duration, format_timecode,
+    AudioMeterSample, AudioMeterTrack, CropAspectPreset, CropRect, KeyframeIndex, METER_FLOOR_DB,
+    QueueItemId, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, db_to_meter_fraction,
+    format_duration, format_timecode,
 };
 use amc_media::{
     MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track, extract_filmstrip_png,
-    extract_waveform_png,
+    extract_waveform_png, probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
@@ -215,6 +216,9 @@ pub struct MpvPreviewView {
     filmstrip: Option<Arc<RenderImage>>,
     waveform: Option<Arc<RenderImage>>,
     audio_meter: Option<AudioMeterTrack>,
+    keyframes: KeyframeIndex,
+    shortcuts: ShortcutMap,
+    muted: bool,
     peak_hold_l_db: f32,
     peak_hold_r_db: f32,
     timeline_layer: TimelineLayer,
@@ -247,6 +251,9 @@ impl MpvPreviewView {
             filmstrip: None,
             waveform: None,
             audio_meter: None,
+            keyframes: KeyframeIndex::default(),
+            shortcuts: ShortcutMap::default(),
+            muted: false,
             peak_hold_l_db: METER_FLOOR_DB,
             peak_hold_r_db: METER_FLOOR_DB,
             timeline_layer: TimelineLayer::Both,
@@ -272,6 +279,10 @@ impl MpvPreviewView {
         self.player.is_some()
     }
 
+    pub fn set_shortcuts(&mut self, shortcuts: ShortcutMap) {
+        self.shortcuts = shortcuts;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_item(
         &mut self,
@@ -283,6 +294,7 @@ impl MpvPreviewView {
         trim: TrimPlan,
         crop: Option<CropRect>,
         ffmpeg_path: Option<PathBuf>,
+        ffprobe_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         self.active_item_id = Some(item_id);
@@ -295,6 +307,7 @@ impl MpvPreviewView {
         self.filmstrip = None;
         self.waveform = None;
         self.audio_meter = None;
+        self.keyframes = KeyframeIndex::default();
         self.peak_hold_l_db = METER_FLOOR_DB;
         self.peak_hold_r_db = METER_FLOOR_DB;
         self.state = MpvState {
@@ -374,6 +387,26 @@ impl MpvPreviewView {
                     let _ = this.update(cx, |view, cx| {
                         if view.active_item_id == Some(item_id) {
                             view.audio_meter = Some(meter);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
+        // Fast packet-level I-frame / keyframe scan for lossless Stream Copy trim snapping
+        if let Some(ffprobe) = ffprobe_path {
+            let clip_kf = path.to_path_buf();
+            cx.spawn(async move |this, cx| {
+                let idx = cx
+                    .background_executor()
+                    .spawn(async move { probe_keyframes(&ffprobe, &clip_kf).ok() })
+                    .await;
+                if let Some(kf) = idx {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_item_id == Some(item_id) {
+                            view.keyframes = kf;
                             cx.notify();
                         }
                     });
@@ -523,30 +556,99 @@ impl MpvPreviewView {
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform
+    fn jump_prev_keyframe(&mut self, cx: &mut Context<Self>) {
+        if let Some(ts) = self.keyframes.previous_before(self.state.position) {
+            self.seek_absolute(ts, cx);
+        }
+    }
+
+    fn jump_next_keyframe(&mut self, cx: &mut Context<Self>) {
+        if let Some(ts) = self.keyframes.next_after(self.state.position) {
+            self.seek_absolute(ts, cx);
+        }
+    }
+
+    fn snap_trim_to_keyframes(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        if self.keyframes.is_empty() || (self.trim.start.is_none() && self.trim.end.is_none()) {
+            return;
+        }
+        let dur = (self.state.duration > 0.0).then_some(self.state.duration);
+        let snapped = self.keyframes.snap_trim_lossless(&self.trim, dur);
+        self.trim = snapped.clone();
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
         {
+            let _ = guard.set_ab_loop(snapped.start, snapped.end);
+        }
+        cx.emit(MpvPreviewEvent::TrimChanged {
+            item_id,
+            trim: snapped,
+        });
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_muted(self.muted);
+        }
+        cx.notify();
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let alt = event.keystroke.modifiers.alt;
+        let shift = event.keystroke.modifiers.shift;
+
+        if let Some(cmd) = self.shortcuts.resolve(
+            ShortcutScope::Preview,
+            &event.keystroke.key,
+            primary,
+            alt,
+            shift,
+        ) {
+            match cmd {
+                ShortcutCommand::PreviewPlayPause => self.toggle_pause(cx),
+                ShortcutCommand::PreviewStepBack => self.step_frame(false, cx),
+                ShortcutCommand::PreviewStepForward => self.step_frame(true, cx),
+                ShortcutCommand::PreviewSetIn => self.set_trim_in(cx),
+                ShortcutCommand::PreviewSetOut => self.set_trim_out(cx),
+                ShortcutCommand::PreviewClearTrim => self.clear_trim(cx),
+                ShortcutCommand::PreviewPrevKeyframe => self.jump_prev_keyframe(cx),
+                ShortcutCommand::PreviewNextKeyframe => self.jump_next_keyframe(cx),
+                ShortcutCommand::PreviewSnapTrimKeyframes => self.snap_trim_to_keyframes(cx),
+                ShortcutCommand::PreviewScreenshot => {
+                    if let Some(item_id) = self.active_item_id {
+                        cx.emit(MpvPreviewEvent::TakeScreenshot {
+                            item_id,
+                            timestamp_secs: self.state.position.max(0.0),
+                        });
+                    }
+                }
+                ShortcutCommand::PreviewToggleFullscreen => {
+                    if let Some(item_id) = self.active_item_id {
+                        cx.emit(MpvPreviewEvent::OpenFullscreen { item_id });
+                    }
+                }
+                ShortcutCommand::PreviewToggleMute => self.toggle_mute(cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if primary || alt {
             return;
         }
         match event.keystroke.key.as_str() {
-            "space" => self.toggle_pause(cx),
             "j" => self.shuttle_jkl(-1, cx),
             "k" => self.shuttle_jkl(0, cx),
             "l" => self.shuttle_jkl(1, cx),
-            "i" => self.set_trim_in(cx),
-            "o" => self.set_trim_out(cx),
-            "s" => {
-                if let Some(item_id) = self.active_item_id {
-                    cx.emit(MpvPreviewEvent::TakeScreenshot {
-                        item_id,
-                        timestamp_secs: self.state.position.max(0.0),
-                    });
-                }
-            }
-            "left" => self.step_frame(false, cx),
-            "right" => self.step_frame(true, cx),
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
             "end" => {
                 let target = self.trim.end.unwrap_or(self.state.duration);
@@ -982,6 +1084,25 @@ impl Render for MpvPreviewView {
                                 .border_color(rgb(0xf59e0b)),
                         )
                     })
+                    // Subtle keyframe tick markers along the bottom edge (subsampled if > 140 keyframes)
+                    .when(!self.keyframes.is_empty() && dur > 0.0, |el| {
+                        let kf_list = &self.keyframes.timestamps;
+                        let step = (kf_list.len() / 140).max(1);
+                        let ticks: Vec<f32> = kf_list
+                            .iter()
+                            .step_by(step)
+                            .map(|&ts| ((ts / dur).clamp(0.0, 0.996)) as f32)
+                            .collect();
+                        el.children(ticks.into_iter().map(|frac| {
+                            div()
+                                .absolute()
+                                .left(relative(frac))
+                                .bottom_0()
+                                .h(px(6.0))
+                                .w(px(1.5))
+                                .bg(rgba(0xfbbf24bb))
+                        }))
+                    })
                     // Playhead needle (clamped so the 2px line remains visible at 100%)
                     .child(
                         div()
@@ -1141,9 +1262,47 @@ impl Render for MpvPreviewView {
                                             this.clear_trim(cx);
                                         })),
                                 )
+                            })
+                            .when(!self.keyframes.is_empty(), |el| {
+                                el.child(
+                                    Button::new("kf-prev")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("◀ KF")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jump_prev_keyframe(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("kf-next")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("KF ▶")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jump_next_keyframe(cx);
+                                        })),
+                                )
+                                .when(has_trim, |b| {
+                                    b.child(
+                                        Button::new("kf-snap-trim")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Snap KF")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.snap_trim_to_keyframes(cx);
+                                            })),
+                                    )
+                                })
                             }),
                     )
-                    .child(
+                    .child({
+                        let kf_suffix = if let Some(gop) = self.keyframes.average_gop_seconds() {
+                            format!(" · {} KF ({gop:.1}s GOP)", self.keyframes.len())
+                        } else if !self.keyframes.is_empty() {
+                            format!(" · {} KF", self.keyframes.len())
+                        } else {
+                            String::new()
+                        };
                         div()
                             .text_xs()
                             .text_color(if has_trim {
@@ -1152,8 +1311,8 @@ impl Render for MpvPreviewView {
                                 theme.muted_foreground
                             })
                             .truncate()
-                            .child(trim_summary),
-                    ),
+                            .child(format!("{trim_summary}{kf_suffix}"))
+                    }),
             )
             // Quick Crop Aspect Ratio strip
             .child(

@@ -3,6 +3,7 @@ use crate::filename::DEFAULT_FILENAME_TEMPLATE;
 use crate::metadata_edit::MetadataSidecarFormat;
 use crate::preset::{ExportPreset, PresetOptions};
 use crate::screenshot::ScreenshotSettings;
+use crate::shortcuts::ShortcutMap;
 use crate::transcription::{TranscriptFormat, WhisperModel};
 use crate::upload::RcloneConfig;
 use directories::{ProjectDirs, UserDirs};
@@ -145,6 +146,14 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub watch_folder_auto_convert: bool,
     #[serde(default)]
+    pub watch_folder_include_subfolders: bool,
+    #[serde(default = "default_watch_ledger_retention_days")]
+    pub watch_folder_ledger_retention_days: u32,
+    #[serde(default)]
+    pub output_cleanup_enabled: bool,
+    #[serde(default = "default_output_cleanup_days")]
+    pub output_cleanup_days: u32,
+    #[serde(default)]
     pub ytdlp_quality: YtDlpQuality,
     #[serde(default)]
     pub ytdlp_cookie_source: YtDlpCookieSource,
@@ -200,10 +209,20 @@ pub struct AppSettings {
     pub screenshot: ScreenshotSettings,
     #[serde(default)]
     pub post_conversion: PostConversionSettings,
+    #[serde(default)]
+    pub shortcuts: ShortcutMap,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_watch_ledger_retention_days() -> u32 {
+    7
+}
+
+fn default_output_cleanup_days() -> u32 {
+    14
 }
 
 fn default_ocr_language() -> String {
@@ -234,6 +253,10 @@ impl Default for AppSettings {
             watch_folder_path: None,
             watch_folder_enabled: false,
             watch_folder_auto_convert: true,
+            watch_folder_include_subfolders: false,
+            watch_folder_ledger_retention_days: default_watch_ledger_retention_days(),
+            output_cleanup_enabled: false,
+            output_cleanup_days: default_output_cleanup_days(),
             ytdlp_quality: YtDlpQuality::Best,
             ytdlp_cookie_source: YtDlpCookieSource::None,
             ytdlp_auto_enqueue: true,
@@ -262,6 +285,7 @@ impl Default for AppSettings {
             capture: CaptureSettings::default(),
             screenshot: ScreenshotSettings::default(),
             post_conversion: PostConversionSettings::default(),
+            shortcuts: ShortcutMap::default(),
         }
     }
 }
@@ -292,6 +316,21 @@ impl AppSettings {
         let encoded = toml::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         fs::write(path, encoded)
+    }
+
+    /// Exports a portable JSON settings snapshot (Swift `SettingsSnapshot.swift`).
+    pub fn export_snapshot_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Imports a portable settings snapshot from JSON or TOML.
+    pub fn import_snapshot(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON settings snapshot: {e}"))
+        } else {
+            toml::from_str(trimmed).map_err(|e| format!("Invalid TOML settings snapshot: {e}"))
+        }
     }
 }
 

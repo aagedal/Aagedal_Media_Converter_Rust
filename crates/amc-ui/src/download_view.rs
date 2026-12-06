@@ -1,9 +1,10 @@
 use amc_core::{
     DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem, ScheduledDownloadQueue,
-    YtDlpCookieSource, YtDlpQuality, format_utc_timestamp, now_utc_secs,
+    YtDlpCookieSource, YtDlpQuality, format_duration, format_utc_timestamp, now_utc_secs,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, run_download_with_cookies,
+    CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
+    inspect_ytdlp_url, run_download_with_cookies,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -77,6 +78,8 @@ pub struct DownloadView {
     jobs: Vec<DownloadJob>,
     history: DownloadHistoryStore,
     scheduled: ScheduledDownloadQueue,
+    inspect_result: Option<YtDlpInspectResult>,
+    is_inspecting: bool,
     _schedule_guard: Option<PowerAssertionGuard>,
     _schedule_task: Option<Task<()>>,
     notice: Option<String>,
@@ -126,6 +129,8 @@ impl DownloadView {
             jobs: Vec::new(),
             history: DownloadHistoryStore::load_default(),
             scheduled: ScheduledDownloadQueue::default(),
+            inspect_result: None,
+            is_inspecting: false,
             _schedule_guard: None,
             _schedule_task: None,
             notice: None,
@@ -200,6 +205,52 @@ impl DownloadView {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    fn inspect_url_from_input(&mut self, cx: &mut Context<Self>) {
+        let url = self.url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let Some(ytdlp) = self.binaries.yt_dlp.clone() else {
+            self.notice = Some("yt-dlp binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let cookie_source = self.cookie_source;
+        self.is_inspecting = true;
+        self.inspect_result = None;
+        self.notice = Some("Inspecting URL metadata via yt-dlp…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { inspect_ytdlp_url(&ytdlp, &url, cookie_source) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_inspecting = false;
+                match res {
+                    Ok(info) => {
+                        view.notice = if info.is_playlist {
+                            Some(format!(
+                                "Playlist '{}' ({} entries) ready to queue.",
+                                info.title,
+                                info.entries.len()
+                            ))
+                        } else {
+                            Some(format!("Inspected '{}'.", info.title))
+                        };
+                        view.inspect_result = Some(info);
+                    }
+                    Err(err) => {
+                        view.notice = Some(format!("Inspect failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -692,6 +743,20 @@ impl Render for DownloadView {
                                     })),
                             )
                             .child(
+                                Button::new("dl-inspect")
+                                    .outline()
+                                    .small()
+                                    .disabled(!ytdlp_ok || self.is_inspecting)
+                                    .label(if self.is_inspecting {
+                                        "Inspecting…"
+                                    } else {
+                                        "Inspect URL"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inspect_url_from_input(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("dl-start")
                                     .primary()
                                     .small()
@@ -816,6 +881,209 @@ impl Render for DownloadView {
                     )
                     .when_some(self.notice.clone(), |el, msg| {
                         el.child(div().text_xs().text_color(rgb(0xfcd34d)).child(msg))
+                    })
+                    .when_some(self.inspect_result.clone(), |el, info| {
+                        let live_badge = info.live_status.clone().filter(|s| {
+                            matches!(s.as_str(), "is_live" | "is_upcoming")
+                        });
+                        let meta_line = {
+                            let mut parts = Vec::new();
+                            if let Some(up) = &info.uploader {
+                                parts.push(up.clone());
+                            }
+                            if let Some(d) = info.duration_secs {
+                                parts.push(format_duration(d));
+                            }
+                            if let Some(r) = &info.resolution {
+                                parts.push(r.clone());
+                            }
+                            if info.is_playlist {
+                                parts.push(format!("{} playlist entries", info.entries.len()));
+                            }
+                            if let Some(rel) = info.release_timestamp_utc {
+                                parts.push(format!("Scheduled {}", format_utc_timestamp(rel)));
+                            }
+                            parts.join(" · ")
+                        };
+                        let entries_preview = info.entries.clone();
+                        let info_url = info.url.clone();
+                        let is_playlist = info.is_playlist;
+                        el.child(
+                            div()
+                                .w_full()
+                                .p_3()
+                                .rounded(px(8.0))
+                                .bg(rgb(0x181b22))
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(fg)
+                                                        .truncate()
+                                                        .child(info.title.clone()),
+                                                )
+                                                .when_some(live_badge, |b, status| {
+                                                    b.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(rgb(0x7f1d1d))
+                                                            .text_xs()
+                                                            .text_color(rgb(0xfecaca))
+                                                            .child(if status == "is_live" {
+                                                                "LIVE"
+                                                            } else {
+                                                                "UPCOMING"
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .when(is_playlist && !entries_preview.is_empty(), |b| {
+                                                    let all_urls: Vec<String> = entries_preview
+                                                        .iter()
+                                                        .map(|e| e.url.clone())
+                                                        .collect();
+                                                    b.child(
+                                                        Button::new("dl-queue-all-playlist")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label(format!(
+                                                                "Download All ({})",
+                                                                all_urls.len()
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let q = this.quality;
+                                                                    for u in &all_urls {
+                                                                        this.start_download_url(
+                                                                            u.clone(),
+                                                                            q,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    this.inspect_result = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(!is_playlist, |b| {
+                                                    b.child(
+                                                        Button::new("dl-inspected-single")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Download Now")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let q = this.quality;
+                                                                    this.start_download_url(
+                                                                        info_url.clone(),
+                                                                        q,
+                                                                        cx,
+                                                                    );
+                                                                    this.inspect_result = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("dl-inspect-dismiss")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Dismiss")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.inspect_result = None;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                .when(!meta_line.is_empty(), |b| {
+                                    b.child(div().text_xs().text_color(muted).child(meta_line))
+                                })
+                                .when(is_playlist && !entries_preview.is_empty(), |b| {
+                                    b.child(
+                                        div()
+                                            .id("dl-playlist-entries")
+                                            .max_h(px(170.0))
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .children(entries_preview.into_iter().enumerate().map(
+                                                |(idx, entry)| {
+                                                    let entry_url = entry.url.clone();
+                                                    let dur = entry
+                                                        .duration_secs
+                                                        .map(format_duration)
+                                                        .unwrap_or_else(|| "—".into());
+                                                    div()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded(px(4.0))
+                                                        .bg(rgb(0x13151b))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(fg)
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "{}. {} ({dur})",
+                                                                    idx + 1,
+                                                                    entry.title
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(format!(
+                                                                "dl-pl-entry-{idx}"
+                                                            )))
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Download")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let q = this.quality;
+                                                                    this.start_download_url(
+                                                                        entry_url.clone(),
+                                                                        q,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                }),
+                        )
                     }),
             )
             // Downloads, Scheduled & Persistent History List

@@ -98,6 +98,7 @@ struct MpvEvent {
 
 const MPV_EVENT_NONE: c_int = 0;
 
+#[derive(Clone)]
 struct MpvVtable {
     _lib: Arc<Library>,
     library_path: String,
@@ -177,6 +178,12 @@ pub fn libmpv_candidate_paths(exe_dir: Option<&Path>, env_override: Option<&str>
 
 impl MpvVtable {
     fn load() -> Result<Self, MpvError> {
+        static CACHED: std::sync::OnceLock<Result<MpvVtable, String>> = std::sync::OnceLock::new();
+        let res = CACHED.get_or_init(|| Self::load_uncached().map_err(|e| e.to_string()));
+        res.clone().map_err(MpvError::LibraryNotFound)
+    }
+
+    fn load_uncached() -> Result<Self, MpvError> {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -521,6 +528,15 @@ impl MpvPlayer {
         Ok(())
     }
 
+    pub fn set_muted(&self, muted: bool) -> Result<(), MpvError> {
+        self.set_property_str("mute", if muted { "yes" } else { "no" })
+    }
+
+    pub fn set_volume(&self, volume_pct: f64) -> Result<(), MpvError> {
+        let clamped = volume_pct.clamp(0.0, 150.0);
+        self.set_property_str("volume", &format!("{clamped:.1}"))
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<(), MpvError> {
         let c_name = CString::new("pause").unwrap();
         let mut flag: c_int = if paused { 1 } else { 0 };
@@ -680,20 +696,23 @@ impl MpvPlayer {
     }
 }
 
-/// Ensures `LC_NUMERIC` is set to `"C"` as mandated by `libmpv` before `mpv_create()`.
+/// Ensures `LC_NUMERIC` is set to `"C"` once per process as mandated by `libmpv` before `mpv_create()`.
 fn ensure_c_numeric_locale() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        unsafe extern "C" {
-            fn setlocale(category: c_int, locale: *const c_char) -> *const c_char;
-        }
-        #[cfg(target_os = "linux")]
-        const LC_NUMERIC: c_int = 1;
-        #[cfg(target_os = "macos")]
-        const LC_NUMERIC: c_int = 4;
-        unsafe {
-            let _ = setlocale(LC_NUMERIC, c"C".as_ptr());
-        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            unsafe extern "C" {
+                fn setlocale(category: c_int, locale: *const c_char) -> *const c_char;
+            }
+            #[cfg(target_os = "linux")]
+            const LC_NUMERIC: c_int = 1;
+            #[cfg(target_os = "macos")]
+            const LC_NUMERIC: c_int = 4;
+            unsafe {
+                let _ = setlocale(LC_NUMERIC, c"C".as_ptr());
+            }
+        });
     }
 }
 

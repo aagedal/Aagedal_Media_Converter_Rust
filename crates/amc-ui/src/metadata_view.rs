@@ -1,8 +1,9 @@
 use amc_core::{
     C2paStatus, MediaMetadata, QueueItem, QueueItemId, format_bitrate, format_bytes,
-    format_duration,
+    format_duration, render_metadata_plain_text, render_metadata_report_html,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,6 +27,7 @@ pub struct MetadataViewState {
     pub right: Option<CompareTarget>,
     pub diffs_only: bool,
     pub copied_notice: bool,
+    pub search_query: String,
 }
 
 impl Default for MetadataViewState {
@@ -37,6 +39,7 @@ impl Default for MetadataViewState {
             right: None,
             diffs_only: false,
             copied_notice: false,
+            search_query: String::new(),
         }
     }
 }
@@ -67,6 +70,7 @@ pub type UnitCallback = Box<dyn Fn(&mut Window, &mut App)>;
 pub type ModeCallback = Box<dyn Fn(MetadataMode, &mut Window, &mut App)>;
 pub type TargetCallback = Box<dyn Fn(CompareTarget, &mut Window, &mut App)>;
 pub type StringCallback = Box<dyn Fn(String, &mut Window, &mut App)>;
+pub type ExportCallback = Box<dyn Fn(String, String, &mut Window, &mut App)>;
 
 pub struct MetadataViewerCallbacks {
     pub on_close: UnitCallback,
@@ -75,6 +79,9 @@ pub struct MetadataViewerCallbacks {
     pub on_set_right: TargetCallback,
     pub on_toggle_diffs_only: UnitCallback,
     pub on_copy_json: StringCallback,
+    pub on_copy_text: StringCallback,
+    pub on_export_report: ExportCallback,
+    pub on_clear_search: UnitCallback,
 }
 
 fn resolve_target(
@@ -120,6 +127,7 @@ fn available_targets(items: &[QueueItem]) -> Vec<(CompareTarget, String)> {
 
 pub fn render_metadata_viewer(
     state: &MetadataViewState,
+    search_input: &Entity<InputState>,
     items: &[QueueItem],
     callbacks: MetadataViewerCallbacks,
     cx: &App,
@@ -139,10 +147,20 @@ pub fn render_metadata_viewer(
     let on_set_right = std::rc::Rc::new(callbacks.on_set_right);
     let on_toggle_diffs = callbacks.on_toggle_diffs_only;
     let on_copy_json = callbacks.on_copy_json;
+    let on_copy_text = callbacks.on_copy_text;
+    let on_export_report = std::rc::Rc::new(callbacks.on_export_report);
+    let on_clear_search = callbacks.on_clear_search;
 
     let copy_payload = left_resolved
         .as_ref()
         .and_then(|(_, meta)| serde_json::to_string_pretty(meta).ok());
+    let text_payload = left_resolved
+        .as_ref()
+        .map(|(name, meta)| render_metadata_plain_text(name, meta));
+    let html_payload = left_resolved
+        .as_ref()
+        .map(|(name, meta)| (format!("{name}_metadata.html"), render_metadata_report_html(name, meta)));
+    let search_q = state.search_query.trim().to_ascii_lowercase();
 
     div()
         .size_full()
@@ -219,17 +237,36 @@ pub fn render_metadata_viewer(
                             };
                             el.child(btn.on_click(move |_, w, cx| on_toggle_diffs(w, cx)))
                         })
+                        .when_some(text_payload, |el, txt| {
+                            el.child(
+                                Button::new("meta-copy-text")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Copy Text")
+                                    .on_click(move |_, w, cx| on_copy_text(txt.clone(), w, cx)),
+                            )
+                        })
                         .when_some(copy_payload, |el, json| {
                             el.child(
                                 Button::new("meta-copy-json")
                                     .outline()
                                     .xsmall()
                                     .label(if state.copied_notice {
-                                        "Copied JSON"
+                                        "Copied"
                                     } else {
                                         "Copy JSON"
                                     })
                                     .on_click(move |_, w, cx| on_copy_json(json.clone(), w, cx)),
+                            )
+                        })
+                        .when_some(html_payload, |el, (fname, html)| {
+                            let cb = on_export_report.clone();
+                            el.child(
+                                Button::new("meta-export-html")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Export HTML")
+                                    .on_click(move |_, w, cx| cb(fname.clone(), html.clone(), w, cx)),
                             )
                         })
                         .child(
@@ -300,7 +337,24 @@ pub fn render_metadata_viewer(
                                 btn.on_click(move |_, w, cx| cb(target, w, cx))
                             })),
                     )
-                }),
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(muted).child("Filter:"))
+                        .child(div().w(px(280.0)).child(Input::new(search_input).small()))
+                        .when(!search_q.is_empty(), |el| {
+                            el.child(
+                                Button::new("meta-search-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear")
+                                    .on_click(move |_, w, cx| on_clear_search(w, cx)),
+                            )
+                        }),
+                ),
         )
         // Scrollable Body
         .child(
@@ -317,7 +371,7 @@ pub fn render_metadata_viewer(
                 .child(match state.mode {
                     MetadataMode::Single => match left_resolved {
                         Some((name, meta)) => {
-                            render_single_metadata(&name, meta, fg, muted, border, mono)
+                            render_single_metadata(&name, meta, &search_q, fg, muted, border, mono)
                         }
                         None => {
                             let is_probing = matches!(
@@ -344,6 +398,7 @@ pub fn render_metadata_viewer(
                                 &r_name,
                                 r_meta,
                                 state.diffs_only,
+                                &search_q,
                                 fg,
                                 muted,
                                 border,
@@ -384,32 +439,59 @@ fn section_card(title: &str, border: Hsla, muted: Hsla, content: AnyElement) -> 
         .into_any_element()
 }
 
-fn kv_grid(rows: Vec<(&str, String)>, fg: Hsla, muted: Hsla, mono: &SharedString) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(5.0))
-        .children(rows.into_iter().map(|(k, v)| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .text_xs()
-                .child(div().text_color(muted).child(k.to_string()))
-                .child(
-                    div()
-                        .text_color(fg)
-                        .font_family(mono.clone())
-                        .child(v),
-                )
-        }))
-        .into_any_element()
+fn matches_query(query: &str, k: &str, v: &str) -> bool {
+    query.is_empty()
+        || k.to_ascii_lowercase().contains(query)
+        || v.to_ascii_lowercase().contains(query)
+}
+
+fn kv_grid_filtered(
+    rows: Vec<(&str, String)>,
+    query: &str,
+    fg: Hsla,
+    muted: Hsla,
+    mono: &SharedString,
+) -> Option<AnyElement> {
+    let filtered: Vec<(&str, String)> = rows
+        .into_iter()
+        .filter(|(k, v)| matches_query(query, k, v))
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    let highlight = !query.is_empty();
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .children(filtered.into_iter().map(|(k, v)| {
+                div()
+                    .px(if highlight { px(4.0) } else { px(0.0) })
+                    .py(if highlight { px(2.0) } else { px(0.0) })
+                    .rounded(px(4.0))
+                    .when(highlight, |el| el.bg(rgba(0xf59e0b16)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .text_xs()
+                    .child(div().text_color(muted).child(k.to_string()))
+                    .child(
+                        div()
+                            .text_color(fg)
+                            .font_family(mono.clone())
+                            .child(v),
+                    )
+            }))
+            .into_any_element(),
+    )
 }
 
 fn render_single_metadata(
     name: &str,
     meta: &MediaMetadata,
+    query: &str,
     fg: Hsla,
     muted: Hsla,
     border: Hsla,
@@ -455,18 +537,20 @@ fn render_single_metadata(
         _ => None,
     };
 
-    sections.push(section_card(
-        "File & Container",
-        border,
-        muted,
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .when_some(c2pa_badge, |el, b| el.child(b))
-            .child(kv_grid(container_rows, fg, muted, &mono))
-            .into_any_element(),
-    ));
+    if let Some(grid) = kv_grid_filtered(container_rows, query, fg, muted, &mono) {
+        sections.push(section_card(
+            "File & Container",
+            border,
+            muted,
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when_some(c2pa_badge, |el, b| el.child(b))
+                .child(grid)
+                .into_any_element(),
+        ));
+    }
 
     // 2. Video streams
     for (idx, v) in meta.video_streams.iter().enumerate() {
@@ -550,12 +634,14 @@ fn render_single_metadata(
                 rows.push(("Content Light Level", cll.clone()));
             }
         }
-        sections.push(section_card(
-            &format!("Video Stream #{}", idx + 1),
-            border,
-            muted,
-            kv_grid(rows, fg, muted, &mono),
-        ));
+        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+            sections.push(section_card(
+                &format!("Video Stream #{}", idx + 1),
+                border,
+                muted,
+                grid,
+            ));
+        }
     }
 
     // 3. Audio streams
@@ -584,12 +670,14 @@ fn render_single_metadata(
         if let Some(lang) = &a.language {
             rows.push(("Language", lang.clone()));
         }
-        sections.push(section_card(
-            &format!("Audio Track #{}", idx + 1),
-            border,
-            muted,
-            kv_grid(rows, fg, muted, &mono),
-        ));
+        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+            sections.push(section_card(
+                &format!("Audio Track #{}", idx + 1),
+                border,
+                muted,
+                grid,
+            ));
+        }
     }
 
     // 4. Subtitles & Data streams
@@ -625,44 +713,61 @@ fn render_single_metadata(
                 desc.trim().to_string(),
             ));
         }
-        sections.push(section_card(
-            "Subtitles & Data Tracks",
-            border,
-            muted,
-            kv_grid(rows, fg, muted, &mono),
-        ));
+        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+            sections.push(section_card("Subtitles & Data Tracks", border, muted, grid));
+        }
     }
 
     // 5. Chapters
     if !meta.chapters.is_empty() {
-        let ch_list = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(meta.chapters.iter().enumerate().map(|(idx, ch)| {
-                let range = match ch.end_time {
-                    Some(end) => format!("{} → {}", format_duration(ch.start_time), format_duration(end)),
-                    None => format_duration(ch.start_time),
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(fg)
-                            .child(ch.title.clone().unwrap_or_else(|| format!("Chapter {}", idx + 1))),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_color(muted)
-                            .child(range),
-                    )
-            }))
-            .into_any_element();
-        sections.push(section_card("Chapters", border, muted, ch_list));
+        let filtered_chapters: Vec<(usize, &amc_core::Chapter)> = meta
+            .chapters
+            .iter()
+            .enumerate()
+            .filter(|(idx, ch)| {
+                let title = ch
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Chapter {}", idx + 1));
+                matches_query(query, "chapter", &title)
+            })
+            .collect();
+        if !filtered_chapters.is_empty() {
+            let ch_list = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(filtered_chapters.into_iter().map(|(idx, ch)| {
+                    let range = match ch.end_time {
+                        Some(end) => {
+                            format!("{} → {}", format_duration(ch.start_time), format_duration(end))
+                        }
+                        None => format_duration(ch.start_time),
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(fg)
+                                .child(
+                                    ch.title
+                                        .clone()
+                                        .unwrap_or_else(|| format!("Chapter {}", idx + 1)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_color(muted)
+                                .child(range),
+                        )
+                }))
+                .into_any_element();
+            sections.push(section_card("Chapters", border, muted, ch_list));
+        }
     }
 
     // 5b. C2PA Content Credentials (pure-Rust JUMBF/CBOR manifest details)
@@ -712,18 +817,20 @@ fn render_single_metadata(
                 .text_color(rgb(0xfcd34d))
                 .child("Digital Source Type: AI-Generated Content")
         });
-        sections.push(section_card(
-            "C2PA Content Credentials",
-            border,
-            muted,
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .when_some(ai_badge, |el, b| el.child(b))
-                .child(kv_grid(rows, fg, muted, &mono))
-                .into_any_element(),
-        ));
+        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+            sections.push(section_card(
+                "C2PA Content Credentials",
+                border,
+                muted,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when_some(ai_badge, |el, b| el.child(b))
+                    .child(grid)
+                    .into_any_element(),
+            ));
+        }
     }
 
     // 5c. Camera & Production Metadata (Sony NRT / EXIF / QuickTime / BRAW)
@@ -804,13 +911,8 @@ fn render_single_metadata(
         {
             rows.push(("ASC CDL", cdl.summary()));
         }
-        if !rows.is_empty() {
-            sections.push(section_card(
-                "Camera & Production",
-                border,
-                muted,
-                kv_grid(rows, fg, muted, &mono),
-            ));
+        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+            sections.push(section_card("Camera & Production", border, muted, grid));
         }
     }
 
@@ -847,41 +949,51 @@ fn render_single_metadata(
         if let Some(cd) = &xmp.create_date {
             rows.push(("Create Date", cd.clone()));
         }
-        if !rows.is_empty() {
-            sections.push(section_card(
-                "XMP Metadata",
-                border,
-                muted,
-                kv_grid(rows, fg, muted, &mono),
-            ));
+        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+            sections.push(section_card("XMP Metadata", border, muted, grid));
         }
     }
 
     // 6. Container Tags
     if !meta.tags.is_empty() {
-        let tag_list = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .children(meta.tags.iter().map(|(k, v)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .text_xs()
-                    .child(div().text_color(muted).child(k.clone()))
-                    .child(
-                        div()
-                            .text_color(fg)
-                            .font_family(mono.clone())
-                            .max_w(px(520.0))
-                            .truncate()
-                            .child(v.clone()),
-                    )
-            }))
+        let filtered_tags: Vec<(&String, &String)> = meta
+            .tags
+            .iter()
+            .filter(|(k, v)| matches_query(query, k, v))
+            .collect();
+        if !filtered_tags.is_empty() {
+            let tag_list = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(filtered_tags.into_iter().map(|(k, v)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .text_xs()
+                        .child(div().text_color(muted).child(k.clone()))
+                        .child(
+                            div()
+                                .text_color(fg)
+                                .font_family(mono.clone())
+                                .max_w(px(520.0))
+                                .truncate()
+                                .child(v.clone()),
+                        )
+                }))
+                .into_any_element();
+            sections.push(section_card("Container Tags", border, muted, tag_list));
+        }
+    }
+
+    if sections.is_empty() && !query.is_empty() {
+        return div()
+            .text_sm()
+            .text_color(muted)
+            .child(format!("No metadata fields matched \"{query}\"."))
             .into_any_element();
-        sections.push(section_card("Container Tags", border, muted, tag_list));
     }
 
     div()
@@ -899,6 +1011,7 @@ fn render_compare_metadata(
     right_name: &str,
     right: &MediaMetadata,
     diffs_only: bool,
+    query: &str,
     fg: Hsla,
     muted: Hsla,
     border: Hsla,
@@ -909,6 +1022,13 @@ fn render_compare_metadata(
     let visible: Vec<_> = rows
         .into_iter()
         .filter(|r| !diffs_only || r.differs)
+        .filter(|r| {
+            query.is_empty()
+                || r.section.to_ascii_lowercase().contains(query)
+                || r.label.to_ascii_lowercase().contains(query)
+                || r.left.to_ascii_lowercase().contains(query)
+                || r.right.to_ascii_lowercase().contains(query)
+        })
         .collect();
 
     let size_delta = match (left.size_bytes, right.size_bytes) {

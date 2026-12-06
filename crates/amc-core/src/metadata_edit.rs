@@ -185,6 +185,194 @@ impl MetadataEdits {
     }
 }
 
+/// Renders a clean plain-text metadata summary suitable for copying to the clipboard.
+pub fn render_metadata_plain_text(file_name: &str, meta: &crate::metadata::MediaMetadata) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("File: {file_name}\n"));
+    if let Some(fmt) = &meta.format_long_name {
+        out.push_str(&format!("Container: {fmt}\n"));
+    } else if let Some(fmt) = &meta.format_name {
+        out.push_str(&format!("Container: {fmt}\n"));
+    }
+    if let Some(d) = meta.duration {
+        out.push_str(&format!("Duration: {}\n", crate::metadata::format_duration(d)));
+    }
+    if let Some(b) = meta.size_bytes {
+        out.push_str(&format!("Size: {}\n", crate::metadata::format_bytes(b)));
+    }
+    if let Some(br) = meta.bit_rate {
+        out.push_str(&format!("Bitrate: {}\n", crate::metadata::format_bitrate(br)));
+    }
+    if let Some(tc) = &meta.timecode {
+        out.push_str(&format!("Timecode: {tc}\n"));
+    }
+    for (idx, v) in meta.video_streams.iter().enumerate() {
+        let dims = v
+            .oriented_dimensions()
+            .map(|(w, h)| format!("{w}x{h}"))
+            .unwrap_or_else(|| "—".into());
+        let fps = v
+            .frame_rate
+            .as_ref()
+            .map(|f| format!("{:.3} fps", f.as_f64()))
+            .unwrap_or_else(|| "—".into());
+        out.push_str(&format!(
+            "Video #{}: {} | {} | {} | {}\n",
+            idx + 1,
+            v.codec.as_deref().unwrap_or("unknown"),
+            dims,
+            fps,
+            v.pixel_format.as_deref().unwrap_or("—")
+        ));
+    }
+    for (idx, a) in meta.audio_streams.iter().enumerate() {
+        out.push_str(&format!(
+            "Audio #{}: {} | {} ch | {} Hz | {}\n",
+            idx + 1,
+            a.codec.as_deref().unwrap_or("unknown"),
+            a.channels.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            a.sample_rate
+                .map(|sr| sr.to_string())
+                .unwrap_or_else(|| "?".into()),
+            a.language.as_deref().unwrap_or("und")
+        ));
+    }
+    for (idx, s) in meta.subtitle_streams.iter().enumerate() {
+        out.push_str(&format!(
+            "Subtitle #{}: {} | {}\n",
+            idx + 1,
+            s.codec.as_deref().unwrap_or("unknown"),
+            s.language.as_deref().unwrap_or("und")
+        ));
+    }
+    if let Some(c2pa) = &meta.c2pa_data
+        && let Some(m) = c2pa.active_manifest()
+    {
+        out.push_str(&format!(
+            "C2PA Content Credentials: claim_generator={} | actions={}\n",
+            if m.claim.claim_generator.is_empty() {
+                "unknown"
+            } else {
+                &m.claim.claim_generator
+            },
+            m.actions.len()
+        ));
+    }
+    if !meta.tags.is_empty() {
+        out.push_str("\nTags:\n");
+        let mut pairs: Vec<(&String, &String)> = meta.tags.iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in pairs {
+            out.push_str(&format!("  {k}: {v}\n"));
+        }
+    }
+    out
+}
+
+/// Renders a standalone printable HTML metadata report (Swift `MetadataExporter.swift`).
+pub fn render_metadata_report_html(file_name: &str, meta: &crate::metadata::MediaMetadata) -> String {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let mut rows = String::new();
+    let mut add_row = |k: &str, v: String| {
+        rows.push_str(&format!(
+            "<tr><th>{}</th><td>{}</td></tr>\n",
+            esc(k),
+            esc(&v)
+        ));
+    };
+    add_row("File", file_name.to_string());
+    if let Some(fmt) = meta.format_long_name.as_deref().or(meta.format_name.as_deref()) {
+        add_row("Container", fmt.to_string());
+    }
+    if let Some(d) = meta.duration {
+        add_row("Duration", crate::metadata::format_duration(d));
+    }
+    if let Some(b) = meta.size_bytes {
+        add_row("File Size", crate::metadata::format_bytes(b));
+    }
+    if let Some(br) = meta.bit_rate {
+        add_row("Bitrate", crate::metadata::format_bitrate(br));
+    }
+    if let Some(tc) = &meta.timecode {
+        add_row("Start Timecode", tc.clone());
+    }
+    for (i, v) in meta.video_streams.iter().enumerate() {
+        let dims = v
+            .oriented_dimensions()
+            .map(|(w, h)| format!("{w}x{h}"))
+            .unwrap_or_else(|| "—".into());
+        let fps = v
+            .frame_rate
+            .as_ref()
+            .map(|f| format!("{:.3} fps", f.as_f64()))
+            .unwrap_or_else(|| "—".into());
+        add_row(
+            &format!("Video Stream #{}", i + 1),
+            format!(
+                "{} · {} · {} · {}",
+                v.codec.as_deref().unwrap_or("unknown"),
+                dims,
+                fps,
+                v.pixel_format.as_deref().unwrap_or("—")
+            ),
+        );
+    }
+    for (i, a) in meta.audio_streams.iter().enumerate() {
+        add_row(
+            &format!("Audio Stream #{}", i + 1),
+            format!(
+                "{} · {} ch · {} Hz · {}",
+                a.codec.as_deref().unwrap_or("unknown"),
+                a.channels.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                a.sample_rate
+                    .map(|sr| sr.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                a.language.as_deref().unwrap_or("und")
+            ),
+        );
+    }
+    let mut tags: Vec<(&String, &String)> = meta.tags.iter().collect();
+    tags.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in tags {
+        add_row(&format!("Tag: {k}"), v.clone());
+    }
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Metadata Report — {title}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, sans-serif; background: #111216; color: #e5e7eb; padding: 28px; max-width: 900px; margin: 0 auto; }}
+  h1 {{ font-size: 20px; margin: 0 0 6px; }}
+  .sub {{ color: #9ca3af; font-size: 13px; margin-bottom: 18px; }}
+  table {{ width: 100%; border-collapse: collapse; background: #181a20; border-radius: 8px; overflow: hidden; }}
+  th, td {{ text-align: left; padding: 9px 12px; border-bottom: 1px solid #262934; font-size: 13px; }}
+  th {{ color: #9ca3af; width: 220px; font-weight: 600; }}
+  td {{ font-family: ui-monospace, SFMono-Regular, monospace; word-break: break-word; }}
+  @media print {{ body {{ background: #fff; color: #111; }} table {{ background: #fff; }} th {{ color: #444; }} th, td {{ border-color: #ddd; }} }}
+</style>
+</head>
+<body>
+  <h1>Media Metadata Report</h1>
+  <div class="sub">{title} — Generated by Aagedal Media Converter 5.0</div>
+  <table>
+    {rows}
+  </table>
+</body>
+</html>
+"#,
+        title = esc(file_name),
+        rows = rows
+    )
+}
+
 /// Validates SMPTE timecode format `HH:MM:SS:FF` or drop-frame `HH:MM:SS;FF`.
 pub fn validate_timecode(tc: &str) -> bool {
     let bytes = tc.as_bytes();
