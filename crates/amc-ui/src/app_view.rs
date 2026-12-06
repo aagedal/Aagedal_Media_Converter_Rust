@@ -128,6 +128,7 @@ pub struct ConverterAppView {
     show_inspector: bool,
     show_preset_drawer: bool,
     show_preset_quick_select: bool,
+    preset_quick_select_index: usize,
     show_about_modal: bool,
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
@@ -852,6 +853,7 @@ impl ConverterAppView {
             show_inspector: true,
             show_preset_drawer: false,
             show_preset_quick_select: false,
+            preset_quick_select_index: 0,
             show_about_modal: false,
             show_watch_drawer: false,
             show_all_item_overrides: false,
@@ -2752,7 +2754,10 @@ impl ConverterAppView {
                             subtitle: subtitle.as_ref(),
                             image_sequence: image_sequence.as_ref(),
                             keep_subtitles,
-                            source_attachment_count: None,
+                            source_attachment_count: source_meta
+                                .as_ref()
+                                .map(|m| m.ffmpeg_attachment_stream_count())
+                                .filter(|&n| n > 0),
                             source_fps: source_meta
                                 .as_ref()
                                 .and_then(|m| m.primary_video())
@@ -4713,7 +4718,11 @@ impl ConverterAppView {
                     subtitle: item.subtitle.as_ref(),
                     image_sequence: item.image_sequence.as_ref(),
                     keep_subtitles: self.settings.keep_subtitles,
-                    source_attachment_count: None,
+                    source_attachment_count: item
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.ffmpeg_attachment_stream_count())
+                        .filter(|&n| n > 0),
                     source_fps: item
                         .metadata
                         .as_ref()
@@ -5940,6 +5949,59 @@ impl ConverterAppView {
             return;
         }
 
+        // Block global shortcuts while modal overlays are open (Swift 4.8 modal isolation),
+        // and route keyboard navigation directly to PresetQuickSelectOverlay when active.
+        if self.show_about_modal {
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.show_preset_quick_select {
+            let count = ExportPreset::ALL.len();
+            if count > 0 {
+                let key = event.keystroke.key.as_str();
+                match key {
+                    "right" | "down" => {
+                        self.preset_quick_select_index =
+                            (self.preset_quick_select_index + 1) % count;
+                        cx.notify();
+                    }
+                    "left" | "up" => {
+                        self.preset_quick_select_index =
+                            (self.preset_quick_select_index + count - 1) % count;
+                        cx.notify();
+                    }
+                    "enter" | "return" => {
+                        if let Some(&preset) =
+                            ExportPreset::ALL.get(self.preset_quick_select_index)
+                        {
+                            self.selected_preset = preset;
+                            self.settings.default_preset = preset;
+                            let _ = self.settings.save();
+                            self.show_preset_quick_select = false;
+                            cx.notify();
+                        }
+                    }
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "0" => {
+                        let digit_idx = match key {
+                            "0" => 9,
+                            d => d.parse::<usize>().unwrap_or(1).saturating_sub(1),
+                        };
+                        if let Some(&preset) = ExportPreset::ALL.get(digit_idx) {
+                            self.selected_preset = preset;
+                            self.settings.default_preset = preset;
+                            let _ = self.settings.save();
+                            self.show_preset_quick_select = false;
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if let Some(cmd) = self.settings.shortcuts.resolve(
             ShortcutScope::Global,
             &event.keystroke.key,
@@ -5960,6 +6022,12 @@ impl ConverterAppView {
                 }
                 ShortcutCommand::TogglePresetQuickSelect => {
                     self.show_preset_quick_select = !self.show_preset_quick_select;
+                    if self.show_preset_quick_select {
+                        self.preset_quick_select_index = ExportPreset::ALL
+                            .iter()
+                            .position(|&p| p == self.selected_preset)
+                            .unwrap_or(0);
+                    }
                     cx.notify();
                 }
                 ShortcutCommand::ToggleSettings => {
@@ -6239,18 +6307,33 @@ impl ConverterAppView {
                             .children(ExportPreset::ALL.iter().copied().enumerate().map(
                                 |(idx, preset)| {
                                     let active = self.selected_preset == preset;
+                                    let focused = self.preset_quick_select_index == idx;
                                     let name = preset.resolved_display_name(opts);
-                                    let b = Button::new(("pqs-item", idx))
-                                        .small()
-                                        .label(name);
+                                    let label = if idx < 9 {
+                                        format!("[{}] {}", idx + 1, name)
+                                    } else if idx == 9 {
+                                        format!("[0] {name}")
+                                    } else {
+                                        name
+                                    };
+                                    let b = Button::new(("pqs-item", idx)).small().label(label);
                                     let b = if active { b.primary() } else { b.outline() };
-                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_preset = preset;
-                                        this.settings.default_preset = preset;
-                                        let _ = this.settings.save();
-                                        this.show_preset_quick_select = false;
-                                        cx.notify();
-                                    }))
+                                    div()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if focused {
+                                            Hsla::from(rgb(0x38bdf8))
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .child(b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_preset = preset;
+                                            this.preset_quick_select_index = idx;
+                                            this.settings.default_preset = preset;
+                                            let _ = this.settings.save();
+                                            this.show_preset_quick_select = false;
+                                            cx.notify();
+                                        })))
                                 },
                             )),
                     )
@@ -6258,7 +6341,7 @@ impl ConverterAppView {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("Shortcuts: Ctrl+O Add Files · Ctrl+Enter Convert/Stop · Ctrl+P Quick Preset · Ctrl+, Settings · Esc Close"),
+                            .child("↑↓←→ Navigate · Enter Confirm · 1–9, 0 Instant Select · Esc Close"),
                     ),
             )
     }

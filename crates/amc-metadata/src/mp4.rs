@@ -33,8 +33,16 @@ struct FragmentAccum {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeVideoTrack {
     pub codec: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_alpha: Option<bool>,
     pub frame_rate: Option<f64>,
     pub rotation: Option<i32>,
     pub duration_secs: Option<f64>,
@@ -684,7 +692,9 @@ fn parse_video_stsd(stsd: &[u8], track: &mut NativeVideoTrack) {
     let Some(entry) = entries.first() else { return };
     track.codec = entry.type_str().trim().to_string();
 
-    // VisualSampleEntry payload: 6 reserved + 2 data_ref_idx + 16 pre_defined/reserved + 2 width + 2 height = 28 bytes
+    // VisualSampleEntry payload:
+    // 0..24: header/vendor/quality, 24..28: width/height, 28..74: res/frame_count/compressorname,
+    // 74..76: depth (u16 BE: 32 = alpha, 24 = opaque), 76..78: pre_defined.
     if entry.data.len() >= 28 {
         let w = u16::from_be_bytes([entry.data[24], entry.data[25]]) as u32;
         let h = u16::from_be_bytes([entry.data[26], entry.data[27]]) as u32;
@@ -693,6 +703,13 @@ fn parse_video_stsd(stsd: &[u8], track: &mut NativeVideoTrack) {
             track.height = Some(h);
         }
     }
+
+    let sample_entry_depth = (entry.data.len() >= 76)
+        .then(|| u16::from_be_bytes([entry.data[74], entry.data[75]]));
+
+    // Apply FourCC defaults (including ProRes 4444 alpha resolution from sample-entry depth,
+    // matching SwiftMediaMetadata 3.1.1) even when the sample entry has no child boxes.
+    apply_video_fourcc_defaults(track, sample_entry_depth);
 
     // VisualSampleEntry fixed fields end at byte 78; child boxes (`colr`, `avcC`, `hvcC`, etc.) follow.
     if entry.data.len() > 78
@@ -715,6 +732,102 @@ fn parse_video_stsd(stsd: &[u8], track: &mut NativeVideoTrack) {
             }
         }
     }
+}
+
+/// Applies codec profile, pixel format, bit depth, and alpha defaults from a QuickTime/ISOBMFF
+/// video FourCC and optional `VisualSampleEntry.depth` (32 = alpha, 24 = opaque).
+/// Mirrors SwiftMediaMetadata 3.1.1's `MP4VisualSampleEntry` ProRes 4444 alpha rules.
+pub(crate) fn apply_video_fourcc_defaults(
+    track: &mut NativeVideoTrack,
+    sample_entry_depth: Option<u16>,
+) {
+    match track.codec.as_str() {
+        "apco" => {
+            track.profile.get_or_insert_with(|| "Proxy".to_string());
+            track.pixel_format.get_or_insert_with(|| "yuv422p10le".to_string());
+            track.bit_depth.get_or_insert(10);
+            track.has_alpha.get_or_insert(false);
+        }
+        "apcs" => {
+            track.profile.get_or_insert_with(|| "LT".to_string());
+            track.pixel_format.get_or_insert_with(|| "yuv422p10le".to_string());
+            track.bit_depth.get_or_insert(10);
+            track.has_alpha.get_or_insert(false);
+        }
+        "apcn" => {
+            track.profile.get_or_insert_with(|| "Standard".to_string());
+            track.pixel_format.get_or_insert_with(|| "yuv422p10le".to_string());
+            track.bit_depth.get_or_insert(10);
+            track.has_alpha.get_or_insert(false);
+        }
+        "apch" => {
+            track.profile.get_or_insert_with(|| "HQ".to_string());
+            track.pixel_format.get_or_insert_with(|| "yuv422p10le".to_string());
+            track.bit_depth.get_or_insert(10);
+            track.has_alpha.get_or_insert(false);
+        }
+        "ap4h" | "ap4x" => {
+            let profile = if track.codec == "ap4x" {
+                "4444 XQ"
+            } else {
+                "4444"
+            };
+            track.profile.get_or_insert_with(|| profile.to_string());
+            track.bit_depth.get_or_insert(12);
+            // ProRes 4444 alpha is optional: depth 32 indicates an alpha plane, depth 24 is opaque.
+            let has_alpha = match sample_entry_depth {
+                Some(32) => Some(true),
+                Some(24) => Some(false),
+                _ => None,
+            };
+            if track.has_alpha.is_none() {
+                track.has_alpha = has_alpha;
+            }
+            let effective_alpha = track.has_alpha.unwrap_or(false);
+            track.pixel_format.get_or_insert_with(|| {
+                if effective_alpha {
+                    "yuva444p12le".to_string()
+                } else {
+                    "yuv444p12le".to_string()
+                }
+            });
+        }
+        "aprn" => {
+            track.profile.get_or_insert_with(|| "RAW".to_string());
+            track.bit_depth.get_or_insert(12);
+            track.has_alpha.get_or_insert(false);
+        }
+        "aprh" => {
+            track.profile.get_or_insert_with(|| "RAW HQ".to_string());
+            track.bit_depth.get_or_insert(12);
+            track.has_alpha.get_or_insert(false);
+        }
+        "v210" => {
+            track.pixel_format.get_or_insert_with(|| "yuv422p10le".to_string());
+            track.bit_depth.get_or_insert(10);
+            track.has_alpha.get_or_insert(false);
+        }
+        "r210" => {
+            track.pixel_format.get_or_insert_with(|| "gbrp10le".to_string());
+            track.bit_depth.get_or_insert(10);
+            track.has_alpha.get_or_insert(false);
+        }
+        _ => {}
+    }
+}
+
+/// Inspects a raw Apple ProRes frame header (`icpf` signature) to determine whether the frame
+/// carries an alpha channel (`alpha_channel_type != 0` in header flags2 low nibble).
+pub fn detect_prores_frame_alpha(frame: &[u8]) -> Option<bool> {
+    // ProRes frame container: [0..4] frame_size, [4..8] "icpf", [8..10] header_size,
+    // [10..12] version, [12..16] creator, [16..18] width, [18..20] height,
+    // [20] flags1 (chroma/interlace), [21] reserved, [22..25] primaries/transfer/matrix,
+    // [25] flags2 (low 4 bits = alpha_channel_type: 0 = none, 1 = 8-bit, 2 = 16-bit).
+    if frame.len() < 26 || &frame[4..8] != b"icpf" {
+        return None;
+    }
+    let alpha_type = frame[25] & 0x0F;
+    Some(alpha_type != 0)
 }
 
 fn parse_audio_stsd(stsd: &[u8], track: &mut NativeAudioTrack) {
@@ -1137,5 +1250,56 @@ mod tests {
         assert_eq!(parsed.video_tracks.len(), 1);
         assert!((parsed.video_tracks[0].duration_secs.unwrap() - 2.0).abs() < 1e-4);
         assert!((parsed.video_tracks[0].frame_rate.unwrap() - 24.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn detects_prores_4444_alpha_from_sample_entry_depth_and_fourcc_defaults() {
+        let build_stsd = |fourcc: &[u8; 4], depth: u16| {
+            let mut sample_entry = vec![0u8; 78];
+            sample_entry[24..26].copy_from_slice(&1920u16.to_be_bytes());
+            sample_entry[26..28].copy_from_slice(&1080u16.to_be_bytes());
+            sample_entry[74..76].copy_from_slice(&depth.to_be_bytes());
+            let mut stsd_payload = Vec::new();
+            stsd_payload.extend_from_slice(&[0, 0, 0, 0]); // version + flags
+            stsd_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+            let mut entry_box = BinaryWriter::new();
+            entry_box.write_iso_box(fourcc, &sample_entry);
+            stsd_payload.extend_from_slice(entry_box.as_slice());
+            stsd_payload
+        };
+
+        // Opaque ProRes 4444 (depth = 24)
+        let mut opaque = NativeVideoTrack::default();
+        parse_video_stsd(&build_stsd(b"ap4h", 24), &mut opaque);
+        assert_eq!(opaque.codec, "ap4h");
+        assert_eq!(opaque.profile.as_deref(), Some("4444"));
+        assert_eq!(opaque.has_alpha, Some(false));
+        assert_eq!(opaque.pixel_format.as_deref(), Some("yuv444p12le"));
+        assert_eq!(opaque.bit_depth, Some(12));
+
+        // Alpha ProRes 4444 XQ (depth = 32)
+        let mut alpha = NativeVideoTrack::default();
+        parse_video_stsd(&build_stsd(b"ap4x", 32), &mut alpha);
+        assert_eq!(alpha.codec, "ap4x");
+        assert_eq!(alpha.profile.as_deref(), Some("4444 XQ"));
+        assert_eq!(alpha.has_alpha, Some(true));
+        assert_eq!(alpha.pixel_format.as_deref(), Some("yuva444p12le"));
+        assert_eq!(alpha.bit_depth, Some(12));
+
+        // ProRes 422 HQ (apch)
+        let mut hq = NativeVideoTrack::default();
+        parse_video_stsd(&build_stsd(b"apch", 24), &mut hq);
+        assert_eq!(hq.profile.as_deref(), Some("HQ"));
+        assert_eq!(hq.has_alpha, Some(false));
+        assert_eq!(hq.pixel_format.as_deref(), Some("yuv422p10le"));
+        assert_eq!(hq.bit_depth, Some(10));
+
+        // Frame-header ProRes alpha fallback check
+        let mut frame = vec![0u8; 32];
+        frame[4..8].copy_from_slice(b"icpf");
+        frame[25] = 0x02; // 16-bit alpha
+        assert_eq!(detect_prores_frame_alpha(&frame), Some(true));
+        frame[25] = 0x00; // opaque
+        assert_eq!(detect_prores_frame_alpha(&frame), Some(false));
     }
 }

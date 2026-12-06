@@ -10,10 +10,25 @@ use std::path::Path;
 const ID_EBML: u32 = 0x1A45_DFA3;
 const ID_DOC_TYPE: u32 = 0x4282;
 const ID_SEGMENT: u32 = 0x1853_8067;
+const ID_SEEK_HEAD: u32 = 0x114D_9B74;
 const ID_INFO: u32 = 0x1549_A966;
 const ID_TRACKS: u32 = 0x1654_AE6B;
 const ID_CLUSTER: u32 = 0x1F43_B675;
+const ID_ATTACHMENTS: u32 = 0x1941_A469;
 const ID_TAGS: u32 = 0x1254_C367;
+
+// SeekHead children
+const ID_SEEK: u32 = 0x4DBB;
+const ID_SEEK_ID: u32 = 0x53AB;
+const ID_SEEK_POSITION: u32 = 0x53AC;
+
+// Attachments children
+const ID_ATTACHED_FILE: u32 = 0x61A7;
+const ID_FILE_DESCRIPTION: u32 = 0x467E;
+const ID_FILE_NAME: u32 = 0x466E;
+const ID_FILE_MIME_TYPE: u32 = 0x4660;
+const ID_FILE_DATA: u32 = 0x465C;
+const ID_FILE_UID: u32 = 0x46AE;
 
 // Info children
 const ID_TIMECODE_SCALE: u32 = 0x002A_D7B1;
@@ -45,6 +60,15 @@ const ID_SIMPLE_TAG: u32 = 0x67C8;
 const ID_TAG_NAME: u32 = 0x45A3;
 const ID_TAG_STRING: u32 = 0x4487;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeAttachment {
+    pub file_name: String,
+    pub mime_type: Option<String>,
+    pub description: Option<String>,
+    pub size_bytes: u64,
+    pub uid: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MatroskaMetadata {
     pub doc_type: Option<String>,
@@ -55,6 +79,8 @@ pub struct MatroskaMetadata {
     pub video_tracks: Vec<NativeVideoTrack>,
     pub audio_tracks: Vec<NativeAudioTrack>,
     pub subtitle_tracks: Vec<NativeSubtitleTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<NativeAttachment>,
     pub tags: BTreeMap<String, String>,
 }
 
@@ -91,9 +117,13 @@ pub fn read_matroska_metadata(path: &Path) -> Result<MatroskaMetadata> {
     } else {
         pos.saturating_add(seg_hdr_len + seg_size).min(file_len)
     };
-    pos += seg_hdr_len;
+    let seg_data_start = pos + seg_hdr_len;
+    pos = seg_data_start;
 
-    // 3. Walk top-level Segment children (stop at first Cluster to keep probing O(1) fast)
+    // 3. Walk top-level Segment children (stop at first Cluster to keep probing O(1) fast),
+    // recording SeekHead targets so post-Cluster Tags / Attachments / Info / Tracks are also found.
+    let mut visited_offsets = std::collections::BTreeSet::new();
+    let mut seek_targets: Vec<(u32, u64)> = Vec::new();
     let mut elements_visited = 0usize;
     while pos < seg_end && elements_visited < 256 {
         elements_visited += 1;
@@ -108,30 +138,79 @@ pub fn read_matroska_metadata(path: &Path) -> Result<MatroskaMetadata> {
             break;
         }
         let next_pos = payload_pos.saturating_add(el_size).min(seg_end);
-        if el_size <= 4 * 1024 * 1024 {
-            match el_id {
-                ID_INFO => {
-                    if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
-                        parse_info(&buf, &mut meta);
-                    }
+        visited_offsets.insert(pos);
+        match el_id {
+            ID_SEEK_HEAD if el_size <= 256 * 1024 => {
+                if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
+                    parse_seek_head(&buf, seg_data_start, &mut seek_targets);
                 }
-                ID_TRACKS => {
-                    if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
-                        parse_tracks(&buf, &mut meta);
-                    }
-                }
-                ID_TAGS => {
-                    if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
-                        parse_tags(&buf, &mut meta.tags);
-                    }
-                }
-                _ => {}
             }
+            ID_INFO if el_size <= 4 * 1024 * 1024 => {
+                if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
+                    parse_info(&buf, &mut meta);
+                }
+            }
+            ID_TRACKS if el_size <= 4 * 1024 * 1024 => {
+                if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
+                    parse_tracks(&buf, &mut meta);
+                }
+            }
+            ID_TAGS if el_size <= 4 * 1024 * 1024 => {
+                if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
+                    parse_tags(&buf, &mut meta.tags);
+                }
+            }
+            ID_ATTACHMENTS => {
+                parse_attachments_stream(&mut file, payload_pos, next_pos, &mut meta.attachments);
+            }
+            _ => {}
         }
         if next_pos <= pos {
             break;
         }
         pos = next_pos;
+    }
+
+    // 4. Follow SeekHead pointers for any metadata sections stored after the first Cluster.
+    let mut followed = 0usize;
+    for (target_id, target_off) in seek_targets {
+        if followed >= 16 || target_off >= seg_end || !visited_offsets.insert(target_off) {
+            continue;
+        }
+        if !matches!(target_id, ID_INFO | ID_TRACKS | ID_TAGS | ID_ATTACHMENTS) {
+            continue;
+        }
+        followed += 1;
+        let Ok((el_id, el_size, el_hdr)) = read_element_header(&mut file, target_off, seg_end)
+        else {
+            continue;
+        };
+        if el_id != target_id || el_size == u64::MAX {
+            continue;
+        }
+        let payload_pos = target_off + el_hdr;
+        let next_pos = payload_pos.saturating_add(el_size).min(seg_end);
+        match el_id {
+            ID_INFO if meta.duration_secs.is_none() && el_size <= 4 * 1024 * 1024 => {
+                if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
+                    parse_info(&buf, &mut meta);
+                }
+            }
+            ID_TRACKS if meta.video_tracks.is_empty() && meta.audio_tracks.is_empty() && el_size <= 4 * 1024 * 1024 => {
+                if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
+                    parse_tracks(&buf, &mut meta);
+                }
+            }
+            ID_TAGS if el_size <= 4 * 1024 * 1024 => {
+                if let Ok(buf) = read_slice(&mut file, payload_pos, el_size as usize) {
+                    parse_tags(&buf, &mut meta.tags);
+                }
+            }
+            ID_ATTACHMENTS => {
+                parse_attachments_stream(&mut file, payload_pos, next_pos, &mut meta.attachments);
+            }
+            _ => {}
+        }
     }
 
     Ok(meta)
@@ -408,5 +487,238 @@ fn parse_tags(data: &[u8], tags: &mut BTreeMap<String, String>) {
                 tags.insert(key.to_ascii_lowercase(), val);
             }
         }
+    }
+}
+
+fn parse_seek_head(data: &[u8], seg_data_start: u64, out: &mut Vec<(u32, u64)>) {
+    for (id, seek_entry) in iter_ebml_children(data) {
+        if id != ID_SEEK {
+            continue;
+        }
+        let mut seek_id: Option<u32> = None;
+        let mut seek_pos: Option<u64> = None;
+        for (cid, payload) in iter_ebml_children(seek_entry) {
+            match cid {
+                ID_SEEK_ID if !payload.is_empty() && payload.len() <= 4 => {
+                    let mut v = 0u32;
+                    for &b in payload {
+                        v = (v << 8) | b as u32;
+                    }
+                    seek_id = Some(v);
+                }
+                ID_SEEK_POSITION => {
+                    seek_pos = Some(ebml_uint(payload));
+                }
+                _ => {}
+            }
+        }
+        if let (Some(sid), Some(rel_pos)) = (seek_id, seek_pos) {
+            out.push((sid, seg_data_start.saturating_add(rel_pos)));
+        }
+    }
+}
+
+/// Stream-safely parses a Matroska `Attachments` element directly from `file`, skipping `FileData`
+/// payload bytes via `seek` so multi-megabyte font/cover attachments are never copied into memory.
+fn parse_attachments_stream(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    out: &mut Vec<NativeAttachment>,
+) {
+    let mut pos = start;
+    let mut count = 0usize;
+    while pos < end && count < 512 {
+        let Ok((id, size, hdr)) = read_element_header(file, pos, end) else {
+            break;
+        };
+        if size == u64::MAX {
+            break;
+        }
+        let payload_start = pos + hdr;
+        let next = payload_start.saturating_add(size).min(end);
+        if id == ID_ATTACHED_FILE {
+            count += 1;
+            if let Some(att) = parse_attached_file_stream(file, payload_start, next) {
+                out.push(att);
+            }
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+}
+
+fn parse_attached_file_stream(file: &mut File, start: u64, end: u64) -> Option<NativeAttachment> {
+    let mut pos = start;
+    let mut file_name = String::new();
+    let mut mime_type = None;
+    let mut description = None;
+    let mut size_bytes = 0u64;
+    let mut uid = None;
+    let mut fields = 0usize;
+
+    while pos < end && fields < 64 {
+        fields += 1;
+        let Ok((id, size, hdr)) = read_element_header(file, pos, end) else {
+            break;
+        };
+        if size == u64::MAX {
+            break;
+        }
+        let payload_start = pos + hdr;
+        let next = payload_start.saturating_add(size).min(end);
+        match id {
+            ID_FILE_NAME if size <= 8192 => {
+                if let Ok(buf) = read_slice(file, payload_start, size as usize) {
+                    file_name = ebml_str(&buf);
+                }
+            }
+            ID_FILE_MIME_TYPE if size <= 1024 => {
+                if let Ok(buf) = read_slice(file, payload_start, size as usize) {
+                    let s = ebml_str(&buf);
+                    if !s.is_empty() {
+                        mime_type = Some(s);
+                    }
+                }
+            }
+            ID_FILE_DESCRIPTION if size <= 8192 => {
+                if let Ok(buf) = read_slice(file, payload_start, size as usize) {
+                    let s = ebml_str(&buf);
+                    if !s.is_empty() {
+                        description = Some(s);
+                    }
+                }
+            }
+            ID_FILE_UID if size <= 8 => {
+                if let Ok(buf) = read_slice(file, payload_start, size as usize) {
+                    uid = Some(ebml_uint(&buf));
+                }
+            }
+            ID_FILE_DATA => {
+                size_bytes = size;
+            }
+            _ => {}
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+
+    if file_name.is_empty() && mime_type.is_none() && size_bytes == 0 {
+        None
+    } else {
+        Some(NativeAttachment {
+            file_name,
+            mime_type,
+            description,
+            size_bytes,
+            uid,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn encode_vint_id(id: u32) -> Vec<u8> {
+        let bytes = id.to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(3);
+        bytes[first..].to_vec()
+    }
+
+    fn encode_vint_size(size: u64) -> Vec<u8> {
+        if size < 0x7F {
+            vec![0x80 | (size as u8)]
+        } else if size < 0x3FFF {
+            let v = 0x4000u16 | (size as u16);
+            v.to_be_bytes().to_vec()
+        } else {
+            let v = 0x1000_0000u32 | (size as u32);
+            v.to_be_bytes().to_vec()
+        }
+    }
+
+    fn ebml_el(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = encode_vint_id(id);
+        out.extend_from_slice(&encode_vint_size(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_attached_file(name: &str, mime: &str, data_len: usize) -> Vec<u8> {
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&ebml_el(ID_FILE_NAME, name.as_bytes()));
+        inner.extend_from_slice(&ebml_el(ID_FILE_MIME_TYPE, mime.as_bytes()));
+        inner.extend_from_slice(&ebml_el(ID_FILE_DATA, &vec![0xAA; data_len]));
+        inner.extend_from_slice(&ebml_el(ID_FILE_UID, &42u64.to_be_bytes()));
+        ebml_el(ID_ATTACHED_FILE, &inner)
+    }
+
+    #[test]
+    fn parses_matroska_attachments_after_cluster_via_seek_head() {
+        let mut info = Vec::new();
+        info.extend_from_slice(&ebml_el(ID_TIMECODE_SCALE, &1_000_000u32.to_be_bytes()));
+        info.extend_from_slice(&ebml_el(ID_DURATION, &5000.0f32.to_be_bytes()));
+        let info_el = ebml_el(ID_INFO, &info);
+
+        let cluster_el = ebml_el(ID_CLUSTER, &[0u8; 64]);
+
+        let mut att_payload = Vec::new();
+        att_payload.extend_from_slice(&make_attached_file(
+            "OpenSans-Regular.ttf",
+            "application/x-truetype-font",
+            256,
+        ));
+        att_payload.extend_from_slice(&make_attached_file("cover.jpg", "image/jpeg", 128));
+        let att_el = ebml_el(ID_ATTACHMENTS, &att_payload);
+
+        // Compute SeekHead with exact offset of Attachments after SeekHead + Info + Cluster.
+        // Build placeholder seek entry first to get exact SeekHead byte length.
+        let build_seek_head = |att_pos: u64| {
+            let mut seek = Vec::new();
+            seek.extend_from_slice(&ebml_el(ID_SEEK_ID, &ID_ATTACHMENTS.to_be_bytes()));
+            seek.extend_from_slice(&ebml_el(ID_SEEK_POSITION, &att_pos.to_be_bytes()));
+            ebml_el(ID_SEEK_HEAD, &ebml_el(ID_SEEK, &seek))
+        };
+        let sh_len = build_seek_head(0).len() as u64;
+        let att_rel_pos = sh_len + info_el.len() as u64 + cluster_el.len() as u64;
+        let seek_head_el = build_seek_head(att_rel_pos);
+        assert_eq!(seek_head_el.len() as u64, sh_len);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&seek_head_el);
+        seg_body.extend_from_slice(&info_el);
+        seg_body.extend_from_slice(&cluster_el);
+        seg_body.extend_from_slice(&att_el);
+
+        let mut mkv = Vec::new();
+        mkv.extend_from_slice(&ebml_el(ID_EBML, &ebml_el(ID_DOC_TYPE, b"matroska")));
+        mkv.extend_from_slice(&ebml_el(ID_SEGMENT, &seg_body));
+
+        let tmp = std::env::temp_dir().join("amc_meta_mkv_attachments_test.mkv");
+        let mut f = File::create(&tmp).unwrap();
+        f.write_all(&mkv).unwrap();
+        drop(f);
+
+        let parsed = read_matroska_metadata(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(parsed.doc_type.as_deref(), Some("matroska"));
+        assert!((parsed.duration_secs.unwrap_or(0.0) - 5.0).abs() < 0.01);
+        assert_eq!(parsed.attachments.len(), 2);
+        assert_eq!(parsed.attachments[0].file_name, "OpenSans-Regular.ttf");
+        assert_eq!(
+            parsed.attachments[0].mime_type.as_deref(),
+            Some("application/x-truetype-font")
+        );
+        assert_eq!(parsed.attachments[0].size_bytes, 256);
+        assert_eq!(parsed.attachments[1].file_name, "cover.jpg");
+        assert_eq!(parsed.attachments[1].mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(parsed.attachments[1].size_bytes, 128);
     }
 }

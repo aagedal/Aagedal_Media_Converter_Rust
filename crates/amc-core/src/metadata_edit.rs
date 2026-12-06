@@ -245,6 +245,19 @@ pub fn render_metadata_plain_text(file_name: &str, meta: &crate::metadata::Media
             s.language.as_deref().unwrap_or("und")
         ));
     }
+    for (idx, att) in meta.attachments.iter().enumerate() {
+        let size = att
+            .size_bytes
+            .map(crate::metadata::format_bytes)
+            .unwrap_or_else(|| "—".into());
+        out.push_str(&format!(
+            "Attachment #{}: {} | {} | {}\n",
+            idx + 1,
+            att.file_name.as_deref().unwrap_or("unnamed"),
+            att.mime_type.as_deref().unwrap_or("unknown"),
+            size
+        ));
+    }
     if let Some(c2pa) = &meta.c2pa_data
         && let Some(m) = c2pa.active_manifest()
     {
@@ -333,6 +346,21 @@ pub fn render_metadata_report_html(file_name: &str, meta: &crate::metadata::Medi
                     .map(|sr| sr.to_string())
                     .unwrap_or_else(|| "?".into()),
                 a.language.as_deref().unwrap_or("und")
+            ),
+        );
+    }
+    for (i, att) in meta.attachments.iter().enumerate() {
+        let size = att
+            .size_bytes
+            .map(crate::metadata::format_bytes)
+            .unwrap_or_else(|| "—".into());
+        add_row(
+            &format!("Attachment #{}", i + 1),
+            format!(
+                "{} · {} · {}",
+                att.file_name.as_deref().unwrap_or("unnamed"),
+                att.mime_type.as_deref().unwrap_or("unknown"),
+                size
             ),
         );
     }

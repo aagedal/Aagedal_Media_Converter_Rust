@@ -1,4 +1,4 @@
-use amc_core::{RcloneConfig, parse_filezilla_sitemanager_xml};
+use amc_core::{RcloneConfig, UploadSidecarKind, parse_filezilla_sitemanager_xml};
 use amc_media::{
     CancelFlag, MediaBinaries, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
     run_rclone_upload_with_sidecars,
@@ -677,6 +677,44 @@ impl Render for UploadView {
                                         }))
                                     }),
                             )
+                            .when(self.config.upload_sidecars, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Sidecar types:"),
+                                        )
+                                        .children(UploadSidecarKind::ALL.iter().copied().map(
+                                            |kind| {
+                                                let enabled =
+                                                    self.config.sidecar_filter.includes(kind);
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "rc-sc-kind-{kind:?}"
+                                                )))
+                                                .xsmall()
+                                                .label(kind.label());
+                                                let b = if enabled {
+                                                    b.primary()
+                                                } else {
+                                                    b.outline()
+                                                };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.sidecar_filter.toggle(kind);
+                                                    cx.emit(UploadEvent::ConfigChanged(
+                                                        this.config.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                }))
+                                            },
+                                        )),
+                                )
+                            })
                             // Action buttons
                             .child(
                                 div()

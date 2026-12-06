@@ -1,5 +1,5 @@
 use crate::converter::CancelFlag;
-use amc_core::{FileZillaServer, RcloneConfig, discover_sidecar_files};
+use amc_core::{FileZillaServer, RcloneConfig, discover_sidecar_files_filtered};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -206,7 +206,7 @@ where
     let primary = run_rclone_upload(rclone_path, local_file, config, cancel.clone(), &mut on_progress)?;
     let mut sidecars_uploaded = 0usize;
     if config.upload_sidecars && local_file.is_file() {
-        for sidecar in discover_sidecar_files(local_file) {
+        for sidecar in discover_sidecar_files_filtered(local_file, &config.sidecar_filter) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(UploadError::Cancelled);
             }

@@ -5,8 +5,8 @@ use amc_core::{
     ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, MxfWrapperMode,
     PackageMetadataSettings, ProResProfile, ProxyCodec, ProxyResolutionLimit,
     ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand, ShortcutMap, ShortcutScope,
-    StreamCopyContainer, TranscriptFormat, TvFramerateMode, TvResolutionLimit, WaveformColor,
-    WaveformResolution, WaveformStyle, WhisperModel, YtDlpQuality, format_bytes,
+    StreamCopyContainer, TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind,
+    WaveformColor, WaveformResolution, WaveformStyle, WhisperModel, YtDlpQuality, format_bytes,
     render_filename_stem,
 };
 use amc_media::{
@@ -132,6 +132,9 @@ pub struct SettingsView {
     recording_command: Option<ShortcutCommand>,
     shortcut_scope_filter: Option<ShortcutScope>,
     shortcut_notice: Option<String>,
+    kb_mod_primary: bool,
+    kb_mod_alt: bool,
+    kb_mod_shift: bool,
     settings_notice: Option<String>,
     filename_template_input: Entity<InputState>,
     custom_name_input: Entity<InputState>,
@@ -327,6 +330,9 @@ impl SettingsView {
             recording_command: None,
             shortcut_scope_filter: None,
             shortcut_notice: None,
+            kb_mod_primary: false,
+            kb_mod_alt: false,
+            kb_mod_shift: false,
             settings_notice: None,
             filename_template_input,
             custom_name_input,
@@ -2552,6 +2558,7 @@ impl SettingsView {
                 .when_some(self.shortcut_notice.clone(), |el, msg| {
                     el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
                 })
+                .child(self.render_shortcut_keyboard(cx))
                 .child(
                     div()
                         .flex()
@@ -2668,6 +2675,300 @@ impl SettingsView {
                 .into_any_element(),
             cx,
         )
+    }
+
+    /// Interactive on-screen visual keyboard map showing bound shortcuts for the active modifier
+    /// layer & scope (ported from Swift 4.8 `ShortcutKeyboardView.swift`).
+    fn render_shortcut_keyboard(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let p = self.kb_mod_primary;
+        let a = self.kb_mod_alt;
+        let s = self.kb_mod_shift;
+
+        let active_scopes: Vec<ShortcutScope> = match self.shortcut_scope_filter {
+            Some(sc) => vec![sc],
+            None => ShortcutScope::ALL.to_vec(),
+        };
+
+        let lookup_key = |key_id: &str| -> Option<(ShortcutCommand, bool)> {
+            for &scope in &active_scopes {
+                if let Some(cmd) = self.settings.shortcuts.resolve(scope, key_id, p, a, s) {
+                    return Some((cmd, self.settings.shortcuts.is_customized(cmd)));
+                }
+            }
+            None
+        };
+
+        const ROWS: &[&[(&str, &str, f32)]] = &[
+            &[
+                ("1", "1", 40.0),
+                ("2", "2", 40.0),
+                ("3", "3", 40.0),
+                ("4", "4", 40.0),
+                ("5", "5", 40.0),
+                ("6", "6", 40.0),
+                ("7", "7", 40.0),
+                ("8", "8", 40.0),
+                ("9", "9", 40.0),
+                ("0", "0", 40.0),
+                ("-", "-", 40.0),
+                ("=", "=", 40.0),
+            ],
+            &[
+                ("q", "Q", 42.0),
+                ("w", "W", 42.0),
+                ("e", "E", 42.0),
+                ("r", "R", 42.0),
+                ("t", "T", 42.0),
+                ("y", "Y", 42.0),
+                ("u", "U", 42.0),
+                ("i", "I", 42.0),
+                ("o", "O", 42.0),
+                ("p", "P", 42.0),
+                ("[", "[", 42.0),
+                ("]", "]", 42.0),
+            ],
+            &[
+                ("a", "A", 42.0),
+                ("s", "S", 42.0),
+                ("d", "D", 42.0),
+                ("f", "F", 42.0),
+                ("g", "G", 42.0),
+                ("h", "H", 42.0),
+                ("j", "J", 42.0),
+                ("k", "K", 42.0),
+                ("l", "L", 42.0),
+                (";", ";", 42.0),
+                ("'", "'", 42.0),
+                ("enter", "↵", 54.0),
+            ],
+            &[
+                ("z", "Z", 42.0),
+                ("x", "X", 42.0),
+                ("c", "C", 42.0),
+                ("v", "V", 42.0),
+                ("b", "B", 42.0),
+                ("n", "N", 42.0),
+                ("m", "M", 42.0),
+                (",", ",", 42.0),
+                (".", ".", 42.0),
+                ("/", "/", 42.0),
+                ("home", "Home", 48.0),
+                ("end", "End", 48.0),
+            ],
+            &[
+                ("space", "Space", 200.0),
+                ("left", "←", 44.0),
+                ("down", "↓", 44.0),
+                ("up", "↑", 44.0),
+                ("right", "→", 44.0),
+            ],
+        ];
+
+        let primary_label = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+
+        div()
+            .p_3()
+            .rounded(px(8.0))
+            .bg(rgb(0x101218))
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Keyboard Map Layer:"),
+                            )
+                            .child({
+                                let b = Button::new("sc-kb-mod-p").xsmall().label(primary_label);
+                                let b = if p { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.kb_mod_primary = !this.kb_mod_primary;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let b = Button::new("sc-kb-mod-a").xsmall().label("Alt");
+                                let b = if a { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.kb_mod_alt = !this.kb_mod_alt;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let b = Button::new("sc-kb-mod-s").xsmall().label("Shift");
+                                let b = if s { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.kb_mod_shift = !this.kb_mod_shift;
+                                    cx.notify();
+                                }))
+                            }),
+                    )
+                    .child(div().text_xs().text_color(muted).child(
+                        if self.recording_command.is_some() {
+                            "Click any key cap to assign with active modifiers"
+                        } else {
+                            "Highlighted keys are bound · Click any key to inspect"
+                        },
+                    )),
+            )
+            .children(ROWS.iter().enumerate().map(|(row_idx, row)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(row.iter().enumerate().map(|(col_idx, &(key_id, legend, w))| {
+                        let bound = lookup_key(key_id);
+                        let is_bound = bound.is_some();
+                        let is_custom = bound.is_some_and(|(_, custom)| custom);
+                        let is_rec_target = self.recording_command.is_some();
+                        let bg = if is_bound {
+                            if is_custom {
+                                rgb(0x16324f)
+                            } else {
+                                rgb(0x1e2b45)
+                            }
+                        } else {
+                            rgb(0x171a22)
+                        };
+                        let cap_border = if is_custom {
+                            Hsla::from(rgb(0x38bdf8))
+                        } else if is_bound {
+                            Hsla::from(rgb(0x3b82f6))
+                        } else if is_rec_target {
+                            Hsla::from(rgba(0xf59e0b66))
+                        } else {
+                            border
+                        };
+                        let micro = bound.map(|(cmd, _)| {
+                            let label = cmd.label();
+                            label.chars().take(6).collect::<String>()
+                        });
+                        let key_owned = key_id.to_string();
+
+                        div()
+                            .id(SharedString::from(format!("kb-cap-{row_idx}-{col_idx}")))
+                            .w(px(w))
+                            .h(px(34.0))
+                            .px_1()
+                            .rounded(px(5.0))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(cap_border)
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .font_weight(if is_bound {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_bound { fg } else { muted })
+                                    .child(legend),
+                            )
+                            .when_some(micro, |el, m| {
+                                el.child(
+                                    div()
+                                        .text_size(px(8.0))
+                                        .text_color(rgb(0x93c5fd))
+                                        .overflow_hidden()
+                                        .child(m),
+                                )
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    let binding = KeyBinding::new(
+                                        &key_owned,
+                                        this.kb_mod_primary,
+                                        this.kb_mod_alt,
+                                        this.kb_mod_shift,
+                                    );
+                                    if let Some(cmd) = this.recording_command {
+                                        if let Some(conflict) =
+                                            this.settings.shortcuts.find_conflict(cmd, &binding)
+                                        {
+                                            this.shortcut_notice = Some(format!(
+                                                "{} is already bound to '{}' in {}.",
+                                                binding.display_label(),
+                                                conflict.label(),
+                                                cmd.scope().label()
+                                            ));
+                                            this.recording_command = None;
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let disp = binding.display_label();
+                                        this.settings.shortcuts.set_binding(cmd, binding);
+                                        this.recording_command = None;
+                                        this.shortcut_notice =
+                                            Some(format!("Bound '{}' to {disp}.", cmd.label()));
+                                        this.commit(cx);
+                                    } else {
+                                        let scopes: Vec<ShortcutScope> =
+                                            match this.shortcut_scope_filter {
+                                                Some(sc) => vec![sc],
+                                                None => ShortcutScope::ALL.to_vec(),
+                                            };
+                                        let matches: Vec<String> = scopes
+                                            .into_iter()
+                                            .filter_map(|sc| {
+                                                this.settings
+                                                    .shortcuts
+                                                    .resolve(
+                                                        sc,
+                                                        &key_owned,
+                                                        this.kb_mod_primary,
+                                                        this.kb_mod_alt,
+                                                        this.kb_mod_shift,
+                                                    )
+                                                    .map(|cmd| {
+                                                        format!("{} ({})", cmd.label(), sc.label())
+                                                    })
+                                            })
+                                            .collect();
+                                        let disp = binding.display_label();
+                                        this.shortcut_notice = Some(if matches.is_empty() {
+                                            format!("{disp} is unbound in the selected scope.")
+                                        } else {
+                                            format!("{disp} → {}", matches.join(" · "))
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                    }))
+            }))
+            .into_any_element()
     }
 
     fn render_watch_tab(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3047,9 +3348,48 @@ impl SettingsView {
                             }))
                             .into_any_element()
                         },
+                        {
+                            let sc = self.settings.rclone.upload_sidecars;
+                            let b = Button::new("si-rc-sc").xsmall().label(if sc {
+                                "Upload Sidecars: On"
+                            } else {
+                                "Upload Sidecars: Off"
+                            });
+                            let b = if sc { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.rclone.upload_sidecars =
+                                    !this.settings.rclone.upload_sidecars;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
                     ],
                     cx,
                 ))
+                .when(self.settings.rclone.upload_sidecars, |el| {
+                    el.child(self.pill_row(
+                        "Sidecar Categories",
+                        UploadSidecarKind::ALL
+                            .iter()
+                            .copied()
+                            .map(|kind| {
+                                let on = self.settings.rclone.sidecar_filter.includes(kind);
+                                let b = Button::new(SharedString::from(format!(
+                                    "si-rc-sck-{kind:?}"
+                                )))
+                                .xsmall()
+                                .label(kind.label());
+                                let b = if on { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.rclone.sidecar_filter.toggle(kind);
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ))
+                })
                 .into_any_element(),
             cx,
         );
@@ -4087,7 +4427,8 @@ impl Render for SettingsView {
                             .ghost()
                             .xsmall()
                             .label("Back to Queue")
-                            .on_click(cx.listener(|_, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.recording_command = None;
                                 cx.emit(SettingsEvent::Close);
                             })),
                     ),
@@ -4119,6 +4460,9 @@ impl Render for SettingsView {
                                     .label(t.label());
                                 let btn = if active { btn.primary() } else { btn.ghost() };
                                 btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.tab != t {
+                                        this.recording_command = None;
+                                    }
                                     this.tab = t;
                                     cx.notify();
                                 }))

@@ -1,6 +1,73 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+fn default_true() -> bool {
+    true
+}
+
+/// Sidecar categories that can accompany a media file to an `rclone` destination
+/// (ported from Swift `UploadSidecars.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UploadSidecarKind {
+    /// Sony `<clip>M01.XML` NonRealTimeMeta, `<clip>.xml`, or generated metadata `.json`/`.md`.
+    CameraMetadata,
+    /// Subtitle files (`.srt`, `.vtt`, `.ass`).
+    Subtitles,
+    /// Clip-marker timelines (`.edl`, `.csv`, `.fcpxml`).
+    ClipMarkers,
+}
+
+impl UploadSidecarKind {
+    pub const ALL: &'static [Self] = &[Self::CameraMetadata, Self::Subtitles, Self::ClipMarkers];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CameraMetadata => "Camera / Metadata",
+            Self::Subtitles => "Subtitles",
+            Self::ClipMarkers => "Clip Markers",
+        }
+    }
+}
+
+/// Per-category filter controlling which sibling sidecars are uploaded alongside media files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSidecarFilter {
+    #[serde(default = "default_true")]
+    pub camera_metadata: bool,
+    #[serde(default = "default_true")]
+    pub subtitles: bool,
+    #[serde(default = "default_true")]
+    pub clip_markers: bool,
+}
+
+impl Default for UploadSidecarFilter {
+    fn default() -> Self {
+        Self {
+            camera_metadata: true,
+            subtitles: true,
+            clip_markers: true,
+        }
+    }
+}
+
+impl UploadSidecarFilter {
+    pub fn includes(&self, kind: UploadSidecarKind) -> bool {
+        match kind {
+            UploadSidecarKind::CameraMetadata => self.camera_metadata,
+            UploadSidecarKind::Subtitles => self.subtitles,
+            UploadSidecarKind::ClipMarkers => self.clip_markers,
+        }
+    }
+
+    pub fn toggle(&mut self, kind: UploadSidecarKind) {
+        match kind {
+            UploadSidecarKind::CameraMetadata => self.camera_metadata = !self.camera_metadata,
+            UploadSidecarKind::Subtitles => self.subtitles = !self.subtitles,
+            UploadSidecarKind::ClipMarkers => self.clip_markers = !self.clip_markers,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RcloneConfig {
     pub remote_name: String,
@@ -12,6 +79,8 @@ pub struct RcloneConfig {
     pub verify_checksum: bool,
     #[serde(default)]
     pub upload_sidecars: bool,
+    #[serde(default)]
+    pub sidecar_filter: UploadSidecarFilter,
 }
 
 impl RcloneConfig {
@@ -57,20 +126,45 @@ impl RcloneConfig {
     }
 }
 
-/// Discovers sibling sidecar files (`.srt`, `.vtt`, `.xml`, `.json`, `.md`, `.edl`, `.csv`)
-/// matching the stem of `media_file` (ported from Swift `UploadSidecars.swift`).
+/// Classifies a sidecar file extension into its `UploadSidecarKind`.
+pub fn classify_sidecar_kind(path: &Path) -> Option<UploadSidecarKind> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "xml" | "json" | "md" | "xmp" => Some(UploadSidecarKind::CameraMetadata),
+        "srt" | "vtt" | "ass" => Some(UploadSidecarKind::Subtitles),
+        "edl" | "csv" | "fcpxml" => Some(UploadSidecarKind::ClipMarkers),
+        _ => None,
+    }
+}
+
+/// Discovers sibling sidecar files matching `media_file` (including Sony `<stem>M01.XML`
+/// NonRealTimeMeta sidecars) across all `UploadSidecarKind` categories.
 pub fn discover_sidecar_files(media_file: &Path) -> Vec<PathBuf> {
+    discover_sidecar_files_filtered(media_file, &UploadSidecarFilter::default())
+}
+
+/// Discovers sibling sidecar files matching `media_file` filtered by `UploadSidecarFilter`
+/// (ported from Swift `UploadSidecars.swift`).
+pub fn discover_sidecar_files_filtered(
+    media_file: &Path,
+    filter: &UploadSidecarFilter,
+) -> Vec<PathBuf> {
     let Some(parent) = media_file.parent() else {
         return Vec::new();
     };
     let Some(stem) = media_file.file_stem().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
+    let stem_lower = stem.to_ascii_lowercase();
+    let sony_nrt_stem = format!("{stem_lower}m01");
     let full_name = media_file
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let sidecar_exts = ["srt", "vtt", "ass", "xml", "json", "md", "edl", "csv"];
+    let full_lower = full_name.to_ascii_lowercase();
 
     let mut found = Vec::new();
     if let Ok(entries) = std::fs::read_dir(parent) {
@@ -79,23 +173,34 @@ pub fn discover_sidecar_files(media_file: &Path) -> Vec<PathBuf> {
             if !path.is_file() || path == media_file {
                 continue;
             }
+            let Some(kind) = classify_sidecar_kind(&path) else {
+                continue;
+            };
+            if !filter.includes(kind) {
+                continue;
+            }
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let ext = path
+            let name_lower = name.to_ascii_lowercase();
+            let candidate_stem_lower = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let ext_lower = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            if !sidecar_exts.contains(&ext.as_str()) {
-                continue;
-            }
-            let matches_stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s == stem || s.starts_with(&format!("{stem}.")));
-            let matches_full = !full_name.is_empty() && name.starts_with(&format!("{full_name}."));
-            if matches_stem || matches_full {
+
+            let matches_stem = candidate_stem_lower == stem_lower
+                || candidate_stem_lower.starts_with(&format!("{stem_lower}."));
+            let matches_full =
+                !full_lower.is_empty() && name_lower.starts_with(&format!("{full_lower}."));
+            let matches_sony_nrt = ext_lower == "xml" && candidate_stem_lower == sony_nrt_stem;
+
+            if matches_stem || matches_full || matches_sony_nrt {
                 found.push(path);
             }
         }
@@ -306,6 +411,7 @@ mod tests {
             auto_upload_converted: true,
             verify_checksum: true,
             upload_sidecars: true,
+            sidecar_filter: UploadSidecarFilter::default(),
         };
         assert_eq!(
             cfg.destination_spec().as_deref(),
@@ -342,5 +448,53 @@ mod tests {
         assert_eq!(servers[0].password.as_deref(), Some("secret123"));
         assert_eq!(servers[0].remote_dir.as_deref(), Some("/ingest/daily"));
         assert_eq!(servers[0].rclone_remote_name(), "studio_sftp");
+    }
+
+    #[test]
+    fn discovers_sony_m01_xml_and_filters_sidecar_categories() {
+        let dir = std::env::temp_dir().join("amc_upload_sidecar_filter_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let clip = dir.join("C0042.MXF");
+        let sony_xml = dir.join("C0042M01.XML");
+        let srt = dir.join("C0042.en.srt");
+        let edl = dir.join("C0042.edl");
+        let unrelated = dir.join("C0099M01.XML");
+
+        for p in [&clip, &sony_xml, &srt, &edl, &unrelated] {
+            std::fs::write(p, b"test").unwrap();
+        }
+
+        let all = discover_sidecar_files(&clip);
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&sony_xml));
+        assert!(all.contains(&srt));
+        assert!(all.contains(&edl));
+        assert!(!all.contains(&unrelated));
+
+        let only_camera = discover_sidecar_files_filtered(
+            &clip,
+            &UploadSidecarFilter {
+                camera_metadata: true,
+                subtitles: false,
+                clip_markers: false,
+            },
+        );
+        assert_eq!(only_camera, vec![sony_xml]);
+
+        let only_subs_and_edl = discover_sidecar_files_filtered(
+            &clip,
+            &UploadSidecarFilter {
+                camera_metadata: false,
+                subtitles: true,
+                clip_markers: true,
+            },
+        );
+        assert_eq!(only_subs_and_edl.len(), 2);
+        assert!(only_subs_and_edl.contains(&srt));
+        assert!(only_subs_and_edl.contains(&edl));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
