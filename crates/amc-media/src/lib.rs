@@ -6,6 +6,7 @@ pub mod capture;
 pub mod cinema;
 pub mod converter;
 pub mod filmstrip;
+pub mod keyframes;
 pub mod merge;
 pub mod mpv;
 pub mod probe;
@@ -24,7 +25,10 @@ pub use analytics::{
     AnalyticsError, analyze_audio_peaks, analyze_audio_phase, analyze_bitrate, analyze_loudness,
     detect_silence, detect_video_events, ffmpeg_supports_filter, measure_video_quality,
 };
-pub use binaries::{MediaBinaries, probe_tool_version, resolve_silero_vad_model};
+pub use binaries::{
+    FfmpegCapabilities, MediaBinaries, probe_ffmpeg_capabilities, probe_tool_version,
+    resolve_silero_vad_model,
+};
 pub use bmx::{
     BmxError, MxfInspectSummary, inspect_mxf, parse_bmx_progress_line, parse_mxf2raw_info,
     rewrap_mxf_in_place, transwrap_mxf,
@@ -41,6 +45,7 @@ pub use capture::{
 pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
 pub use converter::{CancelFlag, ConversionError, ConversionEvent, run_conversion};
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
+pub use keyframes::{KeyframeProbeError, probe_keyframes};
 pub use merge::{MergeError, run_merge, run_merge_with_bmx};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use probe::{
@@ -63,13 +68,17 @@ pub use upload::{
     RcloneProgress, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
     parse_rclone_stats_line, run_rclone_upload, run_rclone_upload_with_sidecars,
 };
-pub use watch_folder::{WatchFolderScanner, is_supported_media_file};
+pub use watch_folder::{
+    LedgerEntry, OutputCleanupReport, PendingWatchFile, WatchFolderScanner, WatchPollOptions,
+    cleanup_old_outputs, is_supported_media_file,
+};
 pub use wav2vec2::{
     Wav2Vec2Error, Wav2Vec2ForCtc, Wav2Vec2ModelConfig, align_segments_with_wav2vec2,
     extract_f32_mono_16k, find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
 };
 pub use waveform::{WaveformError, extract_waveform_png};
 pub use ytdlp::{
-    YtDlpError, YtDlpProgress, build_ytdlp_args, build_ytdlp_args_with_cookies,
+    YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,
+    build_ytdlp_args_with_cookies, inspect_ytdlp_url, parse_ytdlp_inspect_json,
     parse_ytdlp_progress_line, run_download, run_download_with_cookies,
 };

@@ -270,3 +270,75 @@ fn resolve_binary(name: &str, env_var: &str, user_override: Option<&Path>) -> Op
 
     which::which(name).ok()
 }
+
+/// Probed FFmpeg encoder & filter capabilities for `Tools & Diagnostics` and MCP `check_binaries`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FfmpegCapabilities {
+    pub libx264: bool,
+    pub libx265: bool,
+    pub libsvtav1: bool,
+    pub libvpx_vp9: bool,
+    pub prores_ks: bool,
+    pub h264_nvenc: bool,
+    pub hevc_nvenc: bool,
+    pub h264_vaapi: bool,
+    pub hevc_vaapi: bool,
+    pub h264_videotoolbox: bool,
+    pub hevc_videotoolbox: bool,
+    pub libvmaf: bool,
+    pub whisper_filter: bool,
+    pub loudnorm_filter: bool,
+}
+
+/// Probes available encoders and key filters from `ffmpeg -encoders` and `ffmpeg -filters`.
+pub fn probe_ffmpeg_capabilities(ffmpeg_path: &Path) -> FfmpegCapabilities {
+    let mut caps = FfmpegCapabilities::default();
+
+    if let Ok(out) = std::process::Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let has_enc = |name: &str| {
+            text.lines().any(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .is_some_and(|tok| tok == name)
+            })
+        };
+        caps.libx264 = has_enc("libx264");
+        caps.libx265 = has_enc("libx265");
+        caps.libsvtav1 = has_enc("libsvtav1");
+        caps.libvpx_vp9 = has_enc("libvpx-vp9");
+        caps.prores_ks = has_enc("prores_ks");
+        caps.h264_nvenc = has_enc("h264_nvenc");
+        caps.hevc_nvenc = has_enc("hevc_nvenc");
+        caps.h264_vaapi = has_enc("h264_vaapi");
+        caps.hevc_vaapi = has_enc("hevc_vaapi");
+        caps.h264_videotoolbox = has_enc("h264_videotoolbox");
+        caps.hevc_videotoolbox = has_enc("hevc_videotoolbox");
+    }
+
+    if let Ok(out) = std::process::Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-filters"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let has_flt = |name: &str| {
+            text.lines().any(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .is_some_and(|tok| tok == name)
+            })
+        };
+        caps.libvmaf = has_flt("libvmaf");
+        caps.whisper_filter = has_flt("whisper");
+        caps.loudnorm_filter = has_flt("loudnorm");
+    }
+
+    caps
+}

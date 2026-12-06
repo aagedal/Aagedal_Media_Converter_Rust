@@ -1,7 +1,9 @@
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "mxf", "avi", "webm", "m4v", "ts", "mts", "m2ts", "flv", "wmv", "mpg",
@@ -10,121 +12,435 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 
 const IGNORED_PARTIAL_EXTENSIONS: &[&str] = &["part", "tmp", "crdownload", "download", "partial"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
-    size: u64,
-    modified: Option<SystemTime>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFingerprint {
+    pub size: u64,
+    pub modified_secs: Option<u64>,
 }
 
-/// Stability-checked watch folder scanner.
+/// Persisted record of a file already imported (or excluded) by Watch Mode.
+/// Mirrors Swift `WatchFolderImportLedger.swift`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerEntry {
+    pub size: u64,
+    pub modified_secs: Option<u64>,
+    pub imported_at_utc: u64,
+    pub missing_since_utc: Option<u64>,
+}
+
+/// Live status of a newly detected file in the watch folder waiting for copy/write stability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWatchFile {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub is_growing: bool,
+    pub first_seen_utc: u64,
+}
+
+/// Configuration passed into each `WatchFolderScanner::poll_with_options` tick.
+#[derive(Debug, Clone, Copy)]
+pub struct WatchPollOptions {
+    pub include_subfolders: bool,
+    pub retention_days: u32,
+}
+
+impl Default for WatchPollOptions {
+    fn default() -> Self {
+        Self {
+            include_subfolders: false,
+            retention_days: 7,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedLedger {
+    entries: HashMap<PathBuf, LedgerEntry>,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn system_time_to_secs(t: SystemTime) -> Option<u64> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    // Use `fs::metadata` (follows symlinks) so symlinked transfers are stability-checked against target.
+    let meta = fs::metadata(path).ok()?;
+    Some(FileFingerprint {
+        size: meta.len(),
+        modified_secs: meta.modified().ok().and_then(system_time_to_secs),
+    })
+}
+
+fn normalize_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Stability-checked watch folder scanner with persistent import ledger.
 ///
-/// Tracks newly appearing media files across consecutive polls and only emits a file
-/// once its byte size and modification time remain unchanged across two scans, avoiding
-/// picking up active transfers or in-progress downloads.
-#[derive(Debug, Default)]
+/// - Tracks newly appearing media files across consecutive polls and only emits a file
+///   once its byte size and modification time remain unchanged across two scans.
+/// - Persists imported file fingerprints `(size, mtime)` across restarts and Watch Mode toggles
+///   so removing a file from the queue never re-imports it, while rewriting/replacing the file does.
+/// - Supports optional recursive subfolder scanning while automatically excluding `output_dir`.
+#[derive(Debug)]
 pub struct WatchFolderScanner {
-    processed: HashSet<PathBuf>,
-    pending: HashMap<PathBuf, FileFingerprint>,
+    ledger: HashMap<PathBuf, LedgerEntry>,
+    ledger_path: Option<PathBuf>,
+    pending: HashMap<PathBuf, (FileFingerprint, bool, u64)>,
+}
+
+impl Default for WatchFolderScanner {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WatchFolderScanner {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Marks all currently present files in `dir` as already seen so enabling watch mode
-    /// only processes newly arriving files.
-    pub fn seed_existing(&mut self, dir: &Path) {
-        self.processed.clear();
-        self.pending.clear();
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                self.processed.insert(path);
-            }
+        Self {
+            ledger: HashMap::new(),
+            ledger_path: None,
+            pending: HashMap::new(),
         }
     }
 
-    pub fn mark_processed(&mut self, path: PathBuf) {
-        self.pending.remove(&path);
-        self.processed.insert(path);
+    /// Creates a scanner backed by the default on-disk watch ledger (`watch_ledger.json`).
+    pub fn load_default() -> Self {
+        let path = ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+            .map(|d| d.data_local_dir().join("watch_ledger.json"));
+        match path {
+            Some(p) => Self::load_from_path(p),
+            None => Self::new(),
+        }
     }
 
-    /// Returns currently detected files waiting for size/mtime stability across scans.
+    /// Creates a scanner backed by a specific ledger file path (useful for tests).
+    pub fn load_from_path(path: PathBuf) -> Self {
+        let ledger = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedLedger>(&raw).ok())
+            .map(|p| p.entries)
+            .unwrap_or_default();
+        Self {
+            ledger,
+            ledger_path: Some(path),
+            pending: HashMap::new(),
+        }
+    }
+
+    pub fn ledger_count(&self) -> usize {
+        self.ledger.len()
+    }
+
+    fn save_ledger(&self) {
+        let Some(path) = &self.ledger_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = PersistedLedger {
+            entries: self.ledger.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    /// Clears the entire persistent ledger ("Forget Imported Files" in Settings).
+    pub fn forget_imported(&mut self) {
+        self.ledger.clear();
+        self.pending.clear();
+        self.save_ledger();
+    }
+
+    /// Marks currently present files in `dir` as already imported (without wiping entries from other folders).
+    pub fn seed_existing(&mut self, dir: &Path) {
+        self.seed_existing_with_options(dir, None, WatchPollOptions::default());
+    }
+
+    pub fn seed_existing_with_options(
+        &mut self,
+        dir: &Path,
+        output_dir: Option<&Path>,
+        options: WatchPollOptions,
+    ) {
+        self.pending.clear();
+        let now = now_unix_secs();
+        let mut discovered = Vec::new();
+        collect_watch_files(
+            dir,
+            output_dir.and_then(|o| fs::canonicalize(o).ok()).as_deref(),
+            options.include_subfolders,
+            0,
+            &mut discovered,
+        );
+        for path in discovered {
+            if let Some(fp) = file_fingerprint(&path) {
+                let key = normalize_key(&path);
+                self.ledger.entry(key).or_insert(LedgerEntry {
+                    size: fp.size,
+                    modified_secs: fp.modified_secs,
+                    imported_at_utc: now,
+                    missing_since_utc: None,
+                });
+            }
+        }
+        self.save_ledger();
+    }
+
+    /// Explicitly marks a file (e.g. manually enqueued or written as an encode output) so Watch Mode skips it.
+    pub fn mark_processed(&mut self, path: PathBuf) {
+        self.pending.remove(&path);
+        let key = normalize_key(&path);
+        let fp = file_fingerprint(&path).unwrap_or(FileFingerprint {
+            size: 0,
+            modified_secs: None,
+        });
+        self.ledger.insert(
+            key,
+            LedgerEntry {
+                size: fp.size,
+                modified_secs: fp.modified_secs,
+                imported_at_utc: now_unix_secs(),
+                missing_since_utc: None,
+            },
+        );
+        self.save_ledger();
+    }
+
+    /// Returns paths of currently settling files.
     pub fn pending_files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = self.pending.keys().cloned().collect();
         files.sort();
         files
     }
 
-    /// Scans `dir` and returns newly stabilized media files ready to enqueue.
+    /// Returns detailed status of each pending/settling file for the Watch Folder drawer.
+    pub fn pending_details(&self) -> Vec<PendingWatchFile> {
+        let mut items: Vec<PendingWatchFile> = self
+            .pending
+            .iter()
+            .map(|(path, (fp, is_growing, first_seen))| PendingWatchFile {
+                path: path.clone(),
+                size_bytes: fp.size,
+                is_growing: *is_growing,
+                first_seen_utc: *first_seen,
+            })
+            .collect();
+        items.sort_by(|a, b| a.path.cmp(&b.path));
+        items
+    }
+
+    /// Backward-compatible top-level poll helper.
     pub fn poll(&mut self, dir: &Path, output_dir: Option<&Path>) -> Vec<PathBuf> {
+        self.poll_with_options(dir, output_dir, WatchPollOptions::default())
+    }
+
+    /// Scans `dir` according to `options` and returns newly stabilized media files ready to enqueue.
+    pub fn poll_with_options(
+        &mut self,
+        dir: &Path,
+        output_dir: Option<&Path>,
+        options: WatchPollOptions,
+    ) -> Vec<PathBuf> {
         if !dir.is_dir() {
             return Vec::new();
         }
+        let canon_dir = fs::canonicalize(dir).ok();
+        let canon_output = output_dir.and_then(|o| fs::canonicalize(o).ok());
         // Guard against infinite encode loops when watch folder == output folder
-        let same_as_output = output_dir
-            .and_then(|o| fs::canonicalize(o).ok())
-            .zip(fs::canonicalize(dir).ok())
-            .map(|(a, b)| a == b)
-            .unwrap_or(false);
-        if same_as_output {
+        if canon_dir.is_some() && canon_dir == canon_output {
             return Vec::new();
         }
 
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Vec::new();
-        };
+        let mut candidates = Vec::new();
+        collect_watch_files(
+            dir,
+            canon_output.as_deref(),
+            options.include_subfolders,
+            0,
+            &mut candidates,
+        );
 
-        let mut present_files = HashSet::new();
+        let now = now_unix_secs();
+        let mut present_keys = HashSet::new();
         let mut seen_this_poll = HashSet::new();
         let mut ready = Vec::new();
+        let mut ledger_dirty = false;
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !is_supported_media_file(&path) {
-                continue;
-            }
-            present_files.insert(path.clone());
-            if self.processed.contains(&path) {
-                continue;
-            }
-            // Use `fs::metadata` (follows symlinks) rather than `entry.metadata()` (`lstat`)
-            // so symlinked active transfers are stability-checked against the real target file.
-            let Ok(meta) = fs::metadata(&path) else {
+        for path in candidates {
+            let key = normalize_key(&path);
+            present_keys.insert(key.clone());
+
+            let Some(fp) = file_fingerprint(&path) else {
                 continue;
             };
-            let size = meta.len();
-            if size == 0 {
+            if fp.size == 0 {
                 continue;
             }
-            let fp = FileFingerprint {
-                size,
-                modified: meta.modified().ok(),
-            };
+
+            if let Some(entry) = self.ledger.get_mut(&key) {
+                if entry.missing_since_utc.is_some() {
+                    entry.missing_since_utc = None;
+                    ledger_dirty = true;
+                }
+                // Skip if unchanged since last import; if size or mtime changed (replaced/rewritten), re-import!
+                if entry.size == fp.size && entry.modified_secs == fp.modified_secs {
+                    continue;
+                }
+            }
+
             seen_this_poll.insert(path.clone());
-
-            match self.pending.get(&path) {
-                Some(prev) if *prev == fp => {
+            match self.pending.get(&path).copied() {
+                Some((prev_fp, _, _)) if prev_fp == fp => {
                     self.pending.remove(&path);
-                    self.processed.insert(path.clone());
+                    self.ledger.insert(
+                        key,
+                        LedgerEntry {
+                            size: fp.size,
+                            modified_secs: fp.modified_secs,
+                            imported_at_utc: now,
+                            missing_since_utc: None,
+                        },
+                    );
+                    ledger_dirty = true;
                     ready.push(path);
                 }
-                _ => {
-                    self.pending.insert(path, fp);
+                Some((_, _, first_seen)) => {
+                    // Size or mtime still changing -> mark as actively copying/growing
+                    self.pending.insert(path, (fp, true, first_seen));
+                }
+                None => {
+                    self.pending.insert(path, (fp, false, now));
                 }
             }
         }
 
-        // Prune deleted files so re-dropping a file with the same name later is not permanently ignored.
-        self.processed.retain(|p| present_files.contains(p));
+        // Update missing timestamps & expire old missing entries past retention window
+        let retention_secs = u64::from(options.retention_days).saturating_mul(86_400);
+        let dir_prefix = canon_dir.unwrap_or_else(|| dir.to_path_buf());
+        let mut to_remove = Vec::new();
+        for (key, entry) in &mut self.ledger {
+            if key.starts_with(&dir_prefix) && !present_keys.contains(key) {
+                let missing_since = *entry.missing_since_utc.get_or_insert_with(|| {
+                    ledger_dirty = true;
+                    now
+                });
+                if retention_secs == 0 || now.saturating_sub(missing_since) >= retention_secs {
+                    to_remove.push(key.clone());
+                }
+            }
+        }
+        for key in to_remove {
+            self.ledger.remove(&key);
+            ledger_dirty = true;
+        }
+
         self.pending.retain(|p, _| seen_this_poll.contains(p));
+        if ledger_dirty {
+            self.save_ledger();
+        }
         ready.sort();
         ready
     }
+}
+
+fn collect_watch_files(
+    dir: &Path,
+    excluded_canon_dir: Option<&Path>,
+    include_subfolders: bool,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 8 {
+        return;
+    }
+    if let Some(excl) = excluded_canon_dir
+        && fs::canonicalize(dir).ok().as_deref() == Some(excl)
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with('.')
+        {
+            continue;
+        }
+        if path.is_dir() {
+            if include_subfolders {
+                collect_watch_files(&path, excluded_canon_dir, true, depth + 1, out);
+            }
+        } else if path.is_file() && is_supported_media_file(&path) {
+            out.push(path);
+        }
+    }
+}
+
+/// Summary of an output folder cleanup run (`OutputFolderCleanupService.swift`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputCleanupReport {
+    pub removed_files: usize,
+    pub reclaimed_bytes: u64,
+    pub skipped_protected: usize,
+}
+
+/// Removes media files in `output_dir` older than `max_age_days`, strictly skipping any file
+/// currently referenced in `protected_paths` (queued inputs or outputs).
+pub fn cleanup_old_outputs(
+    output_dir: &Path,
+    max_age_days: u32,
+    protected_paths: &HashSet<PathBuf>,
+) -> OutputCleanupReport {
+    let mut report = OutputCleanupReport::default();
+    if !output_dir.is_dir() || max_age_days == 0 {
+        return report;
+    }
+    let protected_canon: HashSet<PathBuf> = protected_paths
+        .iter()
+        .map(|p| normalize_key(p))
+        .collect();
+    let cutoff_secs = now_unix_secs().saturating_sub(u64::from(max_age_days) * 86_400);
+
+    let Ok(entries) = fs::read_dir(output_dir) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !is_supported_media_file(&path) {
+            continue;
+        }
+        let canon = normalize_key(&path);
+        if protected_canon.contains(&canon) {
+            report.skipped_protected += 1;
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let Some(mtime) = meta.modified().ok().and_then(system_time_to_secs) else {
+            continue;
+        };
+        if mtime <= cutoff_secs {
+            let size = meta.len();
+            if fs::remove_file(&path).is_ok() {
+                report.removed_files += 1;
+                report.reclaimed_bytes += size;
+            }
+        }
+    }
+    report
 }
 
 pub fn is_supported_media_file(path: &Path) -> bool {
@@ -169,13 +485,16 @@ mod tests {
 
         // First poll records fingerprint, does not emit yet
         assert!(scanner.poll(dir.path(), None).is_empty());
+        assert_eq!(scanner.pending_details().len(), 1);
+        assert_eq!(scanner.pending_details()[0].size_bytes, 7);
 
-        // File still growing -> resets stability
+        // File still growing -> resets stability and marks `is_growing`
         {
             let mut f = fs::OpenOptions::new().append(true).open(&new_file).unwrap();
             f.write_all(b"chunk-2").unwrap();
         }
         assert!(scanner.poll(dir.path(), None).is_empty());
+        assert!(scanner.pending_details()[0].is_growing);
 
         // Next poll sees unchanged size & mtime -> emits ready!
         let ready = scanner.poll(dir.path(), None);
@@ -183,5 +502,55 @@ mod tests {
 
         // Subsequent poll does not re-emit
         assert!(scanner.poll(dir.path(), None).is_empty());
+    }
+
+    #[test]
+    fn persistent_ledger_survives_restart_reimports_modified_and_scans_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch_dir = dir.path().join("watch");
+        let nested_dir = watch_dir.join("card_a");
+        let out_inside_watch = watch_dir.join("outputs");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&out_inside_watch).unwrap();
+
+        let ledger_file = dir.path().join("ledger.json");
+        let clip = nested_dir.join("shot01.mp4");
+        let rendered_out = out_inside_watch.join("shot01_h264.mp4");
+        fs::write(&clip, b"video-bytes-v1").unwrap();
+        fs::write(&rendered_out, b"output-bytes").unwrap();
+
+        let opts = WatchPollOptions {
+            include_subfolders: true,
+            retention_days: 7,
+        };
+
+        // First instance imports clip from subfolder and skips output_dir even though nested
+        {
+            let mut s1 = WatchFolderScanner::load_from_path(ledger_file.clone());
+            assert!(s1.poll_with_options(&watch_dir, Some(&out_inside_watch), opts).is_empty());
+            let ready = s1.poll_with_options(&watch_dir, Some(&out_inside_watch), opts);
+            assert_eq!(ready, vec![clip.clone()]);
+        }
+
+        // Reloaded instance remembers imported clip across relaunch
+        {
+            let mut s2 = WatchFolderScanner::load_from_path(ledger_file.clone());
+            assert_eq!(s2.ledger_count(), 1);
+            assert!(s2.poll_with_options(&watch_dir, Some(&out_inside_watch), opts).is_empty());
+            assert!(s2.poll_with_options(&watch_dir, Some(&out_inside_watch), opts).is_empty());
+
+            // Rewriting the clip with new size triggers re-import
+            fs::write(&clip, b"video-bytes-v2-longer").unwrap();
+            assert!(s2.poll_with_options(&watch_dir, Some(&out_inside_watch), opts).is_empty());
+            let ready = s2.poll_with_options(&watch_dir, Some(&out_inside_watch), opts);
+            assert_eq!(ready, vec![clip.clone()]);
+
+            // Forget Imported Files clears the ledger so next scan re-imports
+            s2.forget_imported();
+            assert_eq!(s2.ledger_count(), 0);
+            assert!(s2.poll_with_options(&watch_dir, Some(&out_inside_watch), opts).is_empty());
+            let reimported = s2.poll_with_options(&watch_dir, Some(&out_inside_watch), opts);
+            assert_eq!(reimported, vec![clip]);
+        }
     }
 }

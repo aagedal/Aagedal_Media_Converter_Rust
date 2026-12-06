@@ -22,18 +22,18 @@ use amc_core::{
     FfmpegCommandBuilder, GroupSortMode, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
     LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
     MergeCompatibility, MetadataEdits, MxfWrapperMode, ProResProfile, ProxyCodec,
-    ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, StreamCopyContainer,
-    SubtitleAttachment, SubtitleMode, TrimPlan, TvFramerateMode, TvResolutionLimit, VideoRotation,
-    WaveformColor, WaveformResolution, WaveformStyle, WhisperConfig, detect_image_sequence,
-    format_bytes, format_duration, is_camera_card_directory, now_utc_secs, render_metadata_sidecar,
-    sidecar_path_for, validate_timecode,
+    ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, ShortcutCommand, ShortcutScope,
+    StreamCopyContainer, SubtitleAttachment, SubtitleMode, TrimPlan, TvFramerateMode,
+    TvResolutionLimit, VideoRotation, WaveformColor, WaveformResolution, WaveformStyle,
+    WhisperConfig, detect_image_sequence, format_bytes, format_duration, is_camera_card_directory,
+    now_utc_secs, render_metadata_sidecar, sidecar_path_for, validate_timecode,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, PowerAssertionGuard, WatchFolderScanner,
-    analyze_loudness, capture_frame_screenshot, check_conversion_preflight, extract_thumbnail_png,
-    is_supported_media_file, probe_file, probe_file_with_bmx, rewrap_mxf_in_place, run_conversion,
-    run_dcp_package, run_image_sequence_export, run_imf_package, run_merge_with_bmx,
-    send_desktop_notification,
+    WatchPollOptions, analyze_loudness, capture_frame_screenshot, check_conversion_preflight,
+    cleanup_old_outputs, extract_thumbnail_png, is_supported_media_file, probe_file,
+    probe_file_with_bmx, rewrap_mxf_in_place, run_conversion, run_dcp_package,
+    run_image_sequence_export, run_imf_package, run_merge_with_bmx, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -108,6 +108,7 @@ pub struct ConverterAppView {
     meta_copyright_input: Entity<InputState>,
     meta_comment_input: Entity<InputState>,
     meta_timecode_input: Entity<InputState>,
+    metadata_search_input: Entity<InputState>,
     syncing_output_input: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -191,6 +192,19 @@ impl ConverterAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Comment / Description…"));
         let meta_timecode_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("01:00:00:00"));
+        let metadata_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search fields & values (Ctrl+F)…")
+        });
+        let meta_search_sub =
+            cx.subscribe_in(&metadata_search_input, window, |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.metadata_view.search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            });
+        mpv_preview.update(cx, |pv, _| {
+            pv.set_shortcuts(settings.shortcuts.clone());
+        });
 
         let mpv_sub = cx.subscribe(&mpv_preview, |this, _, event: &MpvPreviewEvent, cx| {
             match event {
@@ -234,7 +248,15 @@ impl ConverterAppView {
                         && let Some(dir) = this.settings.watch_folder_path.as_deref()
                         && let Ok(mut guard) = this.watch_scanner.lock()
                     {
-                        guard.seed_existing(dir);
+                        let opts = WatchPollOptions {
+                            include_subfolders: this.settings.watch_folder_include_subfolders,
+                            retention_days: this.settings.watch_folder_ledger_retention_days,
+                        };
+                        guard.seed_existing_with_options(
+                            dir,
+                            Some(&this.settings.output_dir),
+                            opts,
+                        );
                     }
                     this.sync_all_child_views(cx);
                     cx.notify();
@@ -243,6 +265,17 @@ impl ConverterAppView {
                     this.binaries = MediaBinaries::discover_from_settings(&this.settings);
                     this.sync_all_child_views(cx);
                     cx.notify();
+                }
+                SettingsEvent::ForgetWatchLedger => {
+                    if let Ok(mut guard) = this.watch_scanner.lock() {
+                        guard.forget_imported();
+                    }
+                    this.status_notice =
+                        Some("Cleared watch folder import ledger; files can now be re-imported.".into());
+                    cx.notify();
+                }
+                SettingsEvent::CleanupOutputs => {
+                    this.run_output_folder_cleanup(cx);
                 }
                 SettingsEvent::Close => {
                     this.active_page = ActivePage::Queue;
@@ -740,11 +773,15 @@ impl ConverterAppView {
             }
         });
 
-        let mut scanner = WatchFolderScanner::new();
+        let mut scanner = WatchFolderScanner::load_default();
         if settings.watch_folder_enabled
             && let Some(dir) = settings.watch_folder_path.as_deref()
         {
-            scanner.seed_existing(dir);
+            let opts = WatchPollOptions {
+                include_subfolders: settings.watch_folder_include_subfolders,
+                retention_days: settings.watch_folder_ledger_retention_days,
+            };
+            scanner.seed_existing_with_options(dir, Some(&settings.output_dir), opts);
         }
 
         let mut view = Self {
@@ -791,6 +828,7 @@ impl ConverterAppView {
             meta_copyright_input,
             meta_comment_input,
             meta_timecode_input,
+            metadata_search_input,
             syncing_output_input: false,
             _subscriptions: vec![
                 mpv_sub,
@@ -811,10 +849,14 @@ impl ConverterAppView {
                 meta_copyright_sub,
                 meta_comment_sub,
                 meta_tc_sub,
+                meta_search_sub,
             ],
         };
 
         view.start_watch_folder_loop(cx);
+        if view.settings.output_cleanup_enabled {
+            view.run_output_folder_cleanup(cx);
+        }
 
         if !initial_files.is_empty() {
             view.enqueue_paths(initial_files, cx);
@@ -841,12 +883,16 @@ impl ConverterAppView {
                             dir,
                             view.settings.output_dir.clone(),
                             view.settings.watch_folder_auto_convert,
+                            WatchPollOptions {
+                                include_subfolders: view.settings.watch_folder_include_subfolders,
+                                retention_days: view.settings.watch_folder_ledger_retention_days,
+                            },
                         ))
                     })
                     .ok()
                     .flatten();
 
-                let Some((watch_dir, output_dir, auto_convert)) = watch_cfg else {
+                let Some((watch_dir, output_dir, auto_convert, poll_opts)) = watch_cfg else {
                     continue;
                 };
 
@@ -857,7 +903,7 @@ impl ConverterAppView {
                         let Ok(mut guard) = scanner_bg.lock() else {
                             return Vec::new();
                         };
-                        guard.poll(&watch_dir, Some(&output_dir))
+                        guard.poll_with_options(&watch_dir, Some(&output_dir), poll_opts)
                     })
                     .await;
 
@@ -896,7 +942,15 @@ impl ConverterAppView {
             if let Some(dir) = picked {
                 let _ = this.update(cx, |view, cx| {
                     if let Ok(mut guard) = view.watch_scanner.lock() {
-                        guard.seed_existing(&dir);
+                        let opts = WatchPollOptions {
+                            include_subfolders: view.settings.watch_folder_include_subfolders,
+                            retention_days: view.settings.watch_folder_ledger_retention_days,
+                        };
+                        guard.seed_existing_with_options(
+                            &dir,
+                            Some(&view.settings.output_dir),
+                            opts,
+                        );
                     }
                     view.settings.watch_folder_path = Some(dir);
                     let _ = view.settings.save();
@@ -925,7 +979,11 @@ impl ConverterAppView {
                 return;
             }
             if let Ok(mut guard) = self.watch_scanner.lock() {
-                guard.seed_existing(&dir);
+                let opts = WatchPollOptions {
+                    include_subfolders: self.settings.watch_folder_include_subfolders,
+                    retention_days: self.settings.watch_folder_ledger_retention_days,
+                };
+                guard.seed_existing_with_options(&dir, Some(&self.settings.output_dir), opts);
             }
             self.settings.watch_folder_enabled = true;
             self.status_notice = None;
@@ -997,6 +1055,49 @@ impl ConverterAppView {
         self.transcription_view.update(cx, |tv, cx| {
             tv.sync_settings(bins, out_dir, whisper_cfg, cx);
         });
+        let shortcuts = self.settings.shortcuts.clone();
+        self.mpv_preview.update(cx, |pv, _| {
+            pv.set_shortcuts(shortcuts);
+        });
+    }
+
+    fn run_output_folder_cleanup(&mut self, cx: &mut Context<Self>) {
+        let output_dir = self.settings.output_dir.clone();
+        let days = self.settings.output_cleanup_days;
+        let mut protected = std::collections::HashSet::new();
+        for item in self
+            .items
+            .iter()
+            .chain(self.groups.iter().flat_map(|g| g.items.iter()))
+        {
+            protected.insert(item.source_path.clone());
+            if let Some(out) = &item.output_path {
+                protected.insert(out.clone());
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { cleanup_old_outputs(&output_dir, days, &protected) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if report.removed_files > 0 {
+                    view.status_notice = Some(format!(
+                        "Cleaned {} old output file(s) ({} reclaimed; {} queued protected).",
+                        report.removed_files,
+                        format_bytes(report.reclaimed_bytes),
+                        report.skipped_protected
+                    ));
+                    cx.notify();
+                } else {
+                    view.status_notice = Some(format!(
+                        "Output cleanup complete: no files older than {days} day(s) removed."
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn reveal_output_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
@@ -1311,6 +1412,9 @@ impl ConverterAppView {
         for path in expanded {
             if self.items.iter().any(|item| item.source_path == path) {
                 continue;
+            }
+            if let Ok(mut guard) = self.watch_scanner.lock() {
+                guard.mark_processed(path.clone());
             }
             let item = QueueItem::new(path);
             let id = item.id;
@@ -1725,9 +1829,10 @@ impl ConverterAppView {
             let trim = item.trim.clone();
             let crop = item.crop.clone();
             let ffmpeg = self.binaries.ffmpeg.clone();
+            let ffprobe = self.binaries.ffprobe.clone();
 
             self.mpv_preview.update(cx, |preview, cx| {
-                preview.load_item(id, &path, fps, dims, dur, trim, crop, ffmpeg, cx);
+                preview.load_item(id, &path, fps, dims, dur, trim, crop, ffmpeg, ffprobe, cx);
             });
         }
         cx.notify();
@@ -1809,6 +1914,7 @@ impl ConverterAppView {
 
         let out_dir_fs = self.settings.output_dir.clone();
         let shot_settings_fs = self.settings.screenshot.clone();
+        let shortcuts_fs = self.settings.shortcuts.clone();
         let _ = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 FullscreenPlayerView::new(
@@ -1823,6 +1929,7 @@ impl ConverterAppView {
                     cx,
                 )
                 .with_screenshot_config(out_dir_fs, shot_settings_fs)
+                .with_shortcuts(shortcuts_fs)
             })
         });
     }
@@ -2535,6 +2642,9 @@ impl ConverterAppView {
                                 item.output_path = Some(final_path.clone());
                             }
                             if final_path.is_file() {
+                                if let Ok(mut guard) = view.watch_scanner.lock() {
+                                    guard.mark_processed(final_path.clone());
+                                }
                                 probed_output = Some(final_path.clone());
                             }
                             if view.settings.post_conversion.generate_metadata_sidecar {
@@ -3756,18 +3866,37 @@ impl ConverterAppView {
                             .text_xs()
                             .text_color(muted)
                             .child({
-                                let pending_count = self
+                                let pending_items = self
                                     .watch_scanner
                                     .lock()
-                                    .map(|g| g.pending_files().len())
-                                    .unwrap_or(0);
-                                if pending_count > 0 {
-                                    format!(
-                                        "({} ingested · {} stabilizing…)",
-                                        self.watch_ingested_count, pending_count
-                                    )
-                                } else {
+                                    .map(|g| g.pending_details())
+                                    .unwrap_or_default();
+                                if pending_items.is_empty() {
                                     format!("({} ingested)", self.watch_ingested_count)
+                                } else {
+                                    let preview = pending_items
+                                        .iter()
+                                        .take(2)
+                                        .map(|p| {
+                                            let name = p
+                                                .path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("file");
+                                            let state = if p.is_growing {
+                                                "copying"
+                                            } else {
+                                                "settling"
+                                            };
+                                            format!("{name} ({}, {state})", format_bytes(p.size_bytes))
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!(
+                                        "({} ingested · {} waiting: {preview})",
+                                        self.watch_ingested_count,
+                                        pending_items.len()
+                                    )
                                 }
                             }),
                     ),
@@ -5300,55 +5429,88 @@ impl ConverterAppView {
         cx: &mut Context<Self>,
     ) {
         let cmd_mod = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                if self.show_preset_quick_select {
-                    self.show_preset_quick_select = false;
-                    cx.notify();
-                } else if self.show_preset_drawer {
-                    self.show_preset_drawer = false;
-                    cx.notify();
-                } else if self.show_watch_drawer {
-                    self.show_watch_drawer = false;
-                    cx.notify();
-                } else if self.active_page != ActivePage::Queue {
-                    self.active_page = ActivePage::Queue;
-                    cx.notify();
-                }
-            }
-            "o" if cmd_mod => {
-                self.open_add_files_dialog(cx);
-                cx.stop_propagation();
-            }
-            "enter" if cmd_mod => {
-                if self.is_converting {
-                    self.cancel_conversion(cx);
-                } else {
-                    self.start_conversion(cx);
-                }
-                cx.stop_propagation();
-            }
-            "p" if cmd_mod => {
-                self.show_preset_quick_select = !self.show_preset_quick_select;
+        let alt_mod = event.keystroke.modifiers.alt;
+        let shift_mod = event.keystroke.modifiers.shift;
+
+        if event.keystroke.key.as_str() == "escape" {
+            if self.show_preset_quick_select {
+                self.show_preset_quick_select = false;
                 cx.notify();
-                cx.stop_propagation();
-            }
-            "," if cmd_mod => {
-                if self.active_page == ActivePage::Settings {
-                    self.active_page = ActivePage::Queue;
-                } else {
-                    let s = self.settings.clone();
-                    let b = self.binaries.clone();
-                    let mpv = self.mpv_preview.read(cx).is_available();
-                    self.settings_view.update(cx, |sv, cx| {
-                        sv.sync_from_app(s, b, mpv, window, cx);
-                    });
-                    self.active_page = ActivePage::Settings;
-                }
+            } else if self.show_preset_drawer {
+                self.show_preset_drawer = false;
                 cx.notify();
-                cx.stop_propagation();
+            } else if self.show_watch_drawer {
+                self.show_watch_drawer = false;
+                cx.notify();
+            } else if self.active_page == ActivePage::Metadata
+                && !self.metadata_view.search_query.is_empty()
+            {
+                self.metadata_view.search_query.clear();
+                self.metadata_search_input.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                });
+                cx.notify();
+            } else if self.active_page != ActivePage::Queue {
+                self.active_page = ActivePage::Queue;
+                cx.notify();
             }
-            _ => {}
+            return;
+        }
+
+        if let Some(cmd) = self.settings.shortcuts.resolve(
+            ShortcutScope::Global,
+            &event.keystroke.key,
+            cmd_mod,
+            alt_mod,
+            shift_mod,
+        ) {
+            match cmd {
+                ShortcutCommand::OpenFiles => {
+                    self.open_add_files_dialog(cx);
+                }
+                ShortcutCommand::StartOrCancelConversion => {
+                    if self.is_converting {
+                        self.cancel_conversion(cx);
+                    } else {
+                        self.start_conversion(cx);
+                    }
+                }
+                ShortcutCommand::TogglePresetQuickSelect => {
+                    self.show_preset_quick_select = !self.show_preset_quick_select;
+                    cx.notify();
+                }
+                ShortcutCommand::ToggleSettings => {
+                    if self.active_page == ActivePage::Settings {
+                        self.active_page = ActivePage::Queue;
+                    } else {
+                        let s = self.settings.clone();
+                        let b = self.binaries.clone();
+                        let mpv = self.mpv_preview.read(cx).is_available();
+                        self.settings_view.update(cx, |sv, cx| {
+                            sv.sync_from_app(s, b, mpv, window, cx);
+                        });
+                        self.active_page = ActivePage::Settings;
+                    }
+                    cx.notify();
+                }
+                ShortcutCommand::ToggleInspector => {
+                    self.show_inspector = !self.show_inspector;
+                    cx.notify();
+                }
+                ShortcutCommand::ToggleWatchDrawer => {
+                    self.show_watch_drawer = !self.show_watch_drawer;
+                    cx.notify();
+                }
+                ShortcutCommand::FocusSearch => {
+                    if self.active_page == ActivePage::Metadata {
+                        self.metadata_search_input.update(cx, |inp, cx| {
+                            inp.focus(window, cx);
+                        });
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
         }
     }
 
@@ -5885,8 +6047,12 @@ impl Render for ConverterAppView {
             let e_right = entity.clone();
             let e_diffs = entity.clone();
             let e_copy = entity.clone();
+            let e_copy_txt = entity.clone();
+            let e_export = entity.clone();
+            let e_clear = entity.clone();
             render_metadata_viewer(
                 &self.metadata_view,
+                &self.metadata_search_input,
                 &self.items,
                 MetadataViewerCallbacks {
                     on_close: Box::new(move |_, cx| {
@@ -5927,6 +6093,52 @@ impl Render for ConverterAppView {
                         cx.write_to_clipboard(ClipboardItem::new_string(json));
                         e_copy.update(cx, |this, cx| {
                             this.metadata_view.copied_notice = true;
+                            cx.notify();
+                        });
+                    }),
+                    on_copy_text: Box::new(move |txt, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        e_copy_txt.update(cx, |this, cx| {
+                            this.metadata_view.copied_notice = true;
+                            cx.notify();
+                        });
+                    }),
+                    on_export_report: Box::new(move |default_name, contents, _, cx| {
+                        e_export.update(cx, |_, cx| {
+                            cx.spawn(async move |this, cx| {
+                                let picked = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        rfd::FileDialog::new()
+                                            .set_title("Export Metadata Report")
+                                            .set_file_name(&default_name)
+                                            .add_filter("HTML Report", &["html"])
+                                            .save_file()
+                                    })
+                                    .await;
+                                if let Some(path) = picked {
+                                    let res = std::fs::write(&path, contents);
+                                    let _ = this.update(cx, |view, cx| {
+                                        view.status_notice = Some(match res {
+                                            Ok(()) => format!(
+                                                "Exported metadata report to {}",
+                                                path.display()
+                                            ),
+                                            Err(e) => format!("Metadata export failed: {e}"),
+                                        });
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
+                        });
+                    }),
+                    on_clear_search: Box::new(move |window, cx| {
+                        e_clear.update(cx, |this, cx| {
+                            this.metadata_view.search_query.clear();
+                            this.metadata_search_input.update(cx, |inp, cx| {
+                                inp.set_value(String::new(), window, cx);
+                            });
                             cx.notify();
                         });
                     }),

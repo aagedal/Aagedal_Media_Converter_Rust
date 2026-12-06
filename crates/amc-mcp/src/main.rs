@@ -11,8 +11,9 @@ use amc_media::{
     MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks, analyze_audio_phase,
     analyze_bitrate, analyze_loudness, capture_frame_screenshot, detect_silence,
     detect_video_events, ffmpeg_supports_filter, ffmpeg_supports_whisper,
-    find_local_wav2vec2_model, inspect_mxf, list_bitmap_subtitle_tracks, list_rclone_remotes,
-    measure_video_quality, probe_file, probe_file_native, probe_file_with_bmx, rewrap_mxf_in_place,
+    find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url, list_bitmap_subtitle_tracks,
+    list_rclone_remotes, measure_video_quality, probe_ffmpeg_capabilities, probe_file,
+    probe_file_native, probe_file_with_bmx, probe_keyframes, rewrap_mxf_in_place,
     run_bitmap_subtitle_ocr, run_conversion, run_dcp_package, run_download,
     run_image_sequence_export, run_imf_package, run_merge, run_rclone_upload, run_transcription,
     transwrap_mxf,
@@ -463,6 +464,30 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["input"]
             }
+        },
+        {
+            "name": "list_keyframes",
+            "description": "Fast packet-level keyframe (I-frame) timestamp scan via ffprobe, with optional lossless trim-range snapping for Stream Copy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Absolute path to video file." },
+                    "trim_start": { "type": "number", "description": "Optional requested trim start (seconds) to snap to preceding keyframe." },
+                    "trim_end": { "type": "number", "description": "Optional requested trim end (seconds) to snap to following keyframe." }
+                },
+                "required": ["input"]
+            }
+        },
+        {
+            "name": "inspect_url",
+            "description": "Inspect a web video, live/upcoming premiere, or playlist URL via yt-dlp without downloading media bytes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP(S) video or playlist URL." }
+                },
+                "required": ["url"]
+            }
         }
     ])
 }
@@ -540,6 +565,10 @@ fn dispatch_tool(
                 .ffmpeg
                 .as_deref()
                 .is_some_and(ffmpeg_supports_whisper);
+            let ff_caps = binaries
+                .ffmpeg
+                .as_deref()
+                .map(probe_ffmpeg_capabilities);
             Ok(json!({
                 "ffmpeg": binaries.ffmpeg.as_ref().map(|p| p.display().to_string()),
                 "ffprobe": binaries.ffprobe.as_ref().map(|p| p.display().to_string()),
@@ -550,12 +579,14 @@ fn dispatch_tool(
                 "yt_dlp": binaries.yt_dlp.as_ref().map(|p| p.display().to_string()),
                 "whisper": binaries.whisper.as_ref().map(|p| p.display().to_string()),
                 "rclone": binaries.rclone.as_ref().map(|p| p.display().to_string()),
+                "tesseract": binaries.tesseract.as_ref().map(|p| p.display().to_string()),
                 "silero_vad_model": binaries.silero_vad.as_ref().map(|p| p.display().to_string()),
                 "wav2vec2_backend": "candle-pure-rust",
                 "wav2vec2_model_dir": find_local_wav2vec2_model(settings.wav2vec2_model_dir.as_deref())
                     .map(|p| p.display().to_string()),
                 "ffmpeg_whisper_supported": ff_whisper,
                 "libvmaf_supported": vmaf,
+                "ffmpeg_capabilities": ff_caps,
             }))
         }
         "inspect_mxf" => {
@@ -1610,6 +1641,51 @@ fn dispatch_tool(
                 "timestamp_secs": ts,
             }))
         }
+        "list_keyframes" => {
+            let ffprobe = binaries
+                .ffprobe
+                .as_deref()
+                .ok_or("ffprobe binary not found")?;
+            let input = PathBuf::from(
+                args.get("input")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument `input`")?,
+            );
+            let idx = probe_keyframes(ffprobe, &input).map_err(|e| e.to_string())?;
+            let trim_start = args.get("trim_start").and_then(Value::as_f64);
+            let trim_end = args.get("trim_end").and_then(Value::as_f64);
+            let snapped = if trim_start.is_some() || trim_end.is_some() {
+                let s = idx.snap_trim_lossless(
+                    &TrimPlan {
+                        start: trim_start,
+                        end: trim_end,
+                    },
+                    None,
+                );
+                Some(json!({ "start": s.start, "end": s.end }))
+            } else {
+                None
+            };
+            Ok(json!({
+                "count": idx.len(),
+                "average_gop_secs": idx.average_gop_seconds(),
+                "timestamps": idx.timestamps,
+                "snapped_trim": snapped,
+            }))
+        }
+        "inspect_url" => {
+            let ytdlp = binaries
+                .yt_dlp
+                .as_deref()
+                .ok_or("yt-dlp binary not found")?;
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `url`")?;
+            let res = inspect_ytdlp_url(ytdlp, url, settings.ytdlp_cookie_source)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -1641,7 +1717,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 27);
 
         // 3. list_presets tool call
         let presets_resp = handle_request(

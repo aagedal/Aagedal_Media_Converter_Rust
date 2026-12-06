@@ -12,6 +12,7 @@ pub mod downloads;
 pub mod filename;
 pub mod group;
 pub mod history;
+pub mod keyframes;
 pub mod loudness;
 pub mod marker_export;
 pub mod merge;
@@ -22,6 +23,7 @@ pub mod progress;
 pub mod queue;
 pub mod screenshot;
 pub mod settings;
+pub mod shortcuts;
 pub mod subtitle_ocr;
 pub mod subtitles;
 pub mod transcription;
@@ -73,6 +75,7 @@ pub use history::{
     EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeStatistics, LastSessionSnapshot,
     PresetStatsRow, SavedQueueItem, format_utc_timestamp, now_utc_secs,
 };
+pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport, SilenceInterval,
     VideoQualityMetrics, parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr,
@@ -96,8 +99,8 @@ pub use metadata::{
     format_duration, format_timecode,
 };
 pub use metadata_edit::{
-    MetadataEdits, MetadataSidecarFormat, render_metadata_sidecar, sidecar_path_for,
-    validate_timecode,
+    MetadataEdits, MetadataSidecarFormat, render_metadata_plain_text, render_metadata_report_html,
+    render_metadata_sidecar, sidecar_path_for, validate_timecode,
 };
 pub use subtitles::{SubtitleAttachment, SubtitleBurnStyle, SubtitleMode};
 pub use transcription::{
@@ -123,6 +126,9 @@ pub use screenshot::{
 };
 pub use settings::{
     AppSettings, PostConversionSettings, YtDlpCookieSource, YtDlpQuality, default_capture_dir,
+};
+pub use shortcuts::{
+    KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope, normalize_key,
 };
 pub use subtitle_ocr::{
     BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,

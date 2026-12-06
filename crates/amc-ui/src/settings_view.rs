@@ -2,15 +2,16 @@ use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
-    ImfProfile, LoudnessConfig, LoudnessTarget, MxfWrapperMode, ProResProfile, ProxyCodec,
-    ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat, StreamCopyContainer,
-    TranscriptFormat, TvFramerateMode,
+    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, MxfWrapperMode, ProResProfile,
+    ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand,
+    ShortcutMap, ShortcutScope, StreamCopyContainer, TranscriptFormat, TvFramerateMode,
     TvResolutionLimit, WaveformColor, WaveformResolution, WaveformStyle, WhisperModel,
     YtDlpQuality, render_filename_stem,
 };
 use amc_media::{
-    CaptureCapabilities, MediaBinaries, ffmpeg_supports_filter, ffmpeg_supports_whisper,
-    find_local_wav2vec2_model, probe_tool_version,
+    CaptureCapabilities, FfmpegCapabilities, MediaBinaries, ffmpeg_supports_filter,
+    ffmpeg_supports_whisper, find_local_wav2vec2_model, probe_ffmpeg_capabilities,
+    probe_tool_version,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -24,6 +25,7 @@ pub enum SettingsTab {
     General,
     Presets,
     CustomSlots,
+    Shortcuts,
     WatchFolder,
     Integrations,
     Tools,
@@ -34,6 +36,7 @@ impl SettingsTab {
         Self::General,
         Self::Presets,
         Self::CustomSlots,
+        Self::Shortcuts,
         Self::WatchFolder,
         Self::Integrations,
         Self::Tools,
@@ -44,6 +47,7 @@ impl SettingsTab {
             Self::General => "General & Naming",
             Self::Presets => "Presets & Hardware",
             Self::CustomSlots => "Custom FFmpeg Slots",
+            Self::Shortcuts => "Shortcuts",
             Self::WatchFolder => "Watch Folder",
             Self::Integrations => "Web, Cloud & Whisper",
             Self::Tools => "Tools & Diagnostics",
@@ -55,6 +59,8 @@ impl SettingsTab {
 pub enum SettingsEvent {
     Updated(Box<AppSettings>),
     RedetectBinaries,
+    ForgetWatchLedger,
+    CleanupOutputs,
     Close,
 }
 
@@ -72,6 +78,7 @@ pub struct ToolVersions {
     pub tesseract: Option<String>,
     pub ffmpeg_whisper_ok: bool,
     pub ffmpeg_vmaf_ok: bool,
+    pub ffmpeg_caps: FfmpegCapabilities,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +108,7 @@ const WHISPER_LANGS: &[(&str, &str)] = &[
 ];
 
 pub struct SettingsView {
+    focus_handle: FocusHandle,
     tab: SettingsTab,
     settings: AppSettings,
     binaries: MediaBinaries,
@@ -109,6 +117,10 @@ pub struct SettingsView {
     active_slot: usize,
     syncing_inputs: bool,
     watch_warning: Option<String>,
+    recording_command: Option<ShortcutCommand>,
+    shortcut_scope_filter: Option<ShortcutScope>,
+    shortcut_notice: Option<String>,
+    settings_notice: Option<String>,
     filename_template_input: Entity<InputState>,
     custom_name_input: Entity<InputState>,
     custom_suffix_input: Entity<InputState>,
@@ -289,6 +301,7 @@ impl SettingsView {
             });
 
         let mut view = Self {
+            focus_handle: cx.focus_handle(),
             tab: SettingsTab::General,
             settings,
             binaries,
@@ -297,6 +310,10 @@ impl SettingsView {
             active_slot: 0,
             syncing_inputs: false,
             watch_warning: None,
+            recording_command: None,
+            shortcut_scope_filter: None,
+            shortcut_notice: None,
+            settings_notice: None,
             filename_template_input,
             custom_name_input,
             custom_suffix_input,
@@ -420,14 +437,21 @@ impl SettingsView {
             let versions = cx
                 .background_executor()
                 .spawn(async move {
-                    let ffmpeg_whisper_ok = bins
+                    let ffmpeg_caps = bins
                         .ffmpeg
                         .as_deref()
-                        .is_some_and(ffmpeg_supports_whisper);
-                    let ffmpeg_vmaf_ok = bins
-                        .ffmpeg
-                        .as_deref()
-                        .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
+                        .map(probe_ffmpeg_capabilities)
+                        .unwrap_or_default();
+                    let ffmpeg_whisper_ok = ffmpeg_caps.whisper_filter
+                        || bins
+                            .ffmpeg
+                            .as_deref()
+                            .is_some_and(ffmpeg_supports_whisper);
+                    let ffmpeg_vmaf_ok = ffmpeg_caps.libvmaf
+                        || bins
+                            .ffmpeg
+                            .as_deref()
+                            .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
                     ToolVersions {
                         ffmpeg: bins
                             .ffmpeg
@@ -471,6 +495,7 @@ impl SettingsView {
                             .and_then(|p| probe_tool_version(p, "--version")),
                         ffmpeg_whisper_ok,
                         ffmpeg_vmaf_ok,
+                        ffmpeg_caps,
                     }
                 })
                 .await;
@@ -1997,12 +2022,447 @@ impl SettingsView {
         )
     }
 
+    fn handle_shortcut_record_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = self.recording_command else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        // Ignore bare modifier presses
+        if matches!(
+            key,
+            "control" | "shift" | "alt" | "platform" | "meta" | "super" | "command"
+        ) {
+            return;
+        }
+        cx.stop_propagation();
+        if key == "escape" && !event.keystroke.modifiers.control && !event.keystroke.modifiers.platform {
+            self.recording_command = None;
+            self.shortcut_notice = Some("Shortcut recording cancelled.".into());
+            cx.notify();
+            return;
+        }
+
+        let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let binding = KeyBinding::new(
+            key,
+            primary,
+            event.keystroke.modifiers.alt,
+            event.keystroke.modifiers.shift,
+        );
+        if let Some(conflict) = self.settings.shortcuts.find_conflict(cmd, &binding) {
+            self.shortcut_notice = Some(format!(
+                "{} is already bound to '{}' in {}. Press another key or reset it first.",
+                binding.display_label(),
+                conflict.label(),
+                cmd.scope().label()
+            ));
+            self.recording_command = None;
+            cx.notify();
+            return;
+        }
+
+        let display = binding.display_label();
+        self.settings.shortcuts.set_binding(cmd, binding);
+        self.recording_command = None;
+        self.shortcut_notice = Some(format!("Bound '{}' to {display}.", cmd.label()));
+        self.commit(cx);
+    }
+
+    fn export_amckeys_dialog(&mut self, cx: &mut Context<Self>) {
+        let json = match self
+            .settings
+            .shortcuts
+            .export_amckeys_json("Aagedal Media Converter Shortcuts")
+        {
+            Ok(j) => j,
+            Err(e) => {
+                self.shortcut_notice = Some(format!("Export failed: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Export Shortcuts Preset (.amckeys)")
+                        .set_file_name("shortcuts.amckeys")
+                        .add_filter("AMC Shortcuts", &["amckeys", "json"])
+                        .save_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let res = std::fs::write(&path, json);
+                let _ = this.update(cx, |view, cx| {
+                    view.shortcut_notice = Some(match res {
+                        Ok(()) => format!("Exported shortcuts to {}", path.display()),
+                        Err(e) => format!("Failed to write .amckeys: {e}"),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn import_amckeys_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Import Shortcuts Preset (.amckeys)")
+                        .add_filter("AMC Shortcuts", &["amckeys", "json"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let res = std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| ShortcutMap::import_amckeys_json(&raw).map_err(|e| e.to_string()));
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok((name, map)) => {
+                        view.settings.shortcuts = map;
+                        view.shortcut_notice = Some(format!("Imported shortcut preset '{name}'."));
+                        view.commit(cx);
+                    }
+                    Err(e) => {
+                        view.shortcut_notice = Some(format!("Import failed: {e}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn export_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {
+        let json = match self.settings.export_snapshot_json() {
+            Ok(j) => j,
+            Err(e) => {
+                self.settings_notice = Some(format!("Export failed: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Export Settings Backup")
+                        .set_file_name("aagedal-settings-backup.json")
+                        .add_filter("Settings Backup", &["json", "toml"])
+                        .save_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let res = std::fs::write(&path, json);
+                let _ = this.update(cx, |view, cx| {
+                    view.settings_notice = Some(match res {
+                        Ok(()) => format!("Exported settings backup to {}", path.display()),
+                        Err(e) => format!("Failed to write settings backup: {e}"),
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn import_settings_snapshot_dialog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Import Settings Backup")
+                        .add_filter("Settings Backup", &["json", "toml"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let res = std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| AppSettings::import_snapshot(&raw));
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(restored) => {
+                        view.settings = restored;
+                        view.settings_notice = Some(format!(
+                            "Imported settings backup from {}.",
+                            path.display()
+                        ));
+                        view.commit_and_redetect(cx);
+                    }
+                    Err(e) => {
+                        view.settings_notice = Some(format!("Settings import failed: {e}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_shortcuts_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let commands: Vec<ShortcutCommand> = ShortcutCommand::ALL
+            .iter()
+            .copied()
+            .filter(|cmd| {
+                self.shortcut_scope_filter
+                    .is_none_or(|scope| cmd.scope() == scope)
+            })
+            .collect();
+
+        let customized_count = self.settings.shortcuts.overrides.len();
+
+        self.section_box(
+            "Keyboard Shortcuts",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let b = Button::new("sc-scope-all").xsmall().label("All");
+                                    let b = if self.shortcut_scope_filter.is_none() {
+                                        b.primary()
+                                    } else {
+                                        b.ghost()
+                                    };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.shortcut_scope_filter = None;
+                                        cx.notify();
+                                    }))
+                                })
+                                .children(ShortcutScope::ALL.iter().copied().map(|scope| {
+                                    let b = Button::new(SharedString::from(format!(
+                                        "sc-scope-{scope:?}"
+                                    )))
+                                    .xsmall()
+                                    .label(scope.label());
+                                    let b = if self.shortcut_scope_filter == Some(scope) {
+                                        b.primary()
+                                    } else {
+                                        b.ghost()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.shortcut_scope_filter = Some(scope);
+                                        cx.notify();
+                                    }))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("sc-import")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Import .amckeys…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.import_amckeys_dialog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("sc-export")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Export .amckeys…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_amckeys_dialog(cx);
+                                        })),
+                                )
+                                .when(customized_count > 0, |el| {
+                                    el.child(
+                                        Button::new("sc-reset-all")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(format!("Reset All ({customized_count})"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.shortcuts.reset_all();
+                                                this.recording_command = None;
+                                                this.shortcut_notice =
+                                                    Some("Restored all default shortcuts.".into());
+                                                this.commit(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(self.recording_command, |el, cmd| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.0))
+                            .bg(rgba(0xf59e0b22))
+                            .border_1()
+                            .border_color(rgb(0xf59e0b))
+                            .text_xs()
+                            .text_color(rgb(0xfcd34d))
+                            .child(format!(
+                                "Recording shortcut for '{}' ({}) — press any key combination, or Esc to cancel.",
+                                cmd.label(),
+                                cmd.scope().label()
+                            )),
+                    )
+                })
+                .when_some(self.shortcut_notice.clone(), |el, msg| {
+                    el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(commands.into_iter().map(|cmd| {
+                            let binding = self.settings.shortcuts.binding_for(cmd);
+                            let is_rec = self.recording_command == Some(cmd);
+                            let is_custom = self.settings.shortcuts.is_customized(cmd);
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .bg(if is_rec {
+                                    rgb(0x231f16)
+                                } else {
+                                    rgb(0x13151b)
+                                })
+                                .border_1()
+                                .border_color(if is_rec {
+                                    Hsla::from(rgb(0xf59e0b))
+                                } else {
+                                    border
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().text_xs().text_color(fg).child(cmd.label()))
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0x1d2028))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(cmd.scope().label()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0x1e222c))
+                                                .border_1()
+                                                .border_color(if is_custom {
+                                                    Hsla::from(rgb(0x38bdf8))
+                                                } else {
+                                                    border
+                                                })
+                                                .text_xs()
+                                                .font_family(mono.clone())
+                                                .text_color(if is_rec {
+                                                    Hsla::from(rgb(0xfcd34d))
+                                                } else {
+                                                    fg
+                                                })
+                                                .child(if is_rec {
+                                                    "Press keys…".to_string()
+                                                } else {
+                                                    binding.display_label()
+                                                }),
+                                        )
+                                        .child({
+                                            let b = Button::new(SharedString::from(format!(
+                                                "sc-rec-{cmd:?}"
+                                            )))
+                                            .xsmall()
+                                            .label(if is_rec { "Cancel" } else { "Record" });
+                                            let b = if is_rec { b.primary() } else { b.outline() };
+                                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.recording_command == Some(cmd) {
+                                                    this.recording_command = None;
+                                                } else {
+                                                    this.recording_command = Some(cmd);
+                                                    this.focus_handle.focus(window, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .when(is_custom, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "sc-rst-{cmd:?}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings.shortcuts.reset_command(cmd);
+                                                    this.shortcut_notice = Some(format!(
+                                                        "Reset '{}' to default.",
+                                                        cmd.label()
+                                                    ));
+                                                    this.commit(cx);
+                                                })),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+                .into_any_element(),
+            cx,
+        )
+    }
+
     fn render_watch_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let active = self.settings.watch_folder_enabled;
         let auto = self.settings.watch_folder_auto_convert;
+        let sub = self.settings.watch_folder_include_subfolders;
+        let ret_days = self.settings.watch_folder_ledger_retention_days;
+        let cleanup_on = self.settings.output_cleanup_enabled;
+        let cleanup_days = self.settings.output_cleanup_days;
         let folder_str = self
             .settings
             .watch_folder_path
@@ -2010,7 +2470,7 @@ impl SettingsView {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Not configured".to_string());
 
-        self.section_box(
+        let watch_card = self.section_box(
             "Automated Watch Folder",
             div()
                 .flex()
@@ -2053,7 +2513,8 @@ impl SettingsView {
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
+                        .flex_wrap()
+                        .gap_2()
                         .child({
                             let b = Button::new("sw-enable").xsmall().label(if active {
                                 "Watch Mode: Enabled"
@@ -2095,17 +2556,137 @@ impl SettingsView {
                                     !this.settings.watch_folder_auto_convert;
                                 this.commit(cx);
                             }))
+                        })
+                        .child({
+                            let b = Button::new("sw-subfolders").xsmall().label(if sub {
+                                "Include Subfolders: On"
+                            } else {
+                                "Include Subfolders: Off"
+                            });
+                            let b = if sub { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.watch_folder_include_subfolders =
+                                    !this.settings.watch_folder_include_subfolders;
+                                this.commit(cx);
+                            }))
                         }),
                 )
+                .child(self.pill_row(
+                    "Import Ledger Retention",
+                    [1u32, 7, 14, 30]
+                        .into_iter()
+                        .map(|days| {
+                            let b = Button::new(SharedString::from(format!("sw-ret-{days}")))
+                                .xsmall()
+                                .label(format!("{days}d"));
+                            let b = if ret_days == days {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.watch_folder_ledger_retention_days = days;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .chain(std::iter::once(
+                            Button::new("sw-forget-ledger")
+                                .outline()
+                                .xsmall()
+                                .label("Forget Imported Files")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(SettingsEvent::ForgetWatchLedger);
+                                }))
+                                .into_any_element(),
+                        ))
+                        .collect(),
+                    cx,
+                ))
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child("Files are checked for size & modification-time stability across two consecutive scans before being queued, preventing partial transfers from starting early."),
+                        .child("Files are stability-checked across two scans and remembered in a persistent import ledger (keyed by size & mtime) across restarts. Replaced or rewritten files are re-imported automatically; nested output folders are skipped."),
                 )
                 .into_any_element(),
             cx,
-        )
+        );
+
+        let cleanup_card = self.section_box(
+            "Output Folder Cleanup",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child({
+                            let b = Button::new("sw-clean-en").xsmall().label(if cleanup_on {
+                                "Auto-Clean Old Outputs: On"
+                            } else {
+                                "Auto-Clean Old Outputs: Off"
+                            });
+                            let b = if cleanup_on { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.output_cleanup_enabled =
+                                    !this.settings.output_cleanup_enabled;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child(
+                            Button::new("sw-clean-now")
+                                .outline()
+                                .xsmall()
+                                .label("Clean Old Outputs Now")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(SettingsEvent::CleanupOutputs);
+                                })),
+                        ),
+                )
+                .child(self.pill_row(
+                    "Remove Outputs Older Than",
+                    [7u32, 14, 30, 90]
+                        .into_iter()
+                        .map(|days| {
+                            let b = Button::new(SharedString::from(format!("sw-cdays-{days}")))
+                                .xsmall()
+                                .label(format!("{days} days"));
+                            let b = if cleanup_days == days {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.output_cleanup_days = days;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Queued inputs and outputs are strictly protected and never removed during cleanup."),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(watch_card)
+            .child(cleanup_card)
+            .into_any_element()
     }
 
     fn render_integrations_tab(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2973,6 +3554,8 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
+                        .gap_2()
                         .pt_2()
                         .child(
                             div()
@@ -2982,19 +3565,108 @@ impl SettingsView {
                                 .child(format!("Config: {cfg_path}")),
                         )
                         .child(
-                            Button::new("redetect-tools")
-                                .outline()
-                                .xsmall()
-                                .label("Re-Detect Binaries")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.binaries =
-                                        MediaBinaries::discover_from_settings(&this.settings);
-                                    cx.emit(SettingsEvent::RedetectBinaries);
-                                    this.refresh_versions(cx);
-                                    cx.notify();
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("export-settings-snap")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Export Settings…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_settings_snapshot_dialog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("import-settings-snap")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Import Settings…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.import_settings_snapshot_dialog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("redetect-tools")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Re-Detect Binaries")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.binaries =
+                                                MediaBinaries::discover_from_settings(&this.settings);
+                                            cx.emit(SettingsEvent::RedetectBinaries);
+                                            this.refresh_versions(cx);
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
+                .when_some(self.settings_notice.clone(), |el, msg| {
+                    el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
+                })
+                .child({
+                    let caps = &self.versions.ffmpeg_caps;
+                    let cap_badges: [(&str, bool); 14] = [
+                        ("libx264", caps.libx264),
+                        ("libx265", caps.libx265),
+                        ("SVT-AV1", caps.libsvtav1),
+                        ("VP9", caps.libvpx_vp9),
+                        ("ProRes", caps.prores_ks),
+                        ("H.264 NVENC", caps.h264_nvenc),
+                        ("HEVC NVENC", caps.hevc_nvenc),
+                        ("H.264 VAAPI", caps.h264_vaapi),
+                        ("HEVC VAAPI", caps.hevc_vaapi),
+                        ("H.264 VideoToolbox", caps.h264_videotoolbox),
+                        ("HEVC VideoToolbox", caps.hevc_videotoolbox),
+                        ("libvmaf", caps.libvmaf),
+                        ("af_whisper", caps.whisper_filter),
+                        ("loudnorm", caps.loudnorm_filter),
+                    ];
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child("FFMPEG ENCODER & FILTER CAPABILITIES"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .children(cap_badges.into_iter().map(|(label, ok)| {
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(if ok {
+                                            rgba(0x16a34a28)
+                                        } else {
+                                            rgb(0x1b1e26)
+                                        })
+                                        .text_xs()
+                                        .text_color(if ok {
+                                            Hsla::from(rgb(0x86efac))
+                                        } else {
+                                            muted
+                                        })
+                                        .child(if ok {
+                                            format!("✓ {label}")
+                                        } else {
+                                            format!("· {label}")
+                                        })
+                                })),
+                        )
+                })
                 .into_any_element(),
             cx,
         )
@@ -3018,6 +3690,7 @@ impl Render for SettingsView {
             SettingsTab::General => self.render_general_tab(cx),
             SettingsTab::Presets => self.render_presets_tab(cx),
             SettingsTab::CustomSlots => self.render_custom_slots_tab(cx),
+            SettingsTab::Shortcuts => self.render_shortcuts_tab(cx),
             SettingsTab::WatchFolder => self.render_watch_tab(cx),
             SettingsTab::Integrations => self.render_integrations_tab(cx),
             SettingsTab::Tools => self.render_tools_tab(cx),
@@ -3025,6 +3698,8 @@ impl Render for SettingsView {
 
         div()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_shortcut_record_key))
             .flex()
             .flex_col()
             .bg(rgb(0x111216))

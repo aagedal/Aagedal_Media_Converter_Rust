@@ -2,11 +2,11 @@ use crate::mpv_preview::{
     mpv_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
 };
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, QueueItemId, ScreenshotSettings, TrimPlan,
-    format_duration, format_timecode,
+    AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, QueueItemId, ScreenshotSettings,
+    ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, format_duration, format_timecode,
 };
 use amc_media::{
-    MpvPlayer, MpvState, capture_frame_screenshot, extract_audio_meter_track,
+    MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot, extract_audio_meter_track,
     extract_filmstrip_png, extract_waveform_png,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -41,9 +41,13 @@ pub struct FullscreenPlayerView {
     notice: Option<String>,
     state: MpvState,
     trim: TrimPlan,
+    shortcuts: ShortcutMap,
+    volume_pct: f64,
+    muted: bool,
     show_hud: bool,
     on_trim_changed: Option<TrimSyncCallback>,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    _power_guard: Option<PowerAssertionGuard>,
     _poll_task: Option<Task<()>>,
 }
 
@@ -112,9 +116,13 @@ impl FullscreenPlayerView {
             notice: None,
             state: initial_state,
             trim,
+            shortcuts: ShortcutMap::default(),
+            volume_pct: 100.0,
+            muted: false,
             show_hud: true,
             on_trim_changed,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
+            _power_guard: Some(PowerAssertionGuard::acquire("Fullscreen video playback")),
             _poll_task: None,
         };
 
@@ -346,6 +354,41 @@ impl FullscreenPlayerView {
         self
     }
 
+    pub fn with_shortcuts(mut self, shortcuts: ShortcutMap) -> Self {
+        self.shortcuts = shortcuts;
+        self
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_muted(self.muted);
+        }
+        self.notice = Some(if self.muted {
+            "Audio Muted".into()
+        } else {
+            format!("Volume {:.0}%", self.volume_pct)
+        });
+        cx.notify();
+    }
+
+    fn adjust_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.volume_pct = (self.volume_pct + delta).clamp(0.0, 150.0);
+        if self.muted && self.volume_pct > 0.0 {
+            self.muted = false;
+        }
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_muted(self.muted);
+            let _ = guard.set_volume(self.volume_pct);
+        }
+        self.notice = Some(format!("Volume {:.0}%", self.volume_pct));
+        cx.notify();
+    }
+
     fn take_screenshot(&mut self, cx: &mut Context<Self>) {
         let Some(ffmpeg) = self.ffmpeg_path.clone() else {
             self.notice = Some("ffmpeg unavailable for frame capture.".into());
@@ -393,17 +436,36 @@ impl FullscreenPlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers.control
-            || event.keystroke.modifiers.platform
-            || event.keystroke.modifiers.alt
-        {
+        let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let alt = event.keystroke.modifiers.alt;
+        let shift = event.keystroke.modifiers.shift;
+
+        if let Some(cmd) = self.shortcuts.resolve(
+            ShortcutScope::Fullscreen,
+            &event.keystroke.key,
+            primary,
+            alt,
+            shift,
+        ) {
+            match cmd {
+                ShortcutCommand::FullscreenExit => window.remove_window(),
+                ShortcutCommand::FullscreenPlayPause => self.toggle_pause(cx),
+                ShortcutCommand::FullscreenSetIn => self.set_trim_in(cx),
+                ShortcutCommand::FullscreenSetOut => self.set_trim_out(cx),
+                ShortcutCommand::FullscreenToggleMute => self.toggle_mute(cx),
+                ShortcutCommand::FullscreenVolumeUp => self.adjust_volume(10.0, cx),
+                ShortcutCommand::FullscreenVolumeDown => self.adjust_volume(-10.0, cx),
+                ShortcutCommand::FullscreenScreenshot => self.take_screenshot(cx),
+                _ => {}
+            }
+            return;
+        }
+
+        if primary || alt {
             return;
         }
         match event.keystroke.key.as_str() {
-            "escape" | "f" => {
-                window.remove_window();
-            }
-            "space" => self.toggle_pause(cx),
+            "f" => window.remove_window(),
             "j" => self.shuttle_jkl(-1, cx),
             "k" => self.shuttle_jkl(0, cx),
             "l" => self.shuttle_jkl(1, cx),
@@ -417,9 +479,6 @@ impl FullscreenPlayerView {
                     .unwrap_or_else(|| (self.state.duration - 0.1).max(0.0));
                 self.seek_absolute(target, cx);
             }
-            "i" => self.set_trim_in(cx),
-            "o" => self.set_trim_out(cx),
-            "s" => self.take_screenshot(cx),
             "h" => {
                 self.show_hud = !self.show_hud;
                 cx.notify();
