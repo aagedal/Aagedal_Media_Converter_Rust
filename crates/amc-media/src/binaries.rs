@@ -8,7 +8,7 @@ use std::process::Command;
 /// 3. Sibling `bin/` directory next to the running executable (bundled releases)
 /// 4. Local repo media-build dist dir when running from `target/{debug,release}`
 /// 5. System `PATH`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MediaBinaries {
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,

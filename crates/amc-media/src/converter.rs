@@ -85,7 +85,8 @@ where
         }
     });
 
-    let mut parser = FfmpegProgressParser::new(command.effective_duration);
+    let mut parser =
+        FfmpegProgressParser::new(command.effective_duration).with_frame_rate(command.source_fps);
     if let Some(out) = stdout {
         let reader = BufReader::new(out);
         for line in reader.lines() {

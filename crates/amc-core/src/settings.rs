@@ -204,6 +204,10 @@ pub struct PostConversionSettings {
     pub prevent_sleep_during_conversion: bool,
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
+    #[serde(default = "default_true")]
+    pub play_sound_on_success: bool,
+    #[serde(default = "default_true")]
+    pub play_sound_on_error: bool,
     #[serde(default)]
     pub auto_clear_completed: bool,
 }
@@ -218,6 +222,8 @@ impl Default for PostConversionSettings {
             auto_save_session: true,
             prevent_sleep_during_conversion: true,
             notify_on_complete: true,
+            play_sound_on_success: true,
+            play_sound_on_error: true,
             auto_clear_completed: false,
         }
     }

@@ -181,15 +181,109 @@ impl EncodingGroup {
     }
 
     /// Re-applies (or clears) sequential `<GroupName>_001` output filename overrides on items.
+    /// Converting and completed items keep their resolved stems untouched.
     pub fn normalize_sequential_naming(&mut self) {
         if self.sequential_naming_enabled {
             let base = self.sanitized_name();
             for (idx, item) in self.items.iter_mut().enumerate() {
-                item.custom_output_stem = Some(format!("{base}_{:03}", idx + 1));
+                if !matches!(
+                    item.status,
+                    ConversionStatus::Converting | ConversionStatus::Done
+                ) {
+                    item.custom_output_stem = Some(format!("{base}_{:03}", idx + 1));
+                }
             }
         } else {
             for item in &mut self.items {
-                item.custom_output_stem = None;
+                if !matches!(
+                    item.status,
+                    ConversionStatus::Converting | ConversionStatus::Done
+                ) {
+                    item.custom_output_stem = None;
+                }
+            }
+        }
+    }
+
+    /// Assigns dynamic `_2`, `_3`, ... collision indices to non-concatenated group clips
+    /// whose resolved output filenames would collide (Swift 4.8 `ae7ab6b`).
+    /// - Indices are applied at path-resolution time so they track preset/template changes.
+    /// - Obsolete indices are dropped automatically when the collision disappears.
+    /// - Converting and Done clips keep their existing resolved names and reserve them.
+    pub fn assign_collision_indices(
+        &mut self,
+        output_dir: &Path,
+        global_preset: ExportPreset,
+        options: &PresetOptions,
+        filename_template: &str,
+    ) {
+        let effective_preset = self.effective_preset(global_preset);
+        if self.concat_enabled {
+            for item in &mut self.items {
+                if !matches!(
+                    item.status,
+                    ConversionStatus::Converting | ConversionStatus::Done
+                ) {
+                    item.output_name_index = None;
+                }
+            }
+            return;
+        }
+
+        let mut claimed = std::collections::HashSet::<String>::new();
+
+        // First pass: lock in converting and completed items' resolved paths.
+        for item in &self.items {
+            if matches!(
+                item.status,
+                ConversionStatus::Converting | ConversionStatus::Done
+            ) {
+                let p = item.output_path.clone().unwrap_or_else(|| {
+                    item.expected_output_path_with_template(
+                        output_dir,
+                        effective_preset,
+                        options,
+                        filename_template,
+                        true,
+                    )
+                });
+                claimed.insert(p.to_string_lossy().to_ascii_lowercase());
+            }
+        }
+
+        // Second pass: assign minimal collision-free index for waiting/failed/cancelled items.
+        for item in &mut self.items {
+            if matches!(
+                item.status,
+                ConversionStatus::Converting | ConversionStatus::Done
+            ) {
+                continue;
+            }
+            item.output_name_index = None;
+            let base = item.expected_output_path_with_template(
+                output_dir,
+                effective_preset,
+                options,
+                filename_template,
+                true,
+            );
+            let base_key = base.to_string_lossy().to_ascii_lowercase();
+            if claimed.insert(base_key) {
+                continue;
+            }
+            for idx in 2..10_000usize {
+                item.output_name_index = Some(idx);
+                let cand = item.expected_output_path_with_template(
+                    output_dir,
+                    effective_preset,
+                    options,
+                    filename_template,
+                    true,
+                );
+                let cand_key = cand.to_string_lossy().to_ascii_lowercase();
+                if claimed.insert(cand_key) {
+                    break;
+                }
             }
         }
     }
@@ -422,5 +516,48 @@ mod tests {
         assert_eq!(plan2.mode, MergeMode::Reencode);
         assert_eq!(plan2.preset, ExportPreset::ProRes);
         assert_eq!(plan2.output_path, PathBuf::from("/tmp/Interview.mov"));
+    }
+
+    #[test]
+    fn assigns_and_clears_dynamic_collision_indices_preserving_done_items() {
+        let mut a = make_item("/card1/C0001.MP4", 5.0, 100);
+        a.status = ConversionStatus::Done;
+        let b = make_item("/card2/C0001.MP4", 5.0, 100);
+        let c = make_item("/card3/C0001.MP4", 5.0, 100);
+
+        let mut group = EncodingGroup::new("CamA", vec![a, b, c]);
+        group.concat_enabled = false;
+        let opts = PresetOptions::default();
+
+        group.assign_collision_indices(
+            Path::new("/out"),
+            ExportPreset::H264,
+            &opts,
+            crate::DEFAULT_FILENAME_TEMPLATE,
+        );
+        assert_eq!(group.items[0].output_name_index, None);
+        assert_eq!(group.items[1].output_name_index, Some(2));
+        assert_eq!(group.items[2].output_name_index, Some(3));
+
+        // Changing preset keeps `_2` / `_3` aligned with the new suffix & extension automatically!
+        let p2 = group.items[1].expected_output_path_with_template(
+            Path::new("/out"),
+            ExportPreset::ProRes,
+            &opts,
+            crate::DEFAULT_FILENAME_TEMPLATE,
+            true,
+        );
+        assert_eq!(p2, PathBuf::from("/out/C0001_prores_2.mov"));
+
+        // Removing the Done item frees the bare name, so item 0 drops `_2` cleanly.
+        group.items.remove(0);
+        group.assign_collision_indices(
+            Path::new("/out"),
+            ExportPreset::H264,
+            &opts,
+            crate::DEFAULT_FILENAME_TEMPLATE,
+        );
+        assert_eq!(group.items[0].output_name_index, None);
+        assert_eq!(group.items[1].output_name_index, Some(2));
     }
 }

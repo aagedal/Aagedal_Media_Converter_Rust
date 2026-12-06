@@ -1111,6 +1111,11 @@ fn dispatch_tool(
                         .and_then(Value::as_bool)
                         .unwrap_or(settings.keep_subtitles),
                     source_attachment_count: None,
+                    source_fps: meta
+                        .as_ref()
+                        .and_then(|m| m.primary_video())
+                        .and_then(|v| v.frame_rate.as_ref())
+                        .map(|f| f.as_f64()),
                 },
                 dims,
                 duration,

@@ -34,10 +34,10 @@ use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, PowerAssertionGuard, WatchFolderScanner,
     WatchPollOptions, analyze_loudness, apply_preview_cache_policy, capture_frame_screenshot,
     check_conversion_preflight, cleanup_old_outputs, extract_thumbnail_png,
-    is_supported_media_file, probe_file, probe_file_with_bmx, render_native_waveform_video,
-    rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca, run_av2_conversion, run_conversion,
-    run_dcp_package, run_image_sequence_export, run_imf_package, run_merge_with_bmx,
-    send_desktop_notification,
+    is_supported_media_file, play_completion_sound, probe_file, probe_file_with_bmx,
+    render_native_waveform_video, rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca,
+    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export,
+    run_imf_package, run_merge_with_bmx, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -128,6 +128,7 @@ pub struct ConverterAppView {
     show_inspector: bool,
     show_preset_drawer: bool,
     show_preset_quick_select: bool,
+    show_about_modal: bool,
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
     metadata_view: MetadataViewState,
@@ -851,6 +852,7 @@ impl ConverterAppView {
             show_inspector: true,
             show_preset_drawer: false,
             show_preset_quick_select: false,
+            show_about_modal: false,
             show_watch_drawer: false,
             show_all_item_overrides: false,
             metadata_view: MetadataViewState::default(),
@@ -2239,6 +2241,15 @@ impl ConverterAppView {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel_flag.clone());
         self.is_converting = true;
+        // Resolve dynamic `_2`, `_3` collision indices for unmerged group items before encoding starts.
+        for grp in &mut self.groups {
+            grp.assign_collision_indices(
+                &self.settings.output_dir,
+                self.selected_preset,
+                &self.settings.preset_options,
+                &self.settings.filename_template,
+            );
+        }
         if self.settings.post_conversion.prevent_sleep_during_conversion {
             self.conversion_power_guard =
                 Some(PowerAssertionGuard::acquire("Converting media queue"));
@@ -2742,6 +2753,11 @@ impl ConverterAppView {
                             image_sequence: image_sequence.as_ref(),
                             keep_subtitles,
                             source_attachment_count: None,
+                            source_fps: source_meta
+                                .as_ref()
+                                .and_then(|m| m.primary_video())
+                                .and_then(|v| v.frame_rate.as_ref())
+                                .map(|f| f.as_f64()),
                         },
                         dims,
                         duration,
@@ -3036,7 +3052,7 @@ impl ConverterAppView {
                     + view
                         .groups
                         .iter()
-                        .filter(|g| g.status == ConversionStatus::Done)
+                        .filter(|g| g.effective_status() == ConversionStatus::Done)
                         .count();
                 let failed_count = view
                     .items
@@ -3046,7 +3062,7 @@ impl ConverterAppView {
                     + view
                         .groups
                         .iter()
-                        .filter(|g| g.status == ConversionStatus::Failed)
+                        .filter(|g| g.effective_status() == ConversionStatus::Failed)
                         .count();
                 let any_done = done_count > 0;
                 let was_cancelled = cancel_flag.load(Ordering::Relaxed);
@@ -3056,23 +3072,30 @@ impl ConverterAppView {
                 if any_done && view.settings.post_conversion.open_output_folder_on_complete {
                     Self::reveal_path_on_disk(&view.settings.output_dir);
                 }
-                if !was_cancelled
-                    && (any_done || failed_count > 0)
-                    && view.settings.post_conversion.notify_on_complete
-                {
-                    let summary = if failed_count > 0 {
-                        format!("{done_count} finished, {failed_count} failed.")
-                    } else {
-                        format!("{done_count} item(s) converted successfully.")
-                    };
-                    send_desktop_notification("Aagedal Media Converter", &summary);
+                if !was_cancelled && (any_done || failed_count > 0) {
+                    if view.settings.post_conversion.notify_on_complete {
+                        let summary = if failed_count > 0 {
+                            format!("{done_count} finished, {failed_count} failed.")
+                        } else {
+                            format!("{done_count} item(s) converted successfully.")
+                        };
+                        send_desktop_notification("Aagedal Media Converter", &summary);
+                    }
+                    if failed_count > 0 {
+                        if view.settings.post_conversion.play_sound_on_error {
+                            play_completion_sound(true);
+                        }
+                    } else if any_done && view.settings.post_conversion.play_sound_on_success {
+                        play_completion_sound(false);
+                    }
                 }
                 if any_done
                     && !was_cancelled
                     && view.settings.post_conversion.auto_clear_completed
                 {
                     view.items.retain(|i| i.status != ConversionStatus::Done);
-                    view.groups.retain(|g| g.status != ConversionStatus::Done);
+                    view.groups
+                        .retain(|g| g.effective_status() != ConversionStatus::Done);
                     if view
                         .selected_item_id
                         .is_some_and(|id| !view.items.iter().any(|i| i.id == id))
@@ -4691,6 +4714,12 @@ impl ConverterAppView {
                     image_sequence: item.image_sequence.as_ref(),
                     keep_subtitles: self.settings.keep_subtitles,
                     source_attachment_count: None,
+                    source_fps: item
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.primary_video())
+                        .and_then(|v| v.frame_rate.as_ref())
+                        .map(|f| f.as_f64()),
                 },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
@@ -5884,7 +5913,10 @@ impl ConverterAppView {
         let shift_mod = event.keystroke.modifiers.shift;
 
         if event.keystroke.key.as_str() == "escape" {
-            if self.show_preset_quick_select {
+            if self.show_about_modal {
+                self.show_about_modal = false;
+                cx.notify();
+            } else if self.show_preset_quick_select {
                 self.show_preset_quick_select = false;
                 cx.notify();
             } else if self.show_preset_drawer {
@@ -5980,6 +6012,160 @@ impl ConverterAppView {
             }
             cx.stop_propagation();
         }
+    }
+
+    fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let version = env!("CARGO_PKG_VERSION");
+
+        let tool_badges: Vec<(&str, bool)> = vec![
+            ("FFmpeg", self.binaries.ffmpeg.is_some()),
+            ("FFprobe", self.binaries.ffprobe.is_some()),
+            ("bmxtools", self.binaries.bmxtranswrap.is_some()),
+            ("libmpv", self.mpv_preview.read(cx).is_available()),
+            ("yt-dlp", self.binaries.yt_dlp.is_some()),
+            ("yt-dlp-rs", self.binaries.yt_dlp_rs.is_some()),
+            ("AVM (AV2)", self.binaries.avmenc.is_some()),
+            ("Whisper", self.binaries.whisper.is_some()),
+            ("Tesseract", self.binaries.tesseract.is_some()),
+            ("rclone", self.binaries.rclone.is_some()),
+        ];
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_about_modal = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(520.0))
+                    .p_5()
+                    .rounded_lg()
+                    .bg(rgb(0x181a20))
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("Aagedal Media Converter"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("Version {version}  •  Rust + GPUI")),
+                                    ),
+                            )
+                            .child(
+                                Button::new("about-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_about_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Cross-platform broadcast & post-production FFmpeg frontend for Linux (Wayland/Vulkan) and macOS (Metal), ported from Aagedal Media Converter (Swift)."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(tool_badges.into_iter().map(|(name, ok)| {
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .bg(if ok { rgb(0x172a20) } else { rgb(0x23252d) })
+                                    .text_color(if ok { Hsla::from(rgb(0x4ade80)) } else { muted })
+                                    .child(format!("{name}: {}", if ok { "ok" } else { "—" }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Licensed under GPL-3.0-or-later.")
+                            .child("Uses FFmpeg, libmpv, BBC bmxtools, AVM, SSIMULACRA2, yt-dlp / yt-dlp-rs, Whisper, Silero VAD, wav2vec2, Tesseract OCR, rclone, and GPUI. Each component is distributed under its respective license."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("about-copy-repo")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Copy GitHub URL")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            "https://github.com/aagedal/aagedal-media-converter-rs".to_string(),
+                                        ));
+                                        this.status_notice =
+                                            Some("Copied GitHub repository URL to clipboard.".into());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("about-copy-home")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Copy Homepage URL")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            "https://mediaconverter.aagedal.me".to_string(),
+                                        ));
+                                        this.status_notice =
+                                            Some("Copied homepage URL to clipboard.".into());
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn render_preset_quick_select_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6094,22 +6280,8 @@ impl Render for ConverterAppView {
             (QueueState::has_resettable(&self.items) || has_resettable_groups)
                 && !self.is_converting;
 
-        let total_units = self.items.len() + self.groups.len();
-        let overall = if total_units == 0 {
-            0.0
-        } else {
-            let item_sum: f64 = self
-                .items
-                .iter()
-                .map(|i| match i.status {
-                    ConversionStatus::Done => 1.0,
-                    ConversionStatus::Converting => i.progress.clamp(0.0, 1.0),
-                    _ => 0.0,
-                })
-                .sum();
-            let grp_sum: f64 = self.groups.iter().map(|g| g.effective_progress()).sum();
-            (((item_sum + grp_sum) / total_units as f64) * 100.0) as f32
-        };
+        let overall =
+            (QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0) as f32;
 
         let waiting_count = self
             .items
@@ -7410,11 +7582,24 @@ impl Render for ConverterAppView {
                                 if bmx_ok { "ok" } else { "missing" },
                                 if ytdlp_ok { "ok" } else { "missing" },
                                 if mpv_ok { "ok" } else { "missing" }
-                            )),
+                            ))
+                            .child(
+                                Button::new("about-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("About")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_about_modal = true;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .when(self.show_preset_quick_select, |el| {
                 el.child(self.render_preset_quick_select_overlay(cx))
+            })
+            .when(self.show_about_modal, |el| {
+                el.child(self.render_about_modal(cx))
             })
     }
 }
