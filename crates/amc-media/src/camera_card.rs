@@ -142,12 +142,27 @@ fn scan_p2_contents(contents_dir: &Path) -> Vec<P2Shot> {
     group_p2_clips_into_shots(clips)
 }
 
+const MAX_CARD_SCAN_DEPTH: usize = 16;
+
 fn collect_recursive(
     dir: &Path,
     in_proxy_dir: bool,
     primary: &mut Vec<PathBuf>,
     fallback_proxies: &mut Vec<PathBuf>,
 ) {
+    collect_recursive_depth(dir, in_proxy_dir, 0, primary, fallback_proxies);
+}
+
+fn collect_recursive_depth(
+    dir: &Path,
+    in_proxy_dir: bool,
+    depth: usize,
+    primary: &mut Vec<PathBuf>,
+    fallback_proxies: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_CARD_SCAN_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -160,11 +175,25 @@ fn collect_recursive(
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            // Avoid infinite symlink loops while still allowing direct symlinked media files.
+            if path.is_file() && is_supported_media_file(&path) {
+                if in_proxy_dir {
+                    fallback_proxies.push(path);
+                } else {
+                    primary.push(path);
+                }
+            }
+            continue;
+        }
+        if file_type.is_dir() {
             let lower = name.to_ascii_lowercase();
             let is_proxy = in_proxy_dir || PROXY_OR_THUMB_DIRS.contains(&lower.as_str());
-            collect_recursive(&path, is_proxy, primary, fallback_proxies);
-        } else if path.is_file() && is_supported_media_file(&path) {
+            collect_recursive_depth(&path, is_proxy, depth + 1, primary, fallback_proxies);
+        } else if file_type.is_file() && is_supported_media_file(&path) {
             if in_proxy_dir {
                 fallback_proxies.push(path);
             } else {
@@ -323,16 +352,32 @@ pub fn prepare_p2_shot(
         for src in &sources {
             cmd.arg(src);
         }
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-        if let Ok(output) = cmd.output()
-            && output.status.success()
-            && mxf_out.is_file()
-        {
-            // Retire superseded legacy MKV cache + marker if present.
-            let _ = std::fs::remove_file(&mkv_out);
-            let _ = std::fs::remove_file(&fallback_marker);
-            write_p2_card_root_marker(&mxf_out, &sources);
-            return Ok(mxf_out);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Ok(mut child) = cmd.spawn() {
+            let stderr = child.stderr.take();
+            let stderr_handle = std::thread::spawn(move || {
+                let mut buf = String::new();
+                if let Some(mut err) = stderr {
+                    use std::io::Read as _;
+                    let _ = err.read_to_string(&mut buf);
+                }
+                buf
+            });
+            let wait_res = crate::converter::wait_child_cancellable(&mut child, &cancel);
+            let _ = stderr_handle.join();
+            if cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&mxf_out);
+                return Err(CameraCardError::Cancelled);
+            }
+            if wait_res.is_ok_and(|s| s.success()) && mxf_out.is_file() {
+                // Retire superseded legacy MKV cache + marker if present.
+                let _ = std::fs::remove_file(&mkv_out);
+                let _ = std::fs::remove_file(&fallback_marker);
+                write_p2_card_root_marker(&mxf_out, &sources);
+                return Ok(mxf_out);
+            }
         }
         let _ = std::fs::remove_file(&mxf_out);
     }
@@ -348,22 +393,87 @@ pub fn prepare_p2_shot(
         return Ok(mkv_out);
     }
 
-    // 2. Fallback: stream-copy into MKV via FFmpeg (preserves H.264/AVC-Intra field order)
+    // 2. Fallback: stream-copy into MKV via FFmpeg (preserves H.264/AVC-Intra field order).
+    // For multi-clip spanned P2 shots, concatenate each essence track sequentially via concat
+    // demuxer lists instead of mapping spanned segments as parallel tracks.
     let ffmpeg = binaries
         .ffmpeg
         .as_deref()
         .ok_or(CameraCardError::FfmpegMissing)?;
+    let _temp_lists_dir = if shot.clips.len() > 1 {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-y", "-nostdin"]);
-    for src in &sources {
-        cmd.arg("-i").arg(src);
-    }
-    for idx in 0..sources.len() {
+    let mapped_inputs: usize = if let Some(list_dir) = &_temp_lists_dir {
+        let mut count = 0usize;
+        let video_segments: Vec<&PathBuf> = shot
+            .clips
+            .iter()
+            .filter_map(|c| c.video_path.as_ref())
+            .collect();
+        if !video_segments.is_empty() {
+            let vlist = list_dir.path().join("video.txt");
+            write_concat_list(&vlist, &video_segments)?;
+            cmd.args(["-f", "concat", "-safe", "0", "-i"]).arg(&vlist);
+            count += 1;
+        }
+        let max_audio_channels = shot
+            .clips
+            .iter()
+            .map(|c| c.audio_paths.len())
+            .max()
+            .unwrap_or(0);
+        for ch in 0..max_audio_channels {
+            let segs: Vec<&PathBuf> = shot
+                .clips
+                .iter()
+                .filter_map(|c| c.audio_paths.get(ch))
+                .collect();
+            if !segs.is_empty() {
+                let alist = list_dir.path().join(format!("audio_{ch}.txt"));
+                write_concat_list(&alist, &segs)?;
+                cmd.args(["-f", "concat", "-safe", "0", "-i"]).arg(&alist);
+                count += 1;
+            }
+        }
+        count
+    } else {
+        for src in &sources {
+            cmd.arg("-i").arg(src);
+        }
+        sources.len()
+    };
+    for idx in 0..mapped_inputs {
         cmd.arg("-map").arg(idx.to_string());
     }
-    cmd.args(["-c", "copy"]).arg(&mkv_out);
-    let output = cmd.output()?;
-    if output.status.success() && mkv_out.is_file() {
+    cmd.args(["-c", "copy"])
+        .arg(&mkv_out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stderr = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            use std::io::Read as _;
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&mkv_out);
+        return Err(CameraCardError::Cancelled);
+    }
+    if status.success() && mkv_out.is_file() {
         let _ = std::fs::write(&fallback_marker, b"fallback\n");
         write_p2_card_root_marker(&mkv_out, &sources);
         Ok(mkv_out)
@@ -371,9 +481,18 @@ pub fn prepare_p2_shot(
         let _ = std::fs::remove_file(&mkv_out);
         Err(CameraCardError::PrepareFailed {
             name: shot.name().to_string(),
-            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            detail: amc_core::extract_ffmpeg_error_reason(&stderr_text, status.code()),
         })
     }
+}
+
+fn write_concat_list(list_path: &Path, segments: &[&PathBuf]) -> std::io::Result<()> {
+    let mut body = String::new();
+    for seg in segments {
+        let escaped = seg.to_string_lossy().replace('\'', "'\\''");
+        body.push_str(&format!("file '{escaped}'\n"));
+    }
+    std::fs::write(list_path, body)
 }
 
 #[cfg(test)]

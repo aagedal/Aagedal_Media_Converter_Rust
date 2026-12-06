@@ -163,15 +163,16 @@ impl QueueItem {
         options: &PresetOptions,
         overwrite: bool,
     ) -> PathBuf {
+        let preset = self.effective_preset(global_preset);
         let base = resolve_output_path(
             &self.source_path,
             output_dir,
-            self.effective_preset(global_preset),
+            preset,
             options,
             self.custom_output_stem.as_deref(),
-            overwrite,
+            overwrite || self.output_name_index.is_some_and(|n| n >= 2),
         );
-        apply_output_name_index(base, self.output_name_index)
+        apply_output_name_index(base, &self.source_path, preset, self.output_name_index, overwrite)
     }
 
     pub fn expected_output_path_with_template(
@@ -182,17 +183,18 @@ impl QueueItem {
         filename_template: &str,
         overwrite: bool,
     ) -> PathBuf {
+        let preset = self.effective_preset(global_preset);
         let base = resolve_output_path_with_comment(
             &self.source_path,
             output_dir,
-            self.effective_preset(global_preset),
+            preset,
             options,
             filename_template,
             self.custom_output_stem.as_deref(),
             self.comment.as_deref(),
-            overwrite,
+            overwrite || self.output_name_index.is_some_and(|n| n >= 2),
         );
-        apply_output_name_index(base, self.output_name_index)
+        apply_output_name_index(base, &self.source_path, preset, self.output_name_index, overwrite)
     }
 
     pub fn trimmed_duration(&self) -> f64 {
@@ -353,18 +355,57 @@ impl QueueState {
     }
 }
 
-fn apply_output_name_index(path: PathBuf, index: Option<usize>) -> PathBuf {
+fn apply_output_name_index(
+    path: PathBuf,
+    source: &Path,
+    preset: ExportPreset,
+    index: Option<usize>,
+    overwrite: bool,
+) -> PathBuf {
     let Some(idx) = index.filter(|&n| n >= 2) else {
         return path;
     };
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if !ext.is_empty() => path.with_file_name(format!("{stem}_{idx}.{ext}")),
-        _ => path.with_file_name(format!("{stem}_{idx}")),
+        .unwrap_or("output")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
+    let is_dir_preset = matches!(
+        preset,
+        ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
+    );
+    let make_candidate = |n: usize| -> PathBuf {
+        match &ext {
+            Some(e) => path.with_file_name(format!("{stem}_{n}.{e}")),
+            None => path.with_file_name(format!("{stem}_{n}")),
+        }
+    };
+    let collision_target = |p: &Path| -> PathBuf {
+        if is_dir_preset {
+            p.with_extension("")
+        } else {
+            p.to_path_buf()
+        }
+    };
+
+    let primary = make_candidate(idx);
+    let primary_target = collision_target(&primary);
+    if primary != source && primary_target != source && (overwrite || !primary_target.exists()) {
+        return primary;
     }
+    for n in (idx + 1)..(idx + 10_000) {
+        let candidate = make_candidate(n);
+        let target = collision_target(&candidate);
+        if candidate != source && target != source && !target.exists() {
+            return candidate;
+        }
+    }
+    primary
 }
 
 #[cfg(test)]
@@ -391,5 +432,25 @@ mod tests {
         // (10 + 15) / 40 = 0.625
         let p = QueueState::overall_progress(&[a, b]);
         assert!((p - 0.625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn output_name_index_avoids_disk_collision_when_overwrite_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("clip.mov");
+        std::fs::write(&src, b"src").unwrap();
+        // Pre-existing outputs for base and _2
+        std::fs::write(dir.path().join("clip_h264.mp4"), b"existing").unwrap();
+        std::fs::write(dir.path().join("clip_h264_2.mp4"), b"existing2").unwrap();
+
+        let mut item = QueueItem::new(src);
+        item.output_name_index = Some(2);
+        let out = item.expected_output_path(
+            dir.path(),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            false,
+        );
+        assert_eq!(out, dir.path().join("clip_h264_3.mp4"));
     }
 }

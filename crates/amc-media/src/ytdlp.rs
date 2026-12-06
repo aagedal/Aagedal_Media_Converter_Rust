@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use thiserror::Error;
@@ -501,20 +501,8 @@ where
         buf
     });
 
-    let child_id = child.id();
-    let cancel_watch = Arc::clone(&cancel);
-    let finished_flag = Arc::new(AtomicBool::new(false));
-    let finished_watch = Arc::clone(&finished_flag);
-
-    let watchdog = thread::spawn(move || {
-        while !finished_watch.load(Ordering::Relaxed) {
-            if cancel_watch.load(Ordering::Relaxed) {
-                terminate_pid(child_id);
-                break;
-            }
-            thread::sleep(std::time::Duration::from_millis(60));
-        }
-    });
+    let (finished_flag, watchdog) =
+        crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
 
     let mut output_path: Option<PathBuf> = None;
     if let Some(out) = stdout {
@@ -613,7 +601,16 @@ pub fn cleanup_failed_ytdlp_leftovers(
     let mut removed = Vec::new();
     for name in snapshot_download_dir(folder).difference(preexisting) {
         let matches = if stems.is_empty() {
-            name.ends_with(".part") || name.ends_with(".ytdl")
+            let base_stem = Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(name);
+            let stripped = ytdlp_leftover_stem(name);
+            let is_format_fragment = !stripped.is_empty() && stripped != base_stem;
+            name.ends_with(".part")
+                || name.ends_with(".ytdl")
+                || name.ends_with(".tmp")
+                || is_format_fragment
         } else {
             stems
                 .iter()
@@ -658,10 +655,10 @@ pub fn inspect_ytdlp_url_routed(
     {
         match inspect_ytdlp_url(rs_bin, url, cookie_source) {
             Ok(res) => return Ok((res, YtDlpEngine::YtDlpRs)),
-            Err(YtDlpError::Failed { code: Some(2), .. }) => {
+            Err(err @ YtDlpError::Failed { code: Some(2), .. }) => {
                 mem.disable_for_session();
                 if ytdlp_path.is_none() {
-                    return Err(YtDlpError::MissingBinary);
+                    return Err(err);
                 }
             }
             Err(err) => {
@@ -818,20 +815,6 @@ where
     )?;
     Ok((path, engine))
 }
-
-#[cfg(unix)]
-fn terminate_pid(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGTERM: i32 = 15;
-    unsafe {
-        let _ = kill(pid as i32, SIGTERM);
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_pid(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {

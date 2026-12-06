@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 amc-core.workspace = true
 amc-media.workspace = true
+amc-metadata.workspace = true
 anyhow.workspace = true
 gpui-kit.workspace = true
 image.workspace = true

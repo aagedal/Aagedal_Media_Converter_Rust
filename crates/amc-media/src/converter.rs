@@ -69,28 +69,17 @@ where
         buf
     });
 
-    // Cancellation watchdog thread kills the child promptly if `cancel` flips while blocked on stdout.
-    let child_id = child.id();
-    let cancel_watch = Arc::clone(&cancel);
-    let finished_flag = Arc::new(AtomicBool::new(false));
-    let finished_watch = Arc::clone(&finished_flag);
-
-    let watchdog = thread::spawn(move || {
-        while !finished_watch.load(Ordering::Relaxed) {
-            if cancel_watch.load(Ordering::Relaxed) {
-                terminate_pid(child_id);
-                break;
-            }
-            thread::sleep(std::time::Duration::from_millis(60));
-        }
-    });
+    // Cancellation watchdog thread sends SIGTERM and escalates to SIGKILL if blocked on stdout.
+    let (finished_flag, watchdog) = spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
 
     let mut parser =
         FfmpegProgressParser::new(command.effective_duration).with_frame_rate(command.source_fps);
+    let mut cancelled_during_run = false;
     if let Some(out) = stdout {
         let reader = BufReader::new(out);
         for line in reader.lines() {
             if cancel.load(Ordering::Relaxed) {
+                cancelled_during_run = true;
                 let _ = child.kill();
                 break;
             }
@@ -104,13 +93,14 @@ where
     // Stop watchdog before reaping `child` so `child_id` cannot be recycled and signalled.
     finished_flag.store(true, Ordering::Release);
     let _ = watchdog.join();
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) && child.try_wait()?.is_none() {
+        cancelled_during_run = true;
         let _ = child.kill();
     }
     let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancelled_during_run || (cancel.load(Ordering::Relaxed) && !status.success()) {
         let _ = std::fs::remove_file(&command.output_path);
         return Err(ConversionError::Cancelled);
     }
@@ -195,6 +185,37 @@ pub(crate) fn wait_child_cancellable(
     }
 }
 
+/// Spawns a cancellation watchdog that sends `SIGTERM` on cancellation and escalates
+/// to `SIGKILL` after 800 ms if the child has not exited yet.
+/// Always set the returned `AtomicBool` to `true` and `.join()` the thread BEFORE calling `child.wait()`.
+pub(crate) fn spawn_cancel_watchdog(
+    child_id: u32,
+    cancel: CancelFlag,
+) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_watch = Arc::clone(&finished);
+    let handle = thread::spawn(move || {
+        let mut sigterm_sent_at: Option<std::time::Instant> = None;
+        while !finished_watch.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Relaxed) {
+                match sigterm_sent_at {
+                    None => {
+                        terminate_pid(child_id);
+                        sigterm_sent_at = Some(std::time::Instant::now());
+                    }
+                    Some(t) if t.elapsed() >= std::time::Duration::from_millis(800) => {
+                        kill_pid(child_id);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    (finished, handle)
+}
+
 #[cfg(unix)]
 pub(crate) fn terminate_pid(pid: u32) {
     unsafe extern "C" {
@@ -208,6 +229,20 @@ pub(crate) fn terminate_pid(pid: u32) {
 
 #[cfg(not(unix))]
 pub(crate) fn terminate_pid(_pid: u32) {}
+
+#[cfg(unix)]
+pub(crate) fn kill_pid(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    unsafe {
+        let _ = kill(pid as i32, SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_pid(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {

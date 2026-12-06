@@ -24,6 +24,7 @@ pub struct AnalyticsItemOption {
     pub source_path: PathBuf,
     pub output_path: Option<PathBuf>,
     pub duration: Option<f64>,
+    pub fps: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1918,6 +1919,38 @@ impl Render for AnalyticsView {
                                                     cx,
                                                 )),
                                         )
+                                        .when(!ph.out_of_phase_intervals.is_empty(), |col| {
+                                            let shown: Vec<String> = ph
+                                                .out_of_phase_intervals
+                                                .iter()
+                                                .take(12)
+                                                .map(|iv| {
+                                                    format!(
+                                                        "{} – {} (min {:+.2})",
+                                                        format_duration(iv.start_secs),
+                                                        format_duration(iv.end_secs),
+                                                        iv.min_phase
+                                                    )
+                                                })
+                                                .collect();
+                                            col.child(
+                                                div()
+                                                    .mt_2()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_1()
+                                                    .children(shown.into_iter().map(|s| {
+                                                        div()
+                                                            .px_2()
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(rgba(0xdc262622))
+                                                            .text_xs()
+                                                            .text_color(rgb(0xfca5a5))
+                                                            .child(s)
+                                                    })),
+                                            )
+                                        })
                                     }),
                             ),
                     )
@@ -1972,13 +2005,19 @@ impl Render for AnalyticsView {
                                                     .unwrap_or("source")
                                                     .to_string();
                                                 let src_name_cuts = src_name.clone();
+                                                let export_fps = self
+                                                    .selected_item_id
+                                                    .and_then(|id| self.items.iter().find(|i| i.id == id))
+                                                    .and_then(|i| i.fps)
+                                                    .filter(|f| f.is_finite() && *f > 0.0)
+                                                    .unwrap_or(25.0);
                                                 el.child(
                                                     Button::new("an-ev-edl")
                                                         .ghost()
                                                         .xsmall()
                                                         .label("Export EDL")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let txt = ev_edl.export_edl("VIDEO_EVENTS", 25.0);
+                                                            let txt = ev_edl.export_edl("VIDEO_EVENTS", export_fps);
                                                             this.save_text_export(
                                                                 "video_events.edl".into(),
                                                                 txt,
@@ -1992,7 +2031,7 @@ impl Render for AnalyticsView {
                                                         .xsmall()
                                                         .label("Export CSV")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let txt = ev_csv.export_csv(25.0);
+                                                            let txt = ev_csv.export_csv(export_fps);
                                                             this.save_text_export(
                                                                 "video_events.csv".into(),
                                                                 txt,

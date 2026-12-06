@@ -192,12 +192,26 @@ impl DcpResolution {
     }
 }
 
+fn default_package_kind() -> String {
+    "feature".to_string()
+}
+
+fn default_package_issuer() -> String {
+    "Aagedal Media Converter".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DcpConfig {
     pub resolution: DcpResolution,
     pub fps: u32,
     pub max_bitrate_mbps: u32,
     pub content_title: String,
+    #[serde(default = "default_package_kind")]
+    pub content_kind: String,
+    #[serde(default = "default_package_issuer")]
+    pub issuer: String,
+    #[serde(default)]
+    pub annotation: String,
 }
 
 impl Default for DcpConfig {
@@ -207,6 +221,9 @@ impl Default for DcpConfig {
             fps: 24,
             max_bitrate_mbps: 200,
             content_title: "Aagedal_DCP".to_string(),
+            content_kind: default_package_kind(),
+            issuer: default_package_issuer(),
+            annotation: String::new(),
         }
     }
 }
@@ -239,6 +256,12 @@ impl ImfProfile {
 pub struct ImfConfig {
     pub profile: ImfProfile,
     pub content_title: String,
+    #[serde(default = "default_package_kind")]
+    pub content_kind: String,
+    #[serde(default = "default_package_issuer")]
+    pub issuer: String,
+    #[serde(default)]
+    pub annotation: String,
 }
 
 impl Default for ImfConfig {
@@ -246,6 +269,9 @@ impl Default for ImfConfig {
         Self {
             profile: ImfProfile::App2eJ2k,
             content_title: "Aagedal_IMF".to_string(),
+            content_kind: default_package_kind(),
+            issuer: default_package_issuer(),
+            annotation: String::new(),
         }
     }
 }
@@ -453,7 +479,20 @@ pub fn build_volindex_xml() -> String {
 }
 
 pub fn build_assetmap_xml(map_uuid: Uuid, assets: &[SmptePackageAsset]) -> String {
+    build_assetmap_xml_with_issuer(map_uuid, "Aagedal Media Converter", assets)
+}
+
+pub fn build_assetmap_xml_with_issuer(
+    map_uuid: Uuid,
+    issuer: &str,
+    assets: &[SmptePackageAsset],
+) -> String {
     let issue_date = current_utc_iso8601();
+    let issuer_clean = if issuer.trim().is_empty() {
+        "Aagedal Media Converter"
+    } else {
+        issuer.trim()
+    };
     let mut out = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <AssetMap xmlns="http://www.smpte-ra.org/schemas/429-9/2007/AM">
@@ -461,9 +500,10 @@ pub fn build_assetmap_xml(map_uuid: Uuid, assets: &[SmptePackageAsset]) -> Strin
   <Creator>Aagedal Media Converter 5.0</Creator>
   <VolumeCount>1</VolumeCount>
   <IssueDate>{issue_date}</IssueDate>
-  <Issuer>Aagedal Media Converter</Issuer>
+  <Issuer>{}</Issuer>
   <AssetList>
-"#
+"#,
+        xml_escape(issuer_clean)
     );
     for a in assets {
         let pkl_tag = if a.is_packing_list {
@@ -483,18 +523,38 @@ pub fn build_assetmap_xml(map_uuid: Uuid, assets: &[SmptePackageAsset]) -> Strin
 }
 
 pub fn build_pkl_xml(pkl_uuid: Uuid, title: &str, assets: &[SmptePackageAsset]) -> String {
+    build_pkl_xml_with_metadata(pkl_uuid, title, "Aagedal Media Converter", None, assets)
+}
+
+pub fn build_pkl_xml_with_metadata(
+    pkl_uuid: Uuid,
+    title: &str,
+    issuer: &str,
+    annotation: Option<&str>,
+    assets: &[SmptePackageAsset],
+) -> String {
     let issue_date = current_utc_iso8601();
+    let issuer_clean = if issuer.trim().is_empty() {
+        "Aagedal Media Converter"
+    } else {
+        issuer.trim()
+    };
+    let ann = annotation
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(title);
     let mut out = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <PackingList xmlns="http://www.smpte-ra.org/schemas/429-8/2007/PKL">
   <Id>urn:uuid:{pkl_uuid}</Id>
   <AnnotationText>{}</AnnotationText>
   <IssueDate>{issue_date}</IssueDate>
-  <Issuer>Aagedal Media Converter</Issuer>
+  <Issuer>{}</Issuer>
   <Creator>Aagedal Media Converter 5.0</Creator>
   <AssetList>
 "#,
-        xml_escape(title)
+        xml_escape(ann),
+        xml_escape(issuer_clean)
     );
     for a in assets.iter().filter(|a| !a.is_packing_list) {
         out.push_str(&format!(
@@ -518,8 +578,47 @@ pub fn build_cpl_xml(
     video_uuid: Uuid,
     audio_uuid: Option<Uuid>,
 ) -> String {
+    build_cpl_xml_with_metadata(
+        cpl_uuid,
+        title,
+        "feature",
+        "Aagedal Media Converter",
+        None,
+        fps,
+        duration_frames,
+        video_uuid,
+        audio_uuid,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cpl_xml_with_metadata(
+    cpl_uuid: Uuid,
+    title: &str,
+    content_kind: &str,
+    issuer: &str,
+    annotation: Option<&str>,
+    fps: u32,
+    duration_frames: u64,
+    video_uuid: Uuid,
+    audio_uuid: Option<Uuid>,
+) -> String {
     let reel_uuid = Uuid::new_v4();
     let issue_date = current_utc_iso8601();
+    let kind_clean = if content_kind.trim().is_empty() {
+        "feature"
+    } else {
+        content_kind.trim()
+    };
+    let issuer_clean = if issuer.trim().is_empty() {
+        "Aagedal Media Converter"
+    } else {
+        issuer.trim()
+    };
+    let ann_clean = annotation
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(title);
     let audio_block = match audio_uuid {
         Some(au) => format!(
             r#"          <MainSound>
@@ -537,12 +636,12 @@ pub fn build_cpl_xml(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <CompositionPlaylist xmlns="http://www.smpte-ra.org/schemas/429-7/2006/CPL">
   <Id>urn:uuid:{cpl_uuid}</Id>
-  <AnnotationText>{title}</AnnotationText>
+  <AnnotationText>{ann}</AnnotationText>
   <IssueDate>{issue_date}</IssueDate>
-  <Issuer>Aagedal Media Converter</Issuer>
+  <Issuer>{issuer}</Issuer>
   <Creator>Aagedal Media Converter 5.0</Creator>
   <ContentTitleText>{title}</ContentTitleText>
-  <ContentKind>feature</ContentKind>
+  <ContentKind>{kind}</ContentKind>
   <ReelList>
     <Reel>
       <Id>urn:uuid:{reel_uuid}</Id>
@@ -560,7 +659,10 @@ pub fn build_cpl_xml(
   </ReelList>
 </CompositionPlaylist>
 "#,
-        title = xml_escape(title)
+        ann = xml_escape(ann_clean),
+        issuer = xml_escape(issuer_clean),
+        title = xml_escape(title),
+        kind = xml_escape(kind_clean)
     )
 }
 

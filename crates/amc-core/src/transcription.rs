@@ -1189,6 +1189,10 @@ pub fn build_whisper_cpp_args_with_vad(
         args.push(vad.to_string_lossy().into_owned());
         args.push("-vt".into());
         args.push(format!("{:.2}", config.vad_threshold.clamp(0.05, 0.95)));
+        args.push("-vspd".into());
+        args.push(config.vad_min_speech_ms.clamp(20, 10_000).to_string());
+        args.push("-vsd".into());
+        args.push(config.vad_min_silence_ms.clamp(0, 10_000).to_string());
     }
     args
 }
@@ -1234,6 +1238,9 @@ pub fn build_ffmpeg_whisper_filter_with_vad(
     let model = escape_ffmpeg_filter_value(model_path);
     let dest = escape_ffmpeg_filter_value(destination_srt);
     let mut flt = format!("whisper=model='{model}':language={lang}:destination='{dest}':format=srt");
+    if config.translate_to_english {
+        flt.push_str(":translate=1");
+    }
     if config.vad_enabled
         && let Some(vad) = vad_model_path
     {

@@ -497,10 +497,19 @@ impl MpvPlayer {
         let paused = self.is_paused();
         let want_reverse = dir < 0;
 
-        if paused || self.reverse != want_reverse {
-            let _ = self.set_reverse(want_reverse);
+        if paused {
+            self.set_reverse(want_reverse)?;
             self.set_speed(1.0)?;
             self.set_paused(false)?;
+        } else if self.reverse != want_reverse {
+            // Pressing the opposite direction while fast-shuttling slows down first before reversing.
+            if current_speed > 1.25 {
+                let slower = (current_speed * 0.5).max(1.0);
+                self.set_speed(slower)?;
+            } else {
+                self.set_reverse(want_reverse)?;
+                self.set_speed(1.0)?;
+            }
         } else {
             let next_speed = (current_speed * 2.0).min(8.0);
             self.set_speed(next_speed)?;
@@ -535,6 +544,49 @@ impl MpvPlayer {
     pub fn set_volume(&self, volume_pct: f64) -> Result<(), MpvError> {
         let clamped = volume_pct.clamp(0.0, 150.0);
         self.set_property_str("volume", &format!("{clamped:.1}"))
+    }
+
+    /// Switches the active audio track (`None` = auto, `Some(0)` = disable audio, `Some(n)` = 1-based track `n`).
+    pub fn set_audio_track(&self, track_id: Option<usize>) -> Result<(), MpvError> {
+        match track_id {
+            None => self.set_property_str("aid", "auto"),
+            Some(0) => self.set_property_str("aid", "no"),
+            Some(n) => self.set_property_str("aid", &n.to_string()),
+        }
+    }
+
+    /// Switches the active subtitle track (`None` = disable subtitles, `Some(n)` = 1-based track `n`).
+    pub fn set_subtitle_track(&self, track_id: Option<usize>) -> Result<(), MpvError> {
+        match track_id {
+            None => self.set_property_str("sid", "no"),
+            Some(n) => self.set_property_str("sid", &n.to_string()),
+        }
+    }
+
+    /// Pushes live `MediaAdjustments` (rotation, flips, deinterlace, audio offset, audio gain)
+    /// into libmpv so users can preview edits in real time.
+    pub fn apply_media_adjustments(&self, adj: &amc_core::MediaAdjustments) {
+        let rot = adj.rotation.degrees().to_string();
+        let _ = self.set_property_str("video-rotate", &rot);
+        let _ = self.set_property_str("deinterlace", if adj.deinterlace { "yes" } else { "no" });
+
+        let mut vf_parts: Vec<&str> = Vec::new();
+        if adj.flip_horizontal {
+            vf_parts.push("hflip");
+        }
+        if adj.flip_vertical {
+            vf_parts.push("vflip");
+        }
+        let _ = self.set_property_str("vf", &vf_parts.join(","));
+
+        let delay_secs = (adj.audio_offset_ms as f64) / 1000.0;
+        let _ = self.set_property_str("audio-delay", &format!("{delay_secs:.3}"));
+
+        if adj.audio_gain_db.abs() > 0.05 {
+            let _ = self.set_property_str("af", &format!("volume={}dB", adj.audio_gain_db));
+        } else {
+            let _ = self.set_property_str("af", "");
+        }
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), MpvError> {
@@ -583,8 +635,13 @@ impl MpvPlayer {
     }
 
     pub fn seek_absolute(&self, seconds: f64) -> Result<(), MpvError> {
-        let arg = format!("{:.3}", seconds.max(0.0));
-        self.command(&["seek", &arg, "absolute"])
+        let clamped = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let arg = format!("{clamped:.3}");
+        self.command(&["seek", &arg, "absolute+exact"])
     }
 
     pub fn get_double_prop(&self, name: &str) -> Option<f64> {

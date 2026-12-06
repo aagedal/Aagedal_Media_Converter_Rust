@@ -421,15 +421,23 @@ pub fn analyze_conformance(clips: &[MergeClip], reference_index: usize) -> Confo
             mismatches.push("audio presence differs".into());
         }
         if r.has_video && clip.has_video {
-            if let Some(c) = &clip.video_codec
-                && !c.eq_ignore_ascii_case(&target.video_codec)
-            {
-                mismatches.push(format!("codec {c} ≠ {}", target.video_codec));
+            match &clip.video_codec {
+                Some(c) if !c.eq_ignore_ascii_case(&target.video_codec) => {
+                    mismatches.push(format!("codec {c} ≠ {}", target.video_codec));
+                }
+                None => {
+                    mismatches.push("video codec unknown (unprobed)".into());
+                }
+                _ => {}
             }
-            if let Some((cw, ch)) = clip.dimensions
-                && (cw != w || ch != h)
-            {
-                mismatches.push(format!("{cw}×{ch} ≠ {w}×{h}"));
+            match clip.dimensions {
+                Some((cw, ch)) if cw != w || ch != h => {
+                    mismatches.push(format!("{cw}×{ch} ≠ {w}×{h}"));
+                }
+                None => {
+                    mismatches.push("dimensions unknown (unprobed)".into());
+                }
+                _ => {}
             }
             if let (Some(rf), Some(cf)) = (r.fps, clip.fps)
                 && (rf - cf).abs() > 0.05
@@ -496,8 +504,6 @@ pub fn build_clip_conformance_command(
         args.push("-ss".into());
         args.push(format!("{start:.3}"));
     }
-    args.push("-i".into());
-    args.push(clip.path.to_string_lossy().into_owned());
     if let Some(end) = clip.trim.end
         && end > 0.0005
     {
@@ -505,6 +511,8 @@ pub fn build_clip_conformance_command(
         args.push("-t".into());
         args.push(format!("{dur:.3}"));
     }
+    args.push("-i".into());
+    args.push(clip.path.to_string_lossy().into_owned());
 
     let synthesize_silence = target.has_audio && !clip.has_audio;
     if synthesize_silence {
@@ -1035,16 +1043,17 @@ impl MergePlan {
             0.0
         };
         if xfade > 0.0 {
-            let shortest = self
-                .clips
-                .iter()
-                .map(|c| c.effective_duration())
-                .fold(f64::INFINITY, f64::min);
-            if shortest <= xfade + 0.05 {
-                return Err(MergePlanError::CrossfadeTooLong {
-                    crossfade: xfade,
-                    shortest,
-                });
+            let clip_count = self.clips.len();
+            for (idx, clip) in self.clips.iter().enumerate() {
+                let dur = clip.effective_duration();
+                let is_middle = clip_count >= 3 && idx > 0 && idx + 1 < clip_count;
+                let required = if is_middle { xfade * 2.0 } else { xfade };
+                if dur <= required + 0.05 {
+                    return Err(MergePlanError::CrossfadeTooLong {
+                        crossfade: required,
+                        shortest: dur,
+                    });
+                }
             }
         }
 
@@ -1100,17 +1109,23 @@ impl MergePlan {
         let mut filters: Vec<String> = Vec::new();
         let n = self.clips.len();
 
+        let merge_pix_fmt = match self.preset {
+            ExportPreset::ProRes | ExportPreset::DnxHr => "yuv422p10le",
+            ExportPreset::H265 | ExportPreset::Av1 if !uses_vaapi => "yuv420p10le",
+            _ => "yuv420p",
+        };
+
         // Normalize each input's video & audio streams
         for (idx, clip) in self.clips.iter().enumerate() {
             let dur = clip.effective_duration();
             if any_video {
                 if clip.has_video {
                     filters.push(format!(
-                        "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+                        "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format={merge_pix_fmt},setsar=1,setpts=PTS-STARTPTS[v{idx}]"
                     ));
                 } else {
                     filters.push(format!(
-                        "color=c=black:s={target_w}x{target_h}:r={fps}:d={dur:.3},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+                        "color=c=black:s={target_w}x{target_h}:r={fps}:d={dur:.3},format={merge_pix_fmt},setsar=1,setpts=PTS-STARTPTS[v{idx}]"
                     ));
                 }
             }
@@ -1516,5 +1531,56 @@ mod tests {
         assert!(edl.contains("|M:Scene B"));
         let csv = StitchingTimeline::export_markers_csv(&markers, 25.0);
         assert!(csv.contains("00:00:04:00,4.000,\"Scene B\""));
+    }
+
+    #[test]
+    fn conformance_flags_unprobed_clips_and_middle_crossfade_and_10bit_merge() {
+        let mut probed = sample_clip("a.mp4", 10.0);
+        probed.video_codec = Some("h264".into());
+        probed.dimensions = Some((1920, 1080));
+        probed.fps = Some(25.0);
+        let unprobed = MergeClip::from_metadata(
+            QueueItemId::new_v4(),
+            PathBuf::from("b.mp4"),
+            TrimPlan::default(),
+            None,
+        );
+        let report = analyze_conformance(&[probed, unprobed], 0);
+        assert!(!report.clips[1].conforms);
+
+        // Middle clip shorter than 2 * xfade must be rejected
+        let plan = MergePlan {
+            clips: vec![
+                sample_clip("a.mp4", 5.0),
+                sample_clip("mid.mp4", 1.5),
+                sample_clip("c.mp4", 5.0),
+            ],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Crossfade10s,
+            fps: 30,
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            preset: ExportPreset::H264,
+        };
+        assert!(matches!(
+            plan.build_reencode_command(&PresetOptions::default()),
+            Err(MergePlanError::CrossfadeTooLong { .. })
+        ));
+
+        // 10-bit ProRes re-encode preserves yuv422p10le
+        let prores_plan = MergePlan {
+            clips: vec![sample_clip("a.mov", 5.0), sample_clip("b.mov", 5.0)],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Cut,
+            fps: 30,
+            output_path: PathBuf::from("/tmp/out.mov"),
+            preset: ExportPreset::ProRes,
+        };
+        let cmd = prores_plan
+            .build_reencode_command(&PresetOptions::default())
+            .unwrap();
+        let fc = &cmd.args[cmd.args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(fc.contains("format=yuv422p10le"));
     }
 }

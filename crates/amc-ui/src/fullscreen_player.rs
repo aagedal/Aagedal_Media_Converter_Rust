@@ -2,8 +2,9 @@ use crate::mpv_preview::{
     mpv_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
 };
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, QueueItemId, ScreenshotSettings,
-    ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, format_duration, format_timecode,
+    AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments, QueueItemId,
+    ScreenshotSettings, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, format_duration,
+    format_timecode,
 };
 use amc_media::{
     MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot, extract_audio_meter_track,
@@ -30,6 +31,16 @@ pub struct FullscreenPlayerView {
     screenshot_settings: ScreenshotSettings,
     title: String,
     source_fps: f64,
+    source_dimensions: Option<(u32, u32)>,
+    crop: Option<CropRect>,
+    adjustments: Option<MediaAdjustments>,
+    bit_depth: u8,
+    has_alpha: bool,
+    audio_track_count: usize,
+    selected_audio_track: Option<usize>,
+    subtitle_track_count: usize,
+    selected_subtitle_track: Option<usize>,
+    is_scrubbing: bool,
     player: Option<Arc<Mutex<MpvPlayer>>>,
     init_error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
@@ -105,6 +116,16 @@ impl FullscreenPlayerView {
             screenshot_settings: ScreenshotSettings::default(),
             title,
             source_fps,
+            source_dimensions: None,
+            crop: None,
+            adjustments: None,
+            bit_depth: 8,
+            has_alpha: false,
+            audio_track_count: 0,
+            selected_audio_track: None,
+            subtitle_track_count: 0,
+            selected_subtitle_track: None,
+            is_scrubbing: false,
             player,
             init_error,
             current_frame: None,
@@ -230,7 +251,10 @@ impl FullscreenPlayerView {
                         || view.state.reverse != state.reverse
                         || (view.state.duration - state.duration).abs() > 0.05;
                     view.state = state;
+                    let mut peak_changed = false;
                     if let Some(meter) = &view.audio_meter {
+                        let prev_l = view.peak_hold_l_db;
+                        let prev_r = view.peak_hold_r_db;
                         let sample = if !view.state.paused {
                             meter.sample_at(view.state.position).unwrap_or_default()
                         } else {
@@ -240,11 +264,13 @@ impl FullscreenPlayerView {
                             (view.peak_hold_l_db - 0.6).max(sample.left_peak_db).max(METER_FLOOR_DB);
                         view.peak_hold_r_db =
                             (view.peak_hold_r_db - 0.6).max(sample.right_peak_db).max(METER_FLOOR_DB);
+                        peak_changed = (prev_l - view.peak_hold_l_db).abs() > 0.05
+                            || (prev_r - view.peak_hold_r_db).abs() > 0.05;
                     }
                     if let Some(img) = frame {
                         view.current_frame = Some(img);
                         cx.notify();
-                    } else if state_changed {
+                    } else if state_changed || peak_changed {
                         cx.notify();
                     }
                 });
@@ -359,6 +385,77 @@ impl FullscreenPlayerView {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_media_context(
+        mut self,
+        dimensions: Option<(u32, u32)>,
+        crop: Option<CropRect>,
+        adjustments: Option<MediaAdjustments>,
+        bit_depth: u8,
+        has_alpha: bool,
+        audio_tracks: usize,
+        subtitle_tracks: usize,
+    ) -> Self {
+        self.source_dimensions = dimensions;
+        self.crop = crop;
+        self.bit_depth = bit_depth.max(8);
+        self.has_alpha = has_alpha;
+        self.audio_track_count = audio_tracks;
+        self.subtitle_track_count = subtitle_tracks;
+        if let Some(adj) = &adjustments
+            && let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            guard.apply_media_adjustments(adj);
+        }
+        self.adjustments = adjustments;
+        self
+    }
+
+    fn cycle_audio_track(&mut self, cx: &mut Context<Self>) {
+        if self.audio_track_count <= 1 {
+            return;
+        }
+        let next = match self.selected_audio_track {
+            None => Some(1),
+            Some(n) if n < self.audio_track_count => Some(n + 1),
+            _ => None,
+        };
+        self.selected_audio_track = next;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_audio_track(next);
+        }
+        self.notice = Some(match next {
+            None => "Audio Track: Auto".into(),
+            Some(n) => format!("Audio Track {n}/{}", self.audio_track_count),
+        });
+        cx.notify();
+    }
+
+    fn cycle_subtitle_track(&mut self, cx: &mut Context<Self>) {
+        if self.subtitle_track_count == 0 {
+            return;
+        }
+        let next = match self.selected_subtitle_track {
+            None => Some(1),
+            Some(n) if n < self.subtitle_track_count => Some(n + 1),
+            _ => None,
+        };
+        self.selected_subtitle_track = next;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_subtitle_track(next);
+        }
+        self.notice = Some(match next {
+            None => "Subtitles: Off".into(),
+            Some(n) => format!("Subtitle Track {n}/{}", self.subtitle_track_count),
+        });
+        cx.notify();
+    }
+
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.muted = !self.muted;
         if let Some(player) = &self.player
@@ -397,6 +494,11 @@ impl FullscreenPlayerView {
         };
         let input = self.path.clone();
         let ts = self.state.position.max(0.0);
+        let dims = self.source_dimensions;
+        let crop = self.crop.clone();
+        let adjustments = self.adjustments.clone();
+        let bit_depth = self.bit_depth;
+        let has_alpha = self.has_alpha;
         let out_dir = self.output_dir.clone();
         let settings = self.screenshot_settings.clone();
         self.notice = Some("Capturing still frame…".into());
@@ -407,7 +509,16 @@ impl FullscreenPlayerView {
                 .background_executor()
                 .spawn(async move {
                     capture_frame_screenshot(
-                        &ffmpeg, &input, ts, None, None, None, 8, false, &settings, &out_dir,
+                        &ffmpeg,
+                        &input,
+                        ts,
+                        dims,
+                        crop.as_ref(),
+                        adjustments.as_ref(),
+                        bit_depth,
+                        has_alpha,
+                        &settings,
+                        &out_dir,
                     )
                 })
                 .await;
@@ -456,8 +567,9 @@ impl FullscreenPlayerView {
                 ShortcutCommand::FullscreenVolumeUp => self.adjust_volume(10.0, cx),
                 ShortcutCommand::FullscreenVolumeDown => self.adjust_volume(-10.0, cx),
                 ShortcutCommand::FullscreenScreenshot => self.take_screenshot(cx),
-                _ => {}
+                _ => return,
             }
+            cx.stop_propagation();
             return;
         }
 
@@ -469,6 +581,7 @@ impl FullscreenPlayerView {
             "j" => self.shuttle_jkl(-1, cx),
             "k" => self.shuttle_jkl(0, cx),
             "l" => self.shuttle_jkl(1, cx),
+            "x" => self.clear_trim(cx),
             "left" => self.step_frame(false, cx),
             "right" => self.step_frame(true, cx),
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
@@ -483,8 +596,9 @@ impl FullscreenPlayerView {
                 self.show_hud = !self.show_hud;
                 cx.notify();
             }
-            _ => {}
+            _ => return,
         }
+        cx.stop_propagation();
     }
 }
 
@@ -728,15 +842,46 @@ impl Render for FullscreenPlayerView {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    this.focus_handle.focus(window, cx);
-                                    let bounds = bounds_click.get();
-                                    let w = f32::from(bounds.size.width).max(1.0);
-                                    let rel_x = (f32::from(ev.position.x)
-                                        - f32::from(bounds.origin.x))
+                                cx.listener({
+                                    let bounds_cell = bounds_click.clone();
+                                    move |this, ev: &MouseDownEvent, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.is_scrubbing = true;
+                                        let bounds = bounds_cell.get();
+                                        let w = f32::from(bounds.size.width).max(1.0);
+                                        let rel_x = (f32::from(ev.position.x)
+                                            - f32::from(bounds.origin.x))
+                                        .clamp(0.0, w);
+                                        let frac = (rel_x / w) as f64;
+                                        this.seek_absolute(frac * this.state.duration.max(0.0), cx);
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                if !this.is_scrubbing {
+                                    return;
+                                }
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    this.is_scrubbing = false;
+                                    return;
+                                }
+                                let bounds = bounds_click.get();
+                                let w = f32::from(bounds.size.width).max(1.0);
+                                let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
                                     .clamp(0.0, w);
-                                    let frac = (rel_x / w) as f64;
-                                    this.seek_absolute(frac * this.state.duration.max(0.0), cx);
+                                let frac = (rel_x / w) as f64;
+                                this.seek_absolute(frac * this.state.duration.max(0.0), cx);
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.is_scrubbing = false;
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.is_scrubbing = false;
                                 }),
                             )
                             .when_some(self.filmstrip.clone(), |el, strip| {
@@ -872,7 +1017,68 @@ impl Render for FullscreenPlayerView {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.shuttle_jkl(1, cx);
                                             })),
-                                    ),
+                                    )
+                                    .child(
+                                        Button::new("fs-mute")
+                                            .ghost()
+                                            .small()
+                                            .label(if self.muted {
+                                                "🔇 Muted".to_string()
+                                            } else {
+                                                format!("🔊 {:.0}%", self.volume_pct)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_mute(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("fs-vol-dn")
+                                            .ghost()
+                                            .small()
+                                            .label("−")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_volume(-10.0, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("fs-vol-up")
+                                            .ghost()
+                                            .small()
+                                            .label("+")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.adjust_volume(10.0, cx);
+                                            })),
+                                    )
+                                    .when(self.audio_track_count > 1, |el| {
+                                        let lbl = match self.selected_audio_track {
+                                            None => format!("A:Auto/{}", self.audio_track_count),
+                                            Some(n) => format!("A:{n}/{}", self.audio_track_count),
+                                        };
+                                        el.child(
+                                            Button::new("fs-audio-track")
+                                                .ghost()
+                                                .small()
+                                                .label(lbl)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_audio_track(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(self.subtitle_track_count > 0, |el| {
+                                        let lbl = match self.selected_subtitle_track {
+                                            None => "Sub:Off".to_string(),
+                                            Some(n) => format!("Sub:{n}/{}", self.subtitle_track_count),
+                                        };
+                                        el.child(
+                                            Button::new("fs-sub-track")
+                                                .ghost()
+                                                .small()
+                                                .label(lbl)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_subtitle_track(cx);
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()

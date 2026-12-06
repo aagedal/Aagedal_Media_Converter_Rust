@@ -2,7 +2,8 @@ use crate::analytics::ffmpeg_supports_filter;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
     DcpConfig, FfmpegCommand, FfmpegProgress, ImageSequenceFormat, ImfConfig, ImfProfile,
-    Sha1Hasher, SmptePackageAsset, TrimPlan, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
+    Sha1Hasher, SmptePackageAsset, TrimPlan, build_assetmap_xml_with_issuer,
+    build_cpl_xml_with_metadata, build_pkl_xml_with_metadata,
     build_volindex_xml, dcp_lut_filter_chain, ensure_dcp_lut_file,
 };
 use std::io::Read;
@@ -57,9 +58,13 @@ fn push_trim_input(args: &mut Vec<String>, input: &Path, trim: &TrimPlan) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_smpte_manifests(
     pkg_dir: &Path,
     title: &str,
+    content_kind: &str,
+    issuer: &str,
+    annotation: &str,
     fps: u32,
     duration_secs: f64,
     video_mxf: &Path,
@@ -72,12 +77,23 @@ fn write_smpte_manifests(
     let map_uuid = Uuid::new_v4();
 
     let duration_frames = ((duration_secs.max(0.1)) * (fps as f64)).round().max(1.0) as u64;
+    let ann_opt = (!annotation.trim().is_empty()).then_some(annotation);
 
     let cpl_name = format!("CPL_{cpl_uuid}.xml");
     let cpl_path = pkg_dir.join(&cpl_name);
     std::fs::write(
         &cpl_path,
-        build_cpl_xml(cpl_uuid, title, fps, duration_frames, video_uuid, audio_uuid),
+        build_cpl_xml_with_metadata(
+            cpl_uuid,
+            title,
+            content_kind,
+            issuer,
+            ann_opt,
+            fps,
+            duration_frames,
+            video_uuid,
+            audio_uuid,
+        ),
     )?;
 
     let mut assets = vec![hash_file_asset(
@@ -116,7 +132,10 @@ fn write_smpte_manifests(
 
     let pkl_name = format!("PKL_{pkl_uuid}.xml");
     let pkl_path = pkg_dir.join(&pkl_name);
-    std::fs::write(&pkl_path, build_pkl_xml(pkl_uuid, title, &assets))?;
+    std::fs::write(
+        &pkl_path,
+        build_pkl_xml_with_metadata(pkl_uuid, title, issuer, ann_opt, &assets),
+    )?;
 
     assets.push(hash_file_asset(
         &pkl_path,
@@ -129,7 +148,7 @@ fn write_smpte_manifests(
     std::fs::write(pkg_dir.join("VOLINDEX.xml"), build_volindex_xml())?;
     std::fs::write(
         pkg_dir.join("ASSETMAP.xml"),
-        build_assetmap_xml(map_uuid, &assets),
+        build_assetmap_xml_with_issuer(map_uuid, issuer, &assets),
     )?;
     Ok(())
 }
@@ -257,6 +276,9 @@ where
     write_smpte_manifests(
         package_dir,
         &config.content_title,
+        &config.content_kind,
+        &config.issuer,
+        &config.annotation,
         fps,
         eff_dur,
         &video_mxf,
@@ -403,6 +425,9 @@ where
     write_smpte_manifests(
         package_dir,
         &config.content_title,
+        &config.content_kind,
+        &config.issuer,
+        &config.annotation,
         24,
         eff_dur,
         &video_mxf,
@@ -558,6 +583,7 @@ mod tests {
             fps: 24,
             max_bitrate_mbps: 100,
             content_title: "TestFilm_FTR".to_string(),
+            ..Default::default()
         };
         run_dcp_package(
             &ffmpeg,
@@ -589,6 +615,7 @@ mod tests {
         let imf_cfg = ImfConfig {
             profile: ImfProfile::Rdd45ProResHq,
             content_title: "TestFilm_IMF".to_string(),
+            ..Default::default()
         };
         run_imf_package(
             &ffmpeg,

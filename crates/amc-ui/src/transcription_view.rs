@@ -5,10 +5,10 @@ use amc_core::{
     parse_diarization_auto, words_from_segments,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError, align_segments_with_wav2vec2,
-    ffmpeg_supports_whisper, find_local_wav2vec2_model, find_local_whisper_model,
-    list_bitmap_subtitle_tracks, probe_file, resolve_silero_vad_model, run_bitmap_subtitle_ocr,
-    run_transcription,
+    CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError,
+    align_segments_with_wav2vec2_track, ffmpeg_supports_whisper, find_local_wav2vec2_model,
+    find_local_whisper_model, list_bitmap_subtitle_tracks, probe_file, resolve_silero_vad_model,
+    run_bitmap_subtitle_ocr, run_transcription,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -235,6 +235,33 @@ impl TranscriptionView {
         .detach();
     }
 
+    fn pick_vad_model_file(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Select Silero VAD Model (ggml-silero-v*.bin)")
+                        .add_filter("GGML VAD Model", &["bin"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.config.vad_model_path = Some(path.clone());
+                    view.config.vad_enabled = true;
+                    view.notice = Some(format!("Selected Silero VAD model: {}", path.display()));
+                    cx.emit(TranscriptionEvent::ConfigChanged(view.config.clone()));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn pick_diarization_file(&mut self, cx: &mut Context<Self>) {
         if self.segments.is_empty() {
             return;
@@ -250,67 +277,99 @@ impl TranscriptionView {
                 })
                 .await;
             if let Some(path) = picked {
-                let raw = std::fs::read_to_string(&path);
-                let _ = this.update(cx, |view, cx| match raw {
-                    Ok(text) => match parse_diarization_auto(&text) {
-                        Ok(segs) => {
-                            let count = segs.len();
-                            view.diarization_segments = segs;
-                            if view.config.speaker_style == SubtitleSpeakerStyle::Off {
-                                view.config.speaker_style = SubtitleSpeakerStyle::Dashes;
+                let path_bg = path.clone();
+                let raw = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::read_to_string(&path_bg) })
+                    .await;
+                let srt_write = this
+                    .update(cx, |view, cx| match raw {
+                        Ok(text) => match parse_diarization_auto(&text) {
+                            Ok(segs) => {
+                                let count = segs.len();
+                                view.diarization_segments = segs;
+                                if view.config.speaker_style == SubtitleSpeakerStyle::Off {
+                                    view.config.speaker_style = SubtitleSpeakerStyle::Dashes;
+                                }
+                                let mut words = words_from_segments(&view.segments);
+                                assign_speaker_segments_to_words(
+                                    &mut words,
+                                    &view.diarization_segments,
+                                    0.5,
+                                );
+                                let sample: String = view
+                                    .segments
+                                    .iter()
+                                    .take(20)
+                                    .map(|s| s.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let lang = (view.config.language != "auto")
+                                    .then_some(view.config.language.as_str());
+                                let builder = SubtitleCueBuilder {
+                                    max_line_length: view.config.max_line_length,
+                                    script: TranscriptScript::detect(lang, &sample),
+                                    speaker_style: view.config.speaker_style,
+                                    ..Default::default()
+                                };
+                                let cues = builder.build_cues(&words);
+                                view.segments = cues
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, cue)| {
+                                        let cue_words = words
+                                            .iter()
+                                            .filter(|w| {
+                                                let mid = 0.5 * (w.start + w.end);
+                                                mid >= cue.start - 0.02 && mid <= cue.end + 0.02
+                                            })
+                                            .map(|w| amc_core::AlignedWord {
+                                                word: w.text.clone(),
+                                                start_secs: w.start,
+                                                end_secs: w.end,
+                                                score: 1.0,
+                                            })
+                                            .collect();
+                                        TranscriptSegment {
+                                            index: i + 1,
+                                            start_secs: cue.start,
+                                            end_secs: cue.end,
+                                            text: cue.lines.join("\n"),
+                                            words: cue_words,
+                                        }
+                                    })
+                                    .collect();
+                                let srt_out = view
+                                    .last_srt_path
+                                    .clone()
+                                    .map(|p| (p, builder.build_srt(&words)));
+                                view.notice = Some(format!(
+                                    "Applied {count} speaker turn(s) ({} dialogue cues built).",
+                                    view.segments.len()
+                                ));
+                                cx.notify();
+                                srt_out
                             }
-                            let mut words = words_from_segments(&view.segments);
-                            assign_speaker_segments_to_words(
-                                &mut words,
-                                &view.diarization_segments,
-                                0.5,
-                            );
-                            let sample: String = view
-                                .segments
-                                .iter()
-                                .take(20)
-                                .map(|s| s.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            let lang = (view.config.language != "auto")
-                                .then_some(view.config.language.as_str());
-                            let builder = SubtitleCueBuilder {
-                                max_line_length: view.config.max_line_length,
-                                script: TranscriptScript::detect(lang, &sample),
-                                speaker_style: view.config.speaker_style,
-                                ..Default::default()
-                            };
-                            let cues = builder.build_cues(&words);
-                            view.segments = cues
-                                .iter()
-                                .enumerate()
-                                .map(|(i, cue)| TranscriptSegment {
-                                    index: i + 1,
-                                    start_secs: cue.start,
-                                    end_secs: cue.end,
-                                    text: cue.lines.join("\n"),
-                                    words: Vec::new(),
-                                })
-                                .collect();
-                            if let Some(srt_path) = view.last_srt_path.as_ref() {
-                                let _ = std::fs::write(srt_path, builder.build_srt(&words));
+                            Err(err) => {
+                                view.notice = Some(err);
+                                cx.notify();
+                                None
                             }
-                            view.notice = Some(format!(
-                                "Applied {count} speaker turn(s) ({} dialogue cues built).",
-                                view.segments.len()
-                            ));
-                            cx.notify();
-                        }
+                        },
                         Err(err) => {
-                            view.notice = Some(err);
+                            view.notice = Some(format!("Failed to read diarization file: {err}"));
                             cx.notify();
+                            None
                         }
-                    },
-                    Err(err) => {
-                        view.notice = Some(format!("Failed to read diarization file: {err}"));
-                        cx.notify();
-                    }
-                });
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((srt_path, content)) = srt_write {
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move { std::fs::write(&srt_path, content) })
+                        .await;
+                }
             }
         })
         .detach();
@@ -614,6 +673,11 @@ impl TranscriptionView {
         let srt_path = self.last_srt_path.clone();
         let output_path = self.last_output_path.clone();
         let format = self.config.format;
+        let audio_track_idx = self.config.audio_stream_index;
+        let max_line_len = self.config.max_line_length;
+        let lang_opt = (self.config.language != "auto").then(|| self.config.language.clone());
+        let speaker_style = self.config.speaker_style;
+        let diarization = self.diarization_segments.clone();
         let run_gen = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         self.is_running = true;
@@ -627,10 +691,11 @@ impl TranscriptionView {
             let (tx, rx) = mpsc::channel();
             let worker_cancel = cancel.clone();
             let worker = cx.background_executor().spawn(async move {
-                let count = align_segments_with_wav2vec2(
+                let count = align_segments_with_wav2vec2_track(
                     &ffmpeg,
                     &model_dir,
                     &input,
+                    audio_track_idx,
                     &mut segs,
                     worker_cancel,
                     |frac, stage| {
@@ -644,10 +709,15 @@ impl TranscriptionView {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let cue_builder = SubtitleCueBuilder {
-                    script: TranscriptScript::detect(None, &sample),
+                    max_line_length: max_line_len,
+                    script: TranscriptScript::detect(lang_opt.as_deref(), &sample),
+                    speaker_style,
                     ..Default::default()
                 };
-                let words = words_from_segments(&segs);
+                let mut words = words_from_segments(&segs);
+                if !diarization.is_empty() {
+                    assign_speaker_segments_to_words(&mut words, &diarization, 0.5);
+                }
                 if let Some(p) = srt_path.as_deref() {
                     std::fs::write(p, cue_builder.build_srt(&words))?;
                 }
@@ -1194,22 +1264,6 @@ impl Render for TranscriptionView {
                                                         this.cancel_transcription(cx);
                                                     })),
                                             )
-                                        })
-                                        .when(can_attach, |row| {
-                                            let id = selected_id.unwrap();
-                                            let srt = self.last_srt_path.clone().unwrap();
-                                            row.child(
-                                                Button::new("ocr-attach")
-                                                    .outline()
-                                                    .small()
-                                                    .label("Attach SRT to Queue Item")
-                                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                                        cx.emit(TranscriptionEvent::AttachSubtitle {
-                                                            item_id: id,
-                                                            srt_path: srt.clone(),
-                                                        });
-                                                    })),
-                                            )
                                         }),
                                 )
                                 .when(self.is_running || self.progress > 0.0, |card| {
@@ -1447,6 +1501,7 @@ impl Render for TranscriptionView {
                                         };
                                         let btn = Button::new("tr-vad-toggle")
                                             .xsmall()
+                                            .disabled(self.is_running)
                                             .label(label);
                                         let btn = if en && vad_ok {
                                             btn.primary()
@@ -1461,6 +1516,16 @@ impl Render for TranscriptionView {
                                             cx.notify();
                                         }))
                                     })
+                                    .child(
+                                        Button::new("tr-vad-pick")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(self.is_running)
+                                            .label("VAD Model…")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_vad_model_file(cx);
+                                            })),
+                                    )
                                     .child({
                                         let en = self.config.wav2vec2_enabled;
                                         let w2v_ok = resolved_w2v.is_some();

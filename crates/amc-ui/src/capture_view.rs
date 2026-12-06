@@ -333,13 +333,15 @@ impl CaptureView {
 
     fn set_quick_region(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
         let disp = self.current_display();
-        let x = disp.x + ((disp.width.saturating_sub(width)) / 2) as i32;
-        let y = disp.y + ((disp.height.saturating_sub(height)) / 2) as i32;
+        let clamped_w = width.min(disp.width.max(64));
+        let clamped_h = height.min(disp.height.max(64));
+        let x = disp.x + ((disp.width.saturating_sub(clamped_w)) / 2) as i32;
+        let y = disp.y + ((disp.height.saturating_sub(clamped_h)) / 2) as i32;
         let region = CaptureRegion {
             x: x.max(0),
             y: y.max(0),
-            width,
-            height,
+            width: clamped_w,
+            height: clamped_h,
         };
         self.settings.region_mode = true;
         self.settings.region = Some(region);

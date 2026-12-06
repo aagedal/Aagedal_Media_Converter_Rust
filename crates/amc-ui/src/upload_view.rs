@@ -531,6 +531,7 @@ impl Render for UploadView {
                                             btn.on_click(cx.listener(
                                                 move |this, _, window, cx| {
                                                     this.config.remote_name = r_name.clone();
+                                                    this.syncing_inputs = true;
                                                     this.remote_input.update(cx, |inp, cx| {
                                                         inp.set_value(
                                                             r_name.clone(),
@@ -538,6 +539,7 @@ impl Render for UploadView {
                                                             cx,
                                                         );
                                                     });
+                                                    this.syncing_inputs = false;
                                                     cx.emit(UploadEvent::ConfigChanged(
                                                         this.config.clone(),
                                                     ));

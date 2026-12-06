@@ -482,7 +482,12 @@ impl CaptureRequest {
         };
         args.extend(["-c".into(), codec.into()]);
         if self.settings.include_system_audio || self.settings.include_microphone {
-            if let Some(dev) = self.system_audio_source.as_deref() {
+            let selected_audio = if self.settings.include_system_audio {
+                self.system_audio_source.as_deref()
+            } else {
+                self.settings.microphone_device_id.as_deref()
+            };
+            if let Some(dev) = selected_audio {
                 args.push(format!("--audio={dev}"));
             } else {
                 args.push("--audio".into());
@@ -520,25 +525,37 @@ impl CaptureRequest {
             format!("{x11_display}+{x},{y}"),
         ];
 
-        let mut has_audio = false;
+        let mut audio_inputs = 0usize;
         if self.settings.include_system_audio {
             let src = self
                 .system_audio_source
                 .as_deref()
                 .unwrap_or("default");
             args.extend(["-f".into(), "pulse".into(), "-i".into(), src.to_string()]);
-            has_audio = true;
-        } else if self.settings.include_microphone {
+            audio_inputs += 1;
+        }
+        if self.settings.include_microphone {
             let src = self
                 .settings
                 .microphone_device_id
                 .as_deref()
                 .unwrap_or("default");
             args.extend(["-f".into(), "pulse".into(), "-i".into(), src.to_string()]);
-            has_audio = true;
+            audio_inputs += 1;
+        }
+        if audio_inputs >= 2 {
+            // Preserve video + both system audio and microphone as separate audio tracks.
+            args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "1:a:0".into(),
+                "-map".into(),
+                "2:a:0".into(),
+            ]);
         }
 
-        self.append_ffmpeg_output_codec_args(&mut args, has_audio, false);
+        self.append_ffmpeg_output_codec_args(&mut args, audio_inputs > 0, false);
         args
     }
 

@@ -99,7 +99,8 @@ pub use watch_folder::{
 };
 pub use wav2vec2::{
     Wav2Vec2Error, Wav2Vec2ForCtc, Wav2Vec2ModelConfig, align_segments_with_wav2vec2,
-    extract_f32_mono_16k, find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
+    align_segments_with_wav2vec2_track, extract_f32_mono_16k, extract_f32_mono_16k_track,
+    find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
 };
 pub use waveform::{
     WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
