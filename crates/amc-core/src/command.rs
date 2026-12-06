@@ -319,10 +319,20 @@ impl FfmpegCommandBuilder {
             args.extend(["-vaapi_device".into(), vaapi_dev]);
         }
 
+        let has_speed_change = preset.supports_video_filters()
+            && adjustments.is_some_and(|a| (a.speed - 1.0).abs() > 0.005);
+
         // Input-side seek when trimming
         if let Some(start) = trim.start {
             args.push("-ss".into());
             args.push(format!("{start:.3}"));
+        }
+        // When speed adjustments change output duration (`setpts`/`atempo`), apply `-t`
+        // as an input duration limit so FFmpeg reads `[start, end]` of the source cleanly.
+        if has_speed_change && let Some(end) = trim.end {
+            let dur = end - trim.start.unwrap_or(0.0);
+            args.push("-t".into());
+            args.push(format!("{dur:.3}"));
         }
 
         // Image sequence input flags when source is a numbered image sequence
@@ -356,7 +366,7 @@ impl FfmpegCommandBuilder {
         } else {
             None
         };
-        if let Some(end) = trim.end {
+        if !has_speed_change && let Some(end) = trim.end {
             let dur = end - trim.start.unwrap_or(0.0);
             if let Some(cut) = stream_copy_cut {
                 if let Some(clean_dur) = cut.duration(dur) {
@@ -435,7 +445,7 @@ impl FfmpegCommandBuilder {
                 ExportPreset::VideoLoop | ExportPreset::AnimatedStill | ExportPreset::WaveformVideo
             )
         {
-            Self::apply_audio_routing(&mut args, preset, routing);
+            Self::apply_audio_routing(&mut args, preset, routing, options);
         }
 
         // Apply per-item audio adjustments (offset, speed atempo, gain, fade in/out)
@@ -525,6 +535,12 @@ impl FfmpegCommandBuilder {
                     {
                         args.drain(pos..pos + 2);
                     }
+                    // If custom audio routing replaced `-map 0` with explicit video/audio maps,
+                    // explicitly map source subtitle streams back in.
+                    let has_whole_map = args.windows(2).any(|w| w[0] == "-map" && w[1] == "0");
+                    if !has_whole_map {
+                        args.extend(["-map".into(), "0:s?".into()]);
+                    }
                     // For StreamCopy + MP4/MOV, transcode subtitles to mov_text while keeping video/audio copy.
                     if sub_plan == SubtitleMappingPlan::QuickTimeText {
                         args.extend(["-c:s".into(), "mov_text".into()]);
@@ -559,6 +575,7 @@ impl FfmpegCommandBuilder {
         args: &mut Vec<String>,
         preset: ExportPreset,
         routing: &AudioRoutingConfig,
+        options: &PresetOptions,
     ) {
         let enabled = routing.enabled_tracks();
 
@@ -609,6 +626,7 @@ impl FfmpegCommandBuilder {
         }
 
         if routing.mixdown_to_stereo && enabled.len() >= 2 && preset != ExportPreset::StreamCopy {
+            Self::promote_audio_copy_to_aac(args, options);
             let inputs: String = enabled
                 .iter()
                 .map(|t| format!("[0:a:{}]", t.source_audio_index))
@@ -621,6 +639,7 @@ impl FfmpegCommandBuilder {
             return;
         }
 
+        let mut needs_audio_reencode = false;
         for (out_idx, track) in enabled.iter().enumerate() {
             args.extend([
                 "-map".into(),
@@ -629,6 +648,7 @@ impl FfmpegCommandBuilder {
             if preset != ExportPreset::StreamCopy
                 && let Some(ch) = track.downmix.channel_count()
             {
+                needs_audio_reencode = true;
                 args.extend([format!("-ac:a:{out_idx}"), ch.to_string()]);
             }
             if let Some(title) = track.custom_title.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -638,10 +658,12 @@ impl FfmpegCommandBuilder {
                 ]);
             }
         }
+        if needs_audio_reencode {
+            Self::promote_audio_copy_to_aac(args, options);
+        }
     }
 
-    fn inject_audio_filter(args: &mut Vec<String>, audio_filter: &str, options: &PresetOptions) {
-        // Cannot apply audio filters when audio codec is stream-copied; promote to AAC.
+    fn promote_audio_copy_to_aac(args: &mut Vec<String>, options: &PresetOptions) {
         if let Some(ca_idx) = args.iter().position(|a| a == "-c:a")
             && ca_idx + 1 < args.len()
             && args[ca_idx + 1] == "copy"
@@ -650,6 +672,11 @@ impl FfmpegCommandBuilder {
             args.insert(ca_idx + 2, "-b:a".into());
             args.insert(ca_idx + 3, options.audio_bitrate.ffmpeg_value().into());
         }
+    }
+
+    fn inject_audio_filter(args: &mut Vec<String>, audio_filter: &str, options: &PresetOptions) {
+        // Cannot apply audio filters when audio codec is stream-copied; promote to AAC.
+        Self::promote_audio_copy_to_aac(args, options);
 
         // If audio routing created a `-filter_complex` targeting `[amc_aout]`, chain inside it
         if let Some(fc_idx) = args.iter().position(|a| a == "-filter_complex")
@@ -676,10 +703,21 @@ impl FfmpegCommandBuilder {
             && vf_idx + 1 < args.len()
         {
             let existing = &args[vf_idx + 1];
+            let is_hwupload = vf_clause.contains("hwupload");
             // For GIF palettegen/paletteuse chains, insert new filters BEFORE `split[s0][s1]`
             // so filters (like subtitle burn-in) operate on true-color frames rather than `pal8`.
-            if let Some(split_pos) = existing.find(",split[s0][s1]") {
+            if !is_hwupload && let Some(split_pos) = existing.find(",split[s0][s1]") {
                 let (before, after) = existing.split_at(split_pos);
+                args[vf_idx + 1] = format!("{before},{vf_clause}{after}");
+            } else if !is_hwupload
+                && let Some(interlace_pos) = existing
+                    .find(",fps=50,tinterlace=")
+                    .or_else(|| existing.find(",fps=60000/1001,tinterlace="))
+                    .or_else(|| existing.find(",tinterlace="))
+            {
+                // Keep progressive filters (deinterlace, rotation, fades, subtitle burn-in)
+                // BEFORE broadcast TV re-interlacing (`tinterlace` + `fieldorder=tff`).
+                let (before, after) = existing.split_at(interlace_pos);
                 args[vf_idx + 1] = format!("{before},{vf_clause}{after}");
             } else {
                 args[vf_idx + 1] = format!("{existing},{vf_clause}");
@@ -1774,5 +1812,105 @@ mod tests {
         .unwrap();
         assert!(!cmd_eof.args.contains(&"-t".to_string()));
         assert!(!cmd_eof.args.contains(&"-bsf:v".to_string()));
+    }
+
+    #[test]
+    fn speed_trim_places_t_before_input_and_tv_interlace_stays_after_adjustments() {
+        let opts = PresetOptions {
+            tv_framerate: TvFramerateMode::I50,
+            ..Default::default()
+        };
+        let trim = TrimPlan {
+            start: Some(2.0),
+            end: Some(10.0),
+        };
+        let adj = MediaAdjustments {
+            speed: 0.5,
+            flip_horizontal: true,
+            ..Default::default()
+        };
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mxf"),
+            ExportPreset::TvHevc,
+            &opts,
+            &trim,
+            &CommandExtras {
+                adjustments: Some(&adj),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(20.0),
+        )
+        .unwrap();
+
+        let t_idx = cmd.args.iter().position(|a| a == "-t").unwrap();
+        let in_idx = cmd.args.iter().position(|a| a == "-i").unwrap();
+        assert!(t_idx < in_idx, "speed-adjusted trim `-t` must precede `-i`");
+        assert_eq!(cmd.args[t_idx + 1], "8.000");
+
+        let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
+        let vf = &cmd.args[vf_idx + 1];
+        let flip_pos = vf.find("hflip").unwrap();
+        let interlace_pos = vf.find("tinterlace=interleave_top").unwrap();
+        assert!(flip_pos < interlace_pos, "adjustments must run before TV re-interlacing");
+    }
+
+    #[test]
+    fn audio_routing_downmix_promotes_copy_and_stream_copy_keeps_subtitles() {
+        use crate::audio_routing::{AudioTrackRoute, ChannelDownmix};
+
+        let opts = PresetOptions {
+            audio_format: CodecAudioFormat::Copy,
+            ..Default::default()
+        };
+        let mut routing = AudioRoutingConfig {
+            tracks: vec![AudioTrackRoute {
+                source_audio_index: 0,
+                enabled: true,
+                downmix: ChannelDownmix::Stereo,
+                custom_title: None,
+            }],
+            mixdown_to_stereo: false,
+            mute_all: false,
+        };
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mkv"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                ..Default::default()
+            },
+            None,
+            Some(10.0),
+        )
+        .unwrap();
+        let ca_idx = cmd.args.iter().position(|a| a == "-c:a").unwrap();
+        assert_eq!(cmd.args[ca_idx + 1], "aac");
+
+        routing.tracks[0].downmix = ChannelDownmix::Original;
+        routing.tracks[0].custom_title = Some("Main".into());
+        let sc = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mkv"),
+            Path::new("/tmp/out.mkv"),
+            ExportPreset::StreamCopy,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                keep_subtitles: true,
+                ..Default::default()
+            },
+            None,
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(
+            sc.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:s?"),
+            "StreamCopy + custom audio routing + keep_subtitles must map 0:s?"
+        );
     }
 }

@@ -457,15 +457,20 @@ impl ProposedCardGroup {
     }
 }
 
-/// Parses an ISO-8601 date/time string like `2026-04-12T14:30:05Z` or `2026-04-12 14:30:05`
-/// into `(YYYY-MM-DD, approximate_unix_seconds)`.
+/// Parses an ISO-8601 (`2026-04-12T14:30:05Z`, `2026-04-12 14:30:05`) or EXIF
+/// (`2026:04:12 14:30:05`) date/time string into `(YYYY-MM-DD, approximate_unix_seconds)`.
 pub fn parse_iso8601_date(raw: &str) -> Option<(String, i64)> {
     let trimmed = raw.trim();
-    if trimmed.len() < 10 {
+    let date_part = trimmed.get(..10)?;
+    if !date_part.is_ascii() {
         return None;
     }
-    let date_part = &trimmed[..10];
-    let mut parts = date_part.split('-');
+    let sep = if date_part.as_bytes()[4] == b':' {
+        ':'
+    } else {
+        '-'
+    };
+    let mut parts = date_part.split(sep);
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
     let day: i64 = parts.next()?.parse().ok()?;
@@ -473,8 +478,7 @@ pub fn parse_iso8601_date(raw: &str) -> Option<(String, i64)> {
         return None;
     }
 
-    let (hour, min, sec) = if trimmed.len() >= 19 {
-        let t = &trimmed[11..19];
+    let (hour, min, sec) = if let Some(t) = trimmed.get(11..19).filter(|s| s.is_ascii()) {
         let mut tp = t.split(':');
         let h = tp.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         let m = tp.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
@@ -764,5 +768,13 @@ mod tests {
         assert_eq!(groups[0].compatibility, MergeCompatibility::Compatible);
         assert_eq!(groups[1].clips.len(), 1);
         assert_eq!(groups[2].clips.len(), 1);
+    }
+
+    #[test]
+    fn parse_iso8601_date_handles_exif_and_utf8_safely() {
+        assert!(parse_iso8601_date("🎉🎉🎉🎉🎉🎉🎉🎉").is_none());
+        let (day, secs) = parse_iso8601_date("2026:05:14 09:15:30").unwrap();
+        assert_eq!(day, "2026-05-14");
+        assert!(secs > 1_700_000_000);
     }
 }

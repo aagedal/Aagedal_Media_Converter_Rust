@@ -310,9 +310,20 @@ pub fn parse_filezilla_sitemanager_xml(xml: &str) -> Vec<FileZillaServer> {
 fn extract_xml_value(block: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
-    let idx = block.find(&open)?;
-    let after = &block[idx + open.len()..];
+    let mut search_from = 0usize;
+    let after = loop {
+        let rel = block[search_from..].find(&open)?;
+        let pos = search_from + rel + open.len();
+        let next = block.as_bytes().get(pos).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            break &block[pos..];
+        }
+        search_from = pos;
+    };
     let gt = after.find('>')?;
+    if after[..gt].trim_end().ends_with('/') {
+        return None;
+    }
     let body = &after[gt + 1..];
     let end = body.find(&close)?;
     let text = body[..end].trim();
@@ -323,26 +334,48 @@ fn extract_xml_value(block: &str, tag: &str) -> Option<String> {
             text.replace("&amp;", "&")
                 .replace("&lt;", "<")
                 .replace("&gt;", ">")
-                .replace("&quot;", "\""),
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'"),
         )
     }
 }
 
 fn extract_filezilla_pass(block: &str) -> Option<String> {
-    let idx = block.find("<Pass")?;
-    let after = &block[idx..];
+    let mut search_from = 0usize;
+    let after = loop {
+        let rel = block[search_from..].find("<Pass")?;
+        let pos = search_from + rel + "<Pass".len();
+        let next = block.as_bytes().get(pos).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            break &block[search_from + rel..];
+        }
+        search_from = pos;
+    };
     let gt = after.find('>')?;
     let header = &after[..gt];
+    if header.trim_end().ends_with('/') {
+        return None;
+    }
     let body = &after[gt + 1..];
     let end = body.find("</Pass>")?;
     let raw = body[..end].trim();
     if raw.is_empty() {
         return None;
     }
-    if header.contains("base64") {
+    let header_lc = header.to_ascii_lowercase();
+    if header_lc.contains("crypt") {
+        // Master-password encrypted FileZilla credentials cannot be decrypted without the master key.
+        None
+    } else if header_lc.contains("base64") {
         decode_base64_utf8(raw)
     } else {
-        Some(raw.to_string())
+        Some(
+            raw.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'"),
+        )
     }
 }
 
@@ -496,5 +529,23 @@ mod tests {
         assert!(only_subs_and_edl.contains(&edl));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filezilla_xml_handles_tag_boundaries_apos_and_crypt_passwords() {
+        let xml = r#"<Servers><Server>
+            <HostKey>should-not-match</HostKey>
+            <Host>ftp.example.com</Host>
+            <Port>22</Port>
+            <Protocol>1</Protocol>
+            <Name>Bob&apos;s Server</Name>
+            <User>alice</User>
+            <Pass encoding="crypt">enc-blob-1234</Pass>
+        </Server></Servers>"#;
+        let servers = parse_filezilla_sitemanager_xml(xml);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].host, "ftp.example.com");
+        assert_eq!(servers[0].name, "Bob's Server");
+        assert_eq!(servers[0].password, None);
     }
 }

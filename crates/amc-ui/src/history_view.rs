@@ -5,7 +5,7 @@ use amc_core::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -103,8 +103,19 @@ impl HistoryView {
         cx.notify();
     }
 
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = HistorySubTab::History;
+        self.search_input.update(cx, |inp, cx| {
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn export_history_file(&mut self, ext: &'static str, contents: String, cx: &mut Context<Self>) {
-        let default_name = format!("aagedal_encode_history.{ext}");
+        self.export_named_file(format!("aagedal_encode_history.{ext}"), contents, cx);
+    }
+
+    fn export_named_file(&mut self, default_name: String, contents: String, cx: &mut Context<Self>) {
         let handle = cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -115,7 +126,11 @@ impl HistoryView {
                 })
                 .await;
             if let Some(path) = picked {
-                let res = std::fs::write(&path, contents);
+                let path_bg = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&path_bg, contents) })
+                    .await;
                 let _ = this.update(cx, |view, cx| {
                     view.notice = Some(match res {
                         Ok(()) => format!("Exported to {}", path.display()),
@@ -651,6 +666,7 @@ impl HistoryView {
                             .label("Restore Queue Session")
                             .small()
                             .primary()
+                            .disabled(existing.is_empty())
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(HistoryEvent::RestoreSession(snap_for_btn.clone()));
                             })),
@@ -826,8 +842,8 @@ impl HistoryView {
                                                 .xsmall()
                                                 .ghost()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.export_history_file(
-                                                        "txt",
+                                                    this.export_named_file(
+                                                        "dcp_validation_report.txt".into(),
                                                         text_export.clone(),
                                                         cx,
                                                     );

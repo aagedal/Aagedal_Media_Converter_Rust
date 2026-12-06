@@ -1010,6 +1010,7 @@ impl MergeView {
             } else {
                 self.undo_edit(cx);
             }
+            cx.stop_propagation();
             return;
         }
         if mods.control || mods.platform || mods.alt {
@@ -1028,8 +1029,9 @@ impl MergeView {
             "right" => self.step_sequence(if mods.shift { 1.0 } else { frame_step }, cx),
             "up" => self.jump_cut(false, cx),
             "down" => self.jump_cut(true, cx),
-            _ => {}
+            _ => return,
         }
+        cx.stop_propagation();
     }
 }
 
@@ -1250,6 +1252,7 @@ impl Render for MergeView {
                                             this.pause_playback(cx);
                                             this.history.push_snapshot(&this.clips);
                                             this.clips.clear();
+                                            this.selected_clip_id = None;
                                             this.markers.clear();
                                             this.current_frame = None;
                                             this.loaded_clip_index = None;

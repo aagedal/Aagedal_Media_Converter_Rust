@@ -5,7 +5,7 @@ use amc_core::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -402,17 +402,20 @@ pub fn render_group_card(
                                                 MergeCompatibility::Compatible => (
                                                     rgba(0x16a34a33),
                                                     rgb(0x86efac),
-                                                    "Stream Copy OK",
+                                                    "Stream Copy OK".to_string(),
                                                 ),
-                                                MergeCompatibility::Incompatible { .. } => (
-                                                    rgba(0xd9770633),
-                                                    rgb(0xfcd34d),
-                                                    "Re-encode",
-                                                ),
+                                                MergeCompatibility::Incompatible { reasons } => {
+                                                    let summary = if reasons.is_empty() {
+                                                        "Re-encode".to_string()
+                                                    } else {
+                                                        format!("Re-encode ({})", reasons.join(", "))
+                                                    };
+                                                    (rgba(0xd9770633), rgb(0xfcd34d), summary)
+                                                }
                                                 MergeCompatibility::Unknown => (
                                                     rgba(0x3f3f4655),
                                                     rgb(0xd4d4d8),
-                                                    "Checking…",
+                                                    "Checking…".to_string(),
                                                 ),
                                             };
                                             el.child(
@@ -423,6 +426,8 @@ pub fn render_group_card(
                                                     .bg(bg)
                                                     .text_xs()
                                                     .text_color(fg)
+                                                    .max_w(px(260.0))
+                                                    .truncate()
                                                     .child(lbl),
                                             )
                                         })
@@ -522,6 +527,7 @@ pub fn render_group_card(
                                             )))
                                             .ghost()
                                             .xsmall()
+                                            .disabled(is_busy)
                                             .label(if group.concat_enabled {
                                                 "Mode: Merge"
                                             } else {
@@ -539,6 +545,7 @@ pub fn render_group_card(
                                                 )))
                                                 .ghost()
                                                 .xsmall()
+                                                .disabled(is_busy)
                                                 .label(if group.sequential_naming_enabled {
                                                     "☑ #001"
                                                 } else {
@@ -718,6 +725,40 @@ pub fn render_group_card(
                         } else {
                             None
                         };
+                        let child_status_badge = if !group.concat_enabled
+                            && child.status != ConversionStatus::Waiting
+                        {
+                            let (bg, fg, txt) = match child.status {
+                                ConversionStatus::Converting => (
+                                    rgba(0x2563eb33),
+                                    rgb(0x93c5fd),
+                                    format!("{:.0}%", (child.progress * 100.0).clamp(0.0, 100.0)),
+                                ),
+                                ConversionStatus::Done => (
+                                    rgba(0x16a34a33),
+                                    rgb(0x86efac),
+                                    "Done".to_string(),
+                                ),
+                                ConversionStatus::Failed => (
+                                    rgba(0xdc262633),
+                                    rgb(0xfca5a5),
+                                    "Failed".to_string(),
+                                ),
+                                ConversionStatus::Cancelled => (
+                                    rgba(0xd9770633),
+                                    rgb(0xfcd34d),
+                                    "Cancelled".to_string(),
+                                ),
+                                ConversionStatus::Waiting => (
+                                    rgba(0x3f3f4655),
+                                    rgb(0xd4d4d8),
+                                    "Waiting".to_string(),
+                                ),
+                            };
+                            Some((bg, fg, txt))
+                        } else {
+                            None
+                        };
                         let child_out_name = child_done_out
                             .as_ref()
                             .and_then(|p| p.file_name())
@@ -792,6 +833,18 @@ pub fn render_group_card(
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .when_some(child_status_badge, |el, (bg, fg, txt)| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded(px(999.0))
+                                                .bg(bg)
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .child(txt),
+                                        )
+                                    })
                                     .when_some(child_done_out, |el, out_path| {
                                         let on_rev_c = on_rev.clone();
                                         el.child(render_draggable_file_chip(

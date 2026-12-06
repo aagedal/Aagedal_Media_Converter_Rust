@@ -16,6 +16,8 @@ const IGNORED_PARTIAL_EXTENSIONS: &[&str] = &["part", "tmp", "crdownload", "down
 pub struct FileFingerprint {
     pub size: u64,
     pub modified_secs: Option<u64>,
+    #[serde(default)]
+    pub modified_nanos: Option<u32>,
 }
 
 /// Persisted record of a file already imported (or excluded) by Watch Mode.
@@ -24,6 +26,8 @@ pub struct FileFingerprint {
 pub struct LedgerEntry {
     pub size: u64,
     pub modified_secs: Option<u64>,
+    #[serde(default)]
+    pub modified_nanos: Option<u32>,
     pub imported_at_utc: u64,
     pub missing_since_utc: Option<u64>,
 }
@@ -65,6 +69,12 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn system_time_parts(t: SystemTime) -> Option<(u64, u32)> {
+    t.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+}
+
 fn system_time_to_secs(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
@@ -72,9 +82,14 @@ fn system_time_to_secs(t: SystemTime) -> Option<u64> {
 fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     // Use `fs::metadata` (follows symlinks) so symlinked transfers are stability-checked against target.
     let meta = fs::metadata(path).ok()?;
+    let (modified_secs, modified_nanos) = match meta.modified().ok().and_then(system_time_parts) {
+        Some((s, n)) => (Some(s), Some(n)),
+        None => (None, None),
+    };
     Some(FileFingerprint {
         size: meta.len(),
-        modified_secs: meta.modified().ok().and_then(system_time_to_secs),
+        modified_secs,
+        modified_nanos,
     })
 }
 
@@ -150,7 +165,11 @@ impl WatchFolderScanner {
             entries: self.ledger.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
-            let _ = fs::write(path, json);
+            let tmp = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4().simple()));
+            if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                let _ = fs::write(path, json);
+            }
         }
     }
 
@@ -188,6 +207,7 @@ impl WatchFolderScanner {
                 self.ledger.entry(key).or_insert(LedgerEntry {
                     size: fp.size,
                     modified_secs: fp.modified_secs,
+                    modified_nanos: fp.modified_nanos,
                     imported_at_utc: now,
                     missing_since_utc: None,
                 });
@@ -203,12 +223,14 @@ impl WatchFolderScanner {
         let fp = file_fingerprint(&path).unwrap_or(FileFingerprint {
             size: 0,
             modified_secs: None,
+            modified_nanos: None,
         });
         self.ledger.insert(
             key,
             LedgerEntry {
                 size: fp.size,
                 modified_secs: fp.modified_secs,
+                modified_nanos: fp.modified_nanos,
                 imported_at_utc: now_unix_secs(),
                 missing_since_utc: None,
             },
@@ -293,7 +315,11 @@ impl WatchFolderScanner {
                     ledger_dirty = true;
                 }
                 // Skip if unchanged since last import; if size or mtime changed (replaced/rewritten), re-import!
-                if entry.size == fp.size && entry.modified_secs == fp.modified_secs {
+                let nanos_match = match (entry.modified_nanos, fp.modified_nanos) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if entry.size == fp.size && entry.modified_secs == fp.modified_secs && nanos_match {
                     continue;
                 }
             }
@@ -307,6 +333,7 @@ impl WatchFolderScanner {
                         LedgerEntry {
                             size: fp.size,
                             modified_secs: fp.modified_secs,
+                            modified_nanos: fp.modified_nanos,
                             imported_at_utc: now,
                             missing_since_utc: None,
                         },
@@ -413,12 +440,45 @@ pub fn cleanup_old_outputs(
         .collect();
     let cutoff_secs = now_unix_secs().saturating_sub(u64::from(max_age_days) * 86_400);
 
-    let Ok(entries) = fs::read_dir(output_dir) else {
-        return report;
+    cleanup_old_outputs_recursive(
+        output_dir,
+        &protected_canon,
+        cutoff_secs,
+        0,
+        &mut report,
+    );
+    report
+}
+
+fn cleanup_old_outputs_recursive(
+    dir: &Path,
+    protected_canon: &HashSet<PathBuf>,
+    cutoff_secs: u64,
+    depth: usize,
+    report: &mut OutputCleanupReport,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() || !is_supported_media_file(&path) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with('.') {
+                cleanup_old_outputs_recursive(&path, protected_canon, cutoff_secs, depth + 1, report);
+            }
+            continue;
+        }
+        if !ft.is_file() || !is_supported_media_file(&path) {
             continue;
         }
         let canon = normalize_key(&path);
@@ -440,7 +500,6 @@ pub fn cleanup_old_outputs(
             }
         }
     }
-    report
 }
 
 pub fn is_supported_media_file(path: &Path) -> bool {

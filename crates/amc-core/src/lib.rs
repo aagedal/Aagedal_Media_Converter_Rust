@@ -73,7 +73,8 @@ pub use capture::{
 };
 pub use cinema::{
     DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfProfile,
-    Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_cpl_xml, build_pkl_xml,
+    Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_assetmap_xml_with_issuer,
+    build_cpl_xml, build_cpl_xml_with_metadata, build_pkl_xml, build_pkl_xml_with_metadata,
     build_volindex_xml, detect_image_sequence, sha1_base64,
 };
 pub use cinema_validate::{

@@ -151,15 +151,42 @@ pub fn render_metadata_viewer(
     let on_export_report = std::rc::Rc::new(callbacks.on_export_report);
     let on_clear_search = callbacks.on_clear_search;
 
-    let copy_payload = left_resolved
-        .as_ref()
-        .and_then(|(_, meta)| serde_json::to_string_pretty(meta).ok());
-    let text_payload = left_resolved
-        .as_ref()
-        .map(|(name, meta)| render_metadata_plain_text(name, meta));
-    let html_payload = left_resolved
-        .as_ref()
-        .map(|(name, meta)| (format!("{name}_metadata.html"), render_metadata_report_html(name, meta)));
+    let (copy_payload, text_payload, html_payload) = if state.mode == MetadataMode::Compare
+        && let (Some((ln, lm)), Some((rn, rm))) = (&left_resolved, &right_resolved)
+    {
+        let diff_json = serde_json::to_string_pretty(&serde_json::json!({
+            "left": { "name": ln, "metadata": lm },
+            "right": { "name": rn, "metadata": rm },
+        }))
+        .ok();
+        let diff_text = format!(
+            "=== LEFT (A): {ln} ===\n{}\n\n=== RIGHT (B): {rn} ===\n{}",
+            render_metadata_plain_text(ln, lm),
+            render_metadata_plain_text(rn, rm)
+        );
+        let diff_html = format!(
+            "{}\n<hr style=\"margin:24px 0;border-color:#333\">\n{}",
+            render_metadata_report_html(ln, lm),
+            render_metadata_report_html(rn, rm)
+        );
+        (
+            diff_json,
+            Some(diff_text),
+            Some((format!("{ln}_vs_{rn}_metadata.html"), diff_html)),
+        )
+    } else {
+        (
+            left_resolved
+                .as_ref()
+                .and_then(|(_, meta)| serde_json::to_string_pretty(meta).ok()),
+            left_resolved
+                .as_ref()
+                .map(|(name, meta)| render_metadata_plain_text(name, meta)),
+            left_resolved
+                .as_ref()
+                .map(|(name, meta)| (format!("{name}_metadata.html"), render_metadata_report_html(name, meta))),
+        )
+    };
     let search_q = state.search_query.trim().to_ascii_lowercase();
 
     div()

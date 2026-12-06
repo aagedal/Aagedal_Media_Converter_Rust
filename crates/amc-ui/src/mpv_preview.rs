@@ -1,7 +1,7 @@
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, CropAspectPreset, CropRect,
-    KeyframeIndex, METER_FLOOR_DB, QueueItemId, SPECTRUM_BANDS, ShortcutCommand, ShortcutMap,
-    ShortcutScope, TrimPlan, db_to_meter_fraction, format_duration, format_timecode,
+    KeyframeIndex, METER_FLOOR_DB, MediaAdjustments, QueueItemId, SPECTRUM_BANDS, ShortcutCommand,
+    ShortcutMap, ShortcutScope, TrimPlan, db_to_meter_fraction, format_duration, format_timecode,
 };
 use amc_media::{
     MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track, extract_audio_spectrum_track,
@@ -221,6 +221,12 @@ pub struct MpvPreviewView {
     keyframes: KeyframeIndex,
     shortcuts: ShortcutMap,
     muted: bool,
+    volume_pct: f64,
+    audio_track_count: usize,
+    selected_audio_track: Option<usize>,
+    subtitle_track_count: usize,
+    selected_subtitle_track: Option<usize>,
+    is_scrubbing: bool,
     peak_hold_l_db: f32,
     peak_hold_r_db: f32,
     timeline_layer: TimelineLayer,
@@ -258,6 +264,12 @@ impl MpvPreviewView {
             keyframes: KeyframeIndex::default(),
             shortcuts: ShortcutMap::default(),
             muted: false,
+            volume_pct: 100.0,
+            audio_track_count: 0,
+            selected_audio_track: None,
+            subtitle_track_count: 0,
+            selected_subtitle_track: None,
+            is_scrubbing: false,
             peak_hold_l_db: METER_FLOOR_DB,
             peak_hold_r_db: METER_FLOOR_DB,
             timeline_layer: TimelineLayer::Both,
@@ -285,6 +297,34 @@ impl MpvPreviewView {
 
     pub fn set_shortcuts(&mut self, shortcuts: ShortcutMap) {
         self.shortcuts = shortcuts;
+    }
+
+    pub fn sync_adjustments(&self, adjustments: Option<&MediaAdjustments>) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let default_adj = MediaAdjustments::default();
+            guard.apply_media_adjustments(adjustments.unwrap_or(&default_adj));
+        }
+    }
+
+    pub fn set_track_counts(
+        &mut self,
+        audio_tracks: usize,
+        subtitle_tracks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.audio_track_count = audio_tracks;
+        self.subtitle_track_count = subtitle_tracks;
+        self.selected_audio_track = None;
+        self.selected_subtitle_track = None;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_audio_track(None);
+            let _ = guard.set_subtitle_track(None);
+        }
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -627,6 +667,118 @@ impl MpvPreviewView {
         cx.notify();
     }
 
+    fn adjust_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.volume_pct = (self.volume_pct + delta).clamp(0.0, 150.0);
+        if self.muted && self.volume_pct > 0.0 {
+            self.muted = false;
+        }
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_muted(self.muted);
+            let _ = guard.set_volume(self.volume_pct);
+        }
+        cx.notify();
+    }
+
+    fn cycle_audio_track(&mut self, cx: &mut Context<Self>) {
+        if self.audio_track_count <= 1 {
+            return;
+        }
+        let next = match self.selected_audio_track {
+            None => Some(1),
+            Some(n) if n < self.audio_track_count => Some(n + 1),
+            _ => None,
+        };
+        self.selected_audio_track = next;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_audio_track(next);
+        }
+        cx.notify();
+    }
+
+    fn cycle_subtitle_track(&mut self, cx: &mut Context<Self>) {
+        if self.subtitle_track_count == 0 {
+            return;
+        }
+        let next = match self.selected_subtitle_track {
+            None => Some(1),
+            Some(n) if n < self.subtitle_track_count => Some(n + 1),
+            _ => None,
+        };
+        self.selected_subtitle_track = next;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_subtitle_track(next);
+        }
+        cx.notify();
+    }
+
+    fn nudge_crop(&mut self, dx: f64, dy: f64, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        let Some(mut crop) = self.crop.clone() else {
+            return;
+        };
+        crop.x = (crop.x + dx).clamp(0.0, (1.0 - crop.width).max(0.0));
+        crop.y = (crop.y + dy).clamp(0.0, (1.0 - crop.height).max(0.0));
+        let next = Some(crop);
+        self.crop = next.clone();
+        cx.emit(MpvPreviewEvent::CropChanged {
+            item_id,
+            crop: next,
+        });
+        cx.notify();
+    }
+
+    fn scale_crop(&mut self, factor: f64, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        let Some(mut crop) = self.crop.clone() else {
+            return;
+        };
+        let center_x = crop.x + crop.width * 0.5;
+        let center_y = crop.y + crop.height * 0.5;
+        let max_scale = (1.0 / crop.width.max(0.01)).min(1.0 / crop.height.max(0.01));
+        let applied = factor.clamp(0.2, max_scale);
+        let new_w = (crop.width * applied).clamp(0.1, 1.0);
+        let new_h = (crop.height * applied).clamp(0.1, 1.0);
+        crop.width = new_w;
+        crop.height = new_h;
+        crop.x = (center_x - new_w * 0.5).clamp(0.0, (1.0 - new_w).max(0.0));
+        crop.y = (center_y - new_h * 0.5).clamp(0.0, (1.0 - new_h).max(0.0));
+        let next = if crop.is_full_frame() { None } else { Some(crop) };
+        self.crop = next.clone();
+        cx.emit(MpvPreviewEvent::CropChanged {
+            item_id,
+            crop: next,
+        });
+        cx.notify();
+    }
+
+    fn center_crop(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        let Some(mut crop) = self.crop.clone() else {
+            return;
+        };
+        crop.x = ((1.0 - crop.width) * 0.5).max(0.0);
+        crop.y = ((1.0 - crop.height) * 0.5).max(0.0);
+        let next = Some(crop);
+        self.crop = next.clone();
+        cx.emit(MpvPreviewEvent::CropChanged {
+            item_id,
+            crop: next,
+        });
+        cx.notify();
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let alt = event.keystroke.modifiers.alt;
@@ -729,7 +881,10 @@ impl MpvPreviewView {
                         || view.state.reverse != state.reverse
                         || (view.state.duration - state.duration).abs() > 0.05;
                     view.state = state;
+                    let mut peak_changed = false;
                     if let Some(meter) = &view.audio_meter {
+                        let prev_l = view.peak_hold_l_db;
+                        let prev_r = view.peak_hold_r_db;
                         let sample = if !view.state.paused {
                             meter.sample_at(view.state.position).unwrap_or_default()
                         } else {
@@ -739,11 +894,13 @@ impl MpvPreviewView {
                             (view.peak_hold_l_db - 0.6).max(sample.left_peak_db).max(METER_FLOOR_DB);
                         view.peak_hold_r_db =
                             (view.peak_hold_r_db - 0.6).max(sample.right_peak_db).max(METER_FLOOR_DB);
+                        peak_changed = (prev_l - view.peak_hold_l_db).abs() > 0.05
+                            || (prev_r - view.peak_hold_r_db).abs() > 0.05;
                     }
                     if let Some(img) = maybe_frame {
                         view.current_frame = Some(img);
                     }
-                    if changed {
+                    if changed || peak_changed {
                         cx.notify();
                     }
                 });
@@ -1099,15 +1256,47 @@ impl Render for MpvPreviewView {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            this.focus_handle.focus(window, cx);
-                            let bounds = timeline_bounds_click.get();
-                            let w = f32::from(bounds.size.width).max(1.0);
-                            let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
-                                .clamp(0.0, w);
-                            let frac = (rel_x / w) as f64;
-                            let target = frac * this.state.duration.max(0.0);
-                            this.seek_absolute(target, cx);
+                        cx.listener({
+                            let bounds_cell = timeline_bounds_click.clone();
+                            move |this, ev: &MouseDownEvent, window, cx| {
+                                this.focus_handle.focus(window, cx);
+                                this.is_scrubbing = true;
+                                let bounds = bounds_cell.get();
+                                let w = f32::from(bounds.size.width).max(1.0);
+                                let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
+                                    .clamp(0.0, w);
+                                let frac = (rel_x / w) as f64;
+                                let target = frac * this.state.duration.max(0.0);
+                                this.seek_absolute(target, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        if !this.is_scrubbing {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.is_scrubbing = false;
+                            return;
+                        }
+                        let bounds = timeline_bounds_click.get();
+                        let w = f32::from(bounds.size.width).max(1.0);
+                        let rel_x =
+                            (f32::from(ev.position.x) - f32::from(bounds.origin.x)).clamp(0.0, w);
+                        let frac = (rel_x / w) as f64;
+                        let target = frac * this.state.duration.max(0.0);
+                        this.seek_absolute(target, cx);
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.is_scrubbing = false;
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.is_scrubbing = false;
                         }),
                     )
                     // Background filmstrip image
@@ -1296,6 +1485,67 @@ impl Render for MpvPreviewView {
                                     .child(format!("{pos_str} / {dur_str}")),
                             )
                             .child(
+                                Button::new("mpv-mute")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if self.muted {
+                                        "🔇"
+                                    } else {
+                                        "🔊"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_mute(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-vol-dn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("−")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_volume(-10.0, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mpv-vol-up")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("+")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.adjust_volume(10.0, cx);
+                                    })),
+                            )
+                            .when(self.audio_track_count > 1, |el| {
+                                let label = match self.selected_audio_track {
+                                    None => format!("A:Auto/{}", self.audio_track_count),
+                                    Some(n) => format!("A:{n}/{}", self.audio_track_count),
+                                };
+                                el.child(
+                                    Button::new("mpv-audio-track")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cycle_audio_track(cx);
+                                        })),
+                                )
+                            })
+                            .when(self.subtitle_track_count > 0, |el| {
+                                let label = match self.selected_subtitle_track {
+                                    None => "Sub:Off".to_string(),
+                                    Some(n) => format!("Sub:{n}/{}", self.subtitle_track_count),
+                                };
+                                el.child(
+                                    Button::new("mpv-sub-track")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cycle_subtitle_track(cx);
+                                        })),
+                                )
+                            })
+                            .child(
                                 Button::new("mpv-timeline-layer")
                                     .ghost()
                                     .xsmall()
@@ -1446,7 +1696,58 @@ impl Render for MpvPreviewView {
                         btn.on_click(cx.listener(move |this, _, _, cx| {
                             this.select_crop_aspect(aspect, cx);
                         }))
-                    })),
+                    }))
+                    .when(self.crop.as_ref().is_some_and(|c| !c.is_full_frame()), |el| {
+                        el.child(
+                            Button::new("crop-left")
+                                .ghost()
+                                .xsmall()
+                                .label("◀")
+                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(-0.025, 0.0, cx))),
+                        )
+                        .child(
+                            Button::new("crop-right")
+                                .ghost()
+                                .xsmall()
+                                .label("▶")
+                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(0.025, 0.0, cx))),
+                        )
+                        .child(
+                            Button::new("crop-up")
+                                .ghost()
+                                .xsmall()
+                                .label("▲")
+                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(0.0, -0.025, cx))),
+                        )
+                        .child(
+                            Button::new("crop-down")
+                                .ghost()
+                                .xsmall()
+                                .label("▼")
+                                .on_click(cx.listener(|this, _, _, cx| this.nudge_crop(0.0, 0.025, cx))),
+                        )
+                        .child(
+                            Button::new("crop-shrink")
+                                .ghost()
+                                .xsmall()
+                                .label("−")
+                                .on_click(cx.listener(|this, _, _, cx| this.scale_crop(0.92, cx))),
+                        )
+                        .child(
+                            Button::new("crop-grow")
+                                .ghost()
+                                .xsmall()
+                                .label("+")
+                                .on_click(cx.listener(|this, _, _, cx| this.scale_crop(1.08, cx))),
+                        )
+                        .child(
+                            Button::new("crop-center")
+                                .ghost()
+                                .xsmall()
+                                .label("Center")
+                                .on_click(cx.listener(|this, _, _, cx| this.center_crop(cx))),
+                        )
+                    }),
             )
     }
 }

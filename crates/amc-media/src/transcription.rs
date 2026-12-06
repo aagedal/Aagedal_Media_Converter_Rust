@@ -1,7 +1,7 @@
 use crate::analytics::ffmpeg_supports_filter;
 use crate::binaries::resolve_silero_vad_model;
 use crate::converter::CancelFlag;
-use crate::wav2vec2::{align_segments_with_wav2vec2, find_local_wav2vec2_model};
+use crate::wav2vec2::find_local_wav2vec2_model;
 use amc_core::{
     SubtitleSrtMethod, SubtitleSrtOwnershipLedger, TranscriptFormat, TranscriptSegment,
     WhisperConfig, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args_with_vad,
@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use thiserror::Error;
 
@@ -261,20 +261,8 @@ where
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let child_id = child.id();
-        let cancel_watch = Arc::clone(&cancel);
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_watch = Arc::clone(&finished);
-
-        let watchdog = thread::spawn(move || {
-            while !finished_watch.load(Ordering::Relaxed) {
-                if cancel_watch.load(Ordering::Relaxed) {
-                    terminate_pid(child_id);
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(60));
-            }
-        });
+        let (finished, watchdog) =
+            crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
 
         let stdout = child.stdout.take();
         let stdout_handle = thread::spawn(move || {
@@ -369,20 +357,8 @@ where
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let child_id = child.id();
-        let cancel_watch = Arc::clone(&cancel);
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_watch = Arc::clone(&finished);
-
-        let watchdog = thread::spawn(move || {
-            while !finished_watch.load(Ordering::Relaxed) {
-                if cancel_watch.load(Ordering::Relaxed) {
-                    terminate_pid(child_id);
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(60));
-            }
-        });
+        let (finished, watchdog) =
+            crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
 
         let mut stderr_tail = Vec::new();
         if let Some(err) = child.stderr.take() {
@@ -442,10 +418,11 @@ where
         && !segments.is_empty()
         && let Some(w2v_dir) = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref())
     {
-        match align_segments_with_wav2vec2(
+        match crate::wav2vec2::align_segments_with_wav2vec2_track(
             ffmpeg_path,
             &w2v_dir,
             input,
+            config.audio_stream_index,
             &mut segments,
             cancel.clone(),
             |frac, stage| {
@@ -459,15 +436,16 @@ where
             Err(crate::wav2vec2::Wav2Vec2Error::Cancelled) => {
                 return Err(TranscriptionError::Cancelled);
             }
-            Err(_) => {
-                // Keep Whisper timestamps if wav2vec2 alignment fails on an unsupported model/audio
+            Err(err) => {
+                eprintln!("[amc-media] wav2vec2 alignment skipped (keeping Whisper timings): {err}");
             }
         }
     }
 
     // Publish normalized SRT atomically with ownership tracking so external/user-edited SRTs are preserved.
+    let max_line_len = config.max_line_length.clamp(16, 120);
     let srt_content = if !segments.is_empty() {
-        format_srt_wrapped(&segments, Some(&config.language), 42)
+        format_srt_wrapped(&segments, Some(&config.language), max_line_len)
     } else {
         raw_srt
     };
@@ -484,7 +462,10 @@ where
         TranscriptFormat::Srt => srt_path.clone(),
         TranscriptFormat::Vtt => {
             let p = output_dir.join(format!("{stem}.vtt"));
-            std::fs::write(&p, format_vtt_wrapped(&segments, Some(&config.language), 42))?;
+            std::fs::write(
+                &p,
+                format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
+            )?;
             p
         }
         TranscriptFormat::Txt => {
@@ -514,6 +495,48 @@ where
         vad_used,
         wav2vec2_aligned_words,
     })
+}
+
+/// Counts existing subtitle streams in `video_path` using sibling `ffprobe` (or `ffmpeg -i` fallback)
+/// so `embed_subtitle_into_video` only transcodes & tags the newly appended subtitle stream.
+fn count_existing_subtitle_streams(ffmpeg_path: &Path, video_path: &Path) -> usize {
+    let ffprobe_candidate = ffmpeg_path.with_file_name(if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    });
+    if ffprobe_candidate.is_file()
+        && let Ok(out) = Command::new(&ffprobe_candidate)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "s",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(video_path)
+            .output()
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+    }
+    if let Ok(out) = Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-i"])
+        .arg(video_path)
+        .output()
+    {
+        return String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| l.contains("Stream #0:") && l.contains(": Subtitle:"))
+            .count();
+    }
+    0
 }
 
 /// Container-appropriate FFmpeg subtitle codec for embedding an external `.srt` file.
@@ -580,6 +603,11 @@ pub fn embed_subtitle_into_video(
         uuid::Uuid::new_v4().simple()
     ));
 
+    // Count existing subtitle streams in `video_path` so we only encode & tag the newly appended track
+    // without breaking pre-existing bitmap (PGS/VOBSUB) subtitle tracks.
+    let existing_sub_count = count_existing_subtitle_streams(ffmpeg_path, video_path);
+    let sub_codec_flag = format!("-c:s:{existing_sub_count}");
+
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args([
         "-hide_banner",
@@ -593,7 +621,14 @@ pub fn embed_subtitle_into_video(
     .arg("-i")
     .arg(srt_path)
     .args([
-        "-map", "0", "-map", "1:0", "-c", "copy", "-c:s", sub_codec,
+        "-map",
+        "0",
+        "-map",
+        "1:0",
+        "-c",
+        "copy",
+        &sub_codec_flag,
+        sub_codec,
     ]);
 
     if matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov") {
@@ -603,7 +638,10 @@ pub fn embed_subtitle_into_video(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
     {
-        cmd.args(["-metadata:s:s:0", &format!("language={lang}")]);
+        cmd.args([
+            &format!("-metadata:s:s:{existing_sub_count}"),
+            &format!("language={lang}"),
+        ]);
     }
     cmd.arg(&staged)
         .stdin(Stdio::null())
@@ -641,23 +679,10 @@ pub fn embed_subtitle_into_video(
     Ok(sub_codec)
 }
 
-#[cfg(unix)]
-fn terminate_pid(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGTERM: i32 = 15;
-    unsafe {
-        let _ = kill(pid as i32, SIGTERM);
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_pid(_pid: u32) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use crate::binaries::MediaBinaries;
     use crate::probe::probe_file;
 

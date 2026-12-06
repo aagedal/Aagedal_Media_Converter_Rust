@@ -632,19 +632,33 @@ pub fn extract_f32_mono_16k(
     input: &Path,
     cancel: CancelFlag,
 ) -> Result<Vec<f32>, Wav2Vec2Error> {
+    extract_f32_mono_16k_track(ffmpeg_path, input, None, cancel)
+}
+
+/// Extracts raw 16 kHz mono f32le PCM samples from an optional audio track (`0:a:<idx>`).
+pub fn extract_f32_mono_16k_track(
+    ffmpeg_path: &Path,
+    input: &Path,
+    audio_stream_index: Option<usize>,
+    cancel: CancelFlag,
+) -> Result<Vec<f32>, Wav2Vec2Error> {
     use std::io::Read as _;
     if cancel.load(Ordering::Relaxed) {
         return Err(Wav2Vec2Error::Cancelled);
     }
-    let mut child = Command::new(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-        ])
-        .arg(input)
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+    ])
+    .arg(input);
+    if let Some(idx) = audio_stream_index {
+        cmd.args(["-map", &format!("0:a:{idx}")]);
+    }
+    let mut child = cmd
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -660,19 +674,8 @@ pub fn extract_f32_mono_16k(
         buf
     });
 
-    let child_id = child.id();
-    let cancel_watch = std::sync::Arc::clone(&cancel);
-    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let finished_watch = std::sync::Arc::clone(&finished);
-    let watchdog = std::thread::spawn(move || {
-        while !finished_watch.load(Ordering::Acquire) {
-            if cancel_watch.load(Ordering::Relaxed) {
-                crate::converter::terminate_pid(child_id);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    });
+    let (finished, watchdog) =
+        crate::converter::spawn_cancel_watchdog(child.id(), std::sync::Arc::clone(&cancel));
 
     let mut samples = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
@@ -738,6 +741,30 @@ pub fn align_segments_with_wav2vec2<F>(
     audio_input: &Path,
     segments: &mut [TranscriptSegment],
     cancel: CancelFlag,
+    on_progress: F,
+) -> Result<usize, Wav2Vec2Error>
+where
+    F: FnMut(f64, String),
+{
+    align_segments_with_wav2vec2_track(
+        ffmpeg_path,
+        model_dir,
+        audio_input,
+        None,
+        segments,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Performs wav2vec2 CTC forced alignment against a specific audio stream (`0:a:<idx>`).
+pub fn align_segments_with_wav2vec2_track<F>(
+    ffmpeg_path: &Path,
+    model_dir: &Path,
+    audio_input: &Path,
+    audio_stream_index: Option<usize>,
+    segments: &mut [TranscriptSegment],
+    cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<usize, Wav2Vec2Error>
 where
@@ -750,7 +777,8 @@ where
     let model = Wav2Vec2ForCtc::load_from_dir(model_dir)?;
 
     on_progress(0.15, "Decoding 16 kHz mono audio for alignment…".to_string());
-    let samples = extract_f32_mono_16k(ffmpeg_path, audio_input, cancel.clone())?;
+    let samples =
+        extract_f32_mono_16k_track(ffmpeg_path, audio_input, audio_stream_index, cancel.clone())?;
     if samples.is_empty() {
         return Ok(0);
     }

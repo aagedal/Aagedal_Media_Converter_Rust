@@ -343,6 +343,9 @@ where
         buf
     });
 
+    let (finished, watchdog) =
+        crate::converter::spawn_cancel_watchdog(child.id(), std::sync::Arc::clone(&cancel));
+
     if let Some(out) = stdout {
         let mut reader = BufReader::new(out);
         let mut buf = [0u8; 256];
@@ -353,9 +356,7 @@ where
             }
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
-                let _ = child.wait();
-                let _ = stderr_handle.join();
-                return Err(MergeError::Conversion(ConversionError::Cancelled));
+                break;
             }
             for &b in &buf[..n] {
                 if b == b'\r' || b == b'\n' {
@@ -370,6 +371,11 @@ where
         }
     }
 
+    finished.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+    }
     let status = child.wait()?;
     let _ = stderr_handle.join();
     if cancel.load(Ordering::Relaxed) {

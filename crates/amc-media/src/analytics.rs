@@ -270,23 +270,29 @@ pub fn measure_video_quality_extended(
         ssimulacra2_frames: None,
     };
 
-    if include_ssimulacra2
-        && let Some(s2_bin) = ssimulacra2_path
-        && let Ok(scores) = measure_ssimulacra2_frames(
+    if include_ssimulacra2 && let Some(s2_bin) = ssimulacra2_path {
+        match measure_ssimulacra2_frames(
             ffmpeg_path,
             s2_bin,
             reference,
             distorted,
             ssimulacra2_max_frames.clamp(1, 120),
             cancel,
-        )
-        && let Some((mean, min, p5, max)) = summarize_ssimulacra2_scores(&scores)
-    {
-        metrics.ssimulacra2 = Some(mean);
-        metrics.ssimulacra2_min = Some(min);
-        metrics.ssimulacra2_p5 = Some(p5);
-        metrics.ssimulacra2_max = Some(max);
-        metrics.ssimulacra2_frames = Some(scores.len());
+        ) {
+            Ok(scores) => {
+                if let Some((mean, min, p5, max)) = summarize_ssimulacra2_scores(&scores) {
+                    metrics.ssimulacra2 = Some(mean);
+                    metrics.ssimulacra2_min = Some(min);
+                    metrics.ssimulacra2_p5 = Some(p5);
+                    metrics.ssimulacra2_max = Some(max);
+                    metrics.ssimulacra2_frames = Some(scores.len());
+                }
+            }
+            Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
+            Err(err) => {
+                eprintln!("[amc-media] SSIMULACRA2 frame measurement skipped: {err}");
+            }
+        }
     }
 
     if !metrics.has_any() {

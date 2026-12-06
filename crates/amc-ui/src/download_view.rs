@@ -127,6 +127,16 @@ impl DownloadView {
                 this.start_download_from_input(window, cx);
             }
         });
+        let sub_clip_start = cx.subscribe_in(&clip_start_input, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_clip_end = cx.subscribe_in(&clip_end_input, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
 
         Self {
             binaries,
@@ -149,7 +159,7 @@ impl DownloadView {
             _schedule_guard: None,
             _schedule_task: None,
             notice: None,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, sub_clip_start, sub_clip_end],
         }
     }
 
@@ -924,6 +934,23 @@ impl Render for DownloadView {
                             .items_center()
                             .flex_wrap()
                             .gap_2()
+                            .when(self.binaries.yt_dlp_rs.is_some(), |el| {
+                                let prefer = self.prefer_ytdlp_rs;
+                                el.child(
+                                    Button::new("dl-engine-toggle")
+                                        .xsmall()
+                                        .outline()
+                                        .label(if prefer {
+                                            "Engine: Smart (yt-dlp-rs)"
+                                        } else {
+                                            "Engine: Classic (yt-dlp)"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.prefer_ytdlp_rs = !this.prefer_ytdlp_rs;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(div().text_xs().text_color(muted).child("Browser Cookies:"))
                             .children(YtDlpCookieSource::ALL.iter().copied().map(|src| {
                                 let b = Button::new(SharedString::from(format!("dlck-{src:?}")))
@@ -1218,11 +1245,20 @@ impl Render for DownloadView {
                                                             ))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    let opts = match this.current_download_options(cx) {
+                                                                        Ok(o) => o,
+                                                                        Err(msg) => {
+                                                                            this.notice = Some(msg);
+                                                                            cx.notify();
+                                                                            return;
+                                                                        }
+                                                                    };
                                                                     let q = this.quality;
                                                                     for u in &all_urls {
-                                                                        this.start_download_url(
+                                                                        this.start_download_url_with_options(
                                                                             u.clone(),
                                                                             q,
+                                                                            opts.clone(),
                                                                             cx,
                                                                         );
                                                                     }
@@ -1240,10 +1276,19 @@ impl Render for DownloadView {
                                                             .label("Download Now")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    let opts = match this.current_download_options(cx) {
+                                                                        Ok(o) => o,
+                                                                        Err(msg) => {
+                                                                            this.notice = Some(msg);
+                                                                            cx.notify();
+                                                                            return;
+                                                                        }
+                                                                    };
                                                                     let q = this.quality;
-                                                                    this.start_download_url(
+                                                                    this.start_download_url_with_options(
                                                                         info_url.clone(),
                                                                         q,
+                                                                        opts,
                                                                         cx,
                                                                     );
                                                                     this.inspect_result = None;
@@ -1312,10 +1357,19 @@ impl Render for DownloadView {
                                                             .label("Download")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    let opts = match this.current_download_options(cx) {
+                                                                        Ok(o) => o,
+                                                                        Err(msg) => {
+                                                                            this.notice = Some(msg);
+                                                                            cx.notify();
+                                                                            return;
+                                                                        }
+                                                                    };
                                                                     let q = this.quality;
-                                                                    this.start_download_url(
+                                                                    this.start_download_url_with_options(
                                                                         entry_url.clone(),
                                                                         q,
+                                                                        opts,
                                                                         cx,
                                                                     );
                                                                 },

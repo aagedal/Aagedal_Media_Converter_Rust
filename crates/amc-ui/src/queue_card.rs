@@ -476,6 +476,8 @@ pub fn render_queue_card(
                             div()
                                 .flex()
                                 .items_center()
+                                .flex_wrap()
+                                .justify_end()
                                 .gap_1()
                                 .when_some(preset_override_badge, |el, label| {
                                     el.child(

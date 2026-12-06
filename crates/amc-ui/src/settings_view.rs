@@ -129,6 +129,13 @@ pub struct SettingsView {
     versions: ToolVersions,
     tool_diagnostics: Vec<ToolDiagnostic>,
     model_diagnostics: Vec<ModelDiagnostic>,
+    cached_preview_cache_bytes: u64,
+    cached_capture_caps: Option<CaptureCapabilities>,
+    cached_w2v_model: Option<PathBuf>,
+    cached_silero_size_kb: Option<u64>,
+    pending_sync_inputs: bool,
+    confirm_reset_all: bool,
+    confirm_cleanup_outputs: bool,
     active_slot: usize,
     syncing_inputs: bool,
     watch_warning: Option<String>,
@@ -144,6 +151,10 @@ pub struct SettingsView {
     mcp_test_running: bool,
     filename_template_input: Entity<InputState>,
     output_subfolder_input: Entity<InputState>,
+    comment_date_prefix_input: Entity<InputState>,
+    comment_separator_input: Entity<InputState>,
+    pkg_issuer_input: Entity<InputState>,
+    pkg_annotation_input: Entity<InputState>,
     custom_name_input: Entity<InputState>,
     custom_suffix_input: Entity<InputState>,
     custom_ext_input: Entity<InputState>,
@@ -178,6 +189,30 @@ impl SettingsView {
                 window,
                 cx,
             );
+            s
+        });
+        let comment_date_prefix_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Date: ");
+            s.set_value(
+                settings.comment_settings.date_tag_prefix.clone(),
+                window,
+                cx,
+            );
+            s
+        });
+        let comment_separator_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(" | ");
+            s.set_value(settings.comment_settings.separator.clone(), window, cx);
+            s
+        });
+        let pkg_issuer_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Aagedal Media Converter");
+            s.set_value(settings.package_metadata.issuer.clone(), window, cx);
+            s
+        });
+        let pkg_annotation_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Optional package annotation");
+            s.set_value(settings.package_metadata.annotation.clone(), window, cx);
             s
         });
 
@@ -260,6 +295,59 @@ impl SettingsView {
                 if matches!(event, InputEvent::Change) {
                     this.settings.output_destination.custom_subfolder_name =
                         state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_comment_prefix = cx.subscribe_in(
+            &comment_date_prefix_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.settings.comment_settings.date_tag_prefix =
+                        state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_comment_sep = cx.subscribe_in(
+            &comment_separator_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.settings.comment_settings.separator = state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_pkg_issuer = cx.subscribe_in(
+            &pkg_issuer_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.settings.package_metadata.issuer = state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_pkg_ann = cx.subscribe_in(
+            &pkg_annotation_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.settings.package_metadata.annotation = state.read(cx).value().to_string();
                     this.commit(cx);
                 }
             },
@@ -354,6 +442,13 @@ impl SettingsView {
             versions: ToolVersions::default(),
             tool_diagnostics: Vec::new(),
             model_diagnostics: Vec::new(),
+            cached_preview_cache_bytes: 0,
+            cached_capture_caps: None,
+            cached_w2v_model: None,
+            cached_silero_size_kb: None,
+            pending_sync_inputs: false,
+            confirm_reset_all: false,
+            confirm_cleanup_outputs: false,
             active_slot: 0,
             syncing_inputs: false,
             watch_warning: None,
@@ -369,6 +464,10 @@ impl SettingsView {
             mcp_test_running: false,
             filename_template_input,
             output_subfolder_input,
+            comment_date_prefix_input,
+            comment_separator_input,
+            pkg_issuer_input,
+            pkg_annotation_input,
             custom_name_input,
             custom_suffix_input,
             custom_ext_input,
@@ -381,6 +480,10 @@ impl SettingsView {
             _subscriptions: vec![
                 sub_tpl,
                 sub_out_sub,
+                sub_comment_prefix,
+                sub_comment_sep,
+                sub_pkg_issuer,
+                sub_pkg_ann,
                 sub_name,
                 sub_suffix,
                 sub_ext,
@@ -423,6 +526,18 @@ impl SettingsView {
         self.output_subfolder_input.update(cx, |i, cx| {
             i.set_value(sub_name, window, cx);
         });
+        let c_prefix = self.settings.comment_settings.date_tag_prefix.clone();
+        self.comment_date_prefix_input
+            .update(cx, |i, cx| i.set_value(c_prefix, window, cx));
+        let c_sep = self.settings.comment_settings.separator.clone();
+        self.comment_separator_input
+            .update(cx, |i, cx| i.set_value(c_sep, window, cx));
+        let p_issuer = self.settings.package_metadata.issuer.clone();
+        self.pkg_issuer_input
+            .update(cx, |i, cx| i.set_value(p_issuer, window, cx));
+        let p_ann = self.settings.package_metadata.annotation.clone();
+        self.pkg_annotation_input
+            .update(cx, |i, cx| i.set_value(p_ann, window, cx));
         let loud = &self.settings.preset_options.loudness;
         let lufs_s = format!("{:.1}", loud.target_lufs);
         let lra_s = format!("{:.1}", loud.target_lra);
@@ -487,7 +602,7 @@ impl SettingsView {
         let bins = self.binaries.clone();
         let settings_snap = self.settings.clone();
         cx.spawn(async move |this, cx| {
-            let (versions, tool_diags, model_diags) = cx
+            let (versions, tool_diags, model_diags, cache_bytes, cap_caps, w2v_model, silero_kb) = cx
                 .background_executor()
                 .spawn(async move {
                     let ffmpeg_caps = bins
@@ -507,6 +622,15 @@ impl SettingsView {
                             .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
                     let tool_diags = run_tool_diagnostics(&bins);
                     let model_diags = run_model_diagnostics(&settings_snap, &bins);
+                    let cache_bytes = amc_media::measure_preview_cache_bytes();
+                    let cap_caps = CaptureCapabilities::discover(&bins);
+                    let w2v_model =
+                        find_local_wav2vec2_model(settings_snap.wav2vec2_model_dir.as_deref());
+                    let silero_kb = bins
+                        .silero_vad
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.len() / 1024);
                     let diag_detail = |id: &str| -> Option<String> {
                         tool_diags
                             .iter()
@@ -541,7 +665,15 @@ impl SettingsView {
                         ffmpeg_vmaf_ok,
                         ffmpeg_caps,
                     };
-                    (versions, tool_diags, model_diags)
+                    (
+                        versions,
+                        tool_diags,
+                        model_diags,
+                        cache_bytes,
+                        cap_caps,
+                        w2v_model,
+                        silero_kb,
+                    )
                 })
                 .await;
 
@@ -549,6 +681,10 @@ impl SettingsView {
                 view.versions = versions;
                 view.tool_diagnostics = tool_diags;
                 view.model_diagnostics = model_diags;
+                view.cached_preview_cache_bytes = cache_bytes;
+                view.cached_capture_caps = Some(cap_caps);
+                view.cached_w2v_model = w2v_model;
+                view.cached_silero_size_kb = silero_kb;
                 cx.notify();
             });
         })
@@ -1059,7 +1195,7 @@ impl SettingsView {
                                 })
                         })
                         .child({
-                            let current_kind = self.settings.package_metadata.dcp_content_kind.clone();
+                            let dcp_kind = self.settings.package_metadata.dcp_content_kind.clone();
                             div()
                                 .flex()
                                 .items_center()
@@ -1069,34 +1205,123 @@ impl SettingsView {
                                     div()
                                         .text_xs()
                                         .text_color(muted)
-                                        .child("DCP/IMF Default Kind:"),
+                                        .child("DCP Kind:"),
                                 )
                                 .children(PackageMetadataSettings::CONTENT_KINDS.iter().map(|&kind| {
-                                    let active = current_kind == kind;
-                                    let b = Button::new(SharedString::from(format!("s-pkg-kind-{kind}")))
+                                    let active = dcp_kind == kind;
+                                    let b = Button::new(SharedString::from(format!("s-dcp-kind-{kind}")))
                                         .xsmall()
                                         .label(kind);
                                     let b = if active { b.primary() } else { b.ghost() };
                                     b.on_click(cx.listener(move |this, _, _, cx| {
                                         this.settings.package_metadata.dcp_content_kind = kind.to_string();
+                                        this.commit(cx);
+                                    }))
+                                }))
+                        })
+                        .child({
+                            let imf_kind = self.settings.package_metadata.imf_content_kind.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("IMF Kind:"),
+                                )
+                                .children(PackageMetadataSettings::CONTENT_KINDS.iter().map(|&kind| {
+                                    let active = imf_kind == kind;
+                                    let b = Button::new(SharedString::from(format!("s-imf-kind-{kind}")))
+                                        .xsmall()
+                                        .label(kind);
+                                    let b = if active { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
                                         this.settings.package_metadata.imf_content_kind = kind.to_string();
                                         this.commit(cx);
                                     }))
                                 }))
-                        }),
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(190.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("DCP/IMF Issuer:"),
+                                        )
+                                        .child(Input::new(&self.pkg_issuer_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(220.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Package Annotation:"),
+                                        )
+                                        .child(Input::new(&self.pkg_annotation_input).small()),
+                                ),
+                        ),
                 )
                 .child(
-                    Button::new("s-reset-all")
-                        .ghost()
-                        .xsmall()
-                        .label("Reset All Settings to Defaults")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings = AppSettings::default();
-                            this.watch_warning = None;
-                            this.sync_inputs_from_settings(window, cx);
-                            this.load_slot_into_inputs(0, window, cx);
-                            this.commit_and_redetect(cx);
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("s-reset-all")
+                                .ghost()
+                                .xsmall()
+                                .label(if self.confirm_reset_all {
+                                    "Click Again to Confirm Reset All Settings"
+                                } else {
+                                    "Reset All Settings to Defaults"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.confirm_reset_all {
+                                        this.confirm_reset_all = true;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.confirm_reset_all = false;
+                                    this.settings = AppSettings::default();
+                                    this.watch_warning = None;
+                                    this.sync_inputs_from_settings(window, cx);
+                                    this.load_slot_into_inputs(0, window, cx);
+                                    this.settings_notice =
+                                        Some("All settings reset to defaults.".to_string());
+                                    this.commit_and_redetect(cx);
+                                })),
+                        )
+                        .when(self.confirm_reset_all, |el| {
+                            el.child(
+                                Button::new("s-reset-all-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_reset_all = false;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
                 .into_any_element(),
             cx,
@@ -1503,7 +1728,7 @@ impl SettingsView {
         );
 
         let cache_policy = self.settings.preview_cache_policy;
-        let cache_bytes = amc_media::measure_preview_cache_bytes();
+        let cache_bytes = self.cached_preview_cache_bytes;
         let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
         let cache_and_comments_card = self.section_box(
             "Preview Cache & Comment Date Tags",
@@ -1567,14 +1792,27 @@ impl SettingsView {
                                 .ghost()
                                 .xsmall()
                                 .label("Clear Preview Cache Now")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let rep = amc_media::clear_preview_cache();
-                                    this.settings_notice = Some(format!(
-                                        "Cleared {} cached file(s) ({} reclaimed).",
-                                        rep.removed_files,
-                                        amc_core::format_bytes(rep.reclaimed_bytes)
-                                    ));
-                                    cx.notify();
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.spawn(async move |this, cx| {
+                                        let (rep, remaining) = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let rep = amc_media::clear_preview_cache();
+                                                let rem = amc_media::measure_preview_cache_bytes();
+                                                (rep, rem)
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |view, cx| {
+                                            view.cached_preview_cache_bytes = remaining;
+                                            view.settings_notice = Some(format!(
+                                                "Cleared {} cached file(s) ({} reclaimed).",
+                                                rep.removed_files,
+                                                amc_core::format_bytes(rep.reclaimed_bytes)
+                                            ));
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
                                 })),
                         ),
                 )
@@ -1605,13 +1843,29 @@ impl SettingsView {
                         })
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!(
-                                    "Prefix: \"{}\" · Separator: \"{}\"",
-                                    self.settings.comment_settings.date_tag_prefix,
-                                    self.settings.comment_settings.separator
-                                )),
+                                .w(px(140.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Prefix:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_date_prefix_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Sep:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_separator_input).small()),
+                                ),
                         ),
                 )
                 .into_any_element(),
@@ -1622,6 +1876,20 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_3()
+            .when_some(self.settings_notice.clone(), |el, note| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(0x16a34a22))
+                        .border_1()
+                        .border_color(rgba(0x22c55e55))
+                        .text_xs()
+                        .text_color(rgb(0x86efac))
+                        .child(note),
+                )
+            })
             .child(folders_card)
             .child(default_preset_card)
             .child(naming_card)
@@ -2266,6 +2534,48 @@ impl SettingsView {
                     cx,
                 ))
                 .child(self.pill_row(
+                    "Waveform Gradient",
+                    std::iter::once(None)
+                        .chain(WaveformColor::ALL.iter().copied().map(Some))
+                        .map(|gc| {
+                            let active = opts.waveform_gradient_color == gc;
+                            let lbl = gc.map(|c| c.label()).unwrap_or("Solid");
+                            let b = Button::new(SharedString::from(format!("sp-wfg-{gc:?}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_gradient_color = gc;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Waveform Alpha",
+                    [(false, "Dark MP4"), (true, "Transparent ProRes 4444")]
+                        .into_iter()
+                        .map(|(alpha, lbl)| {
+                            let b = Button::new(SharedString::from(format!("sp-wfa-{alpha}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if opts.waveform_transparent == alpha {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_transparent = alpha;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
                     "Image Sequence",
                     ImageSequenceFormat::ALL
                         .iter()
@@ -2679,12 +2989,19 @@ impl SettingsView {
                 })
                 .await;
             if let Some(path) = picked {
-                let res = std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|raw| AppSettings::import_snapshot(&raw));
+                let path_bg = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::fs::read_to_string(&path_bg)
+                            .map_err(|e| e.to_string())
+                            .and_then(|raw| AppSettings::import_snapshot(&raw))
+                    })
+                    .await;
                 let _ = this.update(cx, |view, cx| match res {
                     Ok(restored) => {
                         view.settings = restored;
+                        view.pending_sync_inputs = true;
                         view.settings_notice = Some(format!(
                             "Imported settings backup from {}.",
                             path.display()
@@ -3428,11 +3745,34 @@ impl SettingsView {
                             Button::new("sw-clean-now")
                                 .outline()
                                 .xsmall()
-                                .label("Clean Old Outputs Now")
-                                .on_click(cx.listener(|_, _, _, cx| {
+                                .label(if self.confirm_cleanup_outputs {
+                                    "Click Again to Delete Old Outputs"
+                                } else {
+                                    "Clean Old Outputs Now"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.confirm_cleanup_outputs {
+                                        this.confirm_cleanup_outputs = true;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.confirm_cleanup_outputs = false;
                                     cx.emit(SettingsEvent::CleanupOutputs);
+                                    cx.notify();
                                 })),
-                        ),
+                        )
+                        .when(self.confirm_cleanup_outputs, |el| {
+                            el.child(
+                                Button::new("sw-clean-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_cleanup_outputs = false;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
                 .child(self.pill_row(
                     "Remove Outputs Older Than",
@@ -3676,12 +4016,11 @@ impl SettingsView {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Not found (run media-build --vad-only)".into());
 
-        let w2v_resolved = find_local_wav2vec2_model(self.settings.wav2vec2_model_dir.as_deref());
         let w2v_display = self
             .settings
             .wav2vec2_model_dir
             .as_ref()
-            .or(w2v_resolved.as_ref())
+            .or(self.cached_w2v_model.as_ref())
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| {
                 "Choose a HuggingFace wav2vec2 / MMS folder (config.json, vocab.json, *.safetensors)"
@@ -3992,7 +4331,7 @@ impl SettingsView {
                                     div()
                                         .text_xs()
                                         .font_family(mono)
-                                        .text_color(if w2v_resolved.is_some() {
+                                        .text_color(if self.cached_w2v_model.is_some() {
                                             Hsla::from(rgb(0x86efac))
                                         } else {
                                             muted
@@ -4444,11 +4783,8 @@ impl SettingsView {
                     .as_ref()
                     .map(|p| p.display().to_string()),
                 version: self
-                    .binaries
-                    .silero_vad
-                    .as_ref()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map(|m| format!("{} KB GGML model", m.len() / 1024)),
+                    .cached_silero_size_kb
+                    .map(|kb| format!("{kb} KB GGML model")),
                 override_target: Some(BinaryOverrideTarget::SileroVad),
                 is_overridden: self.settings.silero_vad_model_override.is_some(),
             },
@@ -4456,7 +4792,8 @@ impl SettingsView {
                 id: "wav2vec2",
                 name: "wav2vec2 forced aligner (Candle)",
                 path: Some(
-                    find_local_wav2vec2_model(self.settings.wav2vec2_model_dir.as_deref())
+                    self.cached_w2v_model
+                        .as_ref()
                         .map(|p| format!("Built-in Candle engine · Model: {}", p.display()))
                         .unwrap_or_else(|| {
                             "Built-in Candle engine ready (select model folder in Web, Cloud & Whisper)"
@@ -4528,27 +4865,31 @@ impl SettingsView {
                 is_overridden: self.settings.ssimulacra2_path_override.is_some(),
             },
             {
-                let cap = CaptureCapabilities::discover(&self.binaries);
-                let backend_path = cap
-                    .gpu_screen_recorder
-                    .as_ref()
-                    .or(cap.wl_screenrec.as_ref())
-                    .or(cap.wf_recorder.as_ref())
-                    .or(cap.ffmpeg.as_ref())
-                    .map(|p| p.display().to_string());
-                let helpers = format!(
-                    "Backend: {} · Region (slurp): {} · Preview (grim): {}",
-                    cap.preferred_backend()
-                        .map(|b| b.label())
-                        .unwrap_or("None"),
-                    if cap.slurp.is_some() { "yes" } else { "no" },
-                    if cap.grim.is_some() { "yes" } else { "no" },
-                );
+                let (backend_path, helpers) = if let Some(cap) = &self.cached_capture_caps {
+                    let bp = cap
+                        .gpu_screen_recorder
+                        .as_ref()
+                        .or(cap.wl_screenrec.as_ref())
+                        .or(cap.wf_recorder.as_ref())
+                        .or(cap.ffmpeg.as_ref())
+                        .map(|p| p.display().to_string());
+                    let h = format!(
+                        "Backend: {} · Region (slurp): {} · Preview (grim): {}",
+                        cap.preferred_backend()
+                            .map(|b| b.label())
+                            .unwrap_or("None"),
+                        if cap.slurp.is_some() { "yes" } else { "no" },
+                        if cap.grim.is_some() { "yes" } else { "no" },
+                    );
+                    (bp, Some(h))
+                } else {
+                    (None, Some("Scanning screen capture backends…".to_string()))
+                };
                 ToolRow {
                     id: "screen_capture",
                     name: "Screen Capture backend",
                     path: backend_path,
-                    version: Some(helpers),
+                    version: helpers,
                     override_target: None,
                     is_overridden: false,
                 }
@@ -4901,7 +5242,12 @@ enum FolderTarget {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_sync_inputs {
+            self.pending_sync_inputs = false;
+            self.sync_inputs_from_settings(window, cx);
+            self.load_slot_into_inputs(self.active_slot, window, cx);
+        }
         let fg = cx.theme().foreground;
         let border = cx.theme().border;
 

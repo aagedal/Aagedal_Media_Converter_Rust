@@ -4,8 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::atomic::Ordering;
 use thiserror::Error;
 
 #[derive(Debug, Clone)]
@@ -121,20 +120,8 @@ where
         .stderr(Stdio::piped())
         .spawn()?;
 
-    let child_id = child.id();
-    let cancel_watch = Arc::clone(&cancel);
-    let finished = Arc::new(AtomicBool::new(false));
-    let finished_watch = Arc::clone(&finished);
-
-    let watchdog = thread::spawn(move || {
-        while !finished_watch.load(Ordering::Relaxed) {
-            if cancel_watch.load(Ordering::Relaxed) {
-                terminate_pid(child_id);
-                break;
-            }
-            thread::sleep(std::time::Duration::from_millis(60));
-        }
-    });
+    let (finished, watchdog) =
+        crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
 
     let mut stderr_tail = Vec::new();
     if let Some(err) = child.stderr.take() {
@@ -237,20 +224,6 @@ pub fn import_filezilla_server_to_rclone(
     }
     Ok(server.rclone_remote_name())
 }
-
-#[cfg(unix)]
-fn terminate_pid(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGTERM: i32 = 15;
-    unsafe {
-        let _ = kill(pid as i32, SIGTERM);
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_pid(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {

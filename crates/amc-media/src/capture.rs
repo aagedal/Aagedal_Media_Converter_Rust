@@ -417,6 +417,41 @@ pub fn take_screenshot_to_file(
         ));
     }
 
+    // Full-resolution X11 fallback via FFmpeg x11grab (do not downscale like capture_preview_png).
+    if let (Some(ffmpeg), Some(x11)) = (&caps.ffmpeg, &caps.x11_display) {
+        let (x, y, w, h) = if let Some(r) = region.filter(|r| r.is_valid()) {
+            let n = r.normalized();
+            (n.x, n.y, n.width, n.height)
+        } else {
+            (
+                display.x.max(0),
+                display.y.max(0),
+                display.width.max(320),
+                display.height.max(240),
+            )
+        };
+        let out = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "x11grab",
+                "-video_size",
+                &format!("{w}x{h}"),
+                "-i",
+                &format!("{x11}+{x},{y}"),
+                "-vframes",
+                "1",
+            ])
+            .arg(output_path)
+            .output()?;
+        if out.status.success() && output_path.is_file() {
+            return Ok(output_path.to_path_buf());
+        }
+    }
+
     let png = capture_preview_png(caps, display, region)?;
     std::fs::write(output_path, png)?;
     Ok(output_path.to_path_buf())
@@ -429,11 +464,15 @@ pub struct CaptureCompleted {
     pub size_bytes: u64,
 }
 
-/// Live running screen recording subprocess with graceful `SIGINT` container finalization.
+/// Live running screen recording subprocess with graceful `SIGINT` container finalization,
+/// background stderr draining (prevents pipe buffer deadlock on long captures), and
+/// `GrowingRecordingRegistry` tracking for crash recovery.
 pub struct ScreenCaptureSession {
     child: Child,
+    stderr_handle: Option<std::thread::JoinHandle<String>>,
     output_path: PathBuf,
     started_at: Instant,
+    stopped: bool,
 }
 
 impl ScreenCaptureSession {
@@ -480,17 +519,33 @@ impl ScreenCaptureSession {
             ),
         };
 
-        let child = Command::new(program)
+        let mut child = Command::new(program)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
 
+        let stderr = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let reg_path = crate::system::GrowingRecordingRegistry::default_path();
+        let mut reg = crate::system::GrowingRecordingRegistry::load_from(&reg_path);
+        reg.register(request.output_path.clone());
+        let _ = reg.save_to(&reg_path);
+
         Ok(Self {
             child,
+            stderr_handle: Some(stderr_handle),
             output_path: request.output_path.clone(),
             started_at: Instant::now(),
+            stopped: false,
         })
     }
 
@@ -513,9 +568,17 @@ impl ScreenCaptureSession {
         Ok(self.child.try_wait()?.is_none())
     }
 
+    fn clear_registry(&self) {
+        let reg_path = crate::system::GrowingRecordingRegistry::default_path();
+        let mut reg = crate::system::GrowingRecordingRegistry::load_from(&reg_path);
+        reg.clear(&self.output_path);
+        let _ = reg.save_to(&reg_path);
+    }
+
     /// Gracefully stops the recording (`SIGINT` on Unix so the container header/trailer
     /// is properly finalized) and returns the finished capture metadata.
     pub fn stop(mut self) -> Result<CaptureCompleted, CaptureError> {
+        self.stopped = true;
         let elapsed = self.elapsed_secs();
 
         if self.child.try_wait()?.is_none() {
@@ -546,10 +609,13 @@ impl ScreenCaptureSession {
             }
         }
 
-        let mut stderr_buf = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr_buf);
-        }
+        self.clear_registry();
+
+        let stderr_buf = self
+            .stderr_handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         let size_bytes = std::fs::metadata(&self.output_path)
             .map(|m| m.len())
@@ -560,16 +626,37 @@ impl ScreenCaptureSession {
             let msg = if detail.is_empty() {
                 "Recording exited without producing a video file.".to_string()
             } else {
-                detail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+                detail
+                    .lines()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
             };
             return Err(CaptureError::ProcessFailed(msg));
         }
 
         Ok(CaptureCompleted {
-            output_path: self.output_path,
+            output_path: self.output_path.clone(),
             duration_secs: elapsed,
             size_bytes,
         })
+    }
+}
+
+impl Drop for ScreenCaptureSession {
+    fn drop(&mut self) {
+        if !self.stopped {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            self.clear_registry();
+            let _ = self.stderr_handle.take();
+        }
     }
 }
 

@@ -82,16 +82,25 @@ pub fn parse_bitrate_packets_json(
         return None;
     }
 
-    let origin = min_t.min(0.0);
+    // Preserve non-zero broadcast PTS origins (e.g. TS/MXF starting at 10:00:00)
+    // and widen bucket width when duration exceeds 3,600 buckets so long clips
+    // do not pile all trailing packets into the last bucket.
+    let origin = min_t;
     let duration = (max_t - origin).max(bucket_w);
-    let bucket_count = ((duration / bucket_w).ceil() as usize).clamp(1, 3_600);
+    const MAX_BUCKETS: usize = 3_600;
+    let effective_bucket_w = if (duration / bucket_w).ceil() as usize > MAX_BUCKETS {
+        duration / MAX_BUCKETS as f64
+    } else {
+        bucket_w
+    };
+    let bucket_count = ((duration / effective_bucket_w).ceil() as usize).clamp(1, MAX_BUCKETS);
     let mut bucket_bytes = vec![0u64; bucket_count];
     let mut bucket_keys = vec![0u32; bucket_count];
     let mut total_bytes: u64 = 0;
 
     for (t, bytes, is_key) in &parsed {
         total_bytes = total_bytes.saturating_add(*bytes);
-        let idx = (((*t - origin) / bucket_w).floor() as usize).min(bucket_count - 1);
+        let idx = (((*t - origin) / effective_bucket_w).floor() as usize).min(bucket_count - 1);
         bucket_bytes[idx] = bucket_bytes[idx].saturating_add(*bytes);
         if *is_key {
             bucket_keys[idx] = bucket_keys[idx].saturating_add(1);
@@ -102,11 +111,13 @@ pub fn parse_bitrate_packets_json(
     let mut min_bps = u64::MAX;
     let mut max_bps = 0u64;
     for i in 0..bucket_count {
-        let start = origin + i as f64 * bucket_w;
+        let start = origin + i as f64 * effective_bucket_w;
         let span = if i + 1 == bucket_count {
-            (duration - i as f64 * bucket_w).max(0.1).min(bucket_w)
+            (duration - i as f64 * effective_bucket_w)
+                .max(0.1)
+                .min(effective_bucket_w)
         } else {
-            bucket_w
+            effective_bucket_w
         };
         let bps = ((bucket_bytes[i] as f64 * 8.0) / span).round() as u64;
         if bps < min_bps {
@@ -944,5 +955,26 @@ lavfi.aphasemeter.phase=0.85
         assert!(edl.contains("ResolveColorCyan"));
         let csv = report.export_csv(25.0);
         assert!(csv.contains("Scene Cut"));
+    }
+
+    #[test]
+    fn bitrate_analysis_preserves_nonzero_pts_origin_and_long_durations() {
+        let json = r#"{"packets":[
+            {"pts_time":"36000.0","size":"125000","flags":"K_"},
+            {"pts_time":"36000.5","size":"125000","flags":"__"},
+            {"pts_time":"36001.5","size":"125000","flags":"K_"}
+        ]}"#;
+        let report = parse_bitrate_packets_json(json, 1.0).unwrap();
+        assert!(report.duration_secs < 5.0);
+        assert!(report.average_bps > 1_000_000);
+
+        let long_json = r#"{"packets":[
+            {"pts_time":"0.0","size":"100000","flags":"K_"},
+            {"pts_time":"7200.0","size":"100000","flags":"K_"},
+            {"pts_time":"7201.0","size":"100000","flags":"__"}
+        ]}"#;
+        let long_report = parse_bitrate_packets_json(long_json, 1.0).unwrap();
+        assert!(long_report.buckets.len() <= 3_600);
+        assert!(long_report.max_bps < 1_000_000);
     }
 }
