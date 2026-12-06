@@ -122,6 +122,14 @@ pub fn check_conversion_preflight(
     }
 
     match preset {
+        ExportPreset::Av2 => {
+            if binaries.avmenc.is_none() {
+                return Err(
+                    "AV2 preset requires `avmenc` (install AVM encoder or set its path in Settings → Tools)."
+                        .to_string(),
+                );
+            }
+        }
         ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422 => {
             let requires_bmx = !matches!(
                 options.mxf_wrapper,
@@ -308,6 +316,9 @@ mod tests {
             whisper: None,
             rclone: None,
             tesseract: None,
+            avmenc: None,
+            avmdec: None,
+            ssimulacra2: None,
             silero_vad: None,
         };
         assert!(check_conversion_preflight(ExportPreset::H264, &PresetOptions::default(), &empty).is_err());
@@ -323,11 +334,14 @@ mod tests {
             ..Default::default()
         };
         assert!(check_conversion_preflight(ExportPreset::XdcamHd422, &rdd9_opts, &ffmpeg_only).is_err());
+        assert!(check_conversion_preflight(ExportPreset::Av2, &PresetOptions::default(), &ffmpeg_only).is_err());
 
         let with_bmx = MediaBinaries {
             bmxtranswrap: Some(PathBuf::from("/usr/bin/bmxtranswrap")),
+            avmenc: Some(PathBuf::from("/usr/bin/avmenc")),
             ..ffmpeg_only
         };
+        assert!(check_conversion_preflight(ExportPreset::Av2, &PresetOptions::default(), &with_bmx).is_ok());
         assert!(check_conversion_preflight(ExportPreset::XdcamHd422, &rdd9_opts, &with_bmx).is_ok());
     }
 

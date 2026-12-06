@@ -565,15 +565,169 @@ impl CombinedAnalyticsReport {
             if let Some(psnr) = q.psnr_avg {
                 md.push_str(&format!("- PSNR: {psnr:.2} dB\n"));
             }
+            if let Some(xpsnr) = q.xpsnr {
+                md.push_str(&format!("- XPSNR: {xpsnr:.2} dB\n"));
+            }
             if let Some(ssim) = q.ssim_all {
                 md.push_str(&format!("- SSIM: {ssim:.5}\n"));
             }
             if let Some(vmaf) = q.vmaf {
                 md.push_str(&format!("- VMAF: {vmaf:.2}\n"));
             }
-            md.push('\n');
+            if let Some(s2) = q.ssimulacra2 {
+                md.push_str(&format!("- SSIMULACRA2: {s2:.2}"));
+                if let (Some(min), Some(p5), Some(max)) =
+                    (q.ssimulacra2_min, q.ssimulacra2_p5, q.ssimulacra2_max)
+                {
+                    md.push_str(&format!(" (min {min:.2}, p5 {p5:.2}, max {max:.2})"));
+                }
+                md.push('\n');
+            }
+            md.push_str(&format!("- Verdict: {}\n\n", q.quality_verdict()));
         }
         md
+    }
+
+    /// Generates a self-contained dark-studio HTML analytics report with inline SVG sparklines
+    /// (cross-platform counterpart to Swift `AnalyticsExporter.swift` PDF/HTML export).
+    pub fn to_html(&self) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        }
+
+        fn svg_sparkline(values: &[f64], stroke: &str, fill: &str) -> String {
+            if values.len() < 2 {
+                return String::new();
+            }
+            let min_v = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_v = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let span = (max_v - min_v).max(1e-6);
+            let w = 640.0;
+            let h = 96.0;
+            let mut pts = Vec::with_capacity(values.len());
+            for (i, &v) in values.iter().enumerate() {
+                let x = (i as f64 / (values.len() - 1) as f64) * w;
+                let y = h - 6.0 - ((v - min_v) / span) * (h - 12.0);
+                pts.push(format!("{x:.1},{y:.1}"));
+            }
+            let poly = pts.join(" ");
+            format!(
+                "<svg viewBox=\"0 0 640 96\" class=\"chart\"><polygon points=\"0,96 {poly} 640,96\" fill=\"{fill}\" /><polyline points=\"{poly}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"2\" /></svg>"
+            )
+        }
+
+        let mut sections = String::new();
+
+        if let Some(q) = &self.quality {
+            let mut cards = String::new();
+            if let Some(v) = q.psnr_avg {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">PSNR</div><div class=\"v\">{v:.2} dB</div></div>"));
+            }
+            if let Some(v) = q.xpsnr {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">XPSNR</div><div class=\"v\">{v:.2} dB</div></div>"));
+            }
+            if let Some(v) = q.ssim_all {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">SSIM</div><div class=\"v\">{v:.5}</div></div>"));
+            }
+            if let Some(v) = q.vmaf {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">VMAF</div><div class=\"v\">{v:.2}</div></div>"));
+            }
+            if let Some(v) = q.ssimulacra2 {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">SSIMULACRA2</div><div class=\"v\">{v:.2}</div></div>"));
+            }
+            cards.push_str(&format!("<div class=\"card\"><div class=\"k\">Verdict</div><div class=\"v\">{}</div></div>", esc(q.quality_verdict())));
+            sections.push_str(&format!("<section><h2>Video Quality Metrics</h2><div class=\"grid\">{cards}</div></section>"));
+        }
+
+        if let Some(l) = &self.loudness {
+            sections.push_str(&format!(
+                "<section><h2>Loudness (EBU R128)</h2><div class=\"grid\">\
+                <div class=\"card\"><div class=\"k\">Integrated</div><div class=\"v\">{:.2} LUFS</div></div>\
+                <div class=\"card\"><div class=\"k\">True Peak</div><div class=\"v\">{:.2} dBTP</div></div>\
+                <div class=\"card\"><div class=\"k\">Loudness Range</div><div class=\"v\">{:.2} LU</div></div>\
+                <div class=\"card\"><div class=\"k\">Threshold</div><div class=\"v\">{:.2} LUFS</div></div>\
+                </div></section>",
+                l.input_i, l.input_tp, l.input_lra, l.input_thresh
+            ));
+        }
+
+        if let Some(b) = &self.bitrate {
+            let vals: Vec<f64> = b.buckets.iter().map(|bk| bk.bitrate_bps as f64).collect();
+            let chart = svg_sparkline(&vals, "#38bdf8", "rgba(56,189,248,0.18)");
+            sections.push_str(&format!(
+                "<section><h2>Bitrate Profile</h2><div class=\"grid\">\
+                <div class=\"card\"><div class=\"k\">Average</div><div class=\"v\">{}</div></div>\
+                <div class=\"card\"><div class=\"k\">Peak</div><div class=\"v\">{}</div></div>\
+                <div class=\"card\"><div class=\"k\">Min</div><div class=\"v\">{}</div></div>\
+                <div class=\"card\"><div class=\"k\">Keyframes</div><div class=\"v\">{}</div></div>\
+                </div>{chart}</section>",
+                esc(&format_bitrate(b.average_bps)),
+                esc(&format_bitrate(b.max_bps)),
+                esc(&format_bitrate(b.min_bps)),
+                b.total_keyframes
+            ));
+        }
+
+        if let Some(p) = &self.audio_peak {
+            let vals: Vec<f64> = p.samples.iter().map(|s| s.peak_dbfs).collect();
+            let chart = svg_sparkline(&vals, "#f59e0b", "rgba(245,158,11,0.18)");
+            sections.push_str(&format!(
+                "<section><h2>Audio Peak &amp; RMS</h2><div class=\"grid\">\
+                <div class=\"card\"><div class=\"k\">Max Peak</div><div class=\"v\">{:.2} dBFS</div></div>\
+                <div class=\"card\"><div class=\"k\">Mean RMS</div><div class=\"v\">{:.2} dBFS</div></div>\
+                <div class=\"card\"><div class=\"k\">Clipped Windows</div><div class=\"v\">{}</div></div>\
+                </div>{chart}</section>",
+                p.max_peak_dbfs, p.mean_rms_dbfs, p.clipped_windows
+            ));
+        }
+
+        if let Some(ph) = &self.audio_phase {
+            sections.push_str(&format!(
+                "<section><h2>Stereo Phase Correlation</h2><div class=\"grid\">\
+                <div class=\"card\"><div class=\"k\">Avg Correlation</div><div class=\"v\">{:+.3}</div></div>\
+                <div class=\"card\"><div class=\"k\">Min Phase</div><div class=\"v\">{:+.3}</div></div>\
+                <div class=\"card\"><div class=\"k\">Out-of-Phase</div><div class=\"v\">{:.1}% ({})</div></div>\
+                </div></section>",
+                ph.average_phase,
+                ph.min_phase,
+                ph.out_of_phase_percent,
+                ph.out_of_phase_intervals.len()
+            ));
+        }
+
+        if let Some(ev) = &self.video_events {
+            sections.push_str(&format!(
+                "<section><h2>Video Events</h2><div class=\"grid\">\
+                <div class=\"card\"><div class=\"k\">Black Frames</div><div class=\"v\">{}</div></div>\
+                <div class=\"card\"><div class=\"k\">Freeze Intervals</div><div class=\"v\">{}</div></div>\
+                <div class=\"card\"><div class=\"k\">Scene Cuts</div><div class=\"v\">{}</div></div>\
+                </div></section>",
+                ev.count_kind(VideoEventKind::BlackFrame),
+                ev.count_kind(VideoEventKind::FreezeFrame),
+                ev.count_kind(VideoEventKind::SceneCut)
+            ));
+        }
+
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+            <title>Analytics Report — {title}</title>\
+            <style>\
+            body{{background:#0b0f17;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;max-width:920px;margin:2rem auto;padding:0 1.25rem;}}\
+            h1{{font-size:1.5rem;margin-bottom:.25rem;}} h2{{font-size:1.05rem;color:#94a3b8;border-bottom:1px solid #1e293b;padding-bottom:.35rem;margin-top:1.75rem;}}\
+            .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.75rem;margin:.75rem 0;}}\
+            .card{{background:#111827;border:1px solid #1f2937;border-radius:8px;padding:.75rem;}}\
+            .k{{font-size:.75rem;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}}\
+            .v{{font-size:1.15rem;font-weight:600;margin-top:.2rem;color:#f8fafc;}}\
+            .chart{{width:100%;height:96px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;margin-top:.5rem;}}\
+            </style></head><body>\
+            <h1>Analytics Report — {title}</h1>\
+            <p style=\"color:#64748b;font-size:.85rem;\">Generated by Aagedal Media Converter 5.0</p>\
+            {sections}</body></html>",
+            title = esc(&self.file_name)
+        )
     }
 }
 

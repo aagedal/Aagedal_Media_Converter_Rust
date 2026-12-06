@@ -1,4 +1,7 @@
-use amc_core::{FfmpegCommand, FfmpegProgress, FfmpegProgressParser};
+use amc_core::{
+    FfmpegCommand, FfmpegProgress, FfmpegProgressParser, StreamCopyEndCut,
+    extract_ffmpeg_error_reason,
+};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -112,22 +115,54 @@ where
     }
 
     if !status.success() {
-        let tail: String = stderr_text
-            .lines()
-            .rev()
-            .take(6)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
+        let reason = extract_ffmpeg_error_reason(&stderr_text, status.code());
         return Err(ConversionError::FfmpegFailed {
             code: status.code(),
-            stderr: tail,
+            stderr: reason,
         });
     }
 
     Ok(())
+}
+
+/// Inspects video packets around `requested_end` via FFmpeg's `framecrc` muxer to find a clean
+/// B-frame-safe end cut point for Stream Copy trims (Swift `StreamCopyEndCut`).
+pub fn probe_stream_copy_clean_end_cut(
+    ffmpeg_path: &Path,
+    input: &Path,
+    seek_args: &[String],
+    requested_end: f64,
+    cancel: &CancelFlag,
+) -> StreamCopyEndCut {
+    if cancel.load(Ordering::Relaxed) || !requested_end.is_finite() || requested_end <= 0.0 {
+        return StreamCopyEndCut::Unknown;
+    }
+    let args = StreamCopyEndCut::listing_arguments(input, seek_args, requested_end);
+    let Ok(mut child) = Command::new(ffmpeg_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return StreamCopyEndCut::Unknown;
+    };
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let Ok(status) = wait_child_cancellable(&mut child, cancel) else {
+        return StreamCopyEndCut::Unknown;
+    };
+    let text = reader.join().unwrap_or_default();
+    if !status.success() || cancel.load(Ordering::Relaxed) {
+        return StreamCopyEndCut::Unknown;
+    }
+    StreamCopyEndCut::from_listing(&text, requested_end)
 }
 
 /// Waits for a spawned child process while polling `cancel` cooperatively without any PID-reuse race.

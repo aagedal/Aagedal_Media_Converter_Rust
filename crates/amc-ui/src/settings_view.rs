@@ -76,6 +76,9 @@ pub struct ToolVersions {
     pub whisper: Option<String>,
     pub rclone: Option<String>,
     pub tesseract: Option<String>,
+    pub avmenc: Option<String>,
+    pub avmdec: Option<String>,
+    pub ssimulacra2: Option<String>,
     pub ffmpeg_whisper_ok: bool,
     pub ffmpeg_vmaf_ok: bool,
     pub ffmpeg_caps: FfmpegCapabilities,
@@ -93,6 +96,9 @@ enum BinaryOverrideTarget {
     Whisper,
     Rclone,
     Tesseract,
+    Avmenc,
+    Avmdec,
+    Ssimulacra2,
     WhisperModel,
     SileroVad,
 }
@@ -384,14 +390,7 @@ impl SettingsView {
     }
 
     fn ensure_slots(&mut self) {
-        if self.settings.preset_options.custom_slots.len() < 5 {
-            let defaults = CustomPresetSlot::defaults();
-            let existing = self.settings.preset_options.custom_slots.len();
-            self.settings
-                .preset_options
-                .custom_slots
-                .extend(defaults.into_iter().skip(existing));
-        }
+        self.settings.preset_options.ensure_custom_slots();
     }
 
     fn load_slot_into_inputs(
@@ -401,7 +400,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.ensure_slots();
-        self.active_slot = slot_idx.min(4);
+        self.active_slot = slot_idx.min(self.settings.preset_options.custom_slots.len().saturating_sub(1));
         let slot = self.settings.preset_options.custom_slots[self.active_slot].clone();
         self.syncing_inputs = true;
         self.custom_name_input
@@ -491,6 +490,18 @@ impl SettingsView {
                             .and_then(|p| probe_tool_version(p, "--version")),
                         tesseract: bins
                             .tesseract
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--version")),
+                        avmenc: bins
+                            .avmenc
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--help")),
+                        avmdec: bins
+                            .avmdec
+                            .as_deref()
+                            .and_then(|p| probe_tool_version(p, "--help")),
+                        ssimulacra2: bins
+                            .ssimulacra2
                             .as_deref()
                             .and_then(|p| probe_tool_version(p, "--version")),
                         ffmpeg_whisper_ok,
@@ -616,6 +627,9 @@ impl SettingsView {
             BinaryOverrideTarget::Whisper => self.settings.whisper_path_override = path,
             BinaryOverrideTarget::Rclone => self.settings.rclone_path_override = path,
             BinaryOverrideTarget::Tesseract => self.settings.tesseract_path_override = path,
+            BinaryOverrideTarget::Avmenc => self.settings.avmenc_path_override = path,
+            BinaryOverrideTarget::Avmdec => self.settings.avmdec_path_override = path,
+            BinaryOverrideTarget::Ssimulacra2 => self.settings.ssimulacra2_path_override = path,
             BinaryOverrideTarget::WhisperModel => self.settings.whisper_model_path = path,
             BinaryOverrideTarget::SileroVad => self.settings.silero_vad_model_override = path,
         }
@@ -2032,10 +2046,15 @@ impl SettingsView {
             ExportPreset::Custom3,
             ExportPreset::Custom4,
             ExportPreset::Custom5,
+            ExportPreset::Custom6,
+            ExportPreset::Custom7,
+            ExportPreset::Custom8,
+            ExportPreset::Custom9,
+            ExportPreset::Custom10,
         ];
 
         self.section_box(
-            "Custom FFmpeg Preset Slots (1–5)",
+            "Custom FFmpeg Preset Slots (1–10)",
             div()
                 .flex()
                 .flex_col()
@@ -3503,6 +3522,42 @@ impl SettingsView {
                 version: self.versions.tesseract.clone(),
                 override_target: Some(BinaryOverrideTarget::Tesseract),
                 is_overridden: self.settings.tesseract_path_override.is_some(),
+            },
+            ToolRow {
+                id: "avmenc",
+                name: "avmenc (experimental AV2 encoder)",
+                path: self
+                    .binaries
+                    .avmenc
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.avmenc.clone(),
+                override_target: Some(BinaryOverrideTarget::Avmenc),
+                is_overridden: self.settings.avmenc_path_override.is_some(),
+            },
+            ToolRow {
+                id: "avmdec",
+                name: "avmdec (experimental AV2 decoder)",
+                path: self
+                    .binaries
+                    .avmdec
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.avmdec.clone(),
+                override_target: Some(BinaryOverrideTarget::Avmdec),
+                is_overridden: self.settings.avmdec_path_override.is_some(),
+            },
+            ToolRow {
+                id: "ssimulacra2",
+                name: "ssimulacra2_rs (perceptual quality analytics)",
+                path: self
+                    .binaries
+                    .ssimulacra2
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.ssimulacra2.clone(),
+                override_target: Some(BinaryOverrideTarget::Ssimulacra2),
+                is_overridden: self.settings.ssimulacra2_path_override.is_some(),
             },
             {
                 let cap = CaptureCapabilities::discover(&self.binaries);

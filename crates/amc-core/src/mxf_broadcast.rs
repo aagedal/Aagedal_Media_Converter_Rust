@@ -285,6 +285,309 @@ pub fn compute_mxf_temporal_offsets(presentation_times: &[i64]) -> Option<Vec<i8
     Some(offsets)
 }
 
+/// Writes `offsets` into every `TemporalOffset` byte of the file's MXF picture index table
+/// segments (ported from Swift `MXFIndexTemporalOffsets.write`).
+///
+/// Returns `Ok(false)`, leaving the file untouched, unless the index entries cover exactly
+/// `0..offsets.len()`.
+pub fn write_mxf_index_temporal_offsets(path: &Path, offsets: &[i8]) -> std::io::Result<bool> {
+    const UL_PREFIX: [u8; 4] = [0x06, 0x0E, 0x2B, 0x34];
+    const INDEX_TABLE_SEGMENT_KEY: [u8; 16] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x10, 0x01,
+        0x00,
+    ];
+    const MAX_SEGMENT_LEN: u64 = 64 * 1024 * 1024;
+
+    if offsets.is_empty() {
+        return Ok(false);
+    }
+
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file_size = file.metadata()?.len();
+    let mut entry_offsets: std::collections::HashMap<usize, Vec<u64>> =
+        std::collections::HashMap::new();
+    let mut offset = 0u64;
+    let mut head = [0u8; 25];
+
+    while offset + 17 <= file_size {
+        file.seek(SeekFrom::Start(offset))?;
+        let to_read = (file_size - offset).min(25) as usize;
+        file.read_exact(&mut head[..to_read])?;
+
+        if !head[..4].starts_with(&UL_PREFIX) {
+            return Ok(false);
+        }
+        let (length, len_size) = if head[16] < 0x80 {
+            (head[16] as u64, 1usize)
+        } else {
+            let count = (head[16] & 0x7F) as usize;
+            if count == 0 || count > 8 || to_read < 17 + count {
+                return Ok(false);
+            }
+            let mut v = 0u64;
+            for &b in &head[17..17 + count] {
+                v = (v << 8) | b as u64;
+            }
+            (v, 1 + count)
+        };
+        let value_offset = offset + 16 + len_size as u64;
+        if length > file_size.saturating_sub(value_offset) {
+            return Ok(false);
+        }
+
+        if head[..16] == INDEX_TABLE_SEGMENT_KEY {
+            if length > MAX_SEGMENT_LEN {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(value_offset))?;
+            let mut data = vec![0u8; length as usize];
+            file.read_exact(&mut data)?;
+            if !read_index_segment_entries(&data, value_offset, &mut entry_offsets) {
+                return Ok(false);
+            }
+        }
+        offset = value_offset + length;
+    }
+
+    if entry_offsets.len() != offsets.len()
+        || !entry_offsets.keys().all(|&k| k < offsets.len())
+    {
+        return Ok(false);
+    }
+
+    for (edit_unit, file_offsets) in entry_offsets {
+        let byte = [offsets[edit_unit] as u8];
+        for pos in file_offsets {
+            file.seek(SeekFrom::Start(pos))?;
+            file.write_all(&byte)?;
+        }
+    }
+    file.flush()?;
+    Ok(true)
+}
+
+fn read_index_segment_entries(
+    value: &[u8],
+    value_offset: u64,
+    entry_offsets: &mut std::collections::HashMap<usize, Vec<u64>>,
+) -> bool {
+    let mut start_position: Option<i64> = None;
+    let mut entry_array: Option<(usize, usize, usize)> = None;
+    let mut idx = 0usize;
+
+    while idx + 4 <= value.len() {
+        let tag = u16::from_be_bytes([value[idx], value[idx + 1]]);
+        let length = u16::from_be_bytes([value[idx + 2], value[idx + 3]]) as usize;
+        let item = idx + 4;
+        if item + length > value.len() {
+            return false;
+        }
+        match tag {
+            0x3F0C if length == 8 => {
+                // IndexStartPosition
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&value[item..item + 8]);
+                start_position = Some(i64::from_be_bytes(bytes));
+            }
+            0x3F0A if length >= 8 => {
+                // IndexEntryArray: count (u32), entry_length (u32), entries...
+                let count = u32::from_be_bytes([
+                    value[item],
+                    value[item + 1],
+                    value[item + 2],
+                    value[item + 3],
+                ]) as usize;
+                let entry_len = u32::from_be_bytes([
+                    value[item + 4],
+                    value[item + 5],
+                    value[item + 6],
+                    value[item + 7],
+                ]) as usize;
+                if entry_len < 11 || count.saturating_mul(entry_len) != length - 8 {
+                    return false;
+                }
+                entry_array = Some((item + 8, count, entry_len));
+            }
+            _ => {}
+        }
+        idx = item + length;
+    }
+
+    let Some((array_off, count, entry_len)) = entry_array else {
+        // Constant-byte-count segments have no entry array to patch.
+        return true;
+    };
+    let Some(start) = start_position else {
+        return false;
+    };
+    if start < 0 {
+        return false;
+    }
+    let start_u = start as usize;
+    for entry in 0..count {
+        let pos = value_offset + (array_off + entry * entry_len) as u64;
+        entry_offsets.entry(start_u + entry).or_default().push(pos);
+    }
+    true
+}
+
+/// Video packet timestamps listed by FFmpeg's `framecrc` muxer (ported from Swift `FrameCRC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameCrcPacket {
+    pub dts: i64,
+    pub pts: i64,
+}
+
+/// Parses FFmpeg `-f framecrc` stdout into `(time_base_seconds, packets)` for stream `0`.
+pub fn parse_framecrc_packets(text: &str) -> Option<(f64, Vec<FrameCrcPacket>)> {
+    let mut time_base: Option<f64> = None;
+    let mut packets = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("#tb 0:") {
+            let mut parts = rest.trim().split('/');
+            let num: f64 = parts.next()?.trim().parse().ok()?;
+            let den: f64 = parts.next()?.trim().parse().ok()?;
+            if parts.next().is_some() || den <= 0.0 || !num.is_finite() || !den.is_finite() {
+                return None;
+            }
+            time_base = Some(num / den);
+            continue;
+        }
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        if fields.len() < 3 || fields[0] != "0" {
+            continue;
+        }
+        let dts: i64 = fields[1].parse().ok()?;
+        let pts: i64 = fields[2].parse().ok()?;
+        packets.push(FrameCrcPacket { dts, pts });
+    }
+    let tb = time_base?;
+    if packets.is_empty() {
+        return None;
+    }
+    Some((tb, packets))
+}
+
+/// Clean end-cut decision for Stream Copy trims with B-frame reordering
+/// (ported from Swift `StreamCopyEndCut`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamCopyEndCut {
+    /// Video shown at or after `end` is dropped via BSF `noise` filter; `frame` is the picture interval.
+    At { end: f64, frame: f64 },
+    /// No clean cut point before source EOF; keep the remainder of the file.
+    EndOfFile,
+    /// Could not analyze packet listing; fall back to FFmpeg's standard `-t`.
+    Unknown,
+}
+
+impl StreamCopyEndCut {
+    pub const LOOKAHEAD_SECS: f64 = 3.0;
+
+    /// Seconds of the trim's timeline to pass as `-t`, or `None` to keep until EOF.
+    pub fn duration(self, requested: f64) -> Option<f64> {
+        match self {
+            Self::At { end, .. } => Some(end),
+            Self::EndOfFile => None,
+            Self::Unknown => Some(requested),
+        }
+    }
+
+    /// FFmpeg `-bsf:v noise=drop=<expr>` expression dropping reference pictures shown at or after `end`.
+    pub fn dropped_video_noise_expr(self) -> Option<String> {
+        match self {
+            Self::At { end, frame } => {
+                Some(format!("not(eq(pts,nopts))*gte(pts*tb,{:.9})", end - frame / 2.0))
+            }
+            Self::EndOfFile | Self::Unknown => None,
+        }
+    }
+
+    /// FFmpeg arguments to inspect video packets around `requested_end` via `framecrc`.
+    pub fn listing_arguments(
+        input: &Path,
+        seek_args: &[String],
+        requested_end: f64,
+    ) -> Vec<String> {
+        let mut args = vec!["-hide_banner".to_string(), "-loglevel".to_string(), "error".to_string(), "-nostdin".to_string()];
+        args.extend(seek_args.iter().cloned());
+        args.extend([
+            "-i".to_string(),
+            input.to_string_lossy().into_owned(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-c".to_string(),
+            "copy".to_string(),
+            "-t".to_string(),
+            format!("{:.6}", requested_end + Self::LOOKAHEAD_SECS),
+            "-f".to_string(),
+            "framecrc".to_string(),
+            "-".to_string(),
+        ]);
+        args
+    }
+
+    /// Computes the first clean cut point at or after `requested_end` from `framecrc` output.
+    pub fn from_listing(text: &str, requested_end: f64) -> Self {
+        let Some((time_base, packets)) = parse_framecrc_packets(text) else {
+            return Self::Unknown;
+        };
+        if let Some(cut_pts) = find_clean_stream_copy_end_cut(&packets, time_base, requested_end) {
+            let mut picture_times: Vec<i64> = packets.iter().map(|p| p.pts).collect();
+            picture_times.sort_unstable();
+            picture_times.dedup();
+            let interval = picture_times
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .filter(|&d| d > 0)
+                .min()
+                .unwrap_or(1);
+            return Self::At {
+                end: cut_pts as f64 * time_base,
+                frame: interval.max(1) as f64 * time_base,
+            };
+        }
+
+        let last_shown = packets.iter().map(|p| p.pts).max().unwrap_or(0) as f64 * time_base;
+        if packets.len() <= 1 || last_shown < requested_end {
+            return Self::Unknown;
+        }
+        let last_decode = packets.iter().map(|p| p.dts).max().unwrap_or(0) as f64 * time_base;
+        if last_decode < requested_end + Self::LOOKAHEAD_SECS - 1.0 {
+            Self::EndOfFile
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Finds the earliest presentation timestamp at or after `requested_end` (seconds) where every
+/// packet decoded before that index is also displayed before it (no dangling B-frame dependency).
+pub fn find_clean_stream_copy_end_cut(
+    packets: &[FrameCrcPacket],
+    time_base: f64,
+    requested_end: f64,
+) -> Option<i64> {
+    if packets.len() <= 1 {
+        return None;
+    }
+    let mut suffix_min = vec![i64::MAX; packets.len() + 1];
+    for i in (0..packets.len()).rev() {
+        suffix_min[i] = packets[i].pts.min(suffix_min[i + 1]);
+    }
+    let mut prefix_max = i64::MIN;
+    for i in 0..packets.len() - 1 {
+        prefix_max = prefix_max.max(packets[i].pts);
+        let next = suffix_min[i + 1];
+        if prefix_max < next && (next as f64) * time_base >= requested_end - 1e-9 {
+            return Some(next);
+        }
+    }
+    None
+}
+
 fn is_mxf_picture_element(key: &[u8]) -> bool {
     key.len() >= 16
         && key[4] == 0x01
@@ -362,5 +665,72 @@ mod tests {
         // Decode order PTS: I(2), B(0), B(1), P(5), B(3), B(4)
         let offsets = compute_mxf_temporal_offsets(&[2, 0, 1, 5, 3, 4]).unwrap();
         assert_eq!(offsets, vec![1, 1, -2, 1, 1, -2]);
+    }
+
+    #[test]
+    fn writes_mxf_index_table_temporal_offsets_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexed.mxf");
+        let seg_key: [u8; 16] = [
+            0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x10,
+            0x01, 0x00,
+        ];
+        // Build IndexStartPosition (0x3F0C) = 0 + IndexEntryArray (0x3F0A) with 3 11-byte entries
+        let mut value = Vec::new();
+        value.extend_from_slice(&0x3F0Cu16.to_be_bytes());
+        value.extend_from_slice(&8u16.to_be_bytes());
+        value.extend_from_slice(&0i64.to_be_bytes());
+
+        value.extend_from_slice(&0x3F0Au16.to_be_bytes());
+        let array_len = (8 + 3 * 11) as u16;
+        value.extend_from_slice(&array_len.to_be_bytes());
+        value.extend_from_slice(&3u32.to_be_bytes());
+        value.extend_from_slice(&11u32.to_be_bytes());
+        for _ in 0..3 {
+            value.extend_from_slice(&[0u8; 11]);
+        }
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&seg_key);
+        bytes.push(value.len() as u8);
+        bytes.extend_from_slice(&value);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let offsets = [1i8, 1i8, -2i8];
+        assert!(write_mxf_index_temporal_offsets(&path, &offsets).unwrap());
+
+        let patched = std::fs::read(&path).unwrap();
+        // KLV header (17) + 3F0C tag/len/val (12) + 3F0A tag/len/count/entry_len (12) = 41
+        assert_eq!(patched[41] as i8, 1);
+        assert_eq!(patched[41 + 11] as i8, 1);
+        assert_eq!(patched[41 + 22] as i8, -2);
+    }
+
+    #[test]
+    fn parses_framecrc_and_finds_clean_b_frame_stream_copy_cut() {
+        let crc = "\
+#tb 0: 1/25
+#media_type 0: video
+0, 0, 2, 1, 1000, 0x1111
+0, 1, 0, 1, 500, 0x2222
+0, 2, 1, 1, 500, 0x3333
+0, 3, 5, 1, 900, 0x4444
+0, 4, 3, 1, 400, 0x5555
+0, 5, 4, 1, 400, 0x6666
+0, 6, 6, 1, 800, 0x7777
+";
+        let (tb, pkts) = parse_framecrc_packets(crc).unwrap();
+        assert!((tb - 0.04).abs() < 1e-6);
+        assert_eq!(pkts.len(), 7);
+        // Requesting end at 0.08s (pts 2): clean cut is at pts=3 (0.12s) where {2,0,1} are all < {5,3,4,6}
+        let cut = StreamCopyEndCut::from_listing(crc, 0.08);
+        match cut {
+            StreamCopyEndCut::At { end, frame } => {
+                assert!((end - 0.12).abs() < 1e-6);
+                assert!((frame - 0.04).abs() < 1e-6);
+            }
+            other => panic!("unexpected cut: {other:?}"),
+        }
+        assert!(cut.dropped_video_noise_expr().unwrap().contains("gte(pts*tb,"));
     }
 }

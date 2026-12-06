@@ -1,3 +1,4 @@
+use crate::av2::Av2Settings;
 use crate::cinema::{DcpResolution, ImageSequenceFormat, ImfProfile};
 use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ pub enum ExportPreset {
     H264,
     H265,
     Av1,
+    Av2,
     Vp9,
     ProRes,
     DnxHr,
@@ -31,6 +33,11 @@ pub enum ExportPreset {
     Custom3,
     Custom4,
     Custom5,
+    Custom6,
+    Custom7,
+    Custom8,
+    Custom9,
+    Custom10,
 }
 
 impl ExportPreset {
@@ -40,6 +47,7 @@ impl ExportPreset {
         Self::H264,
         Self::H265,
         Self::Av1,
+        Self::Av2,
         Self::Vp9,
         Self::ProRes,
         Self::DnxHr,
@@ -61,6 +69,11 @@ impl ExportPreset {
         Self::Custom3,
         Self::Custom4,
         Self::Custom5,
+        Self::Custom6,
+        Self::Custom7,
+        Self::Custom8,
+        Self::Custom9,
+        Self::Custom10,
     ];
 
     pub fn custom_slot_index(self) -> Option<usize> {
@@ -70,6 +83,11 @@ impl ExportPreset {
             Self::Custom3 => Some(2),
             Self::Custom4 => Some(3),
             Self::Custom5 => Some(4),
+            Self::Custom6 => Some(5),
+            Self::Custom7 => Some(6),
+            Self::Custom8 => Some(7),
+            Self::Custom9 => Some(8),
+            Self::Custom10 => Some(9),
             _ => None,
         }
     }
@@ -91,6 +109,7 @@ impl ExportPreset {
             Self::H264 => "H.264 / AVC",
             Self::H265 => "H.265 / HEVC",
             Self::Av1 => "AV1 (SVT-AV1)",
+            Self::Av2 => "AV2 (AVM Experimental)",
             Self::Vp9 => "VP9 / WebM",
             Self::ProRes => "ProRes",
             Self::DnxHr => "DNxHR",
@@ -112,6 +131,11 @@ impl ExportPreset {
             Self::Custom3 => "Custom 3",
             Self::Custom4 => "Custom 4",
             Self::Custom5 => "Custom 5",
+            Self::Custom6 => "Custom 6",
+            Self::Custom7 => "Custom 7",
+            Self::Custom8 => "Custom 8",
+            Self::Custom9 => "Custom 9",
+            Self::Custom10 => "Custom 10",
         }
     }
 
@@ -121,7 +145,7 @@ impl ExportPreset {
             | Self::VideoLoopWithSound
             | Self::AnimatedStill
             | Self::WaveformVideo => "Web & Loops",
-            Self::H264 | Self::H265 | Self::Av1 | Self::Vp9 => "Delivery",
+            Self::H264 | Self::H265 | Self::Av1 | Self::Av2 | Self::Vp9 => "Delivery",
             Self::ProRes
             | Self::DnxHr
             | Self::CineForm
@@ -131,9 +155,16 @@ impl ExportPreset {
             Self::Dcp | Self::Imf => "Cinema & Mastering",
             Self::TvHevc | Self::TvAvcIntra | Self::XdcamHd422 => "Broadcast",
             Self::StreamCopy | Self::AudioOnly => "Utility",
-            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
-                "Custom"
-            }
+            Self::Custom1
+            | Self::Custom2
+            | Self::Custom3
+            | Self::Custom4
+            | Self::Custom5
+            | Self::Custom6
+            | Self::Custom7
+            | Self::Custom8
+            | Self::Custom9
+            | Self::Custom10 => "Custom",
         }
     }
 
@@ -148,6 +179,7 @@ impl ExportPreset {
             Self::H264 => "Versatile H.264 / AVC delivery preset with CRF quality or hardware accel.",
             Self::H265 => "10-bit H.265 / HEVC delivery with hvc1 tag for Apple & Linux playback.",
             Self::Av1 => "10-bit SVT-AV1 constant quality encoding for compact high-efficiency web video.",
+            Self::Av2 => "Experimental next-gen AV2 encoding via avmenc (single or parallel chunked IVF/Matroska).",
             Self::Vp9 => "Royalty-free libvpx-vp9 + Opus in WebM or Matroska.",
             Self::ProRes => "Apple ProRes intermediate with 24-bit PCM audio in MOV.",
             Self::DnxHr => "Avid DNxHR editing/mastering intermediate with 24-bit PCM audio.",
@@ -174,7 +206,16 @@ impl ExportPreset {
             Self::Imf => {
                 "Interoperable Master Format package (App 2E JPEG 2000 or RDD 45 ProRes MXF + SMPTE XML)."
             }
-            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
+            Self::Custom1
+            | Self::Custom2
+            | Self::Custom3
+            | Self::Custom4
+            | Self::Custom5
+            | Self::Custom6
+            | Self::Custom7
+            | Self::Custom8
+            | Self::Custom9
+            | Self::Custom10 => {
                 "User-defined FFmpeg argument slot (editable in Settings → Custom Presets)."
             }
         }
@@ -195,6 +236,7 @@ impl ExportPreset {
             Self::H264 => "_h264".to_string(),
             Self::H265 => "_h265".to_string(),
             Self::Av1 => "_av1".to_string(),
+            Self::Av2 => "_av2".to_string(),
             Self::Vp9 => "_vp9".to_string(),
             Self::ProRes => "_prores".to_string(),
             Self::DnxHr => "_dnxhr".to_string(),
@@ -211,9 +253,16 @@ impl ExportPreset {
             Self::ImageSequence => "_seq".to_string(),
             Self::Dcp => "_DCP".to_string(),
             Self::Imf => "_IMF".to_string(),
-            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
-                "_custom".to_string()
-            }
+            Self::Custom1
+            | Self::Custom2
+            | Self::Custom3
+            | Self::Custom4
+            | Self::Custom5
+            | Self::Custom6
+            | Self::Custom7
+            | Self::Custom8
+            | Self::Custom9
+            | Self::Custom10 => "_custom".to_string(),
         }
     }
 
@@ -229,6 +278,7 @@ impl ExportPreset {
         match self {
             Self::VideoLoop | Self::VideoLoopWithSound => "mp4".to_string(),
             Self::H264 | Self::H265 | Self::Av1 => options.container.extension().to_string(),
+            Self::Av2 => options.av2.container.extension().to_string(),
             Self::Vp9 => "webm".to_string(),
             Self::ProRes | Self::CineForm | Self::TvHevc => "mov".to_string(),
             Self::DnxHr => options.dnxhr_container.extension().to_string(),
@@ -248,13 +298,26 @@ impl ExportPreset {
                 .unwrap_or_else(|| "mp4".to_string()),
             Self::AudioOnly => options.audio_only_format.extension().to_string(),
             Self::AnimatedStill => options.animated_still_format.extension().to_string(),
-            Self::WaveformVideo => "mp4".to_string(),
+            Self::WaveformVideo => {
+                if options.waveform_style.is_native() && options.waveform_transparent {
+                    "mov".to_string()
+                } else {
+                    "mp4".to_string()
+                }
+            }
             Self::ImageSequence => options.image_sequence_format.extension().to_string(),
             Self::Dcp => "dcp".to_string(),
             Self::Imf => "imf".to_string(),
-            Self::Custom1 | Self::Custom2 | Self::Custom3 | Self::Custom4 | Self::Custom5 => {
-                "mp4".to_string()
-            }
+            Self::Custom1
+            | Self::Custom2
+            | Self::Custom3
+            | Self::Custom4
+            | Self::Custom5
+            | Self::Custom6
+            | Self::Custom7
+            | Self::Custom8
+            | Self::Custom9
+            | Self::Custom10 => "mp4".to_string(),
         }
     }
 
@@ -857,31 +920,82 @@ impl AnimatedStillFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WaveformStyle {
+    /// Native pure-Rust pill capsules spectrum visualizer (Swift `NativeWaveformVideoRenderer`).
+    Capsules,
+    /// Native pure-Rust vertical spectrum bars visualizer.
+    Bars,
+    /// Native pure-Rust smooth polyline spectrum wire visualizer.
+    Wire,
+    /// Native pure-Rust radial spokes around a breathing bass ring.
+    Halo,
+    /// Native pure-Rust rotating organic blob with peak outline & treble core.
+    Orb,
+    /// Native pure-Rust scrolling stacked perspective ridgeline spectra.
+    Ridgeline,
+    /// Native pure-Rust segmented LED level meters with falling peak-hold caps.
+    LedMeter,
+    /// Classic FFmpeg `showwaves` centered waveform.
     #[default]
     Cline,
+    /// Classic FFmpeg `showwaves` line waveform.
     Line,
+    /// Classic FFmpeg `showwaves` peak-to-peak waveform.
     P2p,
+    /// Classic FFmpeg `showwaves` point/dots waveform.
     Point,
 }
 
 impl WaveformStyle {
-    pub const ALL: &'static [Self] = &[Self::Cline, Self::Line, Self::P2p, Self::Point];
+    pub const ALL: &'static [Self] = &[
+        Self::Capsules,
+        Self::Bars,
+        Self::Wire,
+        Self::Halo,
+        Self::Orb,
+        Self::Ridgeline,
+        Self::LedMeter,
+        Self::Cline,
+        Self::Line,
+        Self::P2p,
+        Self::Point,
+    ];
+
+    /// True when rendered by AMC's pure-Rust BGRA frequency-band renderer piped into FFmpeg.
+    pub fn is_native(self) -> bool {
+        matches!(
+            self,
+            Self::Capsules
+                | Self::Bars
+                | Self::Wire
+                | Self::Halo
+                | Self::Orb
+                | Self::Ridgeline
+                | Self::LedMeter
+        )
+    }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Cline => "Centered",
-            Self::Line => "Line",
-            Self::P2p => "Peak-to-Peak",
-            Self::Point => "Dots",
+            Self::Capsules => "Capsules (Native)",
+            Self::Bars => "Bars (Native)",
+            Self::Wire => "Wire (Native)",
+            Self::Halo => "Halo (Native)",
+            Self::Orb => "Orb (Native)",
+            Self::Ridgeline => "Ridgeline (Native)",
+            Self::LedMeter => "LED Meter (Native)",
+            Self::Cline => "Centered (FFmpeg)",
+            Self::Line => "Line (FFmpeg)",
+            Self::P2p => "Peak-to-Peak (FFmpeg)",
+            Self::Point => "Dots (FFmpeg)",
         }
     }
 
     pub fn ffmpeg_mode(self) -> &'static str {
         match self {
-            Self::Cline => "cline",
-            Self::Line => "line",
-            Self::P2p => "p2p",
-            Self::Point => "point",
+            Self::Line | Self::Wire | Self::Ridgeline => "line",
+            Self::P2p | Self::Bars | Self::LedMeter => "p2p",
+            Self::Point | Self::Halo | Self::Orb => "point",
+            Self::Cline | Self::Capsules => "cline",
         }
     }
 }
@@ -892,18 +1006,44 @@ pub enum WaveformColor {
     Cyan,
     Amber,
     Emerald,
+    Magenta,
+    Violet,
+    Coral,
     White,
 }
 
 impl WaveformColor {
-    pub const ALL: &'static [Self] = &[Self::Cyan, Self::Amber, Self::Emerald, Self::White];
+    pub const ALL: &'static [Self] = &[
+        Self::Cyan,
+        Self::Amber,
+        Self::Emerald,
+        Self::Magenta,
+        Self::Violet,
+        Self::Coral,
+        Self::White,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Cyan => "Cyan",
             Self::Amber => "Amber",
             Self::Emerald => "Emerald",
+            Self::Magenta => "Magenta",
+            Self::Violet => "Violet",
+            Self::Coral => "Coral",
             Self::White => "White",
+        }
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Cyan => (0x38, 0xbd, 0xf8),
+            Self::Amber => (0xf5, 0x9e, 0x0b),
+            Self::Emerald => (0x34, 0xd3, 0x99),
+            Self::Magenta => (0xf4, 0x3f, 0x5e),
+            Self::Violet => (0xa7, 0x8b, 0xfa),
+            Self::Coral => (0xfb, 0x71, 0x85),
+            Self::White => (0xf8, 0xfa, 0xfc),
         }
     }
 
@@ -912,6 +1052,9 @@ impl WaveformColor {
             Self::Cyan => "0x38bdf8",
             Self::Amber => "0xf59e0b",
             Self::Emerald => "0x34d399",
+            Self::Magenta => "0xf43f5e",
+            Self::Violet => "0xa78bfa",
+            Self::Coral => "0xfb7185",
             Self::White => "0xf8fafc",
         }
     }
@@ -993,6 +1136,36 @@ impl CustomPresetSlot {
                 suffix: "_custom5".to_string(),
                 extension: "mp4".to_string(),
                 ffmpeg_args: "-c:v libx264 -crf 23 -c:a aac -b:a 160k".to_string(),
+            },
+            Self {
+                name: "Custom 6".to_string(),
+                suffix: "_custom6".to_string(),
+                extension: "mp4".to_string(),
+                ffmpeg_args: "-c:v libsvtav1 -crf 30 -preset 6 -c:a libopus -b:a 160k".to_string(),
+            },
+            Self {
+                name: "Custom 7".to_string(),
+                suffix: "_custom7".to_string(),
+                extension: "mov".to_string(),
+                ffmpeg_args: "-c:v dnxhd -profile:v dnxhr_sq -pix_fmt yuv422p -c:a pcm_s24le".to_string(),
+            },
+            Self {
+                name: "Custom 8".to_string(),
+                suffix: "_custom8".to_string(),
+                extension: "webm".to_string(),
+                ffmpeg_args: "-c:v libvpx-vp9 -crf 32 -b:v 0 -c:a libopus -b:a 128k".to_string(),
+            },
+            Self {
+                name: "Custom 9".to_string(),
+                suffix: "_custom9".to_string(),
+                extension: "mkv".to_string(),
+                ffmpeg_args: "-c:v ffv1 -level 3 -c:a flac".to_string(),
+            },
+            Self {
+                name: "Custom 10".to_string(),
+                suffix: "_custom10".to_string(),
+                extension: "mp4".to_string(),
+                ffmpeg_args: "-c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k".to_string(),
             },
         ]
     }
@@ -1132,7 +1305,13 @@ pub struct PresetOptions {
     #[serde(default)]
     pub waveform_color: WaveformColor,
     #[serde(default)]
+    pub waveform_gradient_color: Option<WaveformColor>,
+    #[serde(default)]
+    pub waveform_transparent: bool,
+    #[serde(default)]
     pub waveform_resolution: WaveformResolution,
+    #[serde(default)]
+    pub av2: Av2Settings,
     #[serde(default)]
     pub image_sequence_format: ImageSequenceFormat,
     #[serde(default)]
@@ -1143,6 +1322,17 @@ pub struct PresetOptions {
     pub dcp_max_bitrate_mbps: u32,
     #[serde(default)]
     pub imf_profile: ImfProfile,
+}
+
+impl PresetOptions {
+    /// Ensures all 10 custom preset slots exist (backwards compatibility for saved 5-slot configs).
+    pub fn ensure_custom_slots(&mut self) {
+        let defaults = CustomPresetSlot::defaults();
+        while self.custom_slots.len() < defaults.len() {
+            let idx = self.custom_slots.len();
+            self.custom_slots.push(defaults[idx].clone());
+        }
+    }
 }
 
 impl Default for PresetOptions {
@@ -1171,7 +1361,10 @@ impl Default for PresetOptions {
             loudness: LoudnessConfig::default(),
             waveform_style: WaveformStyle::default(),
             waveform_color: WaveformColor::default(),
+            waveform_gradient_color: None,
+            waveform_transparent: false,
             waveform_resolution: WaveformResolution::default(),
+            av2: Av2Settings::default(),
             image_sequence_format: ImageSequenceFormat::default(),
             dcp_resolution: DcpResolution::default(),
             dcp_fps: default_dcp_fps(),

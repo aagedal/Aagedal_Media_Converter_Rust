@@ -4,19 +4,21 @@ use amc_core::{
     AppSettings, CommandExtras, CropAspectPreset, CropRect, DcpConfig, ExportPreset,
     FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
     MergeMode, MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode,
-    PresetOptions, RcloneConfig, ScreenshotAlphaHandling, ScreenshotFormat, ScreenshotSettings,
-    SubtitleAttachment, SubtitleMode, SubtitleOcrConfig, TranscriptFormat, TrimPlan, VideoRotation,
-    WhisperConfig, WhisperModel, YtDlpQuality, parse_imf_package, resolve_output_path_with_template,
-    suggest_non_silent_trim, validate_dcp_directory,
+    NativeWaveformRenderConfig, PresetOptions, RcloneConfig, Rgb, ScreenshotAlphaHandling,
+    ScreenshotFormat, ScreenshotSettings, SubtitleAttachment, SubtitleMode, SubtitleOcrConfig,
+    TranscriptFormat, TrimPlan, VideoRotation, WaveformColor, WaveformStyle, WhisperConfig,
+    WhisperModel, YtDlpQuality, parse_imf_package, parse_ivf_header_file,
+    resolve_output_path_with_template, scan_ivf_frame_records, suggest_non_silent_trim,
+    validate_dcp_directory,
 };
 use amc_media::{
     MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks, analyze_audio_phase,
     analyze_bitrate, analyze_loudness, capture_frame_screenshot, detect_silence,
     detect_video_events, ffmpeg_supports_filter, ffmpeg_supports_whisper,
     find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url, list_bitmap_subtitle_tracks,
-    list_rclone_remotes, measure_video_quality, probe_ffmpeg_capabilities, probe_file,
-    probe_file_native, probe_file_with_bmx, probe_keyframes, rewrap_mxf_in_place,
-    run_bitmap_subtitle_ocr, run_conversion, run_dcp_package, run_download,
+    list_rclone_remotes, measure_video_quality_extended, probe_ffmpeg_capabilities, probe_file,
+    probe_file_native, probe_file_with_bmx, probe_keyframes, render_native_waveform_video,
+    rewrap_mxf_in_place, run_bitmap_subtitle_ocr, run_conversion, run_dcp_package, run_download,
     run_image_sequence_export, run_imf_package, run_merge, run_rclone_upload, run_transcription,
     transwrap_mxf,
 };
@@ -533,6 +535,36 @@ fn tool_definitions() -> Value {
                     }
                 }
             }
+        },
+        {
+            "name": "inspect_ivf",
+            "description": "Pure-Rust IVF bitstream header & frame index inspector (supports AV2 'AV02' / AV1 / VP9 IVF files).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .ivf file" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "render_waveform_video",
+            "description": "Renders an audio clip into an animated video using AMC's native pure-Rust frequency-band visualizer ('capsules', 'bars', 'wire', 'halo', 'orb', 'ridgeline', 'led_meter').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input_path": { "type": "string", "description": "Input audio or video file" },
+                    "output_path": { "type": "string", "description": "Destination MP4 or transparent MOV path" },
+                    "style": { "type": "string", "description": "capsules | bars | wire | halo | orb | ridgeline | led_meter" },
+                    "color": { "type": "string", "description": "cyan | amber | emerald | magenta | violet | coral | white" },
+                    "gradient_color": { "type": "string", "description": "Optional secondary gradient color" },
+                    "width": { "type": "integer", "description": "Frame width (default 1280)" },
+                    "height": { "type": "integer", "description": "Frame height (default 720)" },
+                    "fps": { "type": "integer", "description": "Frame rate (default 30)" },
+                    "transparent": { "type": "boolean", "description": "Emit transparent ProRes 4444 alpha MOV" }
+                },
+                "required": ["input_path", "output_path"]
+            }
         }
     ])
 }
@@ -606,6 +638,10 @@ fn dispatch_tool(
                 .ffmpeg
                 .as_deref()
                 .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
+            let xpsnr = binaries
+                .ffmpeg
+                .as_deref()
+                .is_some_and(|ff| ffmpeg_supports_filter(ff, "xpsnr"));
             let ff_whisper = binaries
                 .ffmpeg
                 .as_deref()
@@ -625,12 +661,16 @@ fn dispatch_tool(
                 "whisper": binaries.whisper.as_ref().map(|p| p.display().to_string()),
                 "rclone": binaries.rclone.as_ref().map(|p| p.display().to_string()),
                 "tesseract": binaries.tesseract.as_ref().map(|p| p.display().to_string()),
+                "avmenc": binaries.avmenc.as_ref().map(|p| p.display().to_string()),
+                "avmdec": binaries.avmdec.as_ref().map(|p| p.display().to_string()),
+                "ssimulacra2": binaries.ssimulacra2.as_ref().map(|p| p.display().to_string()),
                 "silero_vad_model": binaries.silero_vad.as_ref().map(|p| p.display().to_string()),
                 "wav2vec2_backend": "candle-pure-rust",
                 "wav2vec2_model_dir": find_local_wav2vec2_model(settings.wav2vec2_model_dir.as_deref())
                     .map(|p| p.display().to_string()),
                 "ffmpeg_whisper_supported": ff_whisper,
                 "libvmaf_supported": vmaf,
+                "xpsnr_supported": xpsnr,
                 "ffmpeg_capabilities": ff_caps,
             }))
         }
@@ -1139,15 +1179,26 @@ fn dispatch_tool(
                 .get("include_vmaf")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let include_ssim2 = args
+                .get("include_ssimulacra2")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_frames = args
+                .get("ssimulacra2_max_frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(30) as usize;
             let ffmpeg = binaries
                 .ffmpeg
                 .as_deref()
                 .ok_or("ffmpeg binary not found")?;
-            let metrics = measure_video_quality(
+            let metrics = measure_video_quality_extended(
                 ffmpeg,
+                binaries.ssimulacra2.as_deref(),
                 Path::new(ref_p),
                 Path::new(dist_p),
                 include_vmaf,
+                include_ssim2,
+                max_frames,
                 cancel,
             )
             .map_err(|e| e.to_string())?;
@@ -1829,6 +1880,101 @@ fn dispatch_tool(
                 }))
             }
         }
+        "inspect_ivf" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `path`")?;
+            let p = Path::new(path);
+            let header = parse_ivf_header_file(p)
+                .ok_or_else(|| format!("Not a valid IVF file: {path}"))?;
+            let indexed_frames = scan_ivf_frame_records(p).ok().map(|(_, r)| r.len());
+            Ok(json!({
+                "fourcc": header.fourcc,
+                "is_av2": header.is_av2(),
+                "width": header.width,
+                "height": header.height,
+                "fps_numerator": header.fps_numerator,
+                "fps_denominator": header.fps_denominator,
+                "fps": header.fps(),
+                "header_frame_count": header.frame_count,
+                "indexed_frame_count": indexed_frames,
+                "duration_seconds": header.duration_seconds(),
+            }))
+        }
+        "render_waveform_video" => {
+            let input = args
+                .get("input_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing `input_path`")?;
+            let output = args
+                .get("output_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing `output_path`")?;
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let style = match args
+                .get("style")
+                .and_then(Value::as_str)
+                .unwrap_or("capsules")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "bars" => WaveformStyle::Bars,
+                "wire" => WaveformStyle::Wire,
+                "halo" => WaveformStyle::Halo,
+                "orb" => WaveformStyle::Orb,
+                "ridgeline" => WaveformStyle::Ridgeline,
+                "led_meter" | "led" => WaveformStyle::LedMeter,
+                _ => WaveformStyle::Capsules,
+            };
+            let parse_col = |s: &str| match s.to_ascii_lowercase().as_str() {
+                "amber" => WaveformColor::Amber,
+                "emerald" => WaveformColor::Emerald,
+                "magenta" => WaveformColor::Magenta,
+                "violet" => WaveformColor::Violet,
+                "coral" => WaveformColor::Coral,
+                "white" => WaveformColor::White,
+                _ => WaveformColor::Cyan,
+            };
+            let fg = parse_col(args.get("color").and_then(Value::as_str).unwrap_or("cyan"));
+            let grad = args
+                .get("gradient_color")
+                .and_then(Value::as_str)
+                .map(|s| Rgb::from_waveform_color(parse_col(s)));
+            let cfg = NativeWaveformRenderConfig {
+                style,
+                width: args.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32,
+                height: args.get("height").and_then(Value::as_u64).unwrap_or(720) as u32,
+                fps: args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32,
+                foreground: Rgb::from_waveform_color(fg),
+                foreground_gradient_end: grad,
+                transparent_background: args
+                    .get("transparent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ..Default::default()
+            };
+            render_native_waveform_video(
+                ffmpeg,
+                Path::new(input),
+                Path::new(output),
+                &cfg,
+                &TrimPlan::default(),
+                cancel,
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "status": "done",
+                "output_path": output,
+                "style": style.label(),
+                "width": cfg.width,
+                "height": cfg.height,
+            }))
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -1860,7 +2006,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 32);
 
         // 3. list_presets tool call
         let presets_resp = handle_request(

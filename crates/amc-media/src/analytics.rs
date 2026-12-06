@@ -3,7 +3,9 @@ use amc_core::{
     AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, LoudnessConfig, LoudnessMeasurement,
     SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics, parse_audio_peak_output,
     parse_audio_phase_output, parse_bitrate_packets_json, parse_loudnorm_json, parse_psnr_stderr,
-    parse_silencedetect_stderr, parse_ssim_stderr, parse_video_events_stderr, parse_vmaf_stderr,
+    parse_silencedetect_stderr, parse_ssim_stderr, parse_ssimulacra2_score,
+    parse_video_events_stderr, parse_vmaf_stderr, parse_xpsnr_stderr,
+    summarize_ssimulacra2_scores,
 };
 use std::io::Read;
 use std::path::Path;
@@ -179,9 +181,9 @@ pub fn detect_silence(
     Ok(parse_silencedetect_stderr(&stderr))
 }
 
-/// Measures PSNR, SSIM, and (optionally) VMAF between a `reference` (source) video and a
-/// `distorted` (encoded output) video in a single FFmpeg pass, automatically scaling
-/// `distorted` to match `reference` dimensions via `scale2ref`.
+/// Measures PSNR, SSIM, XPSNR (when supported by FFmpeg), and (optionally) VMAF between a
+/// `reference` (source) video and a `distorted` (encoded output) video in a single FFmpeg pass,
+/// automatically scaling `distorted` to match `reference` dimensions via `scale2ref`.
 pub fn measure_video_quality(
     ffmpeg_path: &Path,
     reference: &Path,
@@ -189,22 +191,49 @@ pub fn measure_video_quality(
     include_vmaf: bool,
     cancel: CancelFlag,
 ) -> Result<VideoQualityMetrics, AnalyticsError> {
+    measure_video_quality_extended(ffmpeg_path, None, reference, distorted, include_vmaf, false, 30, cancel)
+}
+
+/// Extended quality measurement supporting PSNR, SSIM, XPSNR, VMAF, and optional sampled
+/// SSIMULACRA2 scoring via `ssimulacra2_rs` (ported from Swift `AnalyticsService.swift`).
+#[allow(clippy::too_many_arguments)]
+pub fn measure_video_quality_extended(
+    ffmpeg_path: &Path,
+    ssimulacra2_path: Option<&Path>,
+    reference: &Path,
+    distorted: &Path,
+    include_vmaf: bool,
+    include_ssimulacra2: bool,
+    ssimulacra2_max_frames: usize,
+    cancel: CancelFlag,
+) -> Result<VideoQualityMetrics, AnalyticsError> {
     let use_vmaf = include_vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf");
-    let graph = if use_vmaf {
+    let use_xpsnr = ffmpeg_supports_filter(ffmpeg_path, "xpsnr");
+
+    let mut branches: Vec<&str> = vec!["ssim", "psnr"];
+    if use_xpsnr {
+        branches.push("xpsnr");
+    }
+    if use_vmaf {
+        branches.push("libvmaf");
+    }
+    let count = branches.len();
+    let d_outs: String = (1..=count).map(|i| format!("[d{i}]")).collect();
+    let r_outs: String = (1..=count).map(|i| format!("[r{i}]")).collect();
+    let filters: String = branches
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| format!("[d{}][r{}]{f}", idx + 1, idx + 1))
+        .collect::<Vec<_>>()
+        .join(";");
+    let graph = format!(
         "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
          [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
          [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
-         [dist_s]split=3[d1][d2][d3];\
-         [ref_s]split=3[r1][r2][r3];\
-         [d1][r1]ssim;[d2][r2]psnr;[d3][r3]libvmaf"
-    } else {
-        "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
-         [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-         [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
-         [dist_s]split=2[d1][d2];\
-         [ref_s]split=2[r1][r2];\
-         [d1][r1]ssim;[d2][r2]psnr"
-    };
+         [dist_s]split={count}{d_outs};\
+         [ref_s]split={count}{r_outs};\
+         {filters}"
+    );
 
     let args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -214,14 +243,14 @@ pub fn measure_video_quality(
         "-i".into(),
         reference.to_string_lossy().into_owned(),
         "-lavfi".into(),
-        graph.into(),
+        graph,
         "-f".into(),
         "null".into(),
         "-".into(),
     ];
 
-    let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?;
-    let metrics = VideoQualityMetrics {
+    let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
+    let mut metrics = VideoQualityMetrics {
         psnr_avg: parse_psnr_stderr(&stderr),
         ssim_all: parse_ssim_stderr(&stderr),
         vmaf: if use_vmaf {
@@ -229,13 +258,133 @@ pub fn measure_video_quality(
         } else {
             None
         },
+        xpsnr: if use_xpsnr {
+            parse_xpsnr_stderr(&stderr)
+        } else {
+            None
+        },
+        ssimulacra2: None,
+        ssimulacra2_min: None,
+        ssimulacra2_p5: None,
+        ssimulacra2_max: None,
+        ssimulacra2_frames: None,
     };
 
-    if metrics.psnr_avg.is_none() && metrics.ssim_all.is_none() && metrics.vmaf.is_none() {
+    if include_ssimulacra2
+        && let Some(s2_bin) = ssimulacra2_path
+        && let Ok(scores) = measure_ssimulacra2_frames(
+            ffmpeg_path,
+            s2_bin,
+            reference,
+            distorted,
+            ssimulacra2_max_frames.clamp(1, 120),
+            cancel,
+        )
+        && let Some((mean, min, p5, max)) = summarize_ssimulacra2_scores(&scores)
+    {
+        metrics.ssimulacra2 = Some(mean);
+        metrics.ssimulacra2_min = Some(min);
+        metrics.ssimulacra2_p5 = Some(p5);
+        metrics.ssimulacra2_max = Some(max);
+        metrics.ssimulacra2_frames = Some(scores.len());
+    }
+
+    if !metrics.has_any() {
         return Err(AnalyticsError::NoQualityData);
     }
 
     Ok(metrics)
+}
+
+/// Extracts up to `max_frames` synchronized PNG pairs from `reference` and `distorted`
+/// and computes per-frame SSIMULACRA2 scores using `ssimulacra2_rs`.
+pub fn measure_ssimulacra2_frames(
+    ffmpeg_path: &Path,
+    ssimulacra2_path: &Path,
+    reference: &Path,
+    distorted: &Path,
+    max_frames: usize,
+    cancel: CancelFlag,
+) -> Result<Vec<f64>, AnalyticsError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AnalyticsError::Cancelled);
+    }
+    let dir = tempfile::tempdir()?;
+    let ref_pattern = dir.path().join("ref_%04d.png");
+    let dist_pattern = dir.path().join("dist_%04d.png");
+
+    // Extract synchronized frames at 1 fps (capped at max_frames), scaling distorted to reference.
+    let graph = "[0:v]setpts=PTS-STARTPTS,fps=1[dist_raw];\
+                 [1:v]setpts=PTS-STARTPTS,fps=1[ref_raw];\
+                 [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s]";
+    let args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        distorted.to_string_lossy().into_owned(),
+        "-i".into(),
+        reference.to_string_lossy().into_owned(),
+        "-filter_complex".into(),
+        graph.into(),
+        "-map".into(),
+        "[ref_s]".into(),
+        "-frames:v".into(),
+        max_frames.to_string(),
+        ref_pattern.to_string_lossy().into_owned(),
+        "-map".into(),
+        "[dist_s]".into(),
+        "-frames:v".into(),
+        max_frames.to_string(),
+        dist_pattern.to_string_lossy().into_owned(),
+    ];
+    let _ = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
+
+    let mut scores = Vec::new();
+    for idx in 1..=max_frames {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AnalyticsError::Cancelled);
+        }
+        let r_path = dir.path().join(format!("ref_{idx:04}.png"));
+        let d_path = dir.path().join(format!("dist_{idx:04}.png"));
+        if !r_path.exists() || !d_path.exists() {
+            break;
+        }
+        let pair_args = vec![
+            "image".into(),
+            r_path.to_string_lossy().into_owned(),
+            d_path.to_string_lossy().into_owned(),
+        ];
+        if let Ok((stdout, stderr)) =
+            run_command_stdout_and_stderr_capture(ssimulacra2_path, &pair_args, cancel.clone())
+        {
+            if let Some(score) = parse_ssimulacra2_score(&stdout)
+                .or_else(|| parse_ssimulacra2_score(&stderr))
+            {
+                scores.push(score);
+            }
+        } else {
+            // Some builds accept positional `ssimulacra2_rs <ref> <dist>` without `image` subcommand
+            let fallback_args = vec![
+                r_path.to_string_lossy().into_owned(),
+                d_path.to_string_lossy().into_owned(),
+            ];
+            if let Ok((stdout, stderr)) =
+                run_command_stdout_and_stderr_capture(ssimulacra2_path, &fallback_args, cancel.clone())
+                && let Some(score) = parse_ssimulacra2_score(&stdout)
+                    .or_else(|| parse_ssimulacra2_score(&stderr))
+            {
+                scores.push(score);
+            }
+        }
+    }
+
+    if scores.is_empty() {
+        return Err(AnalyticsError::NoQualityData);
+    }
+    Ok(scores)
 }
 
 fn run_command_stdout_and_stderr_capture(
@@ -512,11 +661,14 @@ mod tests {
             "expected silence near 1.0s, got {silences:?}"
         );
 
-        // 4. Video quality metrics (PSNR + SSIM) between src and norm_out
+        // 4. Video quality metrics (PSNR + SSIM + XPSNR) between src and norm_out
         let quality =
             measure_video_quality(&ffmpeg, &src, &norm_out, false, cancel.clone()).unwrap();
         assert!(quality.psnr_avg.unwrap_or(0.0) > 25.0);
         assert!(quality.ssim_all.unwrap_or(0.0) > 0.90);
+        if ffmpeg_supports_filter(&ffmpeg, "xpsnr") {
+            assert!(quality.xpsnr.unwrap_or(0.0) > 25.0);
+        }
 
         // 5. Bitrate, audio peak, stereo phase, and video event analysis
         if let Some(ffprobe) = bins.ffprobe {

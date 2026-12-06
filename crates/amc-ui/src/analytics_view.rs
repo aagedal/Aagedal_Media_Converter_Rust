@@ -7,7 +7,7 @@ use amc_core::{
 use amc_media::{
     AnalyticsError, CancelFlag, MediaBinaries, analyze_audio_peaks, analyze_audio_phase,
     analyze_bitrate, analyze_loudness, detect_silence, detect_video_events, ffmpeg_supports_filter,
-    measure_video_quality,
+    measure_video_quality_extended,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -60,6 +60,7 @@ pub struct AnalyticsView {
     quality_ref_override: Option<PathBuf>,
     quality_dist_override: Option<PathBuf>,
     include_vmaf: bool,
+    include_ssimulacra2: bool,
     quality_result: Option<VideoQualityMetrics>,
 
     // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
@@ -106,6 +107,7 @@ impl AnalyticsView {
             quality_ref_override: None,
             quality_dist_override: None,
             include_vmaf: false,
+            include_ssimulacra2: false,
             quality_result: None,
             bitrate_result: None,
             audio_peak_result: None,
@@ -338,13 +340,16 @@ impl AnalyticsView {
         };
 
         let include_vmaf = self.include_vmaf && self.vmaf_available;
+        let ssim2_bin = self.binaries.ssimulacra2.clone();
+        let include_ssim2 = self.include_ssimulacra2 && ssim2_bin.is_some();
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
-        self.running_label = if include_vmaf {
-            "Computing PSNR, SSIM, and VMAF…".to_string()
-        } else {
-            "Computing PSNR & SSIM…".to_string()
+        self.running_label = match (include_vmaf, include_ssim2) {
+            (true, true) => "Computing PSNR, SSIM, XPSNR, VMAF, and SSIMULACRA2…".to_string(),
+            (true, false) => "Computing PSNR, SSIM, XPSNR, and VMAF…".to_string(),
+            (false, true) => "Computing PSNR, SSIM, XPSNR, and SSIMULACRA2…".to_string(),
+            (false, false) => "Computing PSNR, SSIM, and XPSNR…".to_string(),
         };
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
@@ -354,7 +359,16 @@ impl AnalyticsView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    measure_video_quality(&ffmpeg, &ref_path, &dist_path, include_vmaf, cancel)
+                    measure_video_quality_extended(
+                        &ffmpeg,
+                        ssim2_bin.as_deref(),
+                        &ref_path,
+                        &dist_path,
+                        include_vmaf,
+                        include_ssim2,
+                        30,
+                        cancel,
+                    )
                 })
                 .await;
 
@@ -771,7 +785,7 @@ impl Render for AnalyticsView {
                                     .text_xs()
                                     .text_color(theme_muted)
                                     .child(format!(
-                                        "Active clip: {active_name}  ·  LUFS, Silence, Bitrate, Audio Peak/Phase, Video Events, PSNR / SSIM / VMAF"
+                                        "Active clip: {active_name}  ·  LUFS, Silence, Bitrate, Audio Peak/Phase, Video Events, PSNR / XPSNR / SSIM / VMAF / SSIMULACRA2"
                                     )),
                             ),
                     )
@@ -799,12 +813,26 @@ impl Render for AnalyticsView {
                                     Button::new("an-export-md")
                                         .ghost()
                                         .xsmall()
-                                        .label("Export Report")
+                                        .label("Export Markdown")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let r = this.build_combined_report();
                                             this.save_text_export(
                                                 "analytics_report.md".into(),
                                                 r.to_markdown(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("an-export-html")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Export HTML")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let r = this.build_combined_report();
+                                            this.save_text_export(
+                                                "analytics_report.html".into(),
+                                                r.to_html(),
                                                 cx,
                                             );
                                         })),
@@ -1378,7 +1406,7 @@ impl Render for AnalyticsView {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("3. Video Quality Comparison (PSNR / SSIM / VMAF)"),
+                                                    .child("3. Video Quality Comparison (PSNR / XPSNR / SSIM / VMAF / SSIMULACRA2)"),
                                             )
                                             .child(
                                                 div()
@@ -1412,6 +1440,30 @@ impl Render for AnalyticsView {
                                                 };
                                                 btn.on_click(cx.listener(|this, _, _, cx| {
                                                     this.include_vmaf = !this.include_vmaf;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child({
+                                                let s2_avail = self.binaries.ssimulacra2.is_some();
+                                                let lbl = if !s2_avail {
+                                                    "SSIMULACRA2 (install ssimulacra2_rs)"
+                                                } else if self.include_ssimulacra2 {
+                                                    "SSIMULACRA2: On"
+                                                } else {
+                                                    "SSIMULACRA2: Off"
+                                                };
+                                                let btn = Button::new("an-ssim2-toggle")
+                                                    .xsmall()
+                                                    .disabled(!s2_avail)
+                                                    .label(lbl);
+                                                let btn = if self.include_ssimulacra2 && s2_avail {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.include_ssimulacra2 =
+                                                        !this.include_ssimulacra2;
                                                     cx.notify();
                                                 }))
                                             })
@@ -1539,6 +1591,11 @@ impl Render for AnalyticsView {
                                     Some(v) => format!("{v:.2} dB"),
                                     None => "—".to_string(),
                                 };
+                                let xpsnr_str = match q.xpsnr {
+                                    Some(v) if v.is_infinite() => "∞ dB".to_string(),
+                                    Some(v) => format!("{v:.2} dB"),
+                                    None => "—".to_string(),
+                                };
                                 let ssim_str = match q.ssim_all {
                                     Some(v) => format!("{v:.4} ({:.1}%)", v * 100.0),
                                     None => "—".to_string(),
@@ -1553,6 +1610,26 @@ impl Render for AnalyticsView {
                                         }
                                     }
                                 };
+                                let ssim2_str = match q.ssimulacra2 {
+                                    Some(v) => format!("{v:.2} / 100"),
+                                    None => {
+                                        if self.include_ssimulacra2 {
+                                            "—".to_string()
+                                        } else {
+                                            "Skipped".to_string()
+                                        }
+                                    }
+                                };
+                                let ssim2_sub = match (
+                                    q.ssimulacra2_min,
+                                    q.ssimulacra2_p5,
+                                    q.ssimulacra2_frames,
+                                ) {
+                                    (Some(mn), Some(p5), Some(n)) => {
+                                        format!("min {mn:.1} · p5 {p5:.1} ({n} frames)")
+                                    }
+                                    _ => "> 80 is visually transparent".into(),
+                                };
                                 el.child(
                                     div()
                                         .flex()
@@ -1563,6 +1640,13 @@ impl Render for AnalyticsView {
                                             psnr_str,
                                             "> 40 dB is very high".into(),
                                             Some(rgb(0x93c5fd)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "XPSNR (Perceptual)",
+                                            xpsnr_str,
+                                            "> 42 dB is high quality".into(),
+                                            q.xpsnr.map(|_| rgb(0x38bdf8)),
                                             cx,
                                         ))
                                         .child(self.metric_tile(
@@ -1577,6 +1661,13 @@ impl Render for AnalyticsView {
                                             vmaf_str,
                                             "> 93 is visually transparent".into(),
                                             q.vmaf.map(|_| rgb(0xc084fc)),
+                                            cx,
+                                        ))
+                                        .child(self.metric_tile(
+                                            "SSIMULACRA2",
+                                            ssim2_str,
+                                            ssim2_sub,
+                                            q.ssimulacra2.map(|_| rgb(0xf472b6)),
                                             cx,
                                         ))
                                         .child(self.metric_tile(

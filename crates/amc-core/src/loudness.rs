@@ -215,16 +215,58 @@ pub struct VideoQualityMetrics {
     pub psnr_avg: Option<f64>,
     pub ssim_all: Option<f64>,
     pub vmaf: Option<f64>,
+    #[serde(default)]
+    pub xpsnr: Option<f64>,
+    #[serde(default)]
+    pub ssimulacra2: Option<f64>,
+    #[serde(default)]
+    pub ssimulacra2_min: Option<f64>,
+    #[serde(default)]
+    pub ssimulacra2_p5: Option<f64>,
+    #[serde(default)]
+    pub ssimulacra2_max: Option<f64>,
+    #[serde(default)]
+    pub ssimulacra2_frames: Option<usize>,
 }
 
 impl VideoQualityMetrics {
+    pub fn has_any(&self) -> bool {
+        self.psnr_avg.is_some()
+            || self.ssim_all.is_some()
+            || self.vmaf.is_some()
+            || self.xpsnr.is_some()
+            || self.ssimulacra2.is_some()
+    }
+
     pub fn quality_verdict(&self) -> &'static str {
+        if let Some(s2) = self.ssimulacra2 {
+            if s2 >= 80.0 {
+                return "Visually Transparent";
+            } else if s2 >= 70.0 {
+                return "High Quality";
+            } else if s2 >= 50.0 {
+                return "Good Quality";
+            } else {
+                return "Visible Compression";
+            }
+        }
         if let Some(vmaf) = self.vmaf {
             if vmaf >= 93.0 {
                 return "Visually Transparent";
             } else if vmaf >= 85.0 {
                 return "High Quality";
             } else if vmaf >= 70.0 {
+                return "Good Quality";
+            } else {
+                return "Visible Compression";
+            }
+        }
+        if let Some(xpsnr) = self.xpsnr {
+            if xpsnr.is_infinite() || xpsnr >= 45.0 {
+                return "Lossless / Transparent";
+            } else if xpsnr >= 39.0 {
+                return "High Quality";
+            } else if xpsnr >= 33.0 {
                 return "Good Quality";
             } else {
                 return "Visible Compression";
@@ -397,6 +439,92 @@ pub fn parse_vmaf_stderr(stderr: &str) -> Option<f64> {
     None
 }
 
+/// Parses FFmpeg `xpsnr` summary line from stderr:
+/// - YUV: `XPSNR  y: 44.12  u: 46.50  v: 47.10  (minimum: 44.12)` -> weighted `(4*y + u + v) / 6`
+/// - RGB: `XPSNR  r: 45.00  g: 46.00  b: 45.50  (minimum: 45.00)` -> `(r + g + b) / 3`
+/// - Lossless `inf` channels return `f64::INFINITY`.
+pub fn parse_xpsnr_stderr(stderr: &str) -> Option<f64> {
+    fn parse_channel(line: &str, key: &str) -> Option<f64> {
+        let idx = line.find(key)?;
+        let tok = line[idx + key.len()..]
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || c == ')' || c == ',')
+            .next()?;
+        if tok.eq_ignore_ascii_case("inf") {
+            Some(f64::INFINITY)
+        } else {
+            tok.parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+    }
+
+    for line in stderr.lines().rev() {
+        if !line.contains("XPSNR") {
+            continue;
+        }
+        if let (Some(y), Some(u), Some(v)) = (
+            parse_channel(line, "y:"),
+            parse_channel(line, "u:"),
+            parse_channel(line, "v:"),
+        ) {
+            if y.is_infinite() && u.is_infinite() && v.is_infinite() {
+                return Some(f64::INFINITY);
+            }
+            if y.is_finite() && u.is_finite() && v.is_finite() {
+                return Some((4.0 * y + u + v) / 6.0);
+            }
+            return Some(y);
+        }
+        if let (Some(r), Some(g), Some(b)) = (
+            parse_channel(line, "r:"),
+            parse_channel(line, "g:"),
+            parse_channel(line, "b:"),
+        ) {
+            if r.is_infinite() && g.is_infinite() && b.is_infinite() {
+                return Some(f64::INFINITY);
+            }
+            if r.is_finite() && g.is_finite() && b.is_finite() {
+                return Some((r + g + b) / 3.0);
+            }
+            return Some(r);
+        }
+        if let Some(min_v) = parse_channel(line, "minimum:") {
+            return Some(min_v);
+        }
+    }
+    None
+}
+
+/// Parses a single numeric score from `ssimulacra2_rs` stdout (e.g. `84.123456` or `Score: 84.12`).
+pub fn parse_ssimulacra2_score(stdout: &str) -> Option<f64> {
+    for line in stdout.lines().rev() {
+        for tok in line.split_whitespace().rev() {
+            let cleaned = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '-');
+            if let Ok(v) = cleaned.parse::<f64>()
+                && v.is_finite()
+                && (-100.0..=100.5).contains(&v)
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Computes `(mean, min, p5, max)` across sampled SSIMULACRA2 frame scores.
+pub fn summarize_ssimulacra2_scores(scores: &[f64]) -> Option<(f64, f64, f64, f64)> {
+    let mut vals: Vec<f64> = scores.iter().copied().filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    let min = vals[0];
+    let max = *vals.last().unwrap();
+    let p5_idx = ((vals.len() as f64 * 0.05).floor() as usize).min(vals.len() - 1);
+    let p5 = vals[p5_idx];
+    Some((mean, min, p5, max))
+}
+
 /// Suggests a non-silent trim range `(start, end)` given total duration and silence intervals.
 pub fn suggest_non_silent_trim(
     duration: f64,
@@ -496,5 +624,21 @@ mod tests {
         assert!((parse_psnr_stderr(stderr).unwrap() - 43.25).abs() < 1e-6);
         assert!((parse_ssim_stderr(stderr).unwrap() - 0.987542).abs() < 1e-6);
         assert!((parse_vmaf_stderr(stderr).unwrap() - 94.812345).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_xpsnr_and_ssimulacra2_scores() {
+        let yuv_stderr = "[Parsed_xpsnr_0 @ 0x1] XPSNR  y: 42.00  u: 45.00  v: 45.00  (minimum: 42.00)\n";
+        assert!((parse_xpsnr_stderr(yuv_stderr).unwrap() - 43.0).abs() < 1e-6);
+
+        let inf_stderr = "[Parsed_xpsnr_0 @ 0x1] XPSNR  r: inf  g: inf  b: inf  (minimum: inf)\n";
+        assert!(parse_xpsnr_stderr(inf_stderr).unwrap().is_infinite());
+
+        assert!((parse_ssimulacra2_score("Score: 83.4215\n").unwrap() - 83.4215).abs() < 1e-6);
+        let (mean, min, p5, max) = summarize_ssimulacra2_scores(&[72.0, 80.0, 84.0, 88.0, 91.0]).unwrap();
+        assert!((mean - 83.0).abs() < 1e-6);
+        assert!((min - 72.0).abs() < 1e-6);
+        assert!((p5 - 72.0).abs() < 1e-6);
+        assert!((max - 91.0).abs() < 1e-6);
     }
 }

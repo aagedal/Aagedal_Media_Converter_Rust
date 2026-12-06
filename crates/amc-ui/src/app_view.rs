@@ -16,25 +16,28 @@ use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, Transc
 use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, AudioRoutingConfig,
-    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras,
-    ConversionStatus, DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodeHistoryEntry,
-    EncodeHistoryStore, EncodeOutcome, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
+    Av2BitDepth, Av2Container, Av2RateControl, Av2SourceGeometry, Av2TrimPlan, CodecAudioFormat,
+    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommandExtras, ConversionStatus,
+    DcpConfig, DcpResolution, DnxHrContainer, DnxHrProfile, EncodeHistoryEntry, EncodeHistoryStore,
+    EncodeOutcome, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
     FfmpegCommandBuilder, GroupSortMode, HardwareAccel, ImageSequenceFormat, ImfConfig, ImfProfile,
-    LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MediaAdjustments, MergeClip,
-    MergeCompatibility, MetadataEdits, MxfWrapperMode, ProResProfile, ProxyCodec,
-    ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, ShortcutCommand, ShortcutScope,
-    StreamCopyContainer, SubtitleAttachment, SubtitleMode, TrimPlan, TvFramerateMode,
-    TvResolutionLimit, VideoRotation, WaveformColor, WaveformResolution, WaveformStyle,
-    WhisperConfig, detect_image_sequence, format_bytes, format_duration, is_camera_card_directory,
-    now_utc_secs, render_metadata_sidecar, sidecar_path_for, validate_timecode,
+    LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MatroskaMetadata, MediaAdjustments,
+    MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig,
+    ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, Rgb,
+    ShortcutCommand, ShortcutScope, StreamCopyContainer, SubtitleAttachment, SubtitleMode,
+    TrimPlan, TvFramerateMode, TvResolutionLimit, VideoRotation, WaveformColor, WaveformResolution,
+    WaveformStyle, WhisperConfig, detect_image_sequence, format_bytes, format_duration,
+    is_camera_card_directory, now_utc_secs, render_metadata_sidecar, sidecar_path_for,
+    validate_timecode,
 };
 use amc_media::{
     CancelFlag, ConversionError, MediaBinaries, PowerAssertionGuard, WatchFolderScanner,
     WatchPollOptions, analyze_loudness, apply_preview_cache_policy, capture_frame_screenshot,
     check_conversion_preflight, cleanup_old_outputs, extract_thumbnail_png,
-    is_supported_media_file, probe_file, probe_file_with_bmx, rewrap_mxf_in_place,
-    rewrap_mxf_in_place_with_mca, run_conversion, run_dcp_package, run_image_sequence_export,
-    run_imf_package, run_merge_with_bmx, send_desktop_notification,
+    is_supported_media_file, probe_file, probe_file_with_bmx, render_native_waveform_video,
+    rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca, run_av2_conversion, run_conversion,
+    run_dcp_package, run_image_sequence_export, run_imf_package, run_merge_with_bmx,
+    send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -82,6 +85,31 @@ enum ActivePage {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueFilter {
+    All,
+    Waiting,
+    Done,
+    Failed,
+}
+
+impl QueueFilter {
+    fn matches(self, status: ConversionStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Waiting => matches!(
+                status,
+                ConversionStatus::Waiting | ConversionStatus::Converting
+            ),
+            Self::Done => status == ConversionStatus::Done,
+            Self::Failed => matches!(
+                status,
+                ConversionStatus::Failed | ConversionStatus::Cancelled
+            ),
+        }
+    }
+}
+
 pub struct ConverterAppView {
     focus_handle: FocusHandle,
     binaries: MediaBinaries,
@@ -89,6 +117,7 @@ pub struct ConverterAppView {
     selected_preset: ExportPreset,
     items: Vec<QueueItem>,
     groups: Vec<EncodingGroup>,
+    queue_filter: QueueFilter,
     thumbnails: HashMap<QueueItemId, Arc<RenderImage>>,
     selected_item_id: Option<QueueItemId>,
     selected_group_id: Option<EncodingGroupId>,
@@ -810,6 +839,7 @@ impl ConverterAppView {
             selected_preset,
             items: Vec::new(),
             groups: Vec::new(),
+            queue_filter: QueueFilter::All,
             thumbnails: HashMap::new(),
             selected_item_id: None,
             selected_group_id: None,
@@ -2170,6 +2200,7 @@ impl ConverterAppView {
             return;
         };
         let bmxtranswrap_path = self.binaries.bmxtranswrap.clone();
+        let avmenc_path = self.binaries.avmenc.clone();
         let has_waiting_groups = self.groups.iter().any(|g| g.has_waiting_work());
         if !QueueState::has_waiting(&self.items) && !has_waiting_groups {
             return;
@@ -2466,6 +2497,7 @@ impl ConverterAppView {
                             | ExportPreset::VideoLoop
                             | ExportPreset::AnimatedStill
                             | ExportPreset::WaveformVideo
+                            | ExportPreset::Av2
                             | ExportPreset::ImageSequence
                             | ExportPreset::Dcp
                             | ExportPreset::Imf
@@ -2521,7 +2553,107 @@ impl ConverterAppView {
                 let ffmpeg_for_worker = ffmpeg_path.clone();
                 let cancel_for_worker = cancel_flag.clone();
 
-                let worker = if matches!(
+                let worker = if preset == ExportPreset::Av2 {
+                    let avm_bin = avmenc_path.clone();
+                    let src_clone = source_path.clone();
+                    let out_clone = output_path.clone();
+                    let trim_plan = Av2TrimPlan::new(trim.start, trim.end);
+                    let crop_clone = crop.clone();
+                    let av2_opts = options.av2.clone();
+                    let pv = source_meta.as_ref().and_then(|m| m.primary_video());
+                    let (w, h) = dims.unwrap_or((1920, 1080));
+                    let (fps_num, fps_den) = pv
+                        .and_then(|v| v.frame_rate.as_ref())
+                        .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
+                        .unwrap_or((30, 1));
+                    let geometry = Av2SourceGeometry {
+                        width: w,
+                        height: h,
+                        bit_depth: pv.and_then(|v| v.bit_depth),
+                        fps_numerator: fps_num,
+                        fps_denominator: fps_den,
+                        duration_secs: duration,
+                    };
+                    let mkv_meta = metadata_edits.as_ref().map(|m| MatroskaMetadata {
+                        comment: m.comment.clone().or_else(|| comment.clone()),
+                        timecode: m.timecode_override.clone(),
+                        description: None,
+                        title: m.title.clone(),
+                        artist: m.artist.clone(),
+                        source_url: None,
+                    });
+                    cx.background_executor().spawn(async move {
+                        let Some(avm) = avm_bin else {
+                            return Err(ConversionError::FfmpegFailed {
+                                code: None,
+                                stderr: "avmenc binary not found (install AVM or set path in Settings → Tools)".into(),
+                            });
+                        };
+                        run_av2_conversion(
+                            &ffmpeg_for_worker,
+                            &avm,
+                            &src_clone,
+                            &out_clone,
+                            &geometry,
+                            trim_plan,
+                            crop_clone.as_ref(),
+                            &av2_opts,
+                            mkv_meta.as_ref(),
+                            cancel_for_worker,
+                            |prog| {
+                                let _ = tx.send(prog);
+                            },
+                        )
+                        .map(|()| out_clone)
+                        .map_err(|e| match e {
+                            amc_media::Av2RunError::Cancelled => ConversionError::Cancelled,
+                            other => ConversionError::FfmpegFailed {
+                                code: None,
+                                stderr: other.to_string(),
+                            },
+                        })
+                    })
+                } else if preset == ExportPreset::WaveformVideo
+                    && options.waveform_style.is_native()
+                {
+                    let (w, h) = options.waveform_resolution.dimensions();
+                    let wf_cfg = NativeWaveformRenderConfig {
+                        style: options.waveform_style,
+                        width: w,
+                        height: h,
+                        fps: 30,
+                        foreground: Rgb::from_waveform_color(options.waveform_color),
+                        foreground_gradient_end: options
+                            .waveform_gradient_color
+                            .map(Rgb::from_waveform_color),
+                        transparent_background: options.waveform_transparent,
+                        ..Default::default()
+                    };
+                    let src_clone = source_path.clone();
+                    let out_clone = output_path.clone();
+                    let trim_clone = trim.clone();
+                    cx.background_executor().spawn(async move {
+                        render_native_waveform_video(
+                            &ffmpeg_for_worker,
+                            &src_clone,
+                            &out_clone,
+                            &wf_cfg,
+                            &trim_clone,
+                            cancel_for_worker,
+                            |prog| {
+                                let _ = tx.send(prog);
+                            },
+                        )
+                        .map(|()| out_clone)
+                        .map_err(|e| match e {
+                            amc_media::WaveformError::Cancelled => ConversionError::Cancelled,
+                            other => ConversionError::FfmpegFailed {
+                                code: None,
+                                stderr: other.to_string(),
+                            },
+                        })
+                    })
+                } else if matches!(
                     preset,
                     ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
                 ) {
@@ -3145,6 +3277,104 @@ impl ConverterAppView {
                     ));
                 }
             }
+            ExportPreset::Av2 => {
+                groups.push(self.option_group(
+                    "Container:",
+                    Av2Container::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let active = opts.av2.container == c;
+                            let btn = Button::new(SharedString::from(format!("av2c-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.av2.container = c, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Rate Control:",
+                    Av2RateControl::ALL
+                        .iter()
+                        .copied()
+                        .map(|rc| {
+                            let active = opts.av2.rate_control == rc;
+                            let btn = Button::new(SharedString::from(format!("av2rc-{rc:?}")))
+                                .xsmall()
+                                .label(rc.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.av2.rate_control = rc, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Bit Depth:",
+                    Av2BitDepth::ALL
+                        .iter()
+                        .copied()
+                        .map(|bd| {
+                            let active = opts.av2.bit_depth == bd;
+                            let btn = Button::new(SharedString::from(format!("av2bd-{bd:?}")))
+                                .xsmall()
+                                .label(bd.label());
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.av2.bit_depth = bd, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Speed:",
+                    [4u32, 6, 8, 9]
+                        .into_iter()
+                        .map(|sp| {
+                            let active = opts.av2.speed == sp;
+                            let btn = Button::new(SharedString::from(format!("av2sp-{sp}")))
+                                .xsmall()
+                                .label(format!("cpu-{sp}"));
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(|s| s.preset_options.av2.speed = sp, cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+                groups.push(self.option_group(
+                    "Chunks:",
+                    [(0u32, "Auto"), (1, "Single"), (2, "2x"), (4, "4x")]
+                        .into_iter()
+                        .map(|(ch, lbl)| {
+                            let active = opts.av2.parallel_chunks == ch;
+                            let btn = Button::new(SharedString::from(format!("av2ch-{ch}")))
+                                .xsmall()
+                                .label(lbl);
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_options(
+                                    |s| s.preset_options.av2.parallel_chunks = ch,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ));
+            }
             ExportPreset::Av1 | ExportPreset::Vp9 => {
                 if self.selected_preset == ExportPreset::Av1 {
                     groups.push(self.option_group(
@@ -3608,6 +3838,50 @@ impl ConverterAppView {
                         .collect(),
                     cx,
                 ));
+                if opts.waveform_style.is_native() {
+                    groups.push(self.option_group(
+                        "Gradient:",
+                        std::iter::once((None, "Solid"))
+                            .chain(WaveformColor::ALL.iter().copied().map(|c| (Some(c), c.label())))
+                            .map(|(opt_c, lbl)| {
+                                let active = opts.waveform_gradient_color == opt_c;
+                                let btn = Button::new(SharedString::from(format!("wfg-{lbl}")))
+                                    .xsmall()
+                                    .label(lbl);
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_options(
+                                        |s| s.preset_options.waveform_gradient_color = opt_c,
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ));
+                    groups.push(self.option_group(
+                        "Background:",
+                        [(false, "Dark MP4"), (true, "Transparent ProRes 4444")]
+                            .into_iter()
+                            .map(|(tr, lbl)| {
+                                let active = opts.waveform_transparent == tr;
+                                let btn = Button::new(SharedString::from(format!("wftr-{tr}")))
+                                    .xsmall()
+                                    .label(lbl);
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_options(
+                                        |s| s.preset_options.waveform_transparent = tr,
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                        cx,
+                    ));
+                }
                 groups.push(self.option_group(
                     "Resolution:",
                     WaveformResolution::ALL
@@ -6094,6 +6368,7 @@ impl Render for ConverterAppView {
         let cards: Vec<AnyElement> = self
             .items
             .iter()
+            .filter(|item| self.queue_filter.matches(item.status))
             .map(|item| {
                 let e_select = entity.clone();
                 let e_preview = entity.clone();
@@ -6804,6 +7079,33 @@ impl Render for ConverterAppView {
                         el.child(self.settings_view.clone())
                     })
                     .when(active_page == ActivePage::Queue, |el| {
+                        let total_items = self.items.len();
+                        let waiting_cnt = self
+                            .items
+                            .iter()
+                            .filter(|i| {
+                                matches!(
+                                    i.status,
+                                    ConversionStatus::Waiting | ConversionStatus::Converting
+                                )
+                            })
+                            .count();
+                        let done_cnt = self
+                            .items
+                            .iter()
+                            .filter(|i| i.status == ConversionStatus::Done)
+                            .count();
+                        let failed_cnt = self
+                            .items
+                            .iter()
+                            .filter(|i| {
+                                matches!(
+                                    i.status,
+                                    ConversionStatus::Failed | ConversionStatus::Cancelled
+                                )
+                            })
+                            .count();
+                        let queue_is_truly_empty = self.items.is_empty() && self.groups.is_empty();
                         el.child(
                             div()
                                 .id("queue-scroll-pane")
@@ -6815,7 +7117,116 @@ impl Render for ConverterAppView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .when(cards.is_empty() && group_cards.is_empty(), |el| {
+                                .when(!self.items.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(8.0))
+                                            .bg(rgb(0x16181e))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff10))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .children(
+                                                        [
+                                                            (QueueFilter::All, format!("All ({total_items})")),
+                                                            (QueueFilter::Waiting, format!("Waiting ({waiting_cnt})")),
+                                                            (QueueFilter::Done, format!("Done ({done_cnt})")),
+                                                            (QueueFilter::Failed, format!("Failed ({failed_cnt})")),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(flt, lbl)| {
+                                                            let active = self.queue_filter == flt;
+                                                            let btn = Button::new(SharedString::from(format!(
+                                                                "qflt-{flt:?}"
+                                                            )))
+                                                            .xsmall()
+                                                            .label(lbl);
+                                                            let btn = if active {
+                                                                btn.primary()
+                                                            } else {
+                                                                btn.ghost()
+                                                            };
+                                                            btn.on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.queue_filter = flt;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when(failed_cnt > 0 && !self.is_converting, |el| {
+                                                        el.child(
+                                                            Button::new("queue-retry-failed")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label(format!("Retry Failed ({failed_cnt})"))
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    for item in &mut this.items {
+                                                                        if matches!(
+                                                                            item.status,
+                                                                            ConversionStatus::Failed
+                                                                                | ConversionStatus::Cancelled
+                                                                        ) {
+                                                                            item.reset();
+                                                                        }
+                                                                    }
+                                                                    this.queue_filter = QueueFilter::All;
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    })
+                                                    .when(done_cnt > 0 && !self.is_converting, |el| {
+                                                        el.child(
+                                                            Button::new("queue-clear-done")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(format!("Clear Done ({done_cnt})"))
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    let removed_ids: Vec<QueueItemId> = this
+                                                                        .items
+                                                                        .iter()
+                                                                        .filter(|i| i.status == ConversionStatus::Done)
+                                                                        .map(|i| i.id)
+                                                                        .collect();
+                                                                    this.items.retain(|i| i.status != ConversionStatus::Done);
+                                                                    for id in removed_ids {
+                                                                        this.thumbnails.remove(&id);
+                                                                    }
+                                                                    if this.selected_item_id.is_some_and(|sel| {
+                                                                        !this.items.iter().any(|i| i.id == sel)
+                                                                    }) {
+                                                                        if let Some(next_id) = this.items.first().map(|i| i.id) {
+                                                                            this.select_item(next_id, window, cx);
+                                                                        } else {
+                                                                            this.selected_item_id = None;
+                                                                            this.clear_inspector_inputs(window, cx);
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .when(queue_is_truly_empty, |el| {
                                     el.items_center().justify_center().child(
                                         div()
                                             .w(px(460.0))

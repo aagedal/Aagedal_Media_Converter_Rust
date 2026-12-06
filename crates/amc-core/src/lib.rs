@@ -2,6 +2,7 @@ pub mod adjustments;
 pub mod alignment;
 pub mod analytics;
 pub mod audio_routing;
+pub mod av2;
 pub mod camera_card;
 pub mod capture;
 pub mod cinema;
@@ -11,6 +12,7 @@ pub mod crop;
 pub mod dcp_color;
 pub mod dcp_essence;
 pub mod downloads;
+pub mod error_reasons;
 pub mod filename;
 pub mod group;
 pub mod history;
@@ -32,6 +34,7 @@ pub mod subtitle_ocr;
 pub mod subtitles;
 pub mod transcription;
 pub mod upload;
+pub mod waveform_render;
 
 pub use adjustments::{MediaAdjustments, VideoRotation, chained_atempo_filters};
 pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
@@ -42,6 +45,14 @@ pub use analytics::{
     parse_video_events_stderr,
 };
 pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
+pub use av2::{
+    Av2AudioCodec, Av2BitDepth, Av2CommandPlan, Av2Container, Av2RateControl, Av2SegmentCommand,
+    Av2SegmentPlan, Av2Settings, Av2SourceGeometry, Av2TrimPlan, IvfConcatResult, IvfError,
+    IvfFrameRecord, IvfHeader, MatroskaAudioFrame, MatroskaAudioTrack, MatroskaAudioTrackInfo,
+    MatroskaMetadata, MatroskaMuxError, MatroskaVideoFrame, MatroskaVideoTrack, build_av2_command,
+    build_av2_segment_plan, concatenate_ivf_segments, parse_ivf_header, parse_ivf_header_file,
+    scan_ivf_frame_records, write_matroska_from_frames, write_matroska_from_ivf,
+};
 pub use camera_card::{
     CameraCardKind, CardClipEntry, CardGroupingMode, P2Clip, P2Shot, ProposedCardGroup,
     detect_camera_card_kind, extract_recording_timestamp, group_p2_clips_into_shots,
@@ -80,6 +91,10 @@ pub use downloads::{
     DOWNLOAD_HISTORY_MAX_ITEMS, DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem,
     ScheduledDownloadQueue,
 };
+pub use error_reasons::{
+    clean_ffmpeg_error_message, extract_avmdec_error_reason, extract_avmenc_error_reason,
+    extract_ffmpeg_error_reason, extract_wrapper_error_reason, truncate_for_display,
+};
 pub use filename::{
     DEFAULT_FILENAME_TEMPLATE, render_filename_stem, render_filename_stem_with_comment,
 };
@@ -92,7 +107,8 @@ pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport, SilenceInterval,
     VideoQualityMetrics, parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr,
-    parse_ssim_stderr, parse_vmaf_stderr, suggest_non_silent_trim,
+    parse_ssim_stderr, parse_ssimulacra2_score, parse_vmaf_stderr, parse_xpsnr_stderr,
+    suggest_non_silent_trim, summarize_ssimulacra2_scores,
 };
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
@@ -117,8 +133,9 @@ pub use metadata_edit::{
     render_metadata_sidecar, sidecar_path_for, validate_timecode,
 };
 pub use mxf_broadcast::{
-    McaInputStream, McaStandardSoundfield, build_mca_labels_file, compute_mxf_temporal_offsets,
-    renumber_mxf_mpeg2_first_gop,
+    FrameCrcPacket, McaInputStream, McaStandardSoundfield, StreamCopyEndCut,
+    build_mca_labels_file, compute_mxf_temporal_offsets, find_clean_stream_copy_end_cut,
+    parse_framecrc_packets, renumber_mxf_mpeg2_first_gop, write_mxf_index_temporal_offsets,
 };
 pub use subtitles::{SubtitleAttachment, SubtitleBurnStyle, SubtitleMode};
 pub use transcription::{
@@ -157,4 +174,7 @@ pub use spectrum::{
 pub use subtitle_ocr::{
     BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,
     SubtitleOcrParseError, cleanup_ocr_text, parse_pgs_sup, parse_vobsub_idx_sub,
+};
+pub use waveform_render::{
+    BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState, render_waveform_frame,
 };
