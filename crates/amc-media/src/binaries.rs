@@ -20,6 +20,9 @@ pub struct MediaBinaries {
     pub whisper: Option<PathBuf>,
     pub rclone: Option<PathBuf>,
     pub tesseract: Option<PathBuf>,
+    pub avmenc: Option<PathBuf>,
+    pub avmdec: Option<PathBuf>,
+    pub ssimulacra2: Option<PathBuf>,
     pub silero_vad: Option<PathBuf>,
 }
 
@@ -80,6 +83,21 @@ impl MediaBinaries {
                 "AMC_TESSERACT_PATH",
                 settings.tesseract_path_override.as_deref(),
             ),
+            avmenc: resolve_binary(
+                "avmenc",
+                "AMC_AVMENC_PATH",
+                settings.avmenc_path_override.as_deref(),
+            ),
+            avmdec: resolve_binary(
+                "avmdec",
+                "AMC_AVMDEC_PATH",
+                settings.avmdec_path_override.as_deref(),
+            ),
+            ssimulacra2: resolve_first_binary(
+                &["ssimulacra2_rs", "ssimulacra2"],
+                "AMC_SSIMULACRA2_PATH",
+                settings.ssimulacra2_path_override.as_deref(),
+            ),
             silero_vad: resolve_silero_vad_model(settings.silero_vad_model_override.as_deref()),
         }
     }
@@ -104,6 +122,13 @@ impl MediaBinaries {
             ),
             rclone: resolve_binary("rclone", "AMC_RCLONE_PATH", None),
             tesseract: resolve_binary("tesseract", "AMC_TESSERACT_PATH", None),
+            avmenc: resolve_binary("avmenc", "AMC_AVMENC_PATH", None),
+            avmdec: resolve_binary("avmdec", "AMC_AVMDEC_PATH", None),
+            ssimulacra2: resolve_first_binary(
+                &["ssimulacra2_rs", "ssimulacra2"],
+                "AMC_SSIMULACRA2_PATH",
+                None,
+            ),
             silero_vad: resolve_silero_vad_model(None),
         }
     }

@@ -1,4 +1,5 @@
 pub mod analytics;
+pub mod av2;
 pub mod binaries;
 pub mod bmx;
 pub mod camera_card;
@@ -23,8 +24,10 @@ pub mod ytdlp;
 
 pub use analytics::{
     AnalyticsError, analyze_audio_peaks, analyze_audio_phase, analyze_bitrate, analyze_loudness,
-    detect_silence, detect_video_events, ffmpeg_supports_filter, measure_video_quality,
+    detect_silence, detect_video_events, ffmpeg_supports_filter, measure_ssimulacra2_frames,
+    measure_video_quality, measure_video_quality_extended,
 };
+pub use av2::{Av2RunError, run_av2_conversion};
 pub use binaries::{
     FfmpegCapabilities, MediaBinaries, probe_ffmpeg_capabilities, probe_tool_version,
     resolve_silero_vad_model,
@@ -43,7 +46,9 @@ pub use capture::{
     take_screenshot_to_file,
 };
 pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
-pub use converter::{CancelFlag, ConversionError, ConversionEvent, run_conversion};
+pub use converter::{
+    CancelFlag, ConversionError, ConversionEvent, probe_stream_copy_clean_end_cut, run_conversion,
+};
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
 pub use merge::{MergeError, run_conformance_merge, run_merge, run_merge_with_bmx};
@@ -83,7 +88,7 @@ pub use wav2vec2::{
     Wav2Vec2Error, Wav2Vec2ForCtc, Wav2Vec2ModelConfig, align_segments_with_wav2vec2,
     extract_f32_mono_16k, find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
 };
-pub use waveform::{WaveformError, extract_waveform_png};
+pub use waveform::{WaveformError, extract_waveform_png, render_native_waveform_video};
 pub use ytdlp::{
     YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,
     build_ytdlp_args_with_cookies, inspect_ytdlp_url, parse_ytdlp_inspect_json,

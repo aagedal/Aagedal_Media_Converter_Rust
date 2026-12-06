@@ -326,6 +326,12 @@ pub struct AppSettings {
     pub rclone_path_override: Option<PathBuf>,
     #[serde(default)]
     pub tesseract_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub avmenc_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub avmdec_path_override: Option<PathBuf>,
+    #[serde(default)]
+    pub ssimulacra2_path_override: Option<PathBuf>,
     #[serde(default = "default_ocr_language")]
     pub ocr_language: String,
     #[serde(default)]
@@ -411,6 +417,9 @@ impl Default for AppSettings {
             wav2vec2_model_dir: None,
             rclone_path_override: None,
             tesseract_path_override: None,
+            avmenc_path_override: None,
+            avmdec_path_override: None,
+            ssimulacra2_path_override: None,
             ocr_language: default_ocr_language(),
             rclone: RcloneConfig::default(),
             capture: CaptureSettings::default(),
@@ -436,7 +445,9 @@ impl AppSettings {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        toml::from_str(&raw).unwrap_or_default()
+        let mut settings: Self = toml::from_str(&raw).unwrap_or_default();
+        settings.preset_options.ensure_custom_slots();
+        settings
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -459,11 +470,13 @@ impl AppSettings {
     /// Imports a portable settings snapshot from JSON or TOML.
     pub fn import_snapshot(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        if trimmed.starts_with('{') {
-            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON settings snapshot: {e}"))
+        let mut settings: Self = if trimmed.starts_with('{') {
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON settings snapshot: {e}"))?
         } else {
-            toml::from_str(trimmed).map_err(|e| format!("Invalid TOML settings snapshot: {e}"))
-        }
+            toml::from_str(trimmed).map_err(|e| format!("Invalid TOML settings snapshot: {e}"))?
+        };
+        settings.preset_options.ensure_custom_slots();
+        Ok(settings)
     }
 }
 

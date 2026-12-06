@@ -883,6 +883,29 @@ impl FfmpegCommandBuilder {
                     args.extend(["-movflags".into(), "+faststart".into()]);
                 }
             }
+            ExportPreset::Av2 => {
+                // Full AV2 pipeline runs via `amc_media::av2` (ffmpeg -> y4m | avmenc -> ivf/mkv).
+                // Emit a readable preview command when displayed in the Inspector.
+                let bit_depth = options.av2.bit_depth.resolve(None);
+                let pix = if bit_depth >= 10 {
+                    "yuv420p10le"
+                } else {
+                    "yuv420p"
+                };
+                args.extend([
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-an".into(),
+                    "-vf".into(),
+                    Self::desqueeze_filter(options.av2.resolution_limit.max_short_edge()),
+                    "-pix_fmt".into(),
+                    pix.into(),
+                    "-f".into(),
+                    "yuv4mpegpipe".into(),
+                    "-strict".into(),
+                    "-1".into(),
+                ]);
+            }
             ExportPreset::Vp9 => {
                 args.extend([
                     "-pix_fmt".into(),
@@ -1304,7 +1327,12 @@ impl FfmpegCommandBuilder {
             | ExportPreset::Custom2
             | ExportPreset::Custom3
             | ExportPreset::Custom4
-            | ExportPreset::Custom5 => {
+            | ExportPreset::Custom5
+            | ExportPreset::Custom6
+            | ExportPreset::Custom7
+            | ExportPreset::Custom8
+            | ExportPreset::Custom9
+            | ExportPreset::Custom10 => {
                 if let Some(idx) = preset.custom_slot_index()
                     && let Some(slot) = options.custom_slots.get(idx)
                 {
