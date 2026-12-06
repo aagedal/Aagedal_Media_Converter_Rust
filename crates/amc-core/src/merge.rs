@@ -596,6 +596,7 @@ pub fn build_clip_conformance_command(
         args,
         output_path: output_path.to_path_buf(),
         effective_duration: Some(clip.effective_duration()),
+        source_fps: Some(target.fps),
     }
 }
 
@@ -1014,6 +1015,7 @@ impl MergePlan {
             args,
             output_path: self.output_path.clone(),
             effective_duration: Some(self.total_duration()),
+            source_fps: self.clips.first().and_then(|c| c.fps),
         })
     }
 
@@ -1238,6 +1240,7 @@ impl MergePlan {
             args,
             output_path: self.output_path.clone(),
             effective_duration: Some(self.total_duration()),
+            source_fps: self.clips.first().and_then(|c| c.fps),
         })
     }
 

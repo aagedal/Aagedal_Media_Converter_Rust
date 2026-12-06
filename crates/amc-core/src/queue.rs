@@ -3,6 +3,7 @@ use crate::audio_routing::AudioRoutingConfig;
 use crate::cinema::ImageSequenceImport;
 use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_comment};
 use crate::crop::CropRect;
+use crate::group::EncodingGroup;
 use crate::loudness::LoudnessConfig;
 use crate::metadata::MediaMetadata;
 use crate::metadata_edit::MetadataEdits;
@@ -45,6 +46,9 @@ pub struct QueueItem {
     pub source_path: PathBuf,
     pub output_path: Option<PathBuf>,
     pub custom_output_stem: Option<String>,
+    /// Dynamic collision index (`_2`, `_3`, ...) assigned when multiple items in an
+    /// unmerged group would resolve to the same output path (Swift 4.8 `outputNameIndex`).
+    pub output_name_index: Option<usize>,
     pub preset_override: Option<ExportPreset>,
     pub trim: TrimPlan,
     pub crop: Option<CropRect>,
@@ -73,6 +77,7 @@ impl QueueItem {
             source_path,
             output_path: None,
             custom_output_stem: None,
+            output_name_index: None,
             preset_override: None,
             trim: TrimPlan::default(),
             crop: None,
@@ -118,14 +123,15 @@ impl QueueItem {
         options: &PresetOptions,
         overwrite: bool,
     ) -> PathBuf {
-        resolve_output_path(
+        let base = resolve_output_path(
             &self.source_path,
             output_dir,
             self.effective_preset(global_preset),
             options,
             self.custom_output_stem.as_deref(),
             overwrite,
-        )
+        );
+        apply_output_name_index(base, self.output_name_index)
     }
 
     pub fn expected_output_path_with_template(
@@ -136,7 +142,7 @@ impl QueueItem {
         filename_template: &str,
         overwrite: bool,
     ) -> PathBuf {
-        resolve_output_path_with_comment(
+        let base = resolve_output_path_with_comment(
             &self.source_path,
             output_dir,
             self.effective_preset(global_preset),
@@ -145,7 +151,8 @@ impl QueueItem {
             self.custom_output_stem.as_deref(),
             self.comment.as_deref(),
             overwrite,
-        )
+        );
+        apply_output_name_index(base, self.output_name_index)
     }
 
     pub fn trimmed_duration(&self) -> f64 {
@@ -211,6 +218,71 @@ impl QueueState {
         (completed / total_duration).clamp(0.0, 1.0)
     }
 
+    /// Duration-weighted overall batch progress across standalone items and encoding groups.
+    /// Failed and cancelled items contribute neither work nor duration (Swift 4.8 `ConversionQueueState.overallProgress`).
+    pub fn overall_progress_with_groups(items: &[QueueItem], groups: &[EncodingGroup]) -> f64 {
+        let mut total_weight = 0.0f64;
+        let mut completed_weight = 0.0f64;
+
+        for item in items {
+            if matches!(
+                item.status,
+                ConversionStatus::Cancelled | ConversionStatus::Failed
+            ) {
+                continue;
+            }
+            let w = item.trimmed_duration();
+            total_weight += w;
+            completed_weight += match item.status {
+                ConversionStatus::Done => w,
+                ConversionStatus::Converting => w * item.progress.clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+        }
+
+        for group in groups {
+            if group.items.is_empty() {
+                continue;
+            }
+            if group.concat_enabled {
+                if matches!(
+                    group.status,
+                    ConversionStatus::Cancelled | ConversionStatus::Failed
+                ) {
+                    continue;
+                }
+                let w = group.total_duration().max(group.items.len() as f64);
+                total_weight += w;
+                completed_weight += match group.status {
+                    ConversionStatus::Done => w,
+                    ConversionStatus::Converting => w * group.progress.clamp(0.0, 1.0),
+                    _ => 0.0,
+                };
+            } else {
+                for item in &group.items {
+                    if matches!(
+                        item.status,
+                        ConversionStatus::Cancelled | ConversionStatus::Failed
+                    ) {
+                        continue;
+                    }
+                    let w = item.trimmed_duration();
+                    total_weight += w;
+                    completed_weight += match item.status {
+                        ConversionStatus::Done => w,
+                        ConversionStatus::Converting => w * item.progress.clamp(0.0, 1.0),
+                        _ => 0.0,
+                    };
+                }
+            }
+        }
+
+        if total_weight <= 0.0 {
+            return 0.0;
+        }
+        (completed_weight / total_weight).clamp(0.0, 1.0)
+    }
+
     pub fn has_waiting(items: &[QueueItem]) -> bool {
         items
             .iter()
@@ -235,6 +307,20 @@ impl QueueState {
                 item.eta_label = None;
             }
         }
+    }
+}
+
+fn apply_output_name_index(path: PathBuf, index: Option<usize>) -> PathBuf {
+    let Some(idx) = index.filter(|&n| n >= 2) else {
+        return path;
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => path.with_file_name(format!("{stem}_{idx}.{ext}")),
+        _ => path.with_file_name(format!("{stem}_{idx}")),
     }
 }
 

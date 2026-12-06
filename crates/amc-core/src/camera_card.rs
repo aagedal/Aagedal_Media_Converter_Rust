@@ -230,6 +230,12 @@ impl P2Shot {
         self.clips.len() > 1
     }
 
+    pub fn is_audio_only(&self) -> bool {
+        !self.clips.is_empty()
+            && self.clips.iter().all(|c| c.video_path.is_none())
+            && self.clips.iter().any(|c| !c.audio_paths.is_empty())
+    }
+
     pub fn is_missing_parts(&self) -> bool {
         let Some(first) = self.clips.first() else {
             return false;

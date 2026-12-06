@@ -350,13 +350,23 @@ impl Av2RecoveryStore {
         Ok(())
     }
 
-    /// Removes the recovery directory once final IVF/MKV output succeeds.
+    /// Removes the recovery directory while still holding the exclusive lease,
+    /// avoiding any drop-and-reacquire window with concurrent processes or forks.
+    pub fn discard_owned(self) {
+        if is_cache_dir_name(&self.directory) {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+        // `_lease_lock` is explicitly unlocked and closed on drop.
+    }
+
+    /// Removes an idle recovery directory once final IVF/MKV output succeeds.
     pub fn discard(directory: &Path) {
         if !is_cache_dir_name(directory) {
             return;
         }
-        if let Some(_lock) = acquire_lease(directory) {
+        if let Some(lock) = acquire_lease(directory) {
             let _ = fs::remove_dir_all(directory);
+            let _ = lock.unlock();
         }
     }
 
@@ -404,10 +414,11 @@ impl Av2RecoveryStore {
             if age_secs <= max_age_secs && total <= max_bytes {
                 continue;
             }
-            if let Some(_lock) = acquire_lease(&dir)
-                && fs::remove_dir_all(&dir).is_ok()
-            {
-                total = total.saturating_sub(bytes);
+            if let Some(lock) = acquire_lease(&dir) {
+                if fs::remove_dir_all(&dir).is_ok() {
+                    total = total.saturating_sub(bytes);
+                }
+                let _ = lock.unlock();
             }
         }
     }
@@ -473,6 +484,14 @@ impl Av2RecoveryStore {
                 let _ = fs::remove_file(&path);
             }
         }
+    }
+}
+
+impl Drop for Av2RecoveryStore {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description (`LOCK_UN`) so a concurrent
+        // sibling `fork()` before `exec()` cannot keep the flock held past drop.
+        let _ = self._lease_lock.unlock();
     }
 }
 
@@ -806,7 +825,7 @@ where
         Av2Container::Mkv => scratch.path().join("encoded.ivf"),
     };
 
-    let mut recovery_dir_to_discard: Option<PathBuf> = None;
+    let mut active_recovery_store: Option<Av2RecoveryStore> = None;
 
     let (out_w, out_h, fps_num, fps_den, keyframe_indices) = if let Some(plan) =
         build_av2_segment_plan(input, scratch.path(), geometry, trim, crop, settings)
@@ -817,9 +836,6 @@ where
         let recovery = Av2RecoveryStore::open(input, &plan, ffmpeg_path, avmenc_path, &recovery_root)
             .ok()
             .flatten();
-        if let Some(ref store) = recovery {
-            recovery_dir_to_discard = Some(store.directory().to_path_buf());
-        }
         let recovery_mutex = Mutex::new(recovery);
 
         let mem_snap = read_system_memory_snapshot();
@@ -891,6 +907,7 @@ where
         }
 
         let concat = concatenate_ivf_segments(&seg_paths, &target_ivf)?;
+        active_recovery_store = recovery_mutex.into_inner().ok().flatten();
         (
             concat.width as u32,
             concat.height as u32,
@@ -956,8 +973,8 @@ where
         )?;
     }
 
-    if let Some(dir) = recovery_dir_to_discard {
-        Av2RecoveryStore::discard(&dir);
+    if let Some(store) = active_recovery_store {
+        store.discard_owned();
     }
 
     on_progress(FfmpegProgress {

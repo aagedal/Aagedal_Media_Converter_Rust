@@ -67,7 +67,8 @@ pub use probe::{
     probe_file_with_bmx,
 };
 pub use screenshot::{
-    ScreenshotError, capture_frame_screenshot, extract_audio_meter_track,
+    ScreenshotError, build_pinned_channel_pan_filter, capture_frame_screenshot,
+    extract_audio_meter_track, extract_audio_meter_track_with_channels,
     extract_audio_spectrum_track,
 };
 pub use subtitle_ocr::{
@@ -77,8 +78,9 @@ pub use subtitle_ocr::{
 pub use system::{
     CompletedOutputLedger, CompletedOutputMarker, GrowingRecordingRegistry, PowerAssertionGuard,
     PreviewCacheCleanupReport, apply_preview_cache_policy, apply_preview_cache_policy_in_dir,
-    check_conversion_preflight, clear_preview_cache, measure_dir_bytes,
-    measure_preview_cache_bytes, preview_cache_dir, send_desktop_notification,
+    check_conversion_preflight, clear_preview_cache, generate_chime_wav, measure_dir_bytes,
+    measure_preview_cache_bytes, play_completion_sound, preview_cache_dir,
+    send_desktop_notification,
 };
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
@@ -98,7 +100,10 @@ pub use wav2vec2::{
     Wav2Vec2Error, Wav2Vec2ForCtc, Wav2Vec2ModelConfig, align_segments_with_wav2vec2,
     extract_f32_mono_16k, find_local_wav2vec2_model, is_valid_wav2vec2_model_dir,
 };
-pub use waveform::{WaveformError, extract_waveform_png, render_native_waveform_video};
+pub use waveform::{
+    WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
+    render_native_waveform_video,
+};
 pub use ytdlp::{
     YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,
     build_ytdlp_args_with_cookies, cleanup_failed_ytdlp_leftovers, inspect_ytdlp_url,

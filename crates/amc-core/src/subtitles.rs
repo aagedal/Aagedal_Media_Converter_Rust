@@ -1,5 +1,8 @@
+use crate::av2_audio::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SubtitleMode {
@@ -215,6 +218,218 @@ impl SubtitleAttachmentPlan {
     }
 }
 
+/// Subtitle generation engine method for collision-safe SRT naming & ownership
+/// (ported from Swift `SubtitleSRTMethod` / `SubtitleSRTNaming.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleSrtMethod {
+    Ocr,
+    Whisper,
+    Parakeet,
+    Nemotron,
+}
+
+impl SubtitleSrtMethod {
+    pub fn suffix_tag(self) -> &'static str {
+        match self {
+            Self::Ocr => "ocr",
+            Self::Whisper => "whisper",
+            Self::Parakeet => "parakeet",
+            Self::Nemotron => "nemotron",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleSrtOwnershipEntry {
+    pub source_identity_digest: String,
+    pub method: SubtitleSrtMethod,
+    pub destination_name: String,
+    pub content_sha256: String,
+}
+
+/// Tracks AMC-generated SRT sidecar files by `(source_identity_digest, method, content_sha256)`.
+/// An existing SRT is reused only when it belongs to the same source + engine AND its contents
+/// have not been modified since AMC wrote it; external or user-edited SRTs are never overwritten.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubtitleSrtOwnershipLedger {
+    #[serde(default)]
+    pub entries: BTreeMap<String, SubtitleSrtOwnershipEntry>,
+}
+
+impl SubtitleSrtOwnershipLedger {
+    pub fn default_path() -> PathBuf {
+        if let Some(proj) = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        {
+            proj.cache_dir().join("subtitle_srt_ownership.json")
+        } else {
+            std::env::temp_dir().join("amc_subtitle_srt_ownership.json")
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_from(&Self::default_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)
+    }
+
+    pub fn save_default(&self) -> std::io::Result<()> {
+        self.save_to(&Self::default_path())
+    }
+
+    fn path_key(path: &Path) -> String {
+        fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn source_digest(source_file: &Path) -> String {
+        sha256_hex(Self::path_key(source_file).as_bytes())
+    }
+
+    fn is_unmodified_owned(
+        &self,
+        candidate: &Path,
+        source_digest: &str,
+        method: SubtitleSrtMethod,
+    ) -> bool {
+        let Ok(meta) = fs::symlink_metadata(candidate) else {
+            return false;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return false;
+        }
+        let key = Self::path_key(candidate);
+        let Some(entry) = self.entries.get(&key) else {
+            return false;
+        };
+        let Some(file_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if entry.source_identity_digest != source_digest
+            || entry.method != method
+            || entry.destination_name != file_name
+        {
+            return false;
+        }
+        let Ok(bytes) = fs::read(candidate) else {
+            return false;
+        };
+        sha256_hex(&bytes) == entry.content_sha256
+    }
+
+    /// Selects a collision-safe destination `.srt` path in `directory` for `source_file` and `method`.
+    /// Reuses a previously generated unmodified file owned by the same `(source, method)`;
+    /// otherwise selects the first unused slot from `<stem>.srt`, `<stem>.<method>.srt`,
+    /// `<stem>.<method>-2.srt`, ... without clobbering user-edited or external SRTs.
+    pub fn plan_destination(
+        &self,
+        directory: &Path,
+        source_file: &Path,
+        method: SubtitleSrtMethod,
+    ) -> PathBuf {
+        let base_stem = source_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("subtitles");
+        let source_digest = Self::source_digest(source_file);
+        let tag = method.suffix_tag();
+
+        let bare = directory.join(format!("{base_stem}.srt"));
+        let suffixed = directory.join(format!("{base_stem}.{tag}.srt"));
+
+        let mut reusable_candidates = vec![bare.clone(), suffixed.clone()];
+        if let Ok(read_dir) = fs::read_dir(directory) {
+            let mut extras: Vec<PathBuf> = read_dir
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+                        && p != &bare
+                        && p != &suffixed
+                })
+                .collect();
+            extras.sort();
+            reusable_candidates.extend(extras);
+        }
+
+        for candidate in reusable_candidates {
+            if self.is_unmodified_owned(&candidate, &source_digest, method) {
+                return candidate;
+            }
+        }
+
+        for index in 0..10_000usize {
+            let candidate = match index {
+                0 => bare.clone(),
+                1 => suffixed.clone(),
+                n => directory.join(format!("{base_stem}.{tag}-{n}.srt")),
+            };
+            // symlink_metadata also detects dangling symlinks
+            if fs::symlink_metadata(&candidate).is_err() {
+                return candidate;
+            }
+        }
+
+        directory.join(format!("{base_stem}.{tag}-{}.srt", uuid::Uuid::new_v4()))
+    }
+
+    /// Atomically publishes `content` to a collision-safe SRT path in `directory`
+    /// and records its ownership entry so future re-runs from the same engine can update it safely.
+    pub fn publish_srt(
+        &mut self,
+        directory: &Path,
+        source_file: &Path,
+        method: SubtitleSrtMethod,
+        content: &str,
+    ) -> std::io::Result<PathBuf> {
+        fs::create_dir_all(directory)?;
+        let dest = self.plan_destination(directory, source_file, method);
+        let tmp = directory.join(format!(".amc_srt_{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&tmp, content.as_bytes())?;
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let key = Self::path_key(&dest);
+        let destination_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("subtitles.srt")
+            .to_string();
+        self.entries.insert(
+            key,
+            SubtitleSrtOwnershipEntry {
+                source_identity_digest: Self::source_digest(source_file),
+                method,
+                destination_name,
+                content_sha256: sha256_hex(content.as_bytes()),
+            },
+        );
+        Ok(dest)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +500,40 @@ mod tests {
             SubtitleAttachmentPlan::new(mp4_plan, false, Some(2)),
             SubtitleAttachmentPlan::Omit
         );
+    }
+
+    #[test]
+    fn srt_ownership_reuses_unmodified_own_file_and_protects_external_or_edited_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("interview.mp4");
+        fs::write(&source, b"fake video").unwrap();
+
+        let mut ledger = SubtitleSrtOwnershipLedger::default();
+
+        // 1. First Whisper publish takes bare `interview.srt`
+        let p1 = ledger
+            .publish_srt(dir.path(), &source, SubtitleSrtMethod::Whisper, "1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+            .unwrap();
+        assert_eq!(p1.file_name().unwrap(), "interview.srt");
+
+        // 2. Re-running Whisper while unmodified reuses `interview.srt`
+        let p2 = ledger
+            .publish_srt(dir.path(), &source, SubtitleSrtMethod::Whisper, "1\n00:00:00,000 --> 00:00:01,000\nHello v2\n")
+            .unwrap();
+        assert_eq!(p2, p1);
+
+        // 3. Running a DIFFERENT engine (OCR) does NOT clobber Whisper's SRT -> `interview.ocr.srt`
+        let p_ocr = ledger
+            .publish_srt(dir.path(), &source, SubtitleSrtMethod::Ocr, "1\n00:00:00,000 --> 00:00:01,000\nOCR\n")
+            .unwrap();
+        assert_eq!(p_ocr.file_name().unwrap(), "interview.ocr.srt");
+
+        // 4. User manually edits `interview.srt` -> next Whisper run preserves user edits and writes `interview.whisper.srt`
+        fs::write(&p1, "1\n00:00:00,000 --> 00:00:01,000\nUser edited!\n").unwrap();
+        let p3 = ledger
+            .publish_srt(dir.path(), &source, SubtitleSrtMethod::Whisper, "1\n00:00:00,000 --> 00:00:01,000\nFresh\n")
+            .unwrap();
+        assert_eq!(p3.file_name().unwrap(), "interview.whisper.srt");
+        assert!(fs::read_to_string(&p1).unwrap().contains("User edited!"));
     }
 }

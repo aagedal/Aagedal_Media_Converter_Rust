@@ -200,6 +200,7 @@ where
         args: v_args,
         output_path: video_mxf.clone(),
         effective_duration: Some(eff_dur),
+        source_fps: Some(config.fps as f64),
     };
     run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
         p.fraction *= if has_audio { 0.85 } else { 0.95 };
@@ -237,6 +238,7 @@ where
             args: a_args,
             output_path: a_mxf.clone(),
             effective_duration: Some(eff_dur),
+            source_fps: None,
         };
         if let Err(err) = run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
             p.fraction = 0.85 + p.fraction * 0.12;
@@ -344,6 +346,7 @@ where
         args: v_args,
         output_path: video_mxf.clone(),
         effective_duration: Some(eff_dur),
+        source_fps: None,
     };
     run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
         p.fraction *= if has_audio { 0.85 } else { 0.95 };
@@ -381,6 +384,7 @@ where
             args: a_args,
             output_path: a_mxf.clone(),
             effective_duration: Some(eff_dur),
+            source_fps: None,
         };
         if let Err(err) = run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
             p.fraction = 0.85 + p.fraction * 0.12;
@@ -451,6 +455,7 @@ where
         args,
         output_path: pattern,
         effective_duration: eff_dur,
+        source_fps: None,
     };
     if let Err(err) = run_conversion(ffmpeg_path, &cmd, cancel, on_progress) {
         if matches!(err, ConversionError::Cancelled) && !existed_before {

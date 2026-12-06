@@ -1054,6 +1054,38 @@ impl SettingsView {
                             }))
                         })
                         .child({
+                            let on = post.play_sound_on_success;
+                            let b = Button::new("s-post-sound-ok")
+                                .xsmall()
+                                .label(if on {
+                                    "Success Sound: On"
+                                } else {
+                                    "Success Sound: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.play_sound_on_success =
+                                    !this.settings.post_conversion.play_sound_on_success;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.play_sound_on_error;
+                            let b = Button::new("s-post-sound-err")
+                                .xsmall()
+                                .label(if on {
+                                    "Error Sound: On"
+                                } else {
+                                    "Error Sound: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.play_sound_on_error =
+                                    !this.settings.post_conversion.play_sound_on_error;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
                             let on = post.auto_clear_completed;
                             let b = Button::new("s-post-autoclear")
                                 .xsmall()
