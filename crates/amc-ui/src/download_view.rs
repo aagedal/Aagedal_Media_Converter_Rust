@@ -1,11 +1,11 @@
 use amc_core::{
-    DownloadHistoryEntry, DownloadHistoryStore, ScheduledDownloadItem, ScheduledDownloadQueue,
-    YtDlpCookieSource, YtDlpEngine, YtDlpQuality, format_duration, format_utc_timestamp,
-    now_utc_secs,
+    DownloadHistoryEntry, DownloadHistoryStore, DownloadRequestOptions, DownloadSection,
+    ScheduledDownloadItem, ScheduledDownloadQueue, YtDlpCookieSource, YtDlpEngine, YtDlpQuality,
+    format_duration, format_utc_timestamp, now_utc_secs,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
-    inspect_ytdlp_url_routed, run_download_routed,
+    inspect_ytdlp_url_routed, run_download_routed_with_options,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -77,6 +77,10 @@ pub struct DownloadView {
     auto_enqueue: bool,
     prefer_ytdlp_rs: bool,
     url_input: Entity<InputState>,
+    clip_enabled: bool,
+    clip_start_input: Entity<InputState>,
+    clip_end_input: Entity<InputState>,
+    live_from_start: bool,
     jobs: Vec<DownloadJob>,
     history: DownloadHistoryStore,
     scheduled: ScheduledDownloadQueue,
@@ -115,6 +119,8 @@ impl DownloadView {
             InputState::new(window, cx)
                 .placeholder("Paste video or audio URL (YouTube, Vimeo, Twitch, etc.)…")
         });
+        let clip_start_input = cx.new(|cx| InputState::new(window, cx).placeholder("00:00"));
+        let clip_end_input = cx.new(|cx| InputState::new(window, cx).placeholder("01:30"));
 
         let sub = cx.subscribe_in(&url_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -130,6 +136,10 @@ impl DownloadView {
             auto_enqueue,
             prefer_ytdlp_rs: true,
             url_input,
+            clip_enabled: false,
+            clip_start_input,
+            clip_end_input,
+            live_from_start: false,
             jobs: Vec::new(),
             history: DownloadHistoryStore::load_default(),
             scheduled: ScheduledDownloadQueue::default(),
@@ -288,13 +298,42 @@ impl DownloadView {
         .detach();
     }
 
+    fn current_download_options(&self, cx: &App) -> Result<DownloadRequestOptions, String> {
+        let section = if self.clip_enabled {
+            let start = self.clip_start_input.read(cx).value().to_string();
+            let end = self.clip_end_input.read(cx).value().to_string();
+            let parsed = DownloadSection::from_text_fields(&start, &end)?;
+            if let (Some(sec), Some(dur)) = (
+                parsed.as_ref(),
+                self.inspect_result.as_ref().and_then(|r| r.duration_secs),
+            ) {
+                sec.validate(Some(dur))?;
+            }
+            parsed
+        } else {
+            None
+        };
+        Ok(DownloadRequestOptions {
+            section,
+            live_from_start: self.live_from_start,
+        })
+    }
+
     fn start_download_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
             return;
         }
+        let options = match self.current_download_options(cx) {
+            Ok(o) => o,
+            Err(err) => {
+                self.notice = Some(err);
+                cx.notify();
+                return;
+            }
+        };
         let quality = self.quality;
-        if self.start_download_url(url, quality, cx) {
+        if self.start_download_url_with_options(url, quality, options, cx) {
             self.url_input.update(cx, |i, cx| {
                 i.set_value(String::new(), window, cx);
             });
@@ -317,7 +356,15 @@ impl DownloadView {
             cx.notify();
             return;
         }
-        let item = ScheduledDownloadItem::new(url, self.quality, delay_secs);
+        let options = match self.current_download_options(cx) {
+            Ok(o) => o,
+            Err(err) => {
+                self.notice = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let item = ScheduledDownloadItem::with_options(url, self.quality, delay_secs, options);
         self.scheduled.schedule(item);
         self.url_input.update(cx, |i, cx| {
             i.set_value(String::new(), window, cx);
@@ -350,7 +397,12 @@ impl DownloadView {
                 let keep_going = this.update(cx, |view, cx| {
                     let due = view.scheduled.take_due(now_utc_secs());
                     for item in due {
-                        view.start_download_url(item.url, item.quality, cx);
+                        view.start_download_url_with_options(
+                            item.url,
+                            item.quality,
+                            item.options,
+                            cx,
+                        );
                     }
                     if view.scheduled.is_empty() {
                         view._schedule_task = None;
@@ -383,6 +435,21 @@ impl DownloadView {
         &mut self,
         url: String,
         quality: YtDlpQuality,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.start_download_url_with_options(
+            url,
+            quality,
+            DownloadRequestOptions::default(),
+            cx,
+        )
+    }
+
+    fn start_download_url_with_options(
+        &mut self,
+        url: String,
+        quality: YtDlpQuality,
+        options: DownloadRequestOptions,
         cx: &mut Context<Self>,
     ) -> bool {
         let url_lower = url.to_ascii_lowercase();
@@ -434,7 +501,7 @@ impl DownloadView {
             let worker_url = url.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_download_routed(
+                run_download_routed_with_options(
                     ytdlp_path.as_deref(),
                     ytdlp_rs_path.as_deref(),
                     prefer_rs,
@@ -444,6 +511,7 @@ impl DownloadView {
                     cookie_source,
                     ffmpeg_path.as_deref(),
                     ffprobe_path.as_deref(),
+                    &options,
                     worker_cancel,
                     |prog| {
                         let _ = tx.send(prog);
@@ -919,6 +987,113 @@ impl Render for DownloadView {
                                 }))
                             }),
                     )
+                    .child({
+                        let clip_on = self.clip_enabled;
+                        let live_on = self.live_from_start;
+                        let clip_btn = Button::new("dl-clip-toggle").xsmall().label(if clip_on {
+                            "Clip Section: ON"
+                        } else {
+                            "Clip Section: OFF"
+                        });
+                        let clip_btn = if clip_on {
+                            clip_btn.primary()
+                        } else {
+                            clip_btn.outline()
+                        };
+                        let live_btn = Button::new("dl-live-start").xsmall().label(if live_on {
+                            "Live From Start: ON"
+                        } else {
+                            "Live From Start: OFF"
+                        });
+                        let live_btn = if live_on {
+                            live_btn.primary()
+                        } else {
+                            live_btn.outline()
+                        };
+                        let clip_hint = if clip_on {
+                            let start_txt = self.clip_start_input.read(cx).value().to_string();
+                            let end_txt = self.clip_end_input.read(cx).value().to_string();
+                            let url_txt = self.url_input.read(cx).value().trim().to_string();
+                            let audio_only = matches!(
+                                self.quality,
+                                YtDlpQuality::AudioMp3
+                                    | YtDlpQuality::AudioM4a
+                                    | YtDlpQuality::AudioOpus
+                            );
+                            match DownloadSection::from_text_fields(&start_txt, &end_txt) {
+                                Err(err) => Some((rgb(0xfca5a5), err)),
+                                Ok(Some(sec)) => {
+                                    if let Some(dur) =
+                                        self.inspect_result.as_ref().and_then(|r| r.duration_secs)
+                                    {
+                                        if let Err(err) = sec.validate(Some(dur)) {
+                                            Some((rgb(0xfca5a5), err))
+                                        } else if sec.is_whole_download_likely_faster(
+                                            dur,
+                                            self.last_engine,
+                                            &url_txt,
+                                            audio_only,
+                                        ) {
+                                            Some((
+                                                rgb(0xfcd34d),
+                                                "Tip: For short videos or large clips, downloading the full video is usually faster."
+                                                    .to_string(),
+                                            ))
+                                        } else {
+                                            sec.ytdlp_section_arg().map(|arg| {
+                                                (rgb(0x93c5fd), format!("Section: {arg}"))
+                                            })
+                                        }
+                                    } else {
+                                        sec.ytdlp_section_arg()
+                                            .map(|arg| (rgb(0x93c5fd), format!("Section: {arg}")))
+                                    }
+                                }
+                                Ok(None) => Some((
+                                    rgb(0x9ca3af),
+                                    "Enter start and/or end time (SS, MM:SS, or HH:MM:SS).".into(),
+                                )),
+                            }
+                        } else {
+                            None
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(clip_btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.clip_enabled = !this.clip_enabled;
+                                        cx.notify();
+                                    })))
+                                    .when(clip_on, |el| {
+                                        el.child(div().text_xs().text_color(muted).child("Start:"))
+                                            .child(
+                                                div()
+                                                    .w(px(90.0))
+                                                    .child(Input::new(&self.clip_start_input).xsmall()),
+                                            )
+                                            .child(div().text_xs().text_color(muted).child("End:"))
+                                            .child(
+                                                div()
+                                                    .w(px(90.0))
+                                                    .child(Input::new(&self.clip_end_input).xsmall()),
+                                            )
+                                    })
+                                    .child(live_btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_from_start = !this.live_from_start;
+                                        cx.notify();
+                                    }))),
+                            )
+                            .when_some(clip_hint, |el, (color, text)| {
+                                el.child(div().text_xs().text_color(color).child(text))
+                            })
+                    })
                     .when_some(self.notice.clone(), |el, msg| {
                         el.child(div().text_xs().text_color(rgb(0xfcd34d)).child(msg))
                     })

@@ -1,5 +1,6 @@
 use crate::history::now_utc_secs;
 use crate::settings::YtDlpQuality;
+use crate::ytdlp_router::{YtDlpEngine, site_for_url};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -7,6 +8,168 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 pub const DOWNLOAD_HISTORY_MAX_ITEMS: usize = 200;
+
+/// Time range for downloading a clip/section of a web video via `--download-sections`
+/// (ported from Swift `DownloadSection` in `URLInputOverlay.swift`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownloadSection {
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
+}
+
+impl DownloadSection {
+    /// Parses a user-entered timestamp (`SS`, `MM:SS`, or `HH:MM:SS(.ms)`) into seconds.
+    pub fn parse_timestamp(raw: &str) -> Option<f64> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        let secs = match parts.len() {
+            1 => parts[0].parse::<f64>().ok()?,
+            2 => {
+                let m = parts[0].parse::<f64>().ok()?;
+                let s = parts[1].parse::<f64>().ok()?;
+                if m < 0.0 || s < 0.0 {
+                    return None;
+                }
+                m * 60.0 + s
+            }
+            3 => {
+                let h = parts[0].parse::<f64>().ok()?;
+                let m = parts[1].parse::<f64>().ok()?;
+                let s = parts[2].parse::<f64>().ok()?;
+                if h < 0.0 || m < 0.0 || s < 0.0 {
+                    return None;
+                }
+                h * 3600.0 + m * 60.0 + s
+            }
+            _ => return None,
+        };
+        (secs.is_finite() && secs >= 0.0).then_some(secs)
+    }
+
+    /// Parses start/end text fields into a `DownloadSection` (returns `Ok(None)` if both empty).
+    pub fn from_text_fields(start_raw: &str, end_raw: &str) -> Result<Option<Self>, String> {
+        let start_trimmed = start_raw.trim();
+        let end_trimmed = end_raw.trim();
+        if start_trimmed.is_empty() && end_trimmed.is_empty() {
+            return Ok(None);
+        }
+        let start_secs = if start_trimmed.is_empty() {
+            None
+        } else {
+            Some(
+                Self::parse_timestamp(start_trimmed)
+                    .ok_or_else(|| format!("Invalid clip start timestamp `{start_trimmed}` (use MM:SS or seconds)"))?,
+            )
+        };
+        let end_secs = if end_trimmed.is_empty() {
+            None
+        } else {
+            Some(
+                Self::parse_timestamp(end_trimmed)
+                    .ok_or_else(|| format!("Invalid clip end timestamp `{end_trimmed}` (use MM:SS or seconds)"))?,
+            )
+        };
+        let sec = Self {
+            start_secs,
+            end_secs,
+        };
+        sec.validate(None)?;
+        Ok(Some(sec))
+    }
+
+    pub fn validate(&self, source_duration: Option<f64>) -> Result<(), String> {
+        if self.start_secs.is_none() && self.end_secs.is_none() {
+            return Err("Enter a clip start and/or end time.".to_string());
+        }
+        let start = self.start_secs.unwrap_or(0.0);
+        if !start.is_finite() || start < 0.0 {
+            return Err("Clip start must be >= 0.".to_string());
+        }
+        if let Some(end) = self.end_secs
+            && (!end.is_finite() || end <= start)
+        {
+            return Err("Clip end time must be after clip start time.".to_string());
+        }
+        if let Some(dur) = source_duration
+            && dur.is_finite()
+            && dur > 0.0
+            && start >= dur
+        {
+            return Err("Clip start time exceeds the source video duration.".to_string());
+        }
+        Ok(())
+    }
+
+    /// Formats the yt-dlp `--download-sections` argument (`*start-end`, `*start-inf`, or `*0-end`).
+    pub fn ytdlp_section_arg(&self) -> Option<String> {
+        if self.start_secs.is_none() && self.end_secs.is_none() {
+            return None;
+        }
+        let start = self
+            .start_secs
+            .map(format_section_time)
+            .unwrap_or_else(|| "0".to_string());
+        let end = self
+            .end_secs
+            .map(format_section_time)
+            .unwrap_or_else(|| "inf".to_string());
+        Some(format!("*{start}-{end}"))
+    }
+
+    /// Returns true when downloading the whole video is usually faster than streaming a section
+    /// cut through FFmpeg (matching Swift `URLInputOverlay.isWholeDownloadLikelyFaster`).
+    pub fn is_whole_download_likely_faster(
+        &self,
+        source_duration: f64,
+        engine: Option<YtDlpEngine>,
+        url: &str,
+        audio_only: bool,
+    ) -> bool {
+        if !source_duration.is_finite() || source_duration <= 0.0 {
+            return false;
+        }
+        // yt-dlp-rs fetches only the YouTube DASH/HLS segments covered by the section.
+        let fast_yt_section = engine == Some(YtDlpEngine::YtDlpRs)
+            && !audio_only
+            && site_for_url(url).is_some_and(|s| s.id == "youtube");
+        if fast_yt_section {
+            return false;
+        }
+        let start = self.start_secs.unwrap_or(0.0).clamp(0.0, source_duration);
+        let end = self
+            .end_secs
+            .unwrap_or(source_duration)
+            .clamp(start, source_duration);
+        let clip_dur = (end - start).max(0.0);
+        source_duration <= 600.0 || (clip_dur / source_duration) > 0.5
+    }
+}
+
+fn format_section_time(secs: f64) -> String {
+    let clamped = secs.max(0.0);
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let h = total_ms / 3_600_000;
+    let m = (total_ms % 3_600_000) / 60_000;
+    let s = (total_ms % 60_000) / 1000;
+    let ms = total_ms % 1000;
+    if ms > 0 {
+        format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+}
+
+/// Optional per-download modifiers (clip section & live-from-start).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DownloadRequestOptions {
+    #[serde(default)]
+    pub section: Option<DownloadSection>,
+    #[serde(default)]
+    pub live_from_start: bool,
+}
 
 /// Single persisted yt-dlp download history record (matching Swift `DownloadHistoryService.swift`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,21 +263,33 @@ impl DownloadHistoryStore {
 
 /// A future download scheduled to start at a specific UTC epoch timestamp
 /// (matching Swift `ScheduledDownloadService.swift`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledDownloadItem {
     pub id: Uuid,
     pub url: String,
     pub quality: YtDlpQuality,
     pub scheduled_at_utc: u64,
+    #[serde(default)]
+    pub options: DownloadRequestOptions,
 }
 
 impl ScheduledDownloadItem {
     pub fn new(url: String, quality: YtDlpQuality, delay_secs: u64) -> Self {
+        Self::with_options(url, quality, delay_secs, DownloadRequestOptions::default())
+    }
+
+    pub fn with_options(
+        url: String,
+        quality: YtDlpQuality,
+        delay_secs: u64,
+        options: DownloadRequestOptions,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             url,
             quality,
             scheduled_at_utc: now_utc_secs().saturating_add(delay_secs),
+            options,
         }
     }
 
@@ -227,12 +402,14 @@ mod tests {
             url: "https://example.com/later".into(),
             quality: YtDlpQuality::Best,
             scheduled_at_utc: 2000,
+            options: DownloadRequestOptions::default(),
         };
         let b = ScheduledDownloadItem {
             id: Uuid::new_v4(),
             url: "https://example.com/sooner".into(),
             quality: YtDlpQuality::Best720p,
             scheduled_at_utc: 1000,
+            options: DownloadRequestOptions::default(),
         };
         q.schedule(a.clone());
         q.schedule(b.clone());
@@ -245,5 +422,41 @@ mod tests {
         assert_eq!(q.items.len(), 1);
         assert!(q.cancel(a.id));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn download_section_parses_formats_and_estimates_speed_hint() {
+        assert_eq!(DownloadSection::parse_timestamp("45"), Some(45.0));
+        assert_eq!(DownloadSection::parse_timestamp("01:30"), Some(90.0));
+        assert_eq!(DownloadSection::parse_timestamp("1:02:03.5"), Some(3723.5));
+        assert_eq!(DownloadSection::parse_timestamp("-5"), None);
+
+        let sec = DownloadSection::from_text_fields("00:30", "02:00")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sec.ytdlp_section_arg().as_deref(), Some("*00:00:30-00:02:00"));
+        assert!(DownloadSection::from_text_fields("02:00", "01:00").is_err());
+
+        // Short video on yt-dlp hints that full download is likely faster
+        assert!(sec.is_whole_download_likely_faster(
+            300.0,
+            Some(YtDlpEngine::YtDlp),
+            "https://www.youtube.com/watch?v=abc",
+            false
+        ));
+        // YouTube with yt-dlp-rs uses fast ranged segment section downloads
+        assert!(!sec.is_whole_download_likely_faster(
+            300.0,
+            Some(YtDlpEngine::YtDlpRs),
+            "https://www.youtube.com/watch?v=abc",
+            false
+        ));
+        // Long video with short clip on yt-dlp does not trigger the hint
+        assert!(!sec.is_whole_download_likely_faster(
+            3600.0,
+            Some(YtDlpEngine::YtDlp),
+            "https://vimeo.com/123456",
+            false
+        ));
     }
 }

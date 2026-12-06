@@ -2,7 +2,7 @@ use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
-    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, MxfWrapperMode,
+    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, MxfWrapperMode, OutputSubfolderMode,
     PackageMetadataSettings, ProResProfile, ProxyCodec, ProxyResolutionLimit,
     ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand, ShortcutMap, ShortcutScope,
     StreamCopyContainer, TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind,
@@ -137,6 +137,7 @@ pub struct SettingsView {
     kb_mod_shift: bool,
     settings_notice: Option<String>,
     filename_template_input: Entity<InputState>,
+    output_subfolder_input: Entity<InputState>,
     custom_name_input: Entity<InputState>,
     custom_suffix_input: Entity<InputState>,
     custom_ext_input: Entity<InputState>,
@@ -162,6 +163,15 @@ impl SettingsView {
         let filename_template_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("{name}{suffix}");
             s.set_value(settings.filename_template.clone(), window, cx);
+            s
+        });
+        let output_subfolder_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Converted");
+            s.set_value(
+                settings.output_destination.custom_subfolder_name.clone(),
+                window,
+                cx,
+            );
             s
         });
 
@@ -230,6 +240,20 @@ impl SettingsView {
                 }
                 if matches!(event, InputEvent::Change) {
                     this.settings.filename_template = state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_out_sub = cx.subscribe_in(
+            &output_subfolder_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.settings.output_destination.custom_subfolder_name =
+                        state.read(cx).value().to_string();
                     this.commit(cx);
                 }
             },
@@ -335,6 +359,7 @@ impl SettingsView {
             kb_mod_shift: false,
             settings_notice: None,
             filename_template_input,
+            output_subfolder_input,
             custom_name_input,
             custom_suffix_input,
             custom_ext_input,
@@ -346,6 +371,7 @@ impl SettingsView {
             rclone_path_input,
             _subscriptions: vec![
                 sub_tpl,
+                sub_out_sub,
                 sub_name,
                 sub_suffix,
                 sub_ext,
@@ -383,6 +409,10 @@ impl SettingsView {
         let tpl = self.settings.filename_template.clone();
         self.filename_template_input.update(cx, |i, cx| {
             i.set_value(tpl, window, cx);
+        });
+        let sub_name = self.settings.output_destination.custom_subfolder_name.clone();
+        self.output_subfolder_input.update(cx, |i, cx| {
+            i.set_value(sub_name, window, cx);
         });
         let loud = &self.settings.preset_options.loudness;
         let lufs_s = format!("{:.1}", loud.target_lufs);
@@ -734,6 +764,103 @@ impl SettingsView {
                                 })),
                         ),
                 )
+                .child({
+                    let dest = &self.settings.output_destination;
+                    let save_next = dest.save_next_to_original;
+                    let use_sub = dest.use_subfolder;
+                    let sub_mode = dest.subfolder_mode;
+                    let save_next_btn = Button::new("set-save-next-orig").xsmall().label(if save_next {
+                        "Save Next to Original: ON"
+                    } else {
+                        "Save Next to Original: OFF"
+                    });
+                    let save_next_btn = if save_next {
+                        save_next_btn.primary()
+                    } else {
+                        save_next_btn.outline()
+                    };
+                    let use_sub_btn = Button::new("set-save-next-sub").xsmall().label(if use_sub {
+                        "Put in Subfolder: ON"
+                    } else {
+                        "Put in Subfolder: OFF"
+                    });
+                    let use_sub_btn = if use_sub {
+                        use_sub_btn.primary()
+                    } else {
+                        use_sub_btn.outline()
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgba(0xffffff10))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(save_next_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.output_destination.save_next_to_original =
+                                        !this.settings.output_destination.save_next_to_original;
+                                    this.commit(cx);
+                                })))
+                                .when(save_next, |el| {
+                                    el.child(use_sub_btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.output_destination.use_subfolder =
+                                            !this.settings.output_destination.use_subfolder;
+                                        this.commit(cx);
+                                    })))
+                                }),
+                        )
+                        .when(save_next && use_sub, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .children(OutputSubfolderMode::ALL.iter().copied().map(|mode| {
+                                        let active = sub_mode == mode;
+                                        let b = Button::new(SharedString::from(format!(
+                                            "set-submode-{mode:?}"
+                                        )))
+                                        .xsmall()
+                                        .label(mode.label());
+                                        let b = if active { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.output_destination.subfolder_mode = mode;
+                                            this.commit(cx);
+                                        }))
+                                    }))
+                                    .when(sub_mode == OutputSubfolderMode::CustomName, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(180.0))
+                                                .child(Input::new(&self.output_subfolder_input).xsmall()),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(save_next, |el| {
+                            let sample_dir = self.settings.resolved_output_dir_for(
+                                std::path::Path::new("/media/Project/A001_C004.MOV"),
+                                self.settings.default_preset,
+                            );
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .font_family(mono.clone())
+                                    .child(format!(
+                                        "Example destination: {} (P2 clips resolve to card root)",
+                                        sample_dir.display()
+                                    )),
+                            )
+                        })
+                })
                 .child(
                     div()
                         .flex()

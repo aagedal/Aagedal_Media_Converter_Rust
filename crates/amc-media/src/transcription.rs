@@ -60,27 +60,43 @@ pub fn parse_whisper_progress_line(line: &str) -> Option<f64> {
     Some((pct / 100.0).clamp(0.0, 1.0))
 }
 
-/// Extracts 16 kHz mono 16-bit PCM WAV required by `whisper.cpp`.
+/// Extracts 16 kHz mono 16-bit PCM WAV required by `whisper.cpp` (default audio track).
 pub fn extract_whisper_wav(
     ffmpeg_path: &Path,
     input: &Path,
     wav_out: &Path,
     cancel: CancelFlag,
 ) -> Result<(), TranscriptionError> {
+    extract_whisper_wav_track(ffmpeg_path, input, wav_out, None, cancel)
+}
+
+/// Extracts 16 kHz mono 16-bit PCM WAV required by `whisper.cpp` from an optional 0-based
+/// audio track index (`0:a:<idx>`).
+pub fn extract_whisper_wav_track(
+    ffmpeg_path: &Path,
+    input: &Path,
+    wav_out: &Path,
+    audio_stream_index: Option<usize>,
+    cancel: CancelFlag,
+) -> Result<(), TranscriptionError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(TranscriptionError::Cancelled);
     }
 
-    let mut child = Command::new(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-nostdin",
-            "-i",
-        ])
-        .arg(input)
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-nostdin",
+        "-i",
+    ])
+    .arg(input);
+    if let Some(idx) = audio_stream_index {
+        cmd.args(["-map", &format!("0:a:{idx}")]);
+    }
+    let mut child = cmd
         .args(["-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1"])
         .arg(wav_out)
         .stdin(Stdio::null())
@@ -197,7 +213,13 @@ where
         });
 
         let wav_path = stage_dir.path().join("whisper_input.wav");
-        extract_whisper_wav(ffmpeg_path, input, &wav_path, cancel.clone())?;
+        extract_whisper_wav_track(
+            ffmpeg_path,
+            input,
+            &wav_path,
+            config.audio_stream_index,
+            cancel.clone(),
+        )?;
 
         let out_prefix = stage_dir.path().join("staged");
         let args: Vec<String> = if is_python_whisper {
@@ -328,14 +350,19 @@ where
             ),
         });
 
-        let mut child = Command::new(ffmpeg_path)
+        let mut ff_cmd = Command::new(ffmpeg_path);
+        ff_cmd
             .args([
                 "-hide_banner",
                 "-y",
                 "-nostdin",
                 "-i",
             ])
-            .arg(input)
+            .arg(input);
+        if let Some(idx) = config.audio_stream_index {
+            ff_cmd.args(["-map", &format!("0:a:{idx}")]);
+        }
+        let mut child = ff_cmd
             .args(["-vn", "-af", &filter, "-f", "null", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

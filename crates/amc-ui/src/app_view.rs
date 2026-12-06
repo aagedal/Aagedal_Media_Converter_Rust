@@ -35,9 +35,9 @@ use amc_media::{
     WatchPollOptions, analyze_loudness, apply_preview_cache_policy, capture_frame_screenshot,
     check_conversion_preflight, cleanup_old_outputs, extract_thumbnail_png,
     is_supported_media_file, play_completion_sound, probe_file, probe_file_with_bmx,
-    render_native_waveform_video, rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca,
-    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export,
-    run_imf_package, run_merge_with_bmx, send_desktop_notification,
+    probe_stream_copy_clean_end_cut, render_native_waveform_video, rewrap_mxf_in_place,
+    rewrap_mxf_in_place_with_mca, run_av2_conversion, run_conversion, run_dcp_package,
+    run_image_sequence_export, run_imf_package, run_merge_with_bmx, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -122,6 +122,7 @@ pub struct ConverterAppView {
     selected_item_id: Option<QueueItemId>,
     selected_group_id: Option<EncodingGroupId>,
     is_converting: bool,
+    last_window_title: String,
     cancel_flag: Option<CancelFlag>,
     conversion_power_guard: Option<PowerAssertionGuard>,
     active_page: ActivePage,
@@ -847,6 +848,7 @@ impl ConverterAppView {
             selected_item_id: None,
             selected_group_id: None,
             is_converting: false,
+            last_window_title: "Aagedal Media Converter".to_string(),
             cancel_flag: None,
             conversion_power_guard: None,
             active_page: ActivePage::Queue,
@@ -2245,8 +2247,14 @@ impl ConverterAppView {
         self.is_converting = true;
         // Resolve dynamic `_2`, `_3` collision indices for unmerged group items before encoding starts.
         for grp in &mut self.groups {
+            let grp_preset = grp.effective_preset(self.selected_preset);
+            let grp_out_dir = grp
+                .items
+                .first()
+                .map(|i| self.settings.resolved_output_dir_for(&i.source_path, grp_preset))
+                .unwrap_or_else(|| self.settings.output_dir.clone());
             grp.assign_collision_indices(
-                &self.settings.output_dir,
+                &grp_out_dir,
                 self.selected_preset,
                 &self.settings.preset_options,
                 &self.settings.filename_template,
@@ -2260,6 +2268,7 @@ impl ConverterAppView {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut last_completed_output_dir: Option<PathBuf> = None;
             loop {
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
@@ -2268,15 +2277,21 @@ impl ConverterAppView {
                 // 1. Execute any waiting concat-mode Encoding Groups first
                 let next_concat_group = this
                     .update(cx, |view, cx| {
-                        let out_dir = view.settings.output_dir.clone();
                         let global_preset = view.selected_preset;
                         let options = view.settings.preset_options.clone();
                         let overwrite = view.settings.overwrite_existing;
+                        let settings_snapshot = view.settings.clone();
                         let grp = view.groups.iter_mut().find(|g| {
                             g.concat_enabled
                                 && !g.items.is_empty()
                                 && g.status == ConversionStatus::Waiting
                         })?;
+                        let grp_preset = grp.effective_preset(global_preset);
+                        let out_dir = grp
+                            .items
+                            .first()
+                            .map(|i| settings_snapshot.resolved_output_dir_for(&i.source_path, grp_preset))
+                            .unwrap_or_else(|| settings_snapshot.output_dir.clone());
                         let plan = grp.build_merge_plan(&out_dir, global_preset, &options, overwrite);
                         let gid = grp.id;
                         let upload = grp.upload_enabled;
@@ -2339,6 +2354,11 @@ impl ConverterAppView {
 
                     let result = worker.await;
                     drop(poll_task);
+                    if result.is_ok()
+                        && let Some(parent) = out_path.parent()
+                    {
+                        last_completed_output_dir = Some(parent.to_path_buf());
+                    }
 
                     let _ = this.update(cx, |view, cx| {
                         let mut finished_out = None;
@@ -2382,12 +2402,12 @@ impl ConverterAppView {
                 // 2. Otherwise pick the next waiting per-clip group item or standalone queue item
                 let next_job = this
                     .update(cx, |view, cx| {
-                        let out_dir = view.settings.output_dir.clone();
                         let opts = view.settings.preset_options.clone();
                         let tmpl = view.settings.filename_template.clone();
                         let overwrite = view.settings.overwrite_existing;
                         let keep_subtitles = view.settings.keep_subtitles;
                         let global_preset = view.selected_preset;
+                        let settings_snapshot = view.settings.clone();
 
                         let (next_id, base_preset, force_upload) = if let Some((item_id, gpreset, gupload)) =
                             view.groups.iter().find_map(|g| {
@@ -2404,6 +2424,7 @@ impl ConverterAppView {
                         let comment_settings = view.settings.comment_settings.clone();
                         let item = view.find_item_mut(next_id)?;
                         let preset = item.effective_preset(base_preset);
+                        let out_dir = settings_snapshot.resolved_output_dir_for(&item.source_path, preset);
                         let output_path = item.expected_output_path_with_template(
                             &out_dir,
                             base_preset,
@@ -2526,7 +2547,7 @@ impl ConverterAppView {
 
                 let measured_loudness = if needs_two_pass {
                     let _ = this.update(cx, |view, cx| {
-                        if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id) {
+                        if let Some(item) = view.find_item_mut(item_id) {
                             item.speed_label = Some("Pass 1: Measuring LUFS…".to_string());
                             item.eta_label = None;
                         }
@@ -2737,6 +2758,38 @@ impl ConverterAppView {
                         }
                     })
                 } else {
+                    let probed_end_cut = if preset == ExportPreset::StreamCopy
+                        && image_sequence.is_none()
+                        && let Some(end) = trim.end
+                    {
+                        let requested_end = end - trim.start.unwrap_or(0.0);
+                        if requested_end.is_finite() && requested_end > 0.0 {
+                            let seek_args = trim
+                                .start
+                                .map(|s| vec!["-ss".to_string(), format!("{s:.3}")])
+                                .unwrap_or_default();
+                            let ff_probe = ffmpeg_for_worker.clone();
+                            let src_probe = source_path.clone();
+                            let cancel_probe = cancel_for_worker.clone();
+                            let cut = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    probe_stream_copy_clean_end_cut(
+                                        &ff_probe,
+                                        &src_probe,
+                                        &seek_args,
+                                        requested_end,
+                                        &cancel_probe,
+                                    )
+                                })
+                                .await;
+                            Some(cut)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let cmd = match FfmpegCommandBuilder::build_with_extras(
                         &source_path,
                         &output_path,
@@ -2763,6 +2816,7 @@ impl ConverterAppView {
                                 .and_then(|m| m.primary_video())
                                 .and_then(|v| v.frame_rate.as_ref())
                                 .map(|f| f.as_f64()),
+                            stream_copy_end_cut: probed_end_cut,
                         },
                         dims,
                         duration,
@@ -2770,8 +2824,7 @@ impl ConverterAppView {
                         Ok(c) => c,
                         Err(err) => {
                             let _ = this.update(cx, |view, cx| {
-                                if let Some(item) = view.items.iter_mut().find(|i| i.id == item_id)
-                                {
+                                if let Some(item) = view.find_item_mut(item_id) {
                                     item.status = ConversionStatus::Failed;
                                     item.error_message = Some(err.to_string());
                                 }
@@ -2947,6 +3000,16 @@ impl ConverterAppView {
 
                 let result = worker.await;
                 drop(poll_task);
+                if let Ok(ref final_path) = result {
+                    let reveal_dir = if final_path.is_dir() {
+                        Some(final_path.clone())
+                    } else {
+                        final_path.parent().map(std::path::Path::to_path_buf)
+                    };
+                    if reveal_dir.is_some() {
+                        last_completed_output_dir = reveal_dir;
+                    }
+                }
                 let elapsed_secs = job_started.elapsed().as_secs_f64();
 
                 let _ = this.update(cx, |view, cx| {
@@ -3075,7 +3138,10 @@ impl ConverterAppView {
                 view.cancel_flag = None;
                 view.conversion_power_guard = None;
                 if any_done && view.settings.post_conversion.open_output_folder_on_complete {
-                    Self::reveal_path_on_disk(&view.settings.output_dir);
+                    let reveal = last_completed_output_dir
+                        .as_deref()
+                        .unwrap_or(&view.settings.output_dir);
+                    Self::reveal_path_on_disk(reveal);
                 }
                 if !was_cancelled && (any_done || failed_count > 0) {
                     if view.settings.post_conversion.notify_on_complete {
@@ -4689,8 +4755,12 @@ impl ConverterAppView {
             .and_then(|id| self.items.iter().find(|i| i.id == id));
 
         let cmd_preview = selected.and_then(|item| {
+            let item_preset = item.effective_preset(self.selected_preset);
+            let out_dir = self
+                .settings
+                .resolved_output_dir_for(&item.source_path, item_preset);
             let out = item.expected_output_path_with_template(
-                &self.settings.output_dir,
+                &out_dir,
                 self.selected_preset,
                 &self.settings.preset_options,
                 &self.settings.filename_template,
@@ -4729,6 +4799,7 @@ impl ConverterAppView {
                         .and_then(|m| m.primary_video())
                         .and_then(|v| v.frame_rate.as_ref())
                         .map(|f| f.as_f64()),
+                    stream_copy_end_cut: None,
                 },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
@@ -6348,7 +6419,7 @@ impl ConverterAppView {
 }
 
 impl Render for ConverterAppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
         let theme_border = cx.theme().border;
@@ -6356,15 +6427,23 @@ impl Render for ConverterAppView {
         let has_resettable_groups = self
             .groups
             .iter()
-            .any(|g| g.effective_status().is_terminal());
+            .any(|g| g.effective_status().is_terminal() || g.items.iter().any(|i| i.status.is_terminal()));
         let can_start = (QueueState::has_waiting(&self.items) || has_waiting_groups)
             && !self.is_converting;
-        let has_resettable =
-            (QueueState::has_resettable(&self.items) || has_resettable_groups)
-                && !self.is_converting;
+        let has_resettable = QueueState::has_resettable(&self.items) || has_resettable_groups;
 
         let overall =
             (QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0) as f32;
+
+        let desired_title = if self.is_converting {
+            format!("{overall:.0}% · Converting — Aagedal Media Converter")
+        } else {
+            "Aagedal Media Converter".to_string()
+        };
+        if self.last_window_title != desired_title {
+            window.set_window_title(&desired_title);
+            self.last_window_title = desired_title;
+        }
 
         let waiting_count = self
             .items
@@ -6383,13 +6462,37 @@ impl Render for ConverterAppView {
                 .filter(|g| g.effective_status() == ConversionStatus::Done)
                 .count();
 
-        let output_label = self
-            .settings
-            .output_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| format!("Out: {n}"))
-            .unwrap_or_else(|| "Output Folder".to_string());
+        let output_label = if self.settings.output_destination.save_next_to_original {
+            if self.settings.output_destination.use_subfolder {
+                let sub = match self.settings.output_destination.subfolder_mode {
+                    amc_core::OutputSubfolderMode::PresetSuffix => self
+                        .selected_preset
+                        .file_suffix(&self.settings.preset_options)
+                        .trim_start_matches('_')
+                        .to_string(),
+                    amc_core::OutputSubfolderMode::CustomName => self
+                        .settings
+                        .output_destination
+                        .custom_subfolder_name
+                        .trim()
+                        .to_string(),
+                };
+                if sub.is_empty() {
+                    "Out: Next to Original".to_string()
+                } else {
+                    format!("Out: Original/{sub}")
+                }
+            } else {
+                "Out: Next to Original".to_string()
+            }
+        } else {
+            self.settings
+                .output_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| format!("Out: {n}"))
+                .unwrap_or_else(|| "Output Folder".to_string())
+        };
 
         let ffmpeg_ok = self.binaries.ffmpeg.is_some();
         let ffprobe_ok = self.binaries.ffprobe.is_some();
@@ -6416,6 +6519,7 @@ impl Render for ConverterAppView {
                 let e_drop_card = entity.clone();
                 let e_drop_ext = entity.clone();
                 let e_cprev = entity.clone();
+                let e_crst = entity.clone();
                 let e_cext = entity.clone();
                 let e_crm = entity.clone();
                 let e_cmv = entity.clone();
@@ -6520,7 +6624,9 @@ impl Render for ConverterAppView {
                     }),
                     on_reset: Box::new(move |gid, _, cx| {
                         e_rst.update(cx, |this, cx| {
-                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid)
+                                && g.effective_status() != ConversionStatus::Converting
+                            {
                                 g.reset();
                                 cx.notify();
                             }
@@ -6565,6 +6671,17 @@ impl Render for ConverterAppView {
                     on_child_preview: Rc::new(move |_, cid, window, cx| {
                         e_cprev.update(cx, |this, cx| {
                             this.preview_item(cid, window, cx);
+                        });
+                    }),
+                    on_child_reset: Rc::new(move |gid, cid, _, cx| {
+                        e_crst.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid)
+                                && let Some(item) = g.items.iter_mut().find(|i| i.id == cid)
+                                && item.status.is_terminal()
+                            {
+                                item.reset();
+                                cx.notify();
+                            }
                         });
                     }),
                     on_child_extract: Rc::new(move |gid, cid, _, cx| {
@@ -6623,11 +6740,17 @@ impl Render for ConverterAppView {
                     }),
                 };
 
+                let grp_preset = group.effective_preset(self.selected_preset);
+                let grp_out_dir = group
+                    .items
+                    .first()
+                    .map(|i| self.settings.resolved_output_dir_for(&i.source_path, grp_preset))
+                    .unwrap_or_else(|| self.settings.output_dir.clone());
                 render_group_card(
                     group,
                     &self.thumbnails,
                     self.selected_group_id == Some(group.id),
-                    &self.settings.output_dir,
+                    &grp_out_dir,
                     self.selected_preset,
                     &self.settings.preset_options,
                     self.settings.overwrite_existing,
@@ -6705,7 +6828,9 @@ impl Render for ConverterAppView {
                     }),
                     on_reset: Box::new(move |id, _, cx| {
                         e_reset.update(cx, |this, cx| {
-                            if let Some(it) = this.items.iter_mut().find(|i| i.id == id) {
+                            if let Some(it) = this.items.iter_mut().find(|i| i.id == id)
+                                && it.status.is_terminal()
+                            {
                                 it.reset();
                                 cx.notify();
                             }
@@ -6740,11 +6865,15 @@ impl Render for ConverterAppView {
                     }),
                 };
 
+                let item_preset = item.effective_preset(self.selected_preset);
+                let item_out_dir = self
+                    .settings
+                    .resolved_output_dir_for(&item.source_path, item_preset);
                 render_queue_card(
                     item,
                     self.thumbnails.get(&item.id).cloned(),
                     self.selected_item_id == Some(item.id),
-                    &self.settings.output_dir,
+                    &item_out_dir,
                     self.selected_preset,
                     &self.settings.preset_options,
                     &self.settings.filename_template,

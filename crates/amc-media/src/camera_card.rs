@@ -254,6 +254,29 @@ fn p2_fallback_marker_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
     cache_dir.join(format!("{cache_key}.{P2_MKV_FALLBACK_MARKER_EXT}"))
 }
 
+fn write_p2_card_root_marker(rewrap_path: &Path, sources: &[PathBuf]) {
+    let Some(first) = sources.first() else {
+        return;
+    };
+    // Typical P2 layout: <card_root>/CONTENTS/{VIDEO,AUDIO}/<file>.MXF
+    let card_root = first
+        .parent() // VIDEO or AUDIO
+        .and_then(|p| p.parent()) // CONTENTS
+        .and_then(|p| {
+            let is_contents = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("CONTENTS"));
+            if is_contents { p.parent() } else { Some(p) }
+        });
+    if let Some(root) = card_root {
+        let mut marker_os = rewrap_path.as_os_str().to_os_string();
+        marker_os.push(".");
+        marker_os.push(amc_core::OutputDestinationSettings::P2_CARD_ROOT_MARKER_EXT);
+        let _ = std::fs::write(PathBuf::from(marker_os), format!("{}\n", root.display()));
+    }
+}
+
 /// Rewraps a Panasonic P2 OP-Atom shot (video + per-channel audio MXFs, including
 /// spanned multi-clip shots) into a single OP1a MXF using `bmxtranswrap`, with an
 /// FFmpeg Matroska stream-copy fallback when `bmxtranswrap` is unavailable or fails.
@@ -308,6 +331,7 @@ pub fn prepare_p2_shot(
             // Retire superseded legacy MKV cache + marker if present.
             let _ = std::fs::remove_file(&mkv_out);
             let _ = std::fs::remove_file(&fallback_marker);
+            write_p2_card_root_marker(&mxf_out, &sources);
             return Ok(mxf_out);
         }
         let _ = std::fs::remove_file(&mxf_out);
@@ -341,6 +365,7 @@ pub fn prepare_p2_shot(
     let output = cmd.output()?;
     if output.status.success() && mkv_out.is_file() {
         let _ = std::fs::write(&fallback_marker, b"fallback\n");
+        write_p2_card_root_marker(&mkv_out, &sources);
         Ok(mkv_out)
     } else {
         let _ = std::fs::remove_file(&mkv_out);

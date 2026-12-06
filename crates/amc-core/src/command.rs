@@ -5,6 +5,7 @@ use crate::crop::CropRect;
 use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem_with_comment};
 use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
 use crate::metadata_edit::MetadataEdits;
+use crate::mxf_broadcast::StreamCopyEndCut;
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
     ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode, parse_shell_args,
@@ -99,6 +100,8 @@ pub struct CommandExtras<'a> {
     pub source_attachment_count: Option<usize>,
     /// Optional source video frame rate for frame-count progress fallback on stream-copy jobs.
     pub source_fps: Option<f64>,
+    /// Optional clean B-frame end-cut decision probed via `framecrc` for Stream Copy trims.
+    pub stream_copy_end_cut: Option<StreamCopyEndCut>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -215,6 +218,7 @@ impl FfmpegCommandBuilder {
                 keep_subtitles: false,
                 source_attachment_count: None,
                 source_fps: None,
+                stream_copy_end_cut: None,
             },
             source_dimensions,
             source_duration,
@@ -346,14 +350,31 @@ impl FfmpegCommandBuilder {
             args.push(sub.path.to_string_lossy().into_owned());
         }
 
-        // Duration limit when end trim is set
+        // Duration limit when end trim is set (with optional B-frame-safe Stream Copy cut)
+        let stream_copy_cut = if preset == ExportPreset::StreamCopy {
+            extras.stream_copy_end_cut
+        } else {
+            None
+        };
         if let Some(end) = trim.end {
             let dur = end - trim.start.unwrap_or(0.0);
-            args.push("-t".into());
-            args.push(format!("{dur:.3}"));
+            if let Some(cut) = stream_copy_cut {
+                if let Some(clean_dur) = cut.duration(dur) {
+                    args.push("-t".into());
+                    args.push(format!("{clean_dur:.6}"));
+                }
+            } else {
+                args.push("-t".into());
+                args.push(format!("{dur:.3}"));
+            }
         }
 
         Self::append_preset_args(&mut args, preset, options);
+
+        if let Some(noise_expr) = stream_copy_cut.and_then(|c| c.dropped_video_noise_expr()) {
+            args.push("-bsf:v".into());
+            args.push(format!("noise=drop={noise_expr}"));
+        }
 
         // Inject crop clause into the video filter graph when applicable
         if preset.supports_video_filters()
@@ -1706,5 +1727,52 @@ mod tests {
             false,
         );
         assert_eq!(dcp_out.with_extension(""), dir.path().join("clip_DCP_1"));
+    }
+
+    #[test]
+    fn stream_copy_applies_clean_bframe_end_cut_and_eof() {
+        let opts = PresetOptions::default();
+        let trim = TrimPlan {
+            start: Some(2.0),
+            end: Some(12.0),
+        };
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::StreamCopy,
+            &opts,
+            &trim,
+            &CommandExtras {
+                stream_copy_end_cut: Some(StreamCopyEndCut::At {
+                    end: 10.08,
+                    frame: 0.04,
+                }),
+                ..Default::default()
+            },
+            None,
+            Some(30.0),
+        )
+        .unwrap();
+        let t_idx = cmd.args.iter().position(|a| a == "-t").unwrap();
+        assert_eq!(cmd.args[t_idx + 1], "10.080000");
+        let bsf_idx = cmd.args.iter().position(|a| a == "-bsf:v").unwrap();
+        assert!(cmd.args[bsf_idx + 1].starts_with("noise=drop="));
+
+        let cmd_eof = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::StreamCopy,
+            &opts,
+            &trim,
+            &CommandExtras {
+                stream_copy_end_cut: Some(StreamCopyEndCut::EndOfFile),
+                ..Default::default()
+            },
+            None,
+            Some(30.0),
+        )
+        .unwrap();
+        assert!(!cmd_eof.args.contains(&"-t".to_string()));
+        assert!(!cmd_eof.args.contains(&"-bsf:v".to_string()));
     }
 }
