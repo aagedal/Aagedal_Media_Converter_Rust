@@ -49,6 +49,9 @@ pub fn extract_thumbnail_png(
                 "pipe:1",
             ]);
         let output = cmd.output()?;
+        if !output.status.success() || !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Ok(Vec::new());
+        }
         Ok(output.stdout)
     };
 

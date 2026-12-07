@@ -233,7 +233,7 @@ impl C2paStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MetadataDiffRow {
     pub section: &'static str,
     pub label: &'static str,

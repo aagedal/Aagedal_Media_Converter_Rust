@@ -7,8 +7,8 @@ use amc_core::{
 use amc_media::{
     CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError,
     align_segments_with_wav2vec2_track, ffmpeg_supports_whisper, find_local_wav2vec2_model,
-    find_local_whisper_model, list_bitmap_subtitle_tracks, probe_file, resolve_silero_vad_model,
-    run_bitmap_subtitle_ocr, run_transcription,
+    find_local_whisper_model, list_bitmap_subtitle_tracks, list_tesseract_languages, probe_file,
+    resolve_silero_vad_model, run_bitmap_subtitle_ocr, run_transcription,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -35,6 +35,7 @@ pub enum TranscriptionEvent {
         srt_path: PathBuf,
     },
     ConfigChanged(WhisperConfig),
+    OcrLanguageChanged(String),
     ModelPathChanged(Option<PathBuf>),
     Close,
 }
@@ -74,6 +75,7 @@ pub struct TranscriptionView {
     custom_file_path: Option<PathBuf>,
     config: WhisperConfig,
     ocr_language: String,
+    installed_ocr_langs: Vec<String>,
     bitmap_tracks: Vec<BitmapSubtitleTrack>,
     selected_bitmap_track: Option<usize>,
     audio_tracks: Vec<(usize, String)>,
@@ -109,25 +111,43 @@ impl TranscriptionView {
         binaries: MediaBinaries,
         output_dir: PathBuf,
         config: WhisperConfig,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
-        let ffmpeg_whisper_ok = binaries
-            .ffmpeg
-            .as_deref()
-            .is_some_and(ffmpeg_supports_whisper);
         let cached_model_path = find_local_whisper_model(&config);
         let cached_vad_path = resolve_silero_vad_model(config.vad_model_path.as_deref());
         let cached_w2v_dir = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref());
+        let ff_probe = binaries.ffmpeg.clone();
+        let tess_probe = binaries.tesseract.clone();
+        cx.spawn(async move |this, cx| {
+            let (ff_ok, tess_langs) = cx
+                .background_executor()
+                .spawn(async move {
+                    let ff_ok = ff_probe.as_deref().is_some_and(ffmpeg_supports_whisper);
+                    let langs = tess_probe
+                        .as_deref()
+                        .map(list_tesseract_languages)
+                        .unwrap_or_default();
+                    (ff_ok, langs)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ffmpeg_whisper_ok = ff_ok;
+                view.installed_ocr_langs = tess_langs;
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
             mode: SubtitleToolMode::Whisper,
             binaries,
-            ffmpeg_whisper_ok,
+            ffmpeg_whisper_ok: false,
             output_dir,
             items: Vec::new(),
             selected_item_id: None,
             custom_file_path: None,
             config,
             ocr_language: "eng".to_string(),
+            installed_ocr_langs: Vec::new(),
             bitmap_tracks: Vec::new(),
             selected_bitmap_track: None,
             audio_tracks: Vec::new(),
@@ -145,6 +165,14 @@ impl TranscriptionView {
             last_srt_path: None,
             last_output_path: None,
             notice: None,
+        }
+    }
+
+    pub fn set_ocr_language(&mut self, lang: String, cx: &mut Context<Self>) {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() && self.ocr_language != trimmed {
+            self.ocr_language = trimmed.to_string();
+            cx.notify();
         }
     }
 
@@ -253,6 +281,7 @@ impl TranscriptionView {
                 let _ = this.update(cx, |view, cx| {
                     view.config.vad_model_path = Some(path.clone());
                     view.config.vad_enabled = true;
+                    view.refresh_model_cache();
                     view.notice = Some(format!("Selected Silero VAD model: {}", path.display()));
                     cx.emit(TranscriptionEvent::ConfigChanged(view.config.clone()));
                     cx.notify();
@@ -465,11 +494,12 @@ impl TranscriptionView {
             drop(poll_task);
 
             let _ = this.update(cx, |view, cx| {
-                if view.generation != run_gen {
-                    return;
-                }
                 view.is_running = false;
                 view.cancel_flag = None;
+                if view.generation != run_gen {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(res) => {
                         view.progress = 1.0;
@@ -505,13 +535,30 @@ impl TranscriptionView {
         cx: &mut Context<Self>,
     ) {
         let ff_changed = self.binaries.ffmpeg != binaries.ffmpeg;
+        let tess_changed = self.binaries.tesseract != binaries.tesseract;
         self.binaries = binaries;
-        if ff_changed {
-            self.ffmpeg_whisper_ok = self
-                .binaries
-                .ffmpeg
-                .as_deref()
-                .is_some_and(ffmpeg_supports_whisper);
+        if ff_changed || tess_changed {
+            let ff_probe = self.binaries.ffmpeg.clone();
+            let tess_probe = self.binaries.tesseract.clone();
+            cx.spawn(async move |this, cx| {
+                let (ff_ok, tess_langs) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ff_ok = ff_probe.as_deref().is_some_and(ffmpeg_supports_whisper);
+                        let langs = tess_probe
+                            .as_deref()
+                            .map(list_tesseract_languages)
+                            .unwrap_or_default();
+                        (ff_ok, langs)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.ffmpeg_whisper_ok = ff_ok;
+                    view.installed_ocr_langs = tess_langs;
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         self.output_dir = output_dir;
         self.config = config;
@@ -529,13 +576,30 @@ impl TranscriptionView {
         cx: &mut Context<Self>,
     ) {
         let ff_changed = self.binaries.ffmpeg != binaries.ffmpeg;
+        let tess_changed = self.binaries.tesseract != binaries.tesseract;
         self.binaries = binaries;
-        if ff_changed {
-            self.ffmpeg_whisper_ok = self
-                .binaries
-                .ffmpeg
-                .as_deref()
-                .is_some_and(ffmpeg_supports_whisper);
+        if ff_changed || tess_changed {
+            let ff_probe = self.binaries.ffmpeg.clone();
+            let tess_probe = self.binaries.tesseract.clone();
+            cx.spawn(async move |this, cx| {
+                let (ff_ok, tess_langs) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ff_ok = ff_probe.as_deref().is_some_and(ffmpeg_supports_whisper);
+                        let langs = tess_probe
+                            .as_deref()
+                            .map(list_tesseract_languages)
+                            .unwrap_or_default();
+                        (ff_ok, langs)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.ffmpeg_whisper_ok = ff_ok;
+                    view.installed_ocr_langs = tess_langs;
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         self.output_dir = output_dir;
         self.items = items;
@@ -1169,20 +1233,44 @@ impl Render for TranscriptionView {
                                                 .text_color(theme_muted)
                                                 .child("OCR Language:"),
                                         )
-                                        .children(OCR_LANGUAGES.iter().copied().map(|(code, label)| {
-                                            let active = self.ocr_language == code;
-                                            let b = Button::new(SharedString::from(format!(
-                                                "ocr-lang-{code}"
-                                            )))
-                                            .xsmall()
-                                            .disabled(self.is_running)
-                                            .label(label);
-                                            let b = if active { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.ocr_language = code.to_string();
-                                                cx.notify();
-                                            }))
-                                        })),
+                                        .children({
+                                            let mut langs: Vec<(String, String)> = OCR_LANGUAGES
+                                                .iter()
+                                                .map(|(c, l)| ((*c).to_string(), (*l).to_string()))
+                                                .collect();
+                                            for installed in &self.installed_ocr_langs {
+                                                if !langs.iter().any(|(c, _)| c == installed) {
+                                                    langs.push((
+                                                        installed.clone(),
+                                                        installed.to_uppercase(),
+                                                    ));
+                                                }
+                                            }
+                                            langs.into_iter().take(14).map(|(code, label)| {
+                                                let active = self.ocr_language == code;
+                                                let installed = self.installed_ocr_langs.is_empty()
+                                                    || self.installed_ocr_langs.iter().any(|l| l == &code);
+                                                let display = if installed {
+                                                    label
+                                                } else {
+                                                    format!("{label} (missing)")
+                                                };
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "ocr-lang-{code}"
+                                                )))
+                                                .xsmall()
+                                                .disabled(self.is_running)
+                                                .label(display);
+                                                let b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ocr_language = code.clone();
+                                                    cx.emit(TranscriptionEvent::OcrLanguageChanged(
+                                                        code.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                }))
+                                            })
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1606,6 +1694,7 @@ impl Render for TranscriptionView {
                                                         format!("wf-{fmt:?}"),
                                                     ))
                                                     .xsmall()
+                                                    .disabled(self.is_running)
                                                     .label(fmt.label());
                                                     let btn = if active {
                                                         btn.primary()
@@ -1645,6 +1734,7 @@ impl Render for TranscriptionView {
                                                         format!("wsp-{style:?}"),
                                                     ))
                                                     .xsmall()
+                                                    .disabled(self.is_running)
                                                     .label(style.label());
                                                     let btn = if active {
                                                         btn.primary()
@@ -1654,6 +1744,43 @@ impl Render for TranscriptionView {
                                                     btn.on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.config.speaker_style = style;
+                                                            if !this.diarization_segments.is_empty()
+                                                                && !this.segments.is_empty()
+                                                            {
+                                                                let mut words = words_from_segments(&this.segments);
+                                                                assign_speaker_segments_to_words(
+                                                                    &mut words,
+                                                                    &this.diarization_segments,
+                                                                    0.5,
+                                                                );
+                                                                let sample: String = this
+                                                                    .segments
+                                                                    .iter()
+                                                                    .take(20)
+                                                                    .map(|s| s.text.as_str())
+                                                                    .collect::<Vec<_>>()
+                                                                    .join(" ");
+                                                                let lang = (this.config.language != "auto")
+                                                                    .then_some(this.config.language.as_str());
+                                                                let builder = SubtitleCueBuilder {
+                                                                    max_line_length: this.config.max_line_length,
+                                                                    script: TranscriptScript::detect(lang, &sample),
+                                                                    speaker_style: style,
+                                                                    ..Default::default()
+                                                                };
+                                                                let cues = builder.build_cues(&words);
+                                                                this.segments = cues
+                                                                    .iter()
+                                                                    .enumerate()
+                                                                    .map(|(i, cue)| TranscriptSegment {
+                                                                        index: i + 1,
+                                                                        start_secs: cue.start,
+                                                                        end_secs: cue.end,
+                                                                        text: cue.lines.join("\n"),
+                                                                        words: Vec::new(),
+                                                                    })
+                                                                    .collect();
+                                                            }
                                                             cx.emit(
                                                                 TranscriptionEvent::ConfigChanged(
                                                                     this.config.clone(),

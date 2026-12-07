@@ -96,6 +96,9 @@ impl ScreenshotAlphaHandling {
 /// Persisted still-frame screenshot settings by source bit depth.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenshotSettings {
+    /// Dedicated folder for still-frame screenshots; `None` saves into the active output folder.
+    #[serde(default)]
+    pub output_dir: Option<PathBuf>,
     #[serde(default)]
     pub eight_bit_format: ScreenshotFormat,
     #[serde(default = "default_ten_bit_format")]
@@ -117,6 +120,7 @@ fn default_high_bit_format() -> ScreenshotFormat {
 impl Default for ScreenshotSettings {
     fn default() -> Self {
         Self {
+            output_dir: None,
             eight_bit_format: ScreenshotFormat::Png,
             ten_bit_format: ScreenshotFormat::Png,
             high_bit_format: ScreenshotFormat::Tiff,
@@ -126,6 +130,15 @@ impl Default for ScreenshotSettings {
 }
 
 impl ScreenshotSettings {
+    /// Resolves the screenshot destination directory, preferring the dedicated `output_dir`
+    /// when configured and otherwise falling back to `fallback`.
+    pub fn resolve_output_dir(&self, fallback: &Path) -> PathBuf {
+        self.output_dir
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .unwrap_or_else(|| fallback.to_path_buf())
+    }
     pub fn resolve_format(&self, bit_depth: u8, has_alpha: bool) -> ScreenshotFormat {
         let selected = if bit_depth > 10 {
             self.high_bit_format
@@ -296,6 +309,7 @@ mod tests {
     #[test]
     fn resolves_screenshot_format_for_bit_depth_and_alpha() {
         let settings = ScreenshotSettings {
+            output_dir: None,
             eight_bit_format: ScreenshotFormat::Jpeg,
             ten_bit_format: ScreenshotFormat::Avif,
             high_bit_format: ScreenshotFormat::Tiff,

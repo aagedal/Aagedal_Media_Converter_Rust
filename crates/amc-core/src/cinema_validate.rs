@@ -218,7 +218,17 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
             continue;
         }
 
-        let full_path = dir.join(&rel_path);
+        let Some(full_path) = resolve_safe_package_path(dir, &rel_path) else {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "INVALID_ASSET_PATH".into(),
+                message: format!(
+                    "Asset path escapes package directory and was rejected: {rel_path}"
+                ),
+                file: Some(rel_path.clone()),
+            });
+            continue;
+        };
         report.assets_checked += 1;
         if !full_path.is_file() {
             report.issues.push(DcpValidationIssue {
@@ -610,7 +620,9 @@ pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
         let Some(rel) = extract_tag_text(&block, "Path") else {
             continue;
         };
-        let full = dir.join(&rel);
+        let Some(full) = resolve_safe_package_path(dir, &rel) else {
+            continue;
+        };
         if full.is_file() {
             if cpl_path.is_none()
                 && rel.to_ascii_lowercase().ends_with(".xml")
@@ -801,6 +813,46 @@ fn extract_tag_blocks(xml: &str, local_name: &str) -> Vec<String> {
     blocks
 }
 
+/// Resolves a relative asset path from a DCP/IMF `ASSETMAP.xml` safely inside `dir`.
+/// Rejects absolute paths, `..` traversal, Windows-style backslashes escaping the root,
+/// and symlinks resolving outside `dir`.
+fn resolve_safe_package_path(dir: &Path, rel_path: &str) -> Option<PathBuf> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let candidate_rel = Path::new(&normalized);
+    if candidate_rel.is_absolute() {
+        return None;
+    }
+    let mut joined = dir.to_path_buf();
+    let mut has_normal = false;
+    for comp in candidate_rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                joined.push(part);
+                has_normal = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    if joined.exists() {
+        let canon_dir = fs::canonicalize(dir).ok()?;
+        let canon_target = fs::canonicalize(&joined).ok()?;
+        if !canon_target.starts_with(&canon_dir) {
+            return None;
+        }
+    }
+    Some(joined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,5 +983,35 @@ mod tests {
         assert_eq!(imf.title, "MY_IMF_SHOW");
         assert_eq!(imf.essence_files.len(), 1);
         assert!(imf.essence_files[0].ends_with("video.mxf"));
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_dcp_assetmap() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("VOLINDEX.xml"), build_volindex_xml()).unwrap();
+        let malicious = r#"<?xml version="1.0" encoding="UTF-8"?>
+<AssetMap xmlns="http://www.smpte-ra.org/schemas/429-9/2007/AM">
+  <Id>urn:uuid:11111111-1111-1111-1111-111111111111</Id>
+  <AssetList>
+    <Asset>
+      <Id>urn:uuid:22222222-2222-2222-2222-222222222222</Id>
+      <ChunkList><Chunk><Path>/etc/passwd</Path><Length>10</Length></Chunk></ChunkList>
+    </Asset>
+    <Asset>
+      <Id>urn:uuid:33333333-3333-3333-3333-333333333333</Id>
+      <ChunkList><Chunk><Path>../../secret.mxf</Path><Length>10</Length></Chunk></ChunkList>
+    </Asset>
+  </AssetList>
+</AssetMap>"#;
+        fs::write(dir.path().join("ASSETMAP.xml"), malicious).unwrap();
+        let report = validate_dcp_directory(dir.path(), true);
+        assert!(!report.is_valid());
+        let traversal_errors = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "INVALID_ASSET_PATH")
+            .count();
+        assert_eq!(traversal_errors, 2);
+        assert_eq!(report.assets_checked, 0);
     }
 }

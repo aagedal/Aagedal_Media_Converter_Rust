@@ -4,10 +4,11 @@ use amc_core::{
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
     ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode,
     OutputSubfolderMode, PackageMetadataSettings, PostConversionSettings, ProResProfile,
-    ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat, ShortcutCommand,
-    ShortcutMap, ShortcutScope, StreamCopyContainer, TranscriptFormat, TvFramerateMode,
-    TvResolutionLimit, UploadSidecarKind, WaveformColor, WaveformResolution, WaveformStyle,
-    WhisperModel, YtDlpQuality, format_bytes, render_filename_stem,
+    ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat,
+    SettingsSyncOutcome, ShortcutCommand, ShortcutMap, ShortcutScope, StreamCopyContainer,
+    TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind, WaveformColor,
+    WaveformResolution, WaveformStyle, WhisperModel, YtDlpCookieSource, YtDlpQuality, format_bytes,
+    render_filename_stem_full,
 };
 use amc_media::{
     CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries, ModelDiagnostic,
@@ -57,6 +58,139 @@ impl SettingsTab {
             Self::Agent => "Agent / MCP",
             Self::Tools => "Tools & Diagnostics",
         }
+    }
+
+    pub fn search_terms(self) -> &'static [&'static str] {
+        match self {
+            Self::General => &[
+                "output folder",
+                "subfolder",
+                "filename template",
+                "scandinavian",
+                "underscores",
+                "special chars",
+                "counter",
+                "preset suffix",
+                "compact list",
+                "reset clears edits",
+                "date tag",
+                "comment prefix",
+                "comment suffix",
+                "screenshot",
+                "preview cache",
+                "metadata sidecar",
+                "settings sync",
+                "overwrite",
+                "sleep",
+                "notification",
+                "sound",
+                "dcp issuer",
+                "imf issuer",
+                "keep subtitles",
+            ],
+            Self::Presets => &[
+                "hardware accel",
+                "vaapi",
+                "nvenc",
+                "videotoolbox",
+                "qsv",
+                "h264",
+                "h265",
+                "av1",
+                "prores",
+                "dnxhr",
+                "mxf",
+                "bmx",
+                "loudness",
+                "lufs",
+                "ebu r128",
+                "waveform",
+                "dcp",
+                "imf",
+                "image sequence",
+                "encoding group",
+                "merge default",
+                "sequential naming",
+            ],
+            Self::CustomSlots => &[
+                "custom preset",
+                "ffmpeg args",
+                "custom slot",
+                "export slot",
+                "import slot",
+            ],
+            Self::Shortcuts => &[
+                "keyboard",
+                "hotkey",
+                "keybinding",
+                "shortcut",
+                "player keys",
+                "queue keys",
+            ],
+            Self::WatchFolder => &[
+                "watch folder",
+                "auto encode",
+                "ignore patterns",
+                "stability delay",
+                "delete source",
+                "cleanup old outputs",
+            ],
+            Self::Integrations => &[
+                "yt-dlp",
+                "yt-dlp-rs",
+                "cookies",
+                "private network",
+                "lan",
+                "rclone",
+                "cloud upload",
+                "bandwidth",
+                "whisper",
+                "transcription",
+                "subtitles",
+                "diarization",
+                "wav2vec2",
+                "silero vad",
+                "ocr",
+                "tesseract",
+            ],
+            Self::Agent => &[
+                "mcp",
+                "claude",
+                "cursor",
+                "codex",
+                "agent",
+                "self test",
+                "json-rpc",
+            ],
+            Self::Tools => &[
+                "binaries",
+                "ffmpeg path",
+                "ffprobe",
+                "mpv",
+                "bmxtranswrap",
+                "avmenc",
+                "ssimulacra2",
+                "diagnostics",
+                "versions",
+                "models",
+            ],
+        }
+    }
+
+    pub fn matches_query(self, query: &str) -> Option<Option<&'static str>> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Some(None);
+        }
+        if self.label().to_ascii_lowercase().contains(&q) {
+            return Some(None);
+        }
+        for &term in self.search_terms() {
+            if term.contains(&q) {
+                return Some(Some(term));
+            }
+        }
+        None
     }
 }
 
@@ -120,9 +254,22 @@ const WHISPER_LANGS: &[(&str, &str)] = &[
     ("ja", "Japanese"),
 ];
 
+const OCR_LANGS: &[(&str, &str)] = &[
+    ("eng", "English"),
+    ("nor", "Norwegian"),
+    ("deu", "German"),
+    ("fra", "French"),
+    ("spa", "Spanish"),
+    ("swe", "Swedish"),
+    ("dan", "Danish"),
+    ("jpn", "Japanese"),
+];
+
 pub struct SettingsView {
     focus_handle: FocusHandle,
     tab: SettingsTab,
+    search_query: String,
+    search_input: Entity<InputState>,
     settings: AppSettings,
     binaries: MediaBinaries,
     libmpv_ok: bool,
@@ -151,6 +298,8 @@ pub struct SettingsView {
     mcp_test_running: bool,
     filename_template_input: Entity<InputState>,
     output_subfolder_input: Entity<InputState>,
+    comment_prefix_input: Entity<InputState>,
+    comment_suffix_input: Entity<InputState>,
     comment_date_prefix_input: Entity<InputState>,
     comment_separator_input: Entity<InputState>,
     pkg_issuer_input: Entity<InputState>,
@@ -177,6 +326,8 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
         let filename_template_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("{name}{suffix}");
             s.set_value(settings.filename_template.clone(), window, cx);
@@ -189,6 +340,16 @@ impl SettingsView {
                 window,
                 cx,
             );
+            s
+        });
+        let comment_prefix_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Optional prefix");
+            s.set_value(settings.comment_settings.prefix.clone(), window, cx);
+            s
+        });
+        let comment_suffix_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Optional suffix");
+            s.set_value(settings.comment_settings.suffix.clone(), window, cx);
             s
         });
         let comment_date_prefix_input = cx.new(|cx| {
@@ -272,6 +433,20 @@ impl SettingsView {
             s
         });
 
+        let sub_search = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_query = state.read(cx).value().to_string();
+                if this.tab.matches_query(&this.search_query).is_none()
+                    && let Some(first_match) = SettingsTab::ALL
+                        .iter()
+                        .copied()
+                        .find(|t| t.matches_query(&this.search_query).is_some())
+                {
+                    this.tab = first_match;
+                }
+                cx.notify();
+            }
+        });
         let sub_tpl = cx.subscribe_in(
             &filename_template_input,
             window,
@@ -295,6 +470,32 @@ impl SettingsView {
                 if matches!(event, InputEvent::Change) {
                     this.settings.output_destination.custom_subfolder_name =
                         state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_c_prefix = cx.subscribe_in(
+            &comment_prefix_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.settings.comment_settings.prefix = state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            },
+        );
+        let sub_c_suffix = cx.subscribe_in(
+            &comment_suffix_input,
+            window,
+            |this, state, event, _, cx| {
+                if this.syncing_inputs {
+                    return;
+                }
+                if matches!(event, InputEvent::Change) {
+                    this.settings.comment_settings.suffix = state.read(cx).value().to_string();
                     this.commit(cx);
                 }
             },
@@ -436,6 +637,8 @@ impl SettingsView {
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             tab: SettingsTab::General,
+            search_query: String::new(),
+            search_input,
             settings,
             binaries,
             libmpv_ok,
@@ -464,6 +667,8 @@ impl SettingsView {
             mcp_test_running: false,
             filename_template_input,
             output_subfolder_input,
+            comment_prefix_input,
+            comment_suffix_input,
             comment_date_prefix_input,
             comment_separator_input,
             pkg_issuer_input,
@@ -478,8 +683,11 @@ impl SettingsView {
             rclone_remote_input,
             rclone_path_input,
             _subscriptions: vec![
+                sub_search,
                 sub_tpl,
                 sub_out_sub,
+                sub_c_prefix,
+                sub_c_suffix,
                 sub_comment_prefix,
                 sub_comment_sep,
                 sub_pkg_issuer,
@@ -497,6 +705,12 @@ impl SettingsView {
         };
         view.refresh_versions(cx);
         view
+    }
+
+    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |inp, cx| {
+            inp.focus(window, cx);
+        });
     }
 
     pub fn sync_from_app(
@@ -526,6 +740,12 @@ impl SettingsView {
         self.output_subfolder_input.update(cx, |i, cx| {
             i.set_value(sub_name, window, cx);
         });
+        let c_pre = self.settings.comment_settings.prefix.clone();
+        self.comment_prefix_input
+            .update(cx, |i, cx| i.set_value(c_pre, window, cx));
+        let c_suf = self.settings.comment_settings.suffix.clone();
+        self.comment_suffix_input
+            .update(cx, |i, cx| i.set_value(c_suf, window, cx));
         let c_prefix = self.settings.comment_settings.date_tag_prefix.clone();
         self.comment_date_prefix_input
             .update(cx, |i, cx| i.set_value(c_prefix, window, cx));
@@ -585,6 +805,16 @@ impl SettingsView {
 
     fn commit(&mut self, cx: &mut Context<Self>) {
         let _ = self.settings.save();
+        if self.settings.settings_sync_enabled
+            && let Some(sync_folder) = self.settings.settings_sync_folder.clone()
+            && let Ok(json) = serde_json::to_string_pretty(&self.settings)
+        {
+            let _ = std::fs::create_dir_all(&sync_folder);
+            let _ = amc_core::atomic_write_string(
+                &sync_folder.join("aagedal-media-converter-settings.json"),
+                &json,
+            );
+        }
         cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
         cx.notify();
     }
@@ -697,6 +927,13 @@ impl SettingsView {
             FolderTarget::Download => Some(self.settings.download_dir.clone()),
             FolderTarget::Watch => self.settings.watch_folder_path.clone(),
             FolderTarget::Wav2Vec2Model => self.settings.wav2vec2_model_dir.clone(),
+            FolderTarget::Screenshot => self
+                .settings
+                .screenshot
+                .output_dir
+                .clone()
+                .or_else(|| Some(self.settings.output_dir.clone())),
+            FolderTarget::SettingsSync => self.settings.settings_sync_folder.clone(),
         };
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -742,6 +979,12 @@ impl SettingsView {
                         }
                         FolderTarget::Wav2Vec2Model => {
                             view.settings.wav2vec2_model_dir = Some(dir);
+                        }
+                        FolderTarget::Screenshot => {
+                            view.settings.screenshot.output_dir = Some(dir);
+                        }
+                        FolderTarget::SettingsSync => {
+                            view.settings.settings_sync_folder = Some(dir);
                         }
                     }
                     view.commit(cx);
@@ -858,14 +1101,27 @@ impl SettingsView {
             .settings
             .default_preset
             .output_extension(&self.settings.preset_options, None);
+        let proc = &self.settings.filename_processing;
+        let sample_stem = if proc.replace_spaces_with_underscores
+            || proc.convert_scandinavian_chars
+            || proc.remove_special_chars
+        {
+            "Ålesund Båt (Øst)!"
+        } else {
+            "A001_C004"
+        };
         let preview_name = format!(
             "{}.{ext}",
-            render_filename_stem(
+            render_filename_stem_full(
                 &self.settings.filename_template,
-                "A001_C004",
+                sample_stem,
                 &suffix,
                 suffix.trim_start_matches('_'),
-                Some("1080p")
+                Some("1080p"),
+                Some("25p"),
+                Some("Note"),
+                Some(proc.next_counter),
+                proc,
             )
         );
 
@@ -1071,8 +1327,14 @@ impl SettingsView {
             cx,
         );
 
+        let proc_spaces = self.settings.filename_processing.replace_spaces_with_underscores;
+        let proc_scandi = self.settings.filename_processing.convert_scandinavian_chars;
+        let proc_special = self.settings.filename_processing.remove_special_chars;
+        let proc_suffix = self.settings.filename_processing.include_preset_suffix;
+        let proc_pad = self.settings.filename_processing.counter_padding;
+        let proc_next = self.settings.filename_processing.next_counter;
         let naming_card = self.section_box(
-            "Filename Template",
+            "Filename Template & Sanitization",
             div()
                 .flex()
                 .flex_col()
@@ -1083,17 +1345,123 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
+                        .gap_2()
                         .text_xs()
                         .child(
                             div()
                                 .text_color(muted)
-                                .child("Tokens: {name}  {suffix}  {preset}  {resolution}  {date}  {comment}"),
+                                .child("Tokens: {name}  {suffix}  {preset}  {resolution}  {framerate}  {counter}  {date}  {comment}"),
                         )
                         .child(
                             div()
                                 .font_family(mono.clone())
                                 .text_color(rgb(0x93c5fd))
                                 .child(format!("Preview: {preview_name}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child({
+                            let b = Button::new("s-fn-spaces")
+                                .xsmall()
+                                .label(if proc_spaces {
+                                    "Spaces → _: On"
+                                } else {
+                                    "Spaces → _: Off"
+                                });
+                            let b = if proc_spaces { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.filename_processing.replace_spaces_with_underscores =
+                                    !this.settings.filename_processing.replace_spaces_with_underscores;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("s-fn-scandi")
+                                .xsmall()
+                                .label(if proc_scandi {
+                                    "Scandinavian (æøå → ae/o/aa): On"
+                                } else {
+                                    "Scandinavian (æøå → ae/o/aa): Off"
+                                });
+                            let b = if proc_scandi { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.filename_processing.convert_scandinavian_chars =
+                                    !this.settings.filename_processing.convert_scandinavian_chars;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("s-fn-special")
+                                .xsmall()
+                                .label(if proc_special {
+                                    "Strip Special Chars: On"
+                                } else {
+                                    "Strip Special Chars: Off"
+                                });
+                            let b = if proc_special { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.filename_processing.remove_special_chars =
+                                    !this.settings.filename_processing.remove_special_chars;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("s-fn-suffix")
+                                .xsmall()
+                                .label(if proc_suffix {
+                                    "Preset Suffix: On"
+                                } else {
+                                    "Preset Suffix: Off"
+                                });
+                            let b = if proc_suffix { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.filename_processing.include_preset_suffix =
+                                    !this.settings.filename_processing.include_preset_suffix;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Counter Padding:"),
+                        )
+                        .children([1u8, 2, 3, 4, 5, 6].into_iter().map(|digits| {
+                            let b = Button::new(SharedString::from(format!("s-fn-pad-{digits}")))
+                                .xsmall()
+                                .label(format!("{digits}d"));
+                            let b = if proc_pad == digits {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.filename_processing.counter_padding = digits;
+                                this.commit(cx);
+                            }))
+                        }))
+                        .child(
+                            Button::new("s-fn-reset-counter")
+                                .ghost()
+                                .xsmall()
+                                .label(format!("Reset Counter (next: {proc_next})"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.filename_processing.next_counter = 1;
+                                    this.commit(cx);
+                                })),
                         ),
                 )
                 .into_any_element(),
@@ -1243,6 +1611,61 @@ impl SettingsView {
                                         this.commit(cx);
                                     }))
                                 }))
+                        })
+                        .child({
+                            let compact = self.settings.compact_queue_view;
+                            let clear_edits = self.settings.reset_clears_edits;
+                            let show_dt = self.settings.show_date_tag_button;
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child({
+                                    let b = Button::new("s-compact-queue").xsmall().label(
+                                        if compact {
+                                            "Compact Queue List: On"
+                                        } else {
+                                            "Compact Queue List: Off"
+                                        },
+                                    );
+                                    let b = if compact { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.compact_queue_view =
+                                            !this.settings.compact_queue_view;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let b = Button::new("s-reset-edits").xsmall().label(
+                                        if clear_edits {
+                                            "Reset Clears Trim/Crop/Audio: On"
+                                        } else {
+                                            "Reset Clears Trim/Crop/Audio: Off"
+                                        },
+                                    );
+                                    let b = if clear_edits { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.reset_clears_edits =
+                                            !this.settings.reset_clears_edits;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let b = Button::new("s-show-dt-btn").xsmall().label(
+                                        if show_dt {
+                                            "Inspector Date Tag Button: On"
+                                        } else {
+                                            "Inspector Date Tag Button: Off"
+                                        },
+                                    );
+                                    let b = if show_dt { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.show_date_tag_button =
+                                            !this.settings.show_date_tag_button;
+                                        this.commit(cx);
+                                    }))
+                                })
                         })
                         .child(
                             div()
@@ -1723,6 +2146,76 @@ impl SettingsView {
                             }))
                         })),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Screenshot Output Folder"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(fg)
+                                        .child(
+                                            self.settings
+                                                .screenshot
+                                                .output_dir
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| {
+                                                    format!(
+                                                        "Default ({})",
+                                                        self.settings.output_dir.display()
+                                                    )
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("s-shot-dir-pick")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Choose…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_folder(
+                                                "Select Screenshot Folder",
+                                                FolderTarget::Screenshot,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(self.settings.screenshot.output_dir.is_some(), |el| {
+                                    el.child(
+                                        Button::new("s-shot-dir-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Use Output Folder")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.screenshot.output_dir = None;
+                                                this.commit(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
                 .into_any_element(),
             cx,
         );
@@ -1843,11 +2336,11 @@ impl SettingsView {
                         })
                         .child(
                             div()
-                                .w(px(140.0))
+                                .w(px(165.0))
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(div().text_xs().text_color(muted).child("Prefix:"))
+                                .child(div().text_xs().text_color(muted).child("Date Prefix:"))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1866,6 +2359,197 @@ impl SettingsView {
                                         .flex_1()
                                         .child(Input::new(&self.comment_separator_input).small()),
                                 ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(210.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Comment Prefix:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_prefix_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(210.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Comment Suffix:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_suffix_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(rgb(0x93c5fd))
+                                .child(format!(
+                                    "Preview: {}",
+                                    self.settings
+                                        .comment_settings
+                                        .format_comment(Some("Take 2"), true, "2026-12-07")
+                                        .unwrap_or_else(|| "Take 2".into())
+                                )),
+                        ),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        let sync_enabled = self.settings.settings_sync_enabled;
+        let has_sync_folder = self.settings.settings_sync_folder.is_some();
+        let sync_card = self.section_box(
+            "Settings Folder Sync (Cloud / Shared Folder)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(div().text_xs().text_color(muted).child("Sync Folder"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(fg)
+                                        .child(
+                                            self.settings
+                                                .settings_sync_folder
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| "Not configured".into()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("s-sync-pick")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Choose Folder…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_folder(
+                                                "Select Settings Sync Folder",
+                                                FolderTarget::SettingsSync,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(has_sync_folder, |el| {
+                                    el.child(
+                                        Button::new("s-sync-now")
+                                            .primary()
+                                            .xsmall()
+                                            .label("Sync Now")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let Some(folder) =
+                                                    this.settings.settings_sync_folder.clone()
+                                                else {
+                                                    return;
+                                                };
+                                                match this.settings.sync_with_folder(&folder) {
+                                                    Ok(SettingsSyncOutcome::PushedToSync {
+                                                        remote_path,
+                                                    }) => {
+                                                        this.settings_notice = Some(format!(
+                                                            "Exported settings to {}",
+                                                            remote_path.display()
+                                                        ));
+                                                        this.commit(cx);
+                                                    }
+                                                    Ok(SettingsSyncOutcome::PulledFromSync {
+                                                        remote_path,
+                                                        backup_path,
+                                                    }) => {
+                                                        this.pending_sync_inputs = true;
+                                                        let bak_note = backup_path
+                                                            .map(|b| {
+                                                                format!(
+                                                                    " (backup: {})",
+                                                                    b.display()
+                                                                )
+                                                            })
+                                                            .unwrap_or_default();
+                                                        this.settings_notice = Some(format!(
+                                                            "Imported newer settings from {}{}",
+                                                            remote_path.display(),
+                                                            bak_note
+                                                        ));
+                                                        this.commit_and_redetect(cx);
+                                                    }
+                                                    Err(err) => {
+                                                        this.settings_notice =
+                                                            Some(format!("Settings sync failed: {err}"));
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("s-sync-clear")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.settings_sync_folder = None;
+                                                this.settings.settings_sync_enabled = false;
+                                                this.commit(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let b = Button::new("s-sync-toggle").xsmall().label(if sync_enabled {
+                                "Auto-Sync Enabled: On"
+                            } else {
+                                "Auto-Sync Enabled: Off"
+                            });
+                            let b = if sync_enabled { b.primary() } else { b.ghost() };
+                            b.disabled(!has_sync_folder).on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.settings_sync_enabled =
+                                    !this.settings.settings_sync_enabled;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Syncs settings.json with a shared folder (iCloud/Dropbox/Syncthing) using newest modification time and automatic local backup."),
                         ),
                 )
                 .into_any_element(),
@@ -1896,6 +2580,7 @@ impl SettingsView {
             .child(post_card)
             .child(screenshot_card)
             .child(cache_and_comments_card)
+            .child(sync_card)
             .child(behavior_card)
             .into_any_element()
     }
@@ -2692,6 +3377,50 @@ impl SettingsView {
             cx,
         );
 
+        let def_merge = self.settings.default_group_merge;
+        let def_seq = self.settings.default_group_sequential_naming;
+        let group_defaults_card = self.section_box(
+            "New Encoding Group Defaults",
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child({
+                    let b = Button::new("sp-grp-merge").xsmall().label(if def_merge {
+                        "Concatenate (Merge) Clips by Default: On"
+                    } else {
+                        "Concatenate (Merge) Clips by Default: Off"
+                    });
+                    let b = if def_merge { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.default_group_merge = !this.settings.default_group_merge;
+                        if this.settings.default_group_merge {
+                            this.settings.default_group_sequential_naming = false;
+                        }
+                        this.commit(cx);
+                    }))
+                })
+                .child({
+                    let b = Button::new("sp-grp-seq").xsmall().label(if def_seq {
+                        "Sequential File Numbering by Default: On"
+                    } else {
+                        "Sequential File Numbering by Default: Off"
+                    });
+                    let b = if def_seq { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.default_group_sequential_naming =
+                            !this.settings.default_group_sequential_naming;
+                        if this.settings.default_group_sequential_naming {
+                            this.settings.default_group_merge = false;
+                        }
+                        this.commit(cx);
+                    }))
+                })
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -2700,6 +3429,7 @@ impl SettingsView {
             .child(loudness_card)
             .child(broadcast_edit_card)
             .child(cinema_misc_card)
+            .child(group_defaults_card)
             .into_any_element()
     }
 
@@ -3850,7 +4580,30 @@ impl SettingsView {
                     cx,
                 ))
                 .child(self.pill_row(
-                    "After Download",
+                    "Browser Cookies",
+                    YtDlpCookieSource::ALL
+                        .iter()
+                        .copied()
+                        .map(|src| {
+                            let b = Button::new(SharedString::from(format!("si-ytc-{src:?}")))
+                                .xsmall()
+                                .label(src.label());
+                            let b = if self.settings.ytdlp_cookie_source == src {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.ytdlp_cookie_source = src;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Behavior & Safety",
                     vec![
                         {
                             let auto = self.settings.ytdlp_auto_enqueue;
@@ -3876,6 +4629,21 @@ impl SettingsView {
                             let b = if prefer_rs { b.primary() } else { b.outline() };
                             b.on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.prefer_ytdlp_rs = !this.settings.prefer_ytdlp_rs;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        {
+                            let allow_lan = self.settings.ytdlp_allow_private_network;
+                            let b = Button::new("si-yt-lan").xsmall().label(if allow_lan {
+                                "Allow Private/LAN URLs: On"
+                            } else {
+                                "Allow Private/LAN URLs: Blocked"
+                            });
+                            let b = if allow_lan { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.ytdlp_allow_private_network =
+                                    !this.settings.ytdlp_allow_private_network;
                                 this.commit(cx);
                             }))
                             .into_any_element()
@@ -4375,6 +5143,44 @@ impl SettingsView {
             cx,
         );
 
+        let ocr_card = self.section_box(
+            "Bitmap Subtitle OCR (Tesseract)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
+                    "Default OCR Language",
+                    OCR_LANGS
+                        .iter()
+                        .map(|&(code, label)| {
+                            let b = Button::new(SharedString::from(format!("si-ocr-{code}")))
+                                .xsmall()
+                                .label(format!("{label} ({code})"));
+                            let b = if self.settings.ocr_language == code {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.ocr_language = code.to_string();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Used by PGS/DVD bitmap OCR in the Subtitles workspace and MCP ocr_bitmap_subtitles tool."),
+                )
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -4382,6 +5188,7 @@ impl SettingsView {
             .child(ytdlp_card)
             .child(rclone_card)
             .child(whisper_card)
+            .child(ocr_card)
             .into_any_element()
     }
 
@@ -5239,6 +6046,8 @@ enum FolderTarget {
     Download,
     Watch,
     Wav2Vec2Model,
+    Screenshot,
+    SettingsSync,
 }
 
 impl Render for SettingsView {
@@ -5306,9 +6115,19 @@ impl Render for SettingsView {
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .child(
+                    .child({
+                        let muted = cx.theme().muted_foreground;
+                        let filtered_tabs: Vec<(SettingsTab, Option<&'static str>)> =
+                            SettingsTab::ALL
+                                .iter()
+                                .copied()
+                                .filter_map(|t| {
+                                    t.matches_query(&self.search_query).map(|hit| (t, hit))
+                                })
+                                .collect();
+                        let has_query = !self.search_query.trim().is_empty();
                         div()
-                            .w(px(210.0))
+                            .w(px(228.0))
                             .flex_shrink_0()
                             .h_full()
                             .p_3()
@@ -5318,22 +6137,72 @@ impl Render for SettingsView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .children(SettingsTab::ALL.iter().copied().map(|t| {
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .pb_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.search_input).small()),
+                                    )
+                                    .when(has_query, |el| {
+                                        el.child(
+                                            Button::new("settings-search-clear")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.search_query.clear();
+                                                    this.search_input.update(cx, |inp, cx| {
+                                                        inp.set_value(String::new(), window, cx);
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(filtered_tabs.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("No matching settings."),
+                                )
+                            })
+                            .children(filtered_tabs.into_iter().map(|(t, matched_term)| {
                                 let active = self.tab == t;
                                 let btn = Button::new(SharedString::from(format!("stab-{t:?}")))
                                     .small()
                                     .w_full()
                                     .label(t.label());
                                 let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.tab != t {
-                                        this.recording_command = None;
-                                    }
-                                    this.tab = t;
-                                    cx.notify();
-                                }))
-                            })),
-                    )
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.tab != t {
+                                            this.recording_command = None;
+                                        }
+                                        this.tab = t;
+                                        cx.notify();
+                                    })))
+                                    .when_some(matched_term, |el, term| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .child(format!("↳ {term}")),
+                                        )
+                                    })
+                            }))
+                    })
                     .child(
                         div()
                             .id("settings-scroll")

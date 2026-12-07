@@ -280,6 +280,9 @@ where
         s
     });
 
+    let (wd_finished, wd_handle) =
+        crate::converter::spawn_cancel_watchdog(enc_child.id(), std::sync::Arc::clone(&cancel));
+
     let mut analyzer = AudioFrequencyAnalyzer::new(band_count, 2048, SAMPLE_RATE as f64);
     let mut anim = WaveformAnimationState::new(band_count);
     let mut canvas = BgraCanvas::new(w, h);
@@ -316,6 +319,8 @@ where
         let _ = stdin.flush();
     }
 
+    wd_finished.store(true, Ordering::Release);
+    let _ = wd_handle.join();
     if cancel.load(Ordering::Relaxed) {
         let _ = enc_child.kill();
     }
@@ -328,14 +333,11 @@ where
     }
     if !enc_status.success() {
         let _ = std::fs::remove_file(output);
-        return Err(WaveformError::EncodeFailed(extract_ffmpeg_error_reason(
-            &enc_err_text,
-            enc_status.code(),
-        )));
+        let msg = extract_ffmpeg_error_reason(&enc_err_text, enc_status.code());
+        return Err(WaveformError::EncodeFailed(msg));
     }
-    if let Some(e) = write_err
-        && !enc_status.success()
-    {
+    if let Some(e) = write_err {
+        let _ = std::fs::remove_file(output);
         return Err(WaveformError::Spawn(e));
     }
 

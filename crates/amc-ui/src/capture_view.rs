@@ -91,6 +91,7 @@ pub struct CaptureView {
     schedule_queue: ScheduledCaptureQueue,
     schedule_delay_secs: u64,
     schedule_duration_secs: Option<u64>,
+    _schedule_guard: Option<amc_media::PowerAssertionGuard>,
 
     // History of captures in this session
     recent_captures: Vec<CompletedCaptureItem>,
@@ -117,22 +118,14 @@ impl CaptureView {
         settings: CaptureSettings,
         cx: &mut Context<Self>,
     ) -> Self {
-        let caps = CaptureCapabilities::discover(&binaries);
-        let selected_backend = caps.preferred_backend();
-        let displays = discover_capture_displays(&caps);
-        let selected_display_idx = displays
-            .iter()
-            .position(|d| d.is_primary)
-            .unwrap_or(0);
-        let audio_devices = discover_audio_devices(&caps);
-
+        let bins_for_probe = binaries.clone();
         let mut view = Self {
             binaries,
-            caps,
-            selected_backend,
-            displays,
-            selected_display_idx,
-            audio_devices,
+            caps: CaptureCapabilities::default(),
+            selected_backend: None,
+            displays: Vec::new(),
+            selected_display_idx: 0,
+            audio_devices: Vec::new(),
             settings,
             preview_image: None,
             is_refreshing_preview: false,
@@ -147,10 +140,36 @@ impl CaptureView {
             schedule_queue: ScheduledCaptureQueue::default(),
             schedule_delay_secs: 300,
             schedule_duration_secs: Some(300),
+            _schedule_guard: None,
             recent_captures: Vec::new(),
             notice: None,
             _tick_task: None,
         };
+
+        // Probe capture backends, monitors, and audio sources off the UI thread at launch.
+        cx.spawn(async move |this, cx| {
+            let (caps, displays, audio_devices) = cx
+                .background_executor()
+                .spawn(async move {
+                    let caps = CaptureCapabilities::discover(&bins_for_probe);
+                    let displays = discover_capture_displays(&caps);
+                    let audio = discover_audio_devices(&caps);
+                    (caps, displays, audio)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.selected_backend = caps.preferred_backend();
+                view.caps = caps;
+                view.selected_display_idx = displays
+                    .iter()
+                    .position(|d| d.is_primary)
+                    .unwrap_or(0);
+                view.displays = displays;
+                view.audio_devices = audio_devices;
+                cx.notify();
+            });
+        })
+        .detach();
 
         view.start_monitor_loop(cx);
         view
@@ -554,6 +573,11 @@ impl CaptureView {
         );
         let entry = ScheduledCapture::new(start, self.schedule_duration_secs, label);
         if self.schedule_queue.save(entry) {
+            if self._schedule_guard.is_none() {
+                self._schedule_guard = Some(amc_media::PowerAssertionGuard::acquire(
+                    "Waiting for scheduled screen recording",
+                ));
+            }
             self.notice = Some(format!(
                 "Scheduled recording to start in {}.",
                 format_duration(self.schedule_delay_secs as f64)
@@ -606,11 +630,16 @@ impl CaptureView {
                         && !view.schedule_queue.entries().is_empty()
                     {
                         if let Some(due) = view.schedule_queue.take_due(now) {
+                            if view.schedule_queue.entries().is_empty() {
+                                view._schedule_guard = None;
+                            }
                             view.start_recording(due.duration_secs, cx);
                         } else {
                             // Refresh countdown labels
                             cx.notify();
                         }
+                    } else if view.schedule_queue.entries().is_empty() && view._schedule_guard.is_some() {
+                        view._schedule_guard = None;
                     }
                 });
 

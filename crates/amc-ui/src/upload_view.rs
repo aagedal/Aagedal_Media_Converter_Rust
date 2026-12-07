@@ -64,6 +64,7 @@ pub struct UploadView {
     syncing_inputs: bool,
     pending_input_sync: bool,
     jobs: Vec<UploadJob>,
+    pending_paths: Vec<PathBuf>,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -131,6 +132,7 @@ impl UploadView {
             syncing_inputs: false,
             pending_input_sync: false,
             jobs: Vec::new(),
+            pending_paths: Vec::new(),
             notice: None,
             _subscriptions: vec![r_sub, p_sub],
         };
@@ -186,14 +188,102 @@ impl UploadView {
     }
 
     pub fn enqueue_upload(&mut self, local_path: PathBuf, cx: &mut Context<Self>) {
+        if self.binaries.rclone.is_none() {
+            self.notice = Some("rclone binary not found on PATH.".into());
+            cx.notify();
+            return;
+        }
+        if self.config.destination_spec().is_none() {
+            self.notice = Some("Configure an rclone remote name before uploading.".into());
+            cx.notify();
+            return;
+        }
+        // Deduplicate paths already uploading or waiting
+        let already_active = self
+            .jobs
+            .iter()
+            .any(|j| j.status == UploadStatus::Uploading && j.local_path == local_path)
+            || self.pending_paths.contains(&local_path);
+        if already_active {
+            return;
+        }
+        const MAX_CONCURRENT_UPLOADS: usize = 2;
+        if self.active_count() >= MAX_CONCURRENT_UPLOADS {
+            self.pending_paths.push(local_path);
+            self.notice = Some(format!(
+                "Queued upload ({} waiting; max {MAX_CONCURRENT_UPLOADS} concurrent).",
+                self.pending_paths.len()
+            ));
+            cx.notify();
+            return;
+        }
+        self.start_upload_now(local_path, cx);
+    }
+
+    fn pump_upload_queue(&mut self, cx: &mut Context<Self>) {
+        const MAX_CONCURRENT_UPLOADS: usize = 2;
+        while self.active_count() < MAX_CONCURRENT_UPLOADS && !self.pending_paths.is_empty() {
+            let next = self.pending_paths.remove(0);
+            self.start_upload_now(next, cx);
+        }
+    }
+
+    fn clear_completed_jobs(&mut self, cx: &mut Context<Self>) {
+        self.jobs.retain(|j| j.status == UploadStatus::Uploading);
+        cx.notify();
+    }
+
+    fn test_connection(&mut self, cx: &mut Context<Self>) {
         let Some(rclone) = self.binaries.rclone.clone() else {
             self.notice = Some("rclone binary not found on PATH.".into());
             cx.notify();
             return;
         };
         let Some(dest) = self.config.destination_spec() else {
-            self.notice = Some("Configure an rclone remote name before uploading.".into());
+            self.notice = Some("Configure an rclone remote name first.".into());
             cx.notify();
+            return;
+        };
+        self.notice = Some(format!("Testing connection to {dest}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = std::process::Command::new(&rclone)
+                        .args(["lsd", "--max-depth", "1", &dest])
+                        .stdin(std::process::Stdio::null())
+                        .output();
+                    match out {
+                        Ok(o) if o.status.success() => Ok(format!("Connection to {dest} succeeded.")),
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                            Err(if err.is_empty() {
+                                format!("rclone lsd exited with {}", o.status)
+                            } else {
+                                err
+                            })
+                        }
+                        Err(e) => Err(format!("Failed to run rclone: {e}")),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.notice = Some(match res {
+                    Ok(ok) => ok,
+                    Err(err) => format!("Connection failed: {err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_upload_now(&mut self, local_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(rclone) = self.binaries.rclone.clone() else {
+            return;
+        };
+        let Some(dest) = self.config.destination_spec() else {
             return;
         };
 
@@ -286,6 +376,7 @@ impl UploadView {
                         }
                     }
                 }
+                view.pump_upload_queue(cx);
                 cx.notify();
             });
         })
@@ -351,6 +442,7 @@ impl UploadView {
                         view.notice = Some(err);
                     }
                 }
+                view.pump_upload_queue(cx);
                 cx.notify();
             });
         })
@@ -736,6 +828,30 @@ impl Render for UploadView {
                                             .on_click(cx.listener(|_, _, _, cx| {
                                                 cx.emit(UploadEvent::RequestUploadCompletedQueue);
                                             })),
+                                    )
+                                    .child(
+                                        Button::new("rc-test-conn")
+                                            .outline()
+                                            .small()
+                                            .disabled(!rclone_ok || self.config.destination_spec().is_none())
+                                            .label("Test Connection")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.test_connection(cx);
+                                            })),
+                                    )
+                                    .when(
+                                        self.jobs.iter().any(|j| j.status != UploadStatus::Uploading),
+                                        |el| {
+                                            el.child(
+                                                Button::new("rc-clear-done")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Clear Completed")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_completed_jobs(cx);
+                                                    })),
+                                            )
+                                        },
                                     )
                                     .child(
                                         Button::new("rc-import-fz")

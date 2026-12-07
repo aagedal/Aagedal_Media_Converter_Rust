@@ -52,7 +52,7 @@ pub fn extract_filmstrip_png(
         ])
         .output()?;
 
-    if !output.stdout.is_empty() {
+    if output.status.success() && output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Ok(output.stdout);
     }
 
@@ -73,7 +73,7 @@ pub fn extract_filmstrip_png(
         ])
         .output()?;
 
-    if fallback.stdout.is_empty() {
+    if !fallback.status.success() || !fallback.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(FilmstripError::EmptyOutput);
     }
     Ok(fallback.stdout)

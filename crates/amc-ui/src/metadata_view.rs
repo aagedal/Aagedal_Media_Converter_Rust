@@ -164,11 +164,8 @@ pub fn render_metadata_viewer(
             render_metadata_plain_text(ln, lm),
             render_metadata_plain_text(rn, rm)
         );
-        let diff_html = format!(
-            "{}\n<hr style=\"margin:24px 0;border-color:#333\">\n{}",
-            render_metadata_report_html(ln, lm),
-            render_metadata_report_html(rn, rm)
-        );
+        let diff_rows = lm.comparison_rows(rm);
+        let diff_html = render_metadata_comparison_html(ln, rn, &diff_rows, state.diffs_only);
         (
             diff_json,
             Some(diff_text),
@@ -274,6 +271,12 @@ pub fn render_metadata_viewer(
                             )
                         })
                         .when_some(copy_payload, |el, json| {
+                            let json_for_save = json.clone();
+                            let cb_save = on_export_report.clone();
+                            let json_fname = left_resolved
+                                .as_ref()
+                                .map(|(n, _)| format!("{n}_metadata.json"))
+                                .unwrap_or_else(|| "metadata.json".into());
                             el.child(
                                 Button::new("meta-copy-json")
                                     .outline()
@@ -284,6 +287,15 @@ pub fn render_metadata_viewer(
                                         "Copy JSON"
                                     })
                                     .on_click(move |_, w, cx| on_copy_json(json.clone(), w, cx)),
+                            )
+                            .child(
+                                Button::new("meta-save-json")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Save JSON")
+                                    .on_click(move |_, w, cx| {
+                                        cb_save(json_fname.clone(), json_for_save.clone(), w, cx)
+                                    }),
                             )
                         })
                         .when_some(html_payload, |el, (fname, html)| {
@@ -1228,4 +1240,46 @@ fn render_compare_metadata(
                 )
         }))
         .into_any_element()
+}
+
+fn render_metadata_comparison_html(
+    left_name: &str,
+    right_name: &str,
+    rows: &[amc_core::MetadataDiffRow],
+    diffs_only: bool,
+) -> String {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let mut tr = String::new();
+    for row in rows.iter().filter(|r| !diffs_only || r.differs) {
+        let cls = if row.differs { " class=\"diff\"" } else { "" };
+        tr.push_str(&format!(
+            "<tr{cls}><td>{} · {}</td><td>{}</td><td>{}</td></tr>\n",
+            esc(row.section),
+            esc(row.label),
+            esc(&row.left),
+            esc(&row.right)
+        ));
+    }
+    let filter_note = if diffs_only {
+        " (differences only)"
+    } else {
+        ""
+    };
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Metadata Comparison: {} vs {}</title>\
+         <style>body{{background:#111216;color:#e5e7eb;font-family:system-ui,sans-serif;padding:24px}}\
+         table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #2b2f3a;padding:8px 10px;text-align:left;font-size:13px}}\
+         th{{background:#181b22}}tr.diff{{background:rgba(245,158,11,0.12)}}tr.diff td:last-child{{color:#fef08a}}</style>\
+         </head><body><h1>Metadata Comparison{filter_note}</h1>\
+         <table><thead><tr><th>Field</th><th>A: {}</th><th>B: {}</th></tr></thead><tbody>\n{tr}</tbody></table></body></html>",
+        esc(left_name),
+        esc(right_name),
+        esc(left_name),
+        esc(right_name),
+    )
 }

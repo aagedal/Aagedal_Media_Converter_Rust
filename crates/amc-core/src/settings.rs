@@ -1,5 +1,5 @@
 use crate::capture::CaptureSettings;
-use crate::filename::DEFAULT_FILENAME_TEMPLATE;
+use crate::filename::{DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings};
 use crate::metadata_edit::MetadataSidecarFormat;
 use crate::preset::{ExportPreset, PresetOptions};
 use crate::screenshot::ScreenshotSettings;
@@ -567,6 +567,31 @@ pub struct AppSettings {
     pub download_dir: PathBuf,
     #[serde(default = "default_filename_template")]
     pub filename_template: String,
+    #[serde(default)]
+    pub filename_processing: FileNameProcessingSettings,
+    /// Compact single-line queue list mode (Swift 4.8 `Use compact list view`).
+    #[serde(default)]
+    pub compact_queue_view: bool,
+    /// When enabled, Reset Item also clears trim, crop, and audio routing (Swift 4.8).
+    #[serde(default)]
+    pub reset_clears_edits: bool,
+    /// Show the quick date-tag toggle button on queue cards (Swift 4.8).
+    #[serde(default = "default_true")]
+    pub show_date_tag_button: bool,
+    /// New encoding groups default to Merge/Concat mode (mutually exclusive with sequential naming).
+    #[serde(default)]
+    pub default_group_merge: bool,
+    /// New encoding groups default to sequential filename numbering.
+    #[serde(default)]
+    pub default_group_sequential_naming: bool,
+    /// Allow `yt-dlp` / `yt-dlp-rs` downloads from LAN, loopback, link-local, or `.local` hosts.
+    #[serde(default)]
+    pub ytdlp_allow_private_network: bool,
+    /// Optional shared folder for cross-machine settings sync (`SettingsSyncService.swift`).
+    #[serde(default)]
+    pub settings_sync_enabled: bool,
+    #[serde(default)]
+    pub settings_sync_folder: Option<PathBuf>,
     pub default_preset: ExportPreset,
     pub preset_options: PresetOptions,
     pub overwrite_existing: bool,
@@ -699,6 +724,15 @@ impl Default for AppSettings {
             output_destination: OutputDestinationSettings::default(),
             download_dir: default_download_dir(),
             filename_template: default_filename_template(),
+            filename_processing: FileNameProcessingSettings::default(),
+            compact_queue_view: false,
+            reset_clears_edits: false,
+            show_date_tag_button: true,
+            default_group_merge: false,
+            default_group_sequential_naming: false,
+            ytdlp_allow_private_network: false,
+            settings_sync_enabled: false,
+            settings_sync_folder: None,
             default_preset: ExportPreset::H264,
             preset_options: PresetOptions::default(),
             overwrite_existing: false,
@@ -773,13 +807,36 @@ impl AppSettings {
         let Some(path) = Self::config_path() else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = toml::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        fs::write(path, encoded)
+        atomic_write_string(&path, &encoded)
     }
+}
+
+/// Atomically writes `contents` to `path` via a unique sibling temporary file + rename,
+/// removing the temp file if writing or renaming fails so interrupted writes never corrupt
+/// persisted settings, history, or ledger files.
+pub fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
+    let tmp_path = PathBuf::from(tmp_os);
+    if let Err(err) = fs::write(&tmp_path, contents) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+impl AppSettings {
 
     /// Resolves the output directory for a source clip, honoring "Save Next to Original"
     /// and optional subfolder settings.
@@ -805,6 +862,85 @@ impl AppSettings {
         settings.preset_options.ensure_custom_slots();
         Ok(settings)
     }
+
+    /// Synchronizes settings with `sync_folder` (`aagedal-media-converter-settings.json`).
+    /// If the remote sync file is newer than the local config file, writes a timestamped local
+    /// backup before applying the incoming settings while preserving machine-specific sync folder
+    /// settings; otherwise pushes the local settings snapshot to `sync_folder`.
+    pub fn sync_with_folder(&mut self, sync_folder: &std::path::Path) -> Result<SettingsSyncOutcome, String> {
+        if sync_folder.as_os_str().is_empty() {
+            return Err("No sync folder configured.".into());
+        }
+        fs::create_dir_all(sync_folder)
+            .map_err(|e| format!("Could not access sync folder: {e}"))?;
+        let remote_path = sync_folder.join("aagedal-media-converter-settings.json");
+
+        let local_mtime = Self::config_path()
+            .and_then(|p| fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        let remote_mtime = fs::metadata(&remote_path).ok().and_then(|m| m.modified().ok());
+
+        let remote_is_newer = match (remote_mtime, local_mtime) {
+            (Some(r), Some(l)) => r > l,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+
+        if remote_is_newer && remote_path.is_file() {
+            let raw = fs::read_to_string(&remote_path)
+                .map_err(|e| format!("Failed to read sync file: {e}"))?;
+            let mut incoming = Self::import_snapshot(&raw)?;
+
+            // Automatic local backup before applying incoming settings
+            let backup_path = self.write_local_backup().ok();
+
+            // Preserve machine-local sync folder pointer and local binary overrides
+            incoming.settings_sync_enabled = self.settings_sync_enabled;
+            incoming.settings_sync_folder = Some(sync_folder.to_path_buf());
+            *self = incoming;
+            let _ = self.save();
+            Ok(SettingsSyncOutcome::PulledFromSync {
+                remote_path,
+                backup_path,
+            })
+        } else {
+            let json = self
+                .export_snapshot_json()
+                .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+            atomic_write_string(&remote_path, &json)
+                .map_err(|e| format!("Failed to write sync file: {e}"))?;
+            Ok(SettingsSyncOutcome::PushedToSync { remote_path })
+        }
+    }
+
+    fn write_local_backup(&self) -> std::io::Result<PathBuf> {
+        let backup_dir = ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+            .map(|d| d.config_dir().join("backups"))
+            .unwrap_or_else(|| std::env::temp_dir().join("amc-settings-backups"));
+        fs::create_dir_all(&backup_dir)?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup_path = backup_dir.join(format!("settings-backup-{ts}.json"));
+        let json = self
+            .export_snapshot_json()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        atomic_write_string(&backup_path, &json)?;
+        Ok(backup_path)
+    }
+}
+
+/// Outcome of a folder-based settings sync (`AppSettings::sync_with_folder`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsSyncOutcome {
+    PushedToSync {
+        remote_path: PathBuf,
+    },
+    PulledFromSync {
+        remote_path: PathBuf,
+        backup_path: Option<PathBuf>,
+    },
 }
 
 pub fn default_output_dir() -> PathBuf {

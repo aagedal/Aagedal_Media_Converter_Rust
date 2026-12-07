@@ -207,6 +207,8 @@ pub enum YtDlpError {
     MissingBinary,
     #[error("Invalid or empty URL")]
     InvalidUrl,
+    #[error("Private/local network URL blocked: {0} (enable 'Allow private network downloads' in Settings → Integrations)")]
+    PrivateNetworkBlocked(String),
     #[error("Failed to start yt-dlp: {0}")]
     Spawn(#[from] std::io::Error),
     #[error("Download cancelled")]
@@ -639,6 +641,29 @@ pub fn inspect_ytdlp_url_routed(
     url: &str,
     cookie_source: YtDlpCookieSource,
 ) -> Result<(YtDlpInspectResult, YtDlpEngine), YtDlpError> {
+    inspect_ytdlp_url_routed_with_policy(
+        ytdlp_path,
+        ytdlp_rs_path,
+        prefer_rs,
+        url,
+        cookie_source,
+        false,
+    )
+}
+
+/// Inspects a URL routing between native `yt-dlp-rs` and upstream `yt-dlp`, enforcing the
+/// private-network URL policy when `allow_private_network` is `false`.
+pub fn inspect_ytdlp_url_routed_with_policy(
+    ytdlp_path: Option<&Path>,
+    ytdlp_rs_path: Option<&Path>,
+    prefer_rs: bool,
+    url: &str,
+    cookie_source: YtDlpCookieSource,
+    allow_private_network: bool,
+) -> Result<(YtDlpInspectResult, YtDlpEngine), YtDlpError> {
+    if !allow_private_network && amc_core::is_private_or_local_url(url) {
+        return Err(YtDlpError::PrivateNetworkBlocked(url.trim().to_string()));
+    }
     let mem = ytdlp_rs_failure_memory();
     let rs_version = ytdlp_rs_path.and_then(|p| probe_tool_version(p, "--version"));
     let rs_avail = prefer_rs && ytdlp_rs_path.is_some() && !mem.is_disabled();
@@ -732,11 +757,53 @@ pub fn run_download_routed_with_options<F>(
     ffprobe_path: Option<&Path>,
     options: &DownloadRequestOptions,
     cancel: CancelFlag,
+    on_progress: F,
+) -> Result<(PathBuf, YtDlpEngine), YtDlpError>
+where
+    F: FnMut(YtDlpProgress),
+{
+    run_download_routed_with_policy(
+        ytdlp_path,
+        ytdlp_rs_path,
+        prefer_rs,
+        url,
+        download_dir,
+        quality,
+        cookie_source,
+        ffmpeg_path,
+        ffprobe_path,
+        options,
+        false,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Runs a download with clip-section, live-from-start, and private-network URL policy enforcement,
+/// routing between `yt-dlp-rs` and `yt-dlp` and cleaning leftover `.part`/`.ytdl` files on both
+/// failure and cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn run_download_routed_with_policy<F>(
+    ytdlp_path: Option<&Path>,
+    ytdlp_rs_path: Option<&Path>,
+    prefer_rs: bool,
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    ffmpeg_path: Option<&Path>,
+    ffprobe_path: Option<&Path>,
+    options: &DownloadRequestOptions,
+    allow_private_network: bool,
+    cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<(PathBuf, YtDlpEngine), YtDlpError>
 where
     F: FnMut(YtDlpProgress),
 {
+    if !allow_private_network && amc_core::is_private_or_local_url(url) {
+        return Err(YtDlpError::PrivateNetworkBlocked(url.trim().to_string()));
+    }
     let mem = ytdlp_rs_failure_memory();
     let rs_version = ytdlp_rs_path.and_then(|p| probe_tool_version(p, "--version"));
     let rs_avail = prefer_rs && ytdlp_rs_path.is_some() && !mem.is_disabled();
@@ -779,7 +846,10 @@ where
             &mut on_progress,
         ) {
             Ok(path) => return Ok((path, YtDlpEngine::YtDlpRs)),
-            Err(YtDlpError::Cancelled) => return Err(YtDlpError::Cancelled),
+            Err(YtDlpError::Cancelled) => {
+                let _ = cleanup_failed_ytdlp_leftovers(download_dir, &[], &preexisting);
+                return Err(YtDlpError::Cancelled);
+            }
             Err(err) => {
                 if matches!(err, YtDlpError::Failed { code: Some(2), .. }) {
                     mem.disable_for_session();
@@ -802,7 +872,8 @@ where
     } else {
         YtDlpEngine::YtDlpRs
     };
-    let path = run_download_with_options(
+    let preexisting = snapshot_download_dir(download_dir);
+    let path = match run_download_with_options(
         bin,
         ffmpeg_path,
         url,
@@ -812,7 +883,13 @@ where
         options,
         cancel,
         on_progress,
-    )?;
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = cleanup_failed_ytdlp_leftovers(download_dir, &[], &preexisting);
+            return Err(err);
+        }
+    };
     Ok((path, engine))
 }
 

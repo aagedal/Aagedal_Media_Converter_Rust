@@ -17,6 +17,8 @@ struct LaunchArgs {
     preset: Option<ExportPreset>,
     output_dir: Option<PathBuf>,
     auto_start: bool,
+    quit_on_complete: bool,
+    log_level: Option<String>,
 }
 
 fn parse_preset_name(raw: &str) -> Option<ExportPreset> {
@@ -65,6 +67,7 @@ where
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
             "--auto-start" => out.auto_start = true,
+            "--quit-on-complete" => out.quit_on_complete = true,
             "--" => positional_only = true,
             "-p" | "--preset" => {
                 let val = iter
@@ -79,7 +82,30 @@ where
                 let val = iter
                     .next()
                     .ok_or_else(|| "Missing value for --output-dir".to_string())?;
+                if val.is_empty()
+                    || val
+                        .to_str()
+                        .is_some_and(|s| s.trim().is_empty() || s.starts_with('-'))
+                {
+                    return Err(format!(
+                        "Invalid value '{}' for --output-dir (use --output-dir=<DIR> for paths starting with '-')",
+                        val.to_string_lossy()
+                    ));
+                }
                 out.output_dir = Some(PathBuf::from(val));
+            }
+            "--log-level" => {
+                let val = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| "Missing value for --log-level".to_string())?;
+                let lower = val.trim().to_ascii_lowercase();
+                if !matches!(lower.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
+                    return Err(format!(
+                        "Invalid --log-level '{val}'. Expected one of: error, warn, info, debug, trace."
+                    ));
+                }
+                out.log_level = Some(lower);
             }
             other if other.starts_with("--preset=") => {
                 let val = &other["--preset=".len()..];
@@ -89,10 +115,20 @@ where
             }
             other if other.starts_with("--output-dir=") => {
                 let val = &other["--output-dir=".len()..];
-                if val.is_empty() {
+                if val.trim().is_empty() {
                     return Err("Empty path for --output-dir".to_string());
                 }
                 out.output_dir = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--log-level=") => {
+                let val = &other["--log-level=".len()..];
+                let lower = val.trim().to_ascii_lowercase();
+                if !matches!(lower.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
+                    return Err(format!(
+                        "Invalid --log-level '{val}'. Expected one of: error, warn, info, debug, trace."
+                    ));
+                }
+                out.log_level = Some(lower);
             }
             other if other.starts_with('-') => {
                 return Err(format!(
@@ -118,6 +154,8 @@ fn print_help() {
          \t-p, --preset <NAME>      Select initial export preset (e.g. h264, h265, av1, prores, streamcopy)\n\
          \t-o, --output-dir <DIR>   Override output directory for this session\n\
          \t    --auto-start         Immediately start converting queued CLI files on launch\n\
+         \t    --quit-on-complete   Exit automatically after an --auto-start batch finishes\n\
+         \t    --log-level <LEVEL>  Set tracing filter level (error, warn, info, debug, trace)\n\
          \t-V, --version            Print version and exit\n\
          \t-h, --help               Print this help text and exit\n\n\
          PRESETS:",
@@ -151,17 +189,18 @@ fn main() {
         CliAction::Help => print_help(),
         CliAction::Version => println!("aagedal-media-converter {}", env!("CARGO_PKG_VERSION")),
         CliAction::Launch(launch) => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-                )
-                .init();
+            let filter = match launch.log_level.as_deref() {
+                Some(lvl) => EnvFilter::new(lvl),
+                None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            };
+            tracing_subscriber::fmt().with_env_filter(filter).init();
 
             amc_ui::launch_app_with_options(CliLaunchOptions {
                 initial_files: launch.files,
                 preset_override: launch.preset,
                 output_dir_override: launch.output_dir,
                 auto_start: launch.auto_start,
+                quit_on_complete: launch.quit_on_complete,
             });
         }
     }
@@ -186,6 +225,8 @@ mod tests {
             "-o",
             "/tmp/out",
             "--auto-start",
+            "--quit-on-complete",
+            "--log-level=debug",
             "--",
             "-weird.mp4",
             "clip.mov",
@@ -198,6 +239,8 @@ mod tests {
                 preset: Some(ExportPreset::H265),
                 output_dir: Some(PathBuf::from("/tmp/out")),
                 auto_start: true,
+                quit_on_complete: true,
+                log_level: Some("debug".into()),
             })
         );
     }
@@ -206,5 +249,8 @@ mod tests {
     fn rejects_unknown_flag_and_unknown_preset() {
         assert!(parse_cli_args(os(&["--unknown-flag"])).is_err());
         assert!(parse_cli_args(os(&["--preset=not-a-preset"])).is_err());
+        assert!(parse_cli_args(os(&["-o", "--auto-start"])).is_err());
+        assert!(parse_cli_args(os(&["-o", ""])).is_err());
+        assert!(parse_cli_args(os(&["--log-level", "verbose"])).is_err());
     }
 }

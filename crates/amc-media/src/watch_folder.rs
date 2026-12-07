@@ -421,14 +421,31 @@ pub struct OutputCleanupReport {
     pub removed_files: usize,
     pub reclaimed_bytes: u64,
     pub skipped_protected: usize,
+    pub skipped_unowned: usize,
 }
 
-/// Removes media files in `output_dir` older than `max_age_days`, strictly skipping any file
-/// currently referenced in `protected_paths` (queued inputs or outputs).
+/// Removes media files in `output_dir` older than `max_age_days` that were created by AMC
+/// (verified via `CompletedOutputLedger`), strictly skipping any file currently referenced
+/// in `protected_paths` (queued inputs or outputs) or externally modified/unowned files.
 pub fn cleanup_old_outputs(
     output_dir: &Path,
     max_age_days: u32,
     protected_paths: &HashSet<PathBuf>,
+) -> OutputCleanupReport {
+    let ledger = crate::system::CompletedOutputLedger::load_from(
+        &crate::system::CompletedOutputLedger::default_path(),
+    );
+    cleanup_old_outputs_with_ledger(output_dir, max_age_days, protected_paths, Some(&ledger), false)
+}
+
+/// Configurable ownership-verified output folder cleanup supporting an explicit
+/// `CompletedOutputLedger` and `dry_run` preview mode.
+pub fn cleanup_old_outputs_with_ledger(
+    output_dir: &Path,
+    max_age_days: u32,
+    protected_paths: &HashSet<PathBuf>,
+    ownership_ledger: Option<&crate::system::CompletedOutputLedger>,
+    dry_run: bool,
 ) -> OutputCleanupReport {
     let mut report = OutputCleanupReport::default();
     if !output_dir.is_dir() || max_age_days == 0 {
@@ -443,7 +460,9 @@ pub fn cleanup_old_outputs(
     cleanup_old_outputs_recursive(
         output_dir,
         &protected_canon,
+        ownership_ledger,
         cutoff_secs,
+        dry_run,
         0,
         &mut report,
     );
@@ -453,7 +472,9 @@ pub fn cleanup_old_outputs(
 fn cleanup_old_outputs_recursive(
     dir: &Path,
     protected_canon: &HashSet<PathBuf>,
+    ownership_ledger: Option<&crate::system::CompletedOutputLedger>,
     cutoff_secs: u64,
+    dry_run: bool,
     depth: usize,
     report: &mut OutputCleanupReport,
 ) {
@@ -474,7 +495,15 @@ fn cleanup_old_outputs_recursive(
         if ft.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.starts_with('.') {
-                cleanup_old_outputs_recursive(&path, protected_canon, cutoff_secs, depth + 1, report);
+                cleanup_old_outputs_recursive(
+                    &path,
+                    protected_canon,
+                    ownership_ledger,
+                    cutoff_secs,
+                    dry_run,
+                    depth + 1,
+                    report,
+                );
             }
             continue;
         }
@@ -493,8 +522,15 @@ fn cleanup_old_outputs_recursive(
             continue;
         };
         if mtime <= cutoff_secs {
+            if let Some(ledger) = ownership_ledger
+                && !ledger.is_unmodified_owned_output(&path)
+                && !ledger.is_unmodified_owned_output(&canon)
+            {
+                report.skipped_unowned += 1;
+                continue;
+            }
             let size = meta.len();
-            if fs::remove_file(&path).is_ok() {
+            if dry_run || fs::remove_file(&path).is_ok() {
                 report.removed_files += 1;
                 report.reclaimed_bytes += size;
             }
@@ -611,5 +647,48 @@ mod tests {
             let reimported = s2.poll_with_options(&watch_dir, Some(&out_inside_watch), opts);
             assert_eq!(reimported, vec![clip]);
         }
+    }
+
+    #[test]
+    fn cleanup_old_outputs_respects_ownership_ledger_and_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let owned = dir.path().join("owned_encode.mp4");
+        let foreign = dir.path().join("user_original.mp4");
+        fs::write(&owned, b"owned-bytes").unwrap();
+        fs::write(&foreign, b"foreign-bytes").unwrap();
+
+        let mut ledger = crate::system::CompletedOutputLedger::default();
+        assert!(ledger.mark_completed(&owned));
+
+        // Force cutoff far into future by using cutoff_secs directly via cleanup_old_outputs_recursive
+        let mut dry_report = OutputCleanupReport::default();
+        cleanup_old_outputs_recursive(
+            dir.path(),
+            &HashSet::new(),
+            Some(&ledger),
+            u64::MAX,
+            true,
+            0,
+            &mut dry_report,
+        );
+        assert_eq!(dry_report.removed_files, 1);
+        assert_eq!(dry_report.skipped_unowned, 1);
+        assert!(owned.is_file(), "dry run must not delete files");
+        assert!(foreign.is_file());
+
+        let mut real_report = OutputCleanupReport::default();
+        cleanup_old_outputs_recursive(
+            dir.path(),
+            &HashSet::new(),
+            Some(&ledger),
+            u64::MAX,
+            false,
+            0,
+            &mut real_report,
+        );
+        assert_eq!(real_report.removed_files, 1);
+        assert_eq!(real_report.skipped_unowned, 1);
+        assert!(!owned.exists(), "owned old encode should be removed");
+        assert!(foreign.is_file(), "unowned user file must NEVER be removed");
     }
 }

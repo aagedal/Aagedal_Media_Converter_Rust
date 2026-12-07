@@ -1,12 +1,130 @@
+use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{name}{suffix}";
 
+/// Filename sanitization, preset suffix, and `{counter}` configuration
+/// (ported from Swift `FileNameSettings.swift` + `FileNameProcessor.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileNameProcessingSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub replace_spaces_with_underscores: bool,
+    #[serde(default)]
+    pub convert_scandinavian_chars: bool,
+    #[serde(default)]
+    pub remove_special_chars: bool,
+    #[serde(default = "default_true")]
+    pub include_preset_suffix: bool,
+    #[serde(default = "default_counter_padding")]
+    pub counter_padding: u8,
+    #[serde(default = "default_next_counter")]
+    pub next_counter: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_counter_padding() -> u8 {
+    3
+}
+
+fn default_next_counter() -> u64 {
+    1
+}
+
+impl Default for FileNameProcessingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            replace_spaces_with_underscores: false,
+            convert_scandinavian_chars: false,
+            remove_special_chars: false,
+            include_preset_suffix: true,
+            counter_padding: default_counter_padding(),
+            next_counter: default_next_counter(),
+        }
+    }
+}
+
+impl FileNameProcessingSettings {
+    /// Applies configured filename sanitization rules to a source filename stem.
+    pub fn sanitize_source_stem(&self, stem: &str) -> String {
+        if !self.enabled {
+            return stem.to_string();
+        }
+        let mut out = String::with_capacity(stem.len() + 8);
+        for ch in stem.chars() {
+            if self.convert_scandinavian_chars {
+                match ch {
+                    'æ' => {
+                        out.push_str("ae");
+                        continue;
+                    }
+                    'Æ' => {
+                        out.push_str("Ae");
+                        continue;
+                    }
+                    'ø' => {
+                        out.push('o');
+                        continue;
+                    }
+                    'Ø' => {
+                        out.push('O');
+                        continue;
+                    }
+                    'å' => {
+                        out.push_str("aa");
+                        continue;
+                    }
+                    'Å' => {
+                        out.push_str("Aa");
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if self.replace_spaces_with_underscores && ch.is_whitespace() {
+                out.push('_');
+                continue;
+            }
+            if self.remove_special_chars
+                && !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' '))
+            {
+                continue;
+            }
+            out.push(ch);
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            stem.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn format_counter(&self, value: u64) -> String {
+        let width = usize::from(self.counter_padding.clamp(1, 6));
+        format!("{value:0width$}")
+    }
+
+    /// Reserves and advances the sequential counter (saturating at `u64::MAX`).
+    pub fn reserve_counter(&mut self) -> u64 {
+        let current = self.next_counter.max(1);
+        self.next_counter = current.saturating_add(1);
+        current
+    }
+}
+
 /// Renders a safe output filename stem from a template supporting:
-/// - `{name}`: source filename without extension
-/// - `{suffix}`: preset file suffix (e.g. `_h264`, `_prores`)
+/// - `{name}` / `{sourceName}`: source filename without extension
+/// - `{suffix}` / `{presetSuffix}`: preset file suffix (e.g. `_h264`, `_prores`)
 /// - `{preset}`: filename-safe preset identifier
 /// - `{resolution}`: target resolution label if known (e.g. `1080p`), else empty
+/// - `{framerate}`: target or source frame rate label if known (e.g. `25p`), else empty
+/// - `{counter}`: zero-padded sequence counter
 /// - `{date}`: current UTC date (`YYYY-MM-DD`)
 /// - `{comment}`: optional per-clip comment (sanitized)
 pub fn render_filename_stem(
@@ -27,21 +145,58 @@ pub fn render_filename_stem_with_comment(
     resolution: Option<&str>,
     comment: Option<&str>,
 ) -> String {
+    render_filename_stem_full(
+        template,
+        source_stem,
+        suffix,
+        preset_tag,
+        resolution,
+        None,
+        comment,
+        None,
+        &FileNameProcessingSettings::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_filename_stem_full(
+    template: &str,
+    source_stem: &str,
+    suffix: &str,
+    preset_tag: &str,
+    resolution: Option<&str>,
+    framerate: Option<&str>,
+    comment: Option<&str>,
+    counter: Option<u64>,
+    processing: &FileNameProcessingSettings,
+) -> String {
     let tpl = if template.trim().is_empty() {
         DEFAULT_FILENAME_TEMPLATE
     } else {
         template.trim()
     };
 
+    let clean_stem = processing.sanitize_source_stem(source_stem);
+    let effective_suffix = if processing.include_preset_suffix {
+        suffix
+    } else {
+        ""
+    };
     let date = current_utc_date();
     let res = resolution.unwrap_or("");
+    let fps = framerate.unwrap_or("");
     let comment_clean = comment.map(str::trim).unwrap_or("");
+    let counter_str = processing.format_counter(counter.unwrap_or(processing.next_counter.max(1)));
 
     let expanded = tpl
-        .replace("{name}", source_stem)
-        .replace("{suffix}", suffix)
+        .replace("{name}", &clean_stem)
+        .replace("{sourceName}", &clean_stem)
+        .replace("{suffix}", effective_suffix)
+        .replace("{presetSuffix}", effective_suffix)
         .replace("{preset}", preset_tag)
         .replace("{resolution}", res)
+        .replace("{framerate}", fps)
+        .replace("{counter}", &counter_str)
         .replace("{date}", &date)
         .replace("{comment}", comment_clean);
 
@@ -55,7 +210,7 @@ pub fn render_filename_stem_with_comment(
 
     let trimmed = sanitized.trim();
     if trimmed.is_empty() {
-        format!("{source_stem}{suffix}")
+        format!("{clean_stem}{effective_suffix}")
     } else {
         trimmed.to_string()
     }
@@ -98,5 +253,30 @@ mod tests {
 
         let safe = render_filename_stem("{name}/evil", "a:b", "_copy", "copy", None);
         assert_eq!(safe, "a_b_evil");
+    }
+
+    #[test]
+    fn processes_scandinavian_spaces_special_chars_and_counter() {
+        let proc = FileNameProcessingSettings {
+            enabled: true,
+            replace_spaces_with_underscores: true,
+            convert_scandinavian_chars: true,
+            remove_special_chars: true,
+            include_preset_suffix: false,
+            counter_padding: 4,
+            next_counter: 7,
+        };
+        let s = render_filename_stem_full(
+            "{sourceName}_{counter}_{framerate}{presetSuffix}",
+            "Ålesund Båt & Fjord (Øst)!",
+            "_prores",
+            "prores",
+            None,
+            Some("50p"),
+            None,
+            Some(7),
+            &proc,
+        );
+        assert_eq!(s, "Aalesund_Baat__Fjord_Ost_0007_50p");
     }
 }

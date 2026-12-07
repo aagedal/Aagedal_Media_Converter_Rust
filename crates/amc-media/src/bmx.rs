@@ -217,8 +217,12 @@ where
     }
 
     // For Avid OP-Atom (`-t avid`), `bmxtranswrap -o <prefix>` emits `<prefix>_v1.mxf`, `<prefix>_a1.mxf`, ...
+    let mut avid_dir_created = false;
     let effective_output = if clip_type == "avid" {
         let dir = output_target.with_extension("avid_opatom");
+        if !dir.exists() {
+            avid_dir_created = true;
+        }
         std::fs::create_dir_all(&dir)?;
         let stem = output_target
             .file_stem()
@@ -329,7 +333,7 @@ where
 
     if cancel.load(Ordering::Relaxed) {
         if clip_type == "avid" {
-            if let Some(dir) = effective_output.parent() {
+            if avid_dir_created && let Some(dir) = effective_output.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
         } else {
@@ -416,11 +420,12 @@ where
     }
 
     let tmp_name = format!(
-        ".{}.bmx_tmp.mxf",
+        ".{}.bmx_tmp-{}.mxf",
         mxf_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("output")
+            .unwrap_or("output"),
+        uuid::Uuid::new_v4().simple()
     );
     let tmp_out = mxf_path.with_file_name(tmp_name);
     let res = transwrap_mxf_with_mca(
@@ -436,7 +441,10 @@ where
     );
     match res {
         Ok(_) => {
-            std::fs::rename(&tmp_out, mxf_path)?;
+            if let Err(err) = std::fs::rename(&tmp_out, mxf_path) {
+                let _ = std::fs::remove_file(&tmp_out);
+                return Err(err.into());
+            }
             Ok(mxf_path.to_path_buf())
         }
         Err(err) => {
