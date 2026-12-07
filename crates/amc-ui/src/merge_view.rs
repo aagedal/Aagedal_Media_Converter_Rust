@@ -252,11 +252,46 @@ impl MergeView {
         let compat = check_stream_copy_compatibility(&self.clips);
         if compat.is_compatible() && self.clips.len() >= 2 {
             self.mode = MergeMode::StreamCopy;
+        } else {
+            self.mode = MergeMode::Reencode;
         }
         if !self.clips.is_empty() {
             self.seek_sequence(0.0, false, cx);
         }
         cx.notify();
+    }
+
+    /// Updates probed metadata in place for any clip matching `path` without resetting timeline edits,
+    /// markers, undo history, or other clips.
+    pub fn update_clip_metadata_by_path(
+        &mut self,
+        path: &std::path::Path,
+        probed: &MergeClip,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updated = false;
+        for clip in &mut self.clips {
+            if clip.path == path {
+                clip.source_duration = probed.source_duration;
+                clip.has_video = probed.has_video;
+                clip.has_audio = probed.has_audio;
+                clip.video_codec = probed.video_codec.clone();
+                clip.dimensions = probed.dimensions;
+                clip.fps = probed.fps;
+                clip.pixel_format = probed.pixel_format.clone();
+                clip.audio_codec = probed.audio_codec.clone();
+                clip.audio_sample_rate = probed.audio_sample_rate;
+                clip.audio_channels = probed.audio_channels;
+                clip.start_timecode = probed.start_timecode.clone();
+                updated = true;
+            }
+        }
+        if updated {
+            if let Some(first_fps) = self.clips.iter().find_map(|c| c.fps) {
+                self.fps = nearest_merge_fps(first_fps);
+            }
+            cx.notify();
+        }
     }
 
     /// Loads clips from the Memory Card Import view with a prefilled master name, preset, and mode.
@@ -364,21 +399,22 @@ impl MergeView {
                         changed = true;
                     }
 
-                    // Apply deferred seek once mpv reports duration > 0
-                    if let Some(target_src) = view.pending_seek_source_time
-                        && state.duration > 0.05
-                    {
-                        view.pending_seek_source_time = None;
-                        if let Some(pl) = &view.player
-                            && let Ok(p) = pl.lock()
-                        {
-                            let _ = p.seek_absolute(target_src);
-                            let _ = p.set_paused(!view.is_playing);
-                            let _ = p.set_speed(view.shuttle_speed);
+                    // Wait until libmpv has finished loading the newly requested clip so stale
+                    // position/duration from the previous clip can never prematurely consume the
+                    // deferred seek or cascade across cut boundaries.
+                    if let Some(target_src) = view.pending_seek_source_time {
+                        if state.file_loaded && state.duration > 0.05 {
+                            view.pending_seek_source_time = None;
+                            if let Some(pl) = &view.player
+                                && let Ok(p) = pl.lock()
+                            {
+                                let _ = p.seek_absolute(target_src);
+                                let _ = p.set_paused(!view.is_playing);
+                                let _ = p.set_speed(view.shuttle_speed);
+                            }
                         }
-                    }
-
-                    if view.is_playing
+                    } else if view.is_playing
+                        && state.file_loaded
                         && let Some(idx) = view.loaded_clip_index
                         && let Some(clip) = view.clips.get(idx)
                     {
@@ -447,8 +483,8 @@ impl MergeView {
             if need_load {
                 self.current_frame = None;
                 self.pending_seek_source_time = Some(loc.source_time);
+                let _ = p.load_file_at(&clip_path, Some(loc.source_time));
                 let _ = p.set_paused(true);
-                let _ = p.load_file(&clip_path);
             } else {
                 self.pending_seek_source_time = None;
                 let _ = p.seek_absolute(loc.source_time);
@@ -747,9 +783,28 @@ impl MergeView {
         }
     }
 
-    fn resolved_output_path(&self, cx: &App) -> PathBuf {
+    fn preview_output_path(&self, mode: MergeMode, cx: &App) -> PathBuf {
         let stem = self.resolved_stem(cx);
-        let ext = match self.mode {
+        let ext = match mode {
+            MergeMode::StreamCopy => self
+                .clips
+                .first()
+                .and_then(|c| c.path.extension())
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4")
+                .to_string(),
+            MergeMode::Reencode => self.preset.output_extension(&self.preset_options, None),
+        };
+        self.output_dir.join(format!("{stem}.{ext}"))
+    }
+
+    fn resolved_output_path(&self, cx: &App) -> PathBuf {
+        self.resolved_output_path_for_mode(self.mode, cx)
+    }
+
+    fn resolved_output_path_for_mode(&self, mode: MergeMode, cx: &App) -> PathBuf {
+        let stem = self.resolved_stem(cx);
+        let ext = match mode {
             MergeMode::StreamCopy => self
                 .clips
                 .first()
@@ -910,7 +965,8 @@ impl MergeView {
 
         self.pause_playback(cx);
 
-        let output_path = self.resolved_output_path(cx);
+        // Conformance Merge always outputs a lossless StreamCopy mux in the reference clip's container.
+        let output_path = self.resolved_output_path_for_mode(MergeMode::StreamCopy, cx);
         let plan = MergePlan {
             clips: self.clips.clone(),
             mode: MergeMode::StreamCopy,
@@ -1061,23 +1117,7 @@ fn nearest_merge_fps(fps: f64) -> u32 {
 }
 
 fn reveal_path_in_os(path: &std::path::Path) {
-    let dir = path.parent().unwrap_or(path);
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .args(["-R", &path.to_string_lossy()])
-            .spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer")
-            .args(["/select,", &path.to_string_lossy()])
-            .spawn();
-    }
+    crate::reveal_path_on_disk(path);
 }
 
 impl Render for MergeView {
@@ -1089,7 +1129,7 @@ impl Render for MergeView {
         let total_dur = self.total_duration();
         let raw_sum: f64 = StitchingTimeline::total_duration(&self.clips).max(0.01);
         let seq_fps = self.sequence_fps();
-        let output_preview = self.resolved_output_path(cx).display().to_string();
+        let output_preview = self.preview_output_path(self.mode, cx).display().to_string();
         let can_merge = !self.clips.is_empty() && !self.is_merging;
         let clip_count = self.clips.len();
         let compat = check_stream_copy_compatibility(&self.clips);

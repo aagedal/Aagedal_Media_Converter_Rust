@@ -145,6 +145,9 @@ pub struct QueueCardCallbacks {
     pub on_reveal: QueueCardAction,
     pub on_copy_path: QueueCardAction,
     pub on_reorder: QueueReorderAction,
+    pub on_toggle_date_tag: QueueCardAction,
+    pub on_cancel_item: QueueCardAction,
+    pub on_reencode_output: QueueCardAction,
     pub on_reset: QueueCardAction,
     pub on_remove: QueueCardAction,
 }
@@ -161,6 +164,7 @@ pub fn render_queue_card(
     filename_processing: &FileNameProcessingSettings,
     overwrite: bool,
     compact: bool,
+    show_date_tag_button: bool,
     callbacks: QueueCardCallbacks,
     cx: &App,
 ) -> impl IntoElement {
@@ -336,6 +340,9 @@ pub fn render_queue_card(
     let on_reveal = callbacks.on_reveal;
     let on_copy_path = callbacks.on_copy_path;
     let on_reorder = callbacks.on_reorder;
+    let on_toggle_date_tag = callbacks.on_toggle_date_tag;
+    let on_cancel_item = callbacks.on_cancel_item;
+    let on_reencode_output = callbacks.on_reencode_output;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
 
@@ -537,6 +544,18 @@ pub fn render_queue_card(
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     on_reveal(id, window, cx);
+                                }),
+                        )
+                    })
+                    .when(item.status == ConversionStatus::Converting, |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("cancel-item-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Stop")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_cancel_item(id, window, cx);
                                 }),
                         )
                     })
@@ -942,6 +961,19 @@ pub fn render_queue_card(
                                             on_metadata(id, window, cx);
                                         }),
                                 )
+                                .when(show_date_tag_button, |el| {
+                                    let date_on = item.include_date_tag;
+                                    el.child(
+                                        Button::new(SharedString::from(format!("date-tag-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if date_on { "Date ✓" } else { "Date" })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_date_tag(id, window, cx);
+                                            }),
+                                    )
+                                })
                                 .when_some(done_output, |el, out_path| {
                                     el.child(render_draggable_file_chip(
                                         SharedString::from(format!("drag-out-{id}")),
@@ -949,6 +981,16 @@ pub fn render_queue_card(
                                         chip_out_name.clone(),
                                         chip_thumb.clone(),
                                     ))
+                                    .child(
+                                        Button::new(SharedString::from(format!("reencode-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Re-encode")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_reencode_output(id, window, cx);
+                                            }),
+                                    )
                                     .child(
                                         Button::new(SharedString::from(format!("copy-path-{id}")))
                                             .ghost()
@@ -967,6 +1009,18 @@ pub fn render_queue_card(
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 on_reveal(id, window, cx);
+                                            }),
+                                    )
+                                })
+                                .when(item.status == ConversionStatus::Converting, |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!("cancel-item-{id}")))
+                                            .outline()
+                                            .xsmall()
+                                            .label("Cancel Item")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_cancel_item(id, window, cx);
                                             }),
                                     )
                                 })

@@ -1230,10 +1230,15 @@ pub fn build_ffmpeg_whisper_filter_with_vad(
     config: &WhisperConfig,
     vad_model_path: Option<&Path>,
 ) -> String {
-    let lang = if config.language.trim().is_empty() {
+    let raw_lang = config.language.trim();
+    let sanitized_lang: String = raw_lang
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let lang = if sanitized_lang.is_empty() {
         "auto"
     } else {
-        config.language.trim()
+        sanitized_lang.as_str()
     };
     let model = escape_ffmpeg_filter_value(model_path);
     let dest = escape_ffmpeg_filter_value(destination_srt);
@@ -1451,5 +1456,23 @@ SPEAKER interview 1 1.600 2.000 <NA> <NA> SPEAKER_00 <NA> <NA>
         assert_eq!(rttm_segs[0].speaker, 0);
         assert_eq!(rttm_segs[1].speaker, 1);
         assert!((rttm_segs[1].end - 3.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn whisper_filter_sanitizes_malicious_language_string() {
+        let cfg = WhisperConfig {
+            language: "en:destination=/etc/passwd,aeval=1;bad".into(),
+            ..Default::default()
+        };
+        let filter = build_ffmpeg_whisper_filter_with_vad(
+            Path::new("/tmp/ggml-base.bin"),
+            Path::new("/tmp/out.srt"),
+            &cfg,
+            None,
+        );
+        // Colon, comma, semicolon, slash, equals stripped from language value
+        assert!(filter.contains("language=endestinationetcpasswdaeval1bad:"));
+        assert!(!filter.contains("/etc/passwd"));
+        assert!(!filter.contains("aeval="));
     }
 }

@@ -298,7 +298,7 @@ where
     let mut ledger = amc_core::SubtitleSrtOwnershipLedger::load_default();
     let final_srt_path = ledger.publish_srt(
         out_dir,
-        output_srt_path,
+        input,
         amc_core::SubtitleSrtMethod::Ocr,
         &srt,
     )?;

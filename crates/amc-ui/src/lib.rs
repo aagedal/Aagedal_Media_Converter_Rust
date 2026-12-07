@@ -19,7 +19,40 @@ pub use app_view::ConverterAppView;
 use amc_core::ExportPreset;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Reveals a file or directory in the native OS file manager (Finder / Explorer / xdg-open).
+pub(crate) fn reveal_path_on_disk(path: &Path) {
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if path.is_dir() {
+            let _ = std::process::Command::new("open").arg(path).spawn();
+        } else {
+            let _ = std::process::Command::new("open")
+                .args(["-R", &path.to_string_lossy()])
+                .spawn();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_dir() {
+            let _ = std::process::Command::new("explorer").arg(path).spawn();
+        } else {
+            let _ = std::process::Command::new("explorer")
+                .args(["/select,", &path.to_string_lossy()])
+                .spawn();
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
 
 /// Command-line launch options forwarded from `amc-app` into the GPUI desktop shell.
 #[derive(Debug, Clone, Default)]

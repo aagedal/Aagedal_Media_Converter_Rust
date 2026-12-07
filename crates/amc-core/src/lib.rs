@@ -106,12 +106,13 @@ pub use error_reasons::{
 };
 pub use filename::{
     DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings, render_filename_stem,
-    render_filename_stem_full, render_filename_stem_with_comment,
+    render_filename_stem_full, render_filename_stem_with_comment, sanitize_output_stem,
 };
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
     EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeStatistics, LastSessionSnapshot,
-    PresetStatsRow, SavedQueueItem, format_utc_timestamp, now_utc_secs,
+    PresetStatsRow, SavedEncodingGroup, SavedQueueItem, SyncedHistoryDevice, format_utc_timestamp,
+    local_history_device_identity, now_utc_secs,
 };
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
@@ -165,11 +166,12 @@ pub use upload::{
     discover_sidecar_files, discover_sidecar_files_filtered, parse_filezilla_sitemanager_xml,
 };
 pub use preset::{
-    AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CodecAudioFormat, CodecContainer,
-    CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile,
-    EncodingSpeed, ExportPreset, HardwareAccel, MxfWrapperMode, PresetOptions, ProResProfile,
-    ProxyCodec, ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit,
-    WaveformColor, WaveformResolution, WaveformStyle, parse_shell_args,
+    AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CineFormProfile, CineFormQuality,
+    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot,
+    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, MxfWrapperMode,
+    PresetOptions, ProResProfile, ProxyCodec, ProxyResolutionLimit, StreamCopyContainer,
+    TvFramerateMode, TvResolutionLimit, Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor,
+    WaveformResolution, WaveformStyle, XdcamAudioChannels, XdcamFormat, parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{ConversionStatus, FollowUpStatus, QueueItem, QueueItemId, QueueState};

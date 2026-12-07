@@ -576,7 +576,8 @@ impl FullscreenPlayerView {
         if primary || alt {
             return;
         }
-        match event.keystroke.key.as_str() {
+        let norm_key = amc_core::normalize_key(&event.keystroke.key);
+        match norm_key.as_str() {
             "f" if !shift => window.remove_window(),
             "j" if !shift => self.shuttle_jkl(-1, cx),
             "k" if !shift => self.shuttle_jkl(0, cx),

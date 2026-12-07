@@ -198,13 +198,18 @@ pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<BitmapSubtitleFrame>, SubtitleOc
     let mut frames = Vec::new();
     let mut offset = 0usize;
 
+    struct PgsObject {
+        width: u32,
+        height: u32,
+        rle: Vec<u8>,
+        complete: bool,
+    }
+
     let mut current_pts: f64 = 0.0;
     let mut current_object_count: u8 = 0;
     let mut palette: HashMap<u8, [u8; 4]> = HashMap::new();
-    let mut object_width: u32 = 0;
-    let mut object_height: u32 = 0;
-    let mut object_rle: Vec<u8> = Vec::new();
-    let mut has_new_object = false;
+    let mut objects: std::collections::BTreeMap<u16, PgsObject> = std::collections::BTreeMap::new();
+    let mut display_set_object_ids: Vec<u16> = Vec::new();
     let mut active_cue: Option<PgsPendingCue> = None;
 
     while offset + 13 <= data.len() {
@@ -232,14 +237,12 @@ pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<BitmapSubtitleFrame>, SubtitleOc
         match seg_type {
             PGS_SEG_PCS => {
                 current_pts = pts_secs;
-                has_new_object = false;
+                display_set_object_ids.clear();
                 if payload.len() >= 11 {
                     let comp_state = payload[7];
                     if comp_state == PGS_EPOCH_START {
                         palette.clear();
-                        object_rle.clear();
-                        object_width = 0;
-                        object_height = 0;
+                        objects.clear();
                     }
                     current_object_count = payload[10];
                 } else {
@@ -262,19 +265,32 @@ pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<BitmapSubtitleFrame>, SubtitleOc
             PGS_SEG_ODS => {
                 // Header: object_id(2), version(1), sequence_flag(1)
                 if payload.len() >= 4 {
+                    let object_id = u16::from_be_bytes([payload[0], payload[1]]);
                     let seq_flag = payload[3];
                     if (seq_flag & PGS_ODS_FIRST) != 0 {
                         if payload.len() >= 11 {
-                            object_width = u16::from_be_bytes([payload[7], payload[8]]) as u32;
-                            object_height = u16::from_be_bytes([payload[9], payload[10]]) as u32;
-                            object_rle.clear();
-                            object_rle.extend_from_slice(&payload[11..]);
-                            has_new_object = (seq_flag & PGS_ODS_LAST) != 0;
+                            let width = u16::from_be_bytes([payload[7], payload[8]]) as u32;
+                            let height = u16::from_be_bytes([payload[9], payload[10]]) as u32;
+                            objects.insert(
+                                object_id,
+                                PgsObject {
+                                    width,
+                                    height,
+                                    rle: payload[11..].to_vec(),
+                                    complete: (seq_flag & PGS_ODS_LAST) != 0,
+                                },
+                            );
+                            if !display_set_object_ids.contains(&object_id) {
+                                display_set_object_ids.push(object_id);
+                            }
                         }
-                    } else {
-                        object_rle.extend_from_slice(&payload[4..]);
+                    } else if let Some(obj) = objects.get_mut(&object_id) {
+                        obj.rle.extend_from_slice(&payload[4..]);
                         if (seq_flag & PGS_ODS_LAST) != 0 {
-                            has_new_object = true;
+                            obj.complete = true;
+                        }
+                        if !display_set_object_ids.contains(&object_id) {
+                            display_set_object_ids.push(object_id);
                         }
                     }
                 }
@@ -297,22 +313,64 @@ pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<BitmapSubtitleFrame>, SubtitleOc
                 }
 
                 // Open a new cue if this display set has visible composition objects.
-                if current_object_count > 0
-                    && has_new_object
-                    && object_width > 0
-                    && object_height > 0
-                    && object_width <= 4096
-                    && object_height <= 2160
-                {
-                    let rgba =
-                        decode_pgs_rle(&object_rle, object_width, object_height, &palette);
-                    if has_visible_pixels(&rgba) {
+                if current_object_count > 0 && !display_set_object_ids.is_empty() {
+                    let mut decoded_parts: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+                    for obj_id in &display_set_object_ids {
+                        if let Some(obj) = objects.get(obj_id)
+                            && obj.complete
+                            && obj.width > 0
+                            && obj.height > 0
+                            && obj.width <= 4096
+                            && obj.height <= 2160
+                        {
+                            let rgba = decode_pgs_rle(&obj.rle, obj.width, obj.height, &palette);
+                            if has_visible_pixels(&rgba) {
+                                decoded_parts.push((obj.width, obj.height, rgba));
+                            }
+                        }
+                    }
+                    if decoded_parts.len() == 1 {
+                        let (w, h, rgba) = decoded_parts.pop().unwrap();
                         active_cue = Some(PgsPendingCue {
                             start_secs: current_pts,
-                            width: object_width,
-                            height: object_height,
+                            width: w,
+                            height: h,
                             rgba,
                         });
+                    } else if decoded_parts.len() > 1 {
+                        // Composite multi-object display sets (e.g. simultaneous top + bottom captions)
+                        // stacked vertically with an 8px transparent gap for clean OCR reading order.
+                        let gap = 8u32;
+                        let total_w = decoded_parts.iter().map(|(w, _, _)| *w).max().unwrap_or(0);
+                        let total_h: u32 = decoded_parts
+                            .iter()
+                            .map(|(_, h, _)| *h)
+                            .fold(0u32, |acc, h| acc.saturating_add(h))
+                            .saturating_add(gap.saturating_mul((decoded_parts.len() - 1) as u32));
+                        if total_w > 0 && total_h > 0 && total_w <= 4096 && total_h <= 4320 {
+                            let mut combined =
+                                vec![0u8; (total_w as usize) * (total_h as usize) * 4];
+                            let mut cur_y = 0u32;
+                            for (w, h, rgba) in decoded_parts {
+                                let x_off = (total_w - w) / 2;
+                                for row in 0..h {
+                                    let src_start = (row as usize) * (w as usize) * 4;
+                                    let dst_start = ((cur_y + row) as usize * total_w as usize
+                                        + x_off as usize)
+                                        * 4;
+                                    let row_bytes = (w as usize) * 4;
+                                    combined[dst_start..dst_start + row_bytes]
+                                        .copy_from_slice(&rgba[src_start..src_start + row_bytes]);
+                                }
+                                cur_y = cur_y.saturating_add(h).saturating_add(gap);
+                            }
+                            active_cue = Some(PgsPendingCue {
+                                start_secs: current_pts,
+                                width: total_w,
+                                height: total_h,
+                                rgba: combined,
+                            });
+                        }
                     }
                 }
             }
@@ -955,5 +1013,40 @@ timestamp: 00:00:02:500, filepos: 000000000
         assert!((frames[0].start_secs - 2.5).abs() < 0.001);
         assert!((frames[0].end_secs - 4.502).abs() < 0.02);
         assert_eq!(frames[0].rgba[0..4], [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn pgs_composites_multi_object_display_sets_vertically() {
+        let mut sup = Vec::new();
+        let mut pcs = vec![0u8; 11];
+        pcs[10] = 2; // 2 simultaneous composition objects
+        push_pgs_segment(&mut sup, 1.0, PGS_SEG_PCS, &pcs);
+        // Palette entry 1 = bright white
+        push_pgs_segment(&mut sup, 1.0, PGS_SEG_PDS, &[0, 0, 1, 235, 128, 128, 255]);
+
+        // Object 0: 4x1 solid white
+        let mut ods0 = vec![0, 0, 0, PGS_ODS_FIRST | PGS_ODS_LAST, 0, 0, 0, 0, 4, 0, 1];
+        ods0.extend_from_slice(&[0x00, 0x84, 0x01, 0x00, 0x00]);
+        push_pgs_segment(&mut sup, 1.0, PGS_SEG_ODS, &ods0);
+
+        // Object 1: 6x2 solid white
+        let mut ods1 = vec![0, 1, 0, PGS_ODS_FIRST | PGS_ODS_LAST, 0, 0, 0, 0, 6, 0, 2];
+        ods1.extend_from_slice(&[0x00, 0x86, 0x01, 0x00, 0x00, 0x00, 0x86, 0x01, 0x00, 0x00]);
+        push_pgs_segment(&mut sup, 1.0, PGS_SEG_ODS, &ods1);
+        push_pgs_segment(&mut sup, 1.0, PGS_SEG_END, &[]);
+
+        // Clear screen at t = 3.0s
+        push_pgs_segment(&mut sup, 3.0, PGS_SEG_PCS, &[0u8; 11]);
+        push_pgs_segment(&mut sup, 3.0, PGS_SEG_END, &[]);
+
+        let frames = parse_pgs_sup(&sup).unwrap();
+        assert_eq!(frames.len(), 1);
+        // Width = max(4, 6) = 6; height = 1 + 8 (gap) + 2 = 11
+        assert_eq!((frames[0].width, frames[0].height), (6, 11));
+        // Top object (width 4) is centered in width 6 -> x=1..5 on row 0 is opaque white
+        assert_eq!(frames[0].rgba[4 + 3], 255);
+        // Bottom object row 9 has opaque white pixels at x=5
+        let bottom_px = (9 * 6 + 5) * 4;
+        assert_eq!(frames[0].rgba[bottom_px + 3], 255);
     }
 }

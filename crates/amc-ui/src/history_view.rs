@@ -859,6 +859,7 @@ impl HistoryView {
                                             .label("Validate DCP Folder…")
                                             .small()
                                             .primary()
+                                            .disabled(self.cinema_busy)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pick_and_validate_dcp(cx);
                                             })),
@@ -981,6 +982,7 @@ impl HistoryView {
                                     .label("Open IMF Package…")
                                     .small()
                                     .primary()
+                                    .disabled(self.cinema_busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pick_and_inspect_imf(cx);
                                     })),

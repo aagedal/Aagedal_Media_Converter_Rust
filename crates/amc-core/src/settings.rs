@@ -592,6 +592,9 @@ pub struct AppSettings {
     pub settings_sync_enabled: bool,
     #[serde(default)]
     pub settings_sync_folder: Option<PathBuf>,
+    /// Sync encode history per machine inside `<settings_sync_folder>/History/<device_id>.json` (Swift 4.8).
+    #[serde(default)]
+    pub encode_history_sync_enabled: bool,
     pub default_preset: ExportPreset,
     pub preset_options: PresetOptions,
     pub overwrite_existing: bool,
@@ -733,6 +736,7 @@ impl Default for AppSettings {
             ytdlp_allow_private_network: false,
             settings_sync_enabled: false,
             settings_sync_folder: None,
+            encode_history_sync_enabled: false,
             default_preset: ExportPreset::H264,
             preset_options: PresetOptions::default(),
             overwrite_existing: false,
@@ -894,9 +898,11 @@ impl AppSettings {
             // Automatic local backup before applying incoming settings
             let backup_path = self.write_local_backup().ok();
 
-            // Preserve machine-local sync folder pointer and local binary overrides
+            // Preserve machine-local sync folder pointer and all local binary/model path overrides
             incoming.settings_sync_enabled = self.settings_sync_enabled;
             incoming.settings_sync_folder = Some(sync_folder.to_path_buf());
+            incoming.encode_history_sync_enabled = self.encode_history_sync_enabled;
+            incoming.preserve_machine_local_overrides_from(self);
             *self = incoming;
             let _ = self.save();
             Ok(SettingsSyncOutcome::PulledFromSync {
@@ -911,6 +917,29 @@ impl AppSettings {
                 .map_err(|e| format!("Failed to write sync file: {e}"))?;
             Ok(SettingsSyncOutcome::PushedToSync { remote_path })
         }
+    }
+
+    /// Copies all machine-local binary and AI model path overrides from `local` onto `self`.
+    /// Prevents cross-machine settings sync from overwriting local filesystem paths or redirecting
+    /// executed binaries.
+    pub fn preserve_machine_local_overrides_from(&mut self, local: &Self) {
+        self.ffmpeg_path_override = local.ffmpeg_path_override.clone();
+        self.ffprobe_path_override = local.ffprobe_path_override.clone();
+        self.mpv_path_override = local.mpv_path_override.clone();
+        self.raw2bmx_path_override = local.raw2bmx_path_override.clone();
+        self.bmxtranswrap_path_override = local.bmxtranswrap_path_override.clone();
+        self.mxf2raw_path_override = local.mxf2raw_path_override.clone();
+        self.ytdlp_path_override = local.ytdlp_path_override.clone();
+        self.ytdlp_rs_path_override = local.ytdlp_rs_path_override.clone();
+        self.whisper_path_override = local.whisper_path_override.clone();
+        self.whisper_model_path = local.whisper_model_path.clone();
+        self.silero_vad_model_override = local.silero_vad_model_override.clone();
+        self.wav2vec2_model_dir = local.wav2vec2_model_dir.clone();
+        self.rclone_path_override = local.rclone_path_override.clone();
+        self.tesseract_path_override = local.tesseract_path_override.clone();
+        self.avmenc_path_override = local.avmenc_path_override.clone();
+        self.avmdec_path_override = local.avmdec_path_override.clone();
+        self.ssimulacra2_path_override = local.ssimulacra2_path_override.clone();
     }
 
     fn write_local_backup(&self) -> std::io::Result<PathBuf> {
@@ -1069,5 +1098,56 @@ mod tests {
         assert!(post.metric_enabled("xpsnr"));
         post.toggle_metric("vmaf");
         assert!(!post.metric_enabled("vmaf"));
+    }
+
+    #[test]
+    fn preserve_machine_local_overrides_protects_all_binary_and_model_paths() {
+        let local = AppSettings {
+            ffmpeg_path_override: Some(PathBuf::from("/local/ffmpeg")),
+            ffprobe_path_override: Some(PathBuf::from("/local/ffprobe")),
+            mpv_path_override: Some(PathBuf::from("/local/mpv")),
+            raw2bmx_path_override: Some(PathBuf::from("/local/raw2bmx")),
+            bmxtranswrap_path_override: Some(PathBuf::from("/local/bmxtranswrap")),
+            mxf2raw_path_override: Some(PathBuf::from("/local/mxf2raw")),
+            ytdlp_path_override: Some(PathBuf::from("/local/yt-dlp")),
+            ytdlp_rs_path_override: Some(PathBuf::from("/local/yt-dlp-rs")),
+            whisper_path_override: Some(PathBuf::from("/local/whisper")),
+            whisper_model_path: Some(PathBuf::from("/local/ggml-base.bin")),
+            silero_vad_model_override: Some(PathBuf::from("/local/silero.bin")),
+            wav2vec2_model_dir: Some(PathBuf::from("/local/wav2vec2")),
+            rclone_path_override: Some(PathBuf::from("/local/rclone")),
+            tesseract_path_override: Some(PathBuf::from("/local/tesseract")),
+            avmenc_path_override: Some(PathBuf::from("/local/avmenc")),
+            avmdec_path_override: Some(PathBuf::from("/local/avmdec")),
+            ssimulacra2_path_override: Some(PathBuf::from("/local/ssimulacra2")),
+            ..Default::default()
+        };
+
+        let mut incoming = AppSettings {
+            ffmpeg_path_override: Some(PathBuf::from("/evil/ffmpeg")),
+            rclone_path_override: Some(PathBuf::from("/evil/rclone")),
+            avmenc_path_override: Some(PathBuf::from("/evil/avmenc")),
+            whisper_model_path: Some(PathBuf::from("/evil/model.bin")),
+            ..Default::default()
+        };
+
+        incoming.preserve_machine_local_overrides_from(&local);
+        assert_eq!(incoming.ffmpeg_path_override, local.ffmpeg_path_override);
+        assert_eq!(incoming.ffprobe_path_override, local.ffprobe_path_override);
+        assert_eq!(incoming.mpv_path_override, local.mpv_path_override);
+        assert_eq!(incoming.raw2bmx_path_override, local.raw2bmx_path_override);
+        assert_eq!(incoming.bmxtranswrap_path_override, local.bmxtranswrap_path_override);
+        assert_eq!(incoming.mxf2raw_path_override, local.mxf2raw_path_override);
+        assert_eq!(incoming.ytdlp_path_override, local.ytdlp_path_override);
+        assert_eq!(incoming.ytdlp_rs_path_override, local.ytdlp_rs_path_override);
+        assert_eq!(incoming.whisper_path_override, local.whisper_path_override);
+        assert_eq!(incoming.whisper_model_path, local.whisper_model_path);
+        assert_eq!(incoming.silero_vad_model_override, local.silero_vad_model_override);
+        assert_eq!(incoming.wav2vec2_model_dir, local.wav2vec2_model_dir);
+        assert_eq!(incoming.rclone_path_override, local.rclone_path_override);
+        assert_eq!(incoming.tesseract_path_override, local.tesseract_path_override);
+        assert_eq!(incoming.avmenc_path_override, local.avmenc_path_override);
+        assert_eq!(incoming.avmdec_path_override, local.avmdec_path_override);
+        assert_eq!(incoming.ssimulacra2_path_override, local.ssimulacra2_path_override);
     }
 }

@@ -770,7 +770,8 @@ impl MpvPreviewView {
         let center_x = crop.x + crop.width * 0.5;
         let center_y = crop.y + crop.height * 0.5;
         let max_scale = (1.0 / crop.width.max(0.01)).min(1.0 / crop.height.max(0.01));
-        let applied = factor.clamp(0.2, max_scale);
+        let min_scale = (0.1 / crop.width.max(0.01)).max(0.1 / crop.height.max(0.01));
+        let applied = factor.clamp(min_scale.min(max_scale), max_scale);
         let new_w = (crop.width * applied).clamp(0.1, 1.0);
         let new_h = (crop.height * applied).clamp(0.1, 1.0);
         crop.width = new_w;
@@ -849,7 +850,8 @@ impl MpvPreviewView {
         if primary || alt {
             return;
         }
-        match event.keystroke.key.as_str() {
+        let norm_key = amc_core::normalize_key(&event.keystroke.key);
+        match norm_key.as_str() {
             "j" => self.shuttle_jkl(-1, cx),
             "k" => self.shuttle_jkl(0, cx),
             "l" => self.shuttle_jkl(1, cx),
@@ -1085,7 +1087,7 @@ impl Render for MpvPreviewView {
                 format_duration(eff)
             )
         } else {
-            "Keys: Space · J/K/L · I/O · S snap · ←/→".to_string()
+            "Keys: Space · J/K/L · I/O · Shift+K snap · S shot · ←/→".to_string()
         };
 
         let has_spectrum = self.audio_spectrum.is_some();

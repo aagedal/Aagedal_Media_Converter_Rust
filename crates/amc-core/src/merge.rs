@@ -309,10 +309,16 @@ pub fn check_stream_copy_compatibility(clips: &[MergeClip]) -> MergeCompatibilit
 
 /// Reference clip format that non-matching clips must conform to for lossless concat
 /// (ported from Swift `MergeCompatibilityPolicy.swift` / `ConformanceTarget`).
+fn default_has_video_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConformanceTarget {
     pub reference_clip_index: usize,
     pub reference_file_name: String,
+    #[serde(default = "default_has_video_true")]
+    pub has_video: bool,
     pub video_codec: String,
     pub width: u32,
     pub height: u32,
@@ -382,6 +388,7 @@ pub fn analyze_conformance(clips: &[MergeClip], reference_index: usize) -> Confo
     let target = ConformanceTarget {
         reference_clip_index: ref_idx,
         reference_file_name: r.file_name(),
+        has_video: r.has_video,
         video_codec: r
             .video_codec
             .clone()
@@ -523,44 +530,53 @@ pub fn build_clip_conformance_command(
         args.push("lavfi".into());
         args.push("-i".into());
         args.push(format!("anullsrc=channel_layout={layout}:sample_rate={sr}"));
-        args.push("-map".into());
-        args.push("0:v:0".into());
+        if target.has_video {
+            args.push("-map".into());
+            args.push("0:v:0".into());
+        }
         args.push("-map".into());
         args.push("1:a:0".into());
         args.push("-shortest".into());
     }
 
-    let w = target.width;
-    let h = target.height;
-    let fps = target.fps;
-    let vf = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:.3}"
-    );
-    args.push("-vf".into());
-    args.push(vf);
+    if target.has_video {
+        let w = target.width;
+        let h = target.height;
+        let fps = target.fps;
+        let vf = format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:.3}"
+        );
+        args.push("-vf".into());
+        args.push(vf);
 
-    // Map target video codec to an FFmpeg encoder
-    let codec_lc = target.video_codec.to_ascii_lowercase();
-    let (v_enc, extra_v): (&str, Vec<&str>) = match codec_lc.as_str() {
-        "hevc" | "h265" => ("libx265", vec!["-crf", "18", "-preset", "medium"]),
-        "prores" => ("prores_ks", vec!["-profile:v", "3"]),
-        "dnxhd" | "dnxhr" => ("dnxhd", vec!["-profile:v", "dnxhr_hq"]),
-        "mpeg2video" => ("mpeg2video", vec!["-b:v", "50M", "-maxrate", "50M", "-bufsize", "17825792"]),
-        "vp9" => ("libvpx-vp9", vec!["-crf", "24", "-b:v", "0"]),
-        "av1" => ("libsvtav1", vec!["-crf", "26", "-preset", "6"]),
-        _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
-    };
-    args.push("-c:v".into());
-    args.push(v_enc.into());
-    for a in extra_v {
-        args.push(a.into());
-    }
-    if let Some(pix) = &target.pixel_format {
-        args.push("-pix_fmt".into());
-        args.push(pix.clone());
+        // Map target video codec to an FFmpeg encoder
+        let codec_lc = target.video_codec.to_ascii_lowercase();
+        let (v_enc, extra_v): (&str, Vec<&str>) = match codec_lc.as_str() {
+            "hevc" | "h265" => ("libx265", vec!["-crf", "18", "-preset", "medium"]),
+            "prores" => ("prores_ks", vec!["-profile:v", "3"]),
+            "dnxhd" | "dnxhr" => ("dnxhd", vec!["-profile:v", "dnxhr_hq"]),
+            "mpeg2video" => (
+                "mpeg2video",
+                vec!["-b:v", "50M", "-maxrate", "50M", "-bufsize", "17825792"],
+            ),
+            "vp9" => ("libvpx-vp9", vec!["-crf", "24", "-b:v", "0"]),
+            "av1" => ("libsvtav1", vec!["-crf", "26", "-preset", "6"]),
+            _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
+        };
+        args.push("-c:v".into());
+        args.push(v_enc.into());
+        for a in extra_v {
+            args.push(a.into());
+        }
+        if let Some(pix) = &target.pixel_format {
+            args.push("-pix_fmt".into());
+            args.push(pix.clone());
+        } else {
+            args.push("-pix_fmt".into());
+            args.push("yuv420p".into());
+        }
     } else {
-        args.push("-pix_fmt".into());
-        args.push("yuv420p".into());
+        args.push("-vn".into());
     }
 
     if target.has_audio {
@@ -1110,7 +1126,8 @@ impl MergePlan {
         let n = self.clips.len();
 
         let merge_pix_fmt = match self.preset {
-            ExportPreset::ProRes | ExportPreset::DnxHr => "yuv422p10le",
+            ExportPreset::ProRes => options.prores_profile.pixel_format(),
+            ExportPreset::DnxHr => options.dnxhr_profile.pixel_format(),
             ExportPreset::H265 | ExportPreset::Av1 if !uses_vaapi => "yuv420p10le",
             _ => "yuv420p",
         };
@@ -1232,19 +1249,20 @@ impl MergePlan {
             args.push("-vn".into());
         }
 
-        if any_audio {
-            args.extend(["-map".into(), final_audio_label.into()]);
-            Self::append_audio_codec(&mut args, self.preset, options);
-        } else {
-            args.push("-an".into());
-        }
-
         let ext = self
             .output_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("mp4")
             .to_ascii_lowercase();
+
+        if any_audio {
+            args.extend(["-map".into(), final_audio_label.into()]);
+            Self::append_audio_codec(&mut args, self.preset, options, &ext);
+        } else {
+            args.push("-an".into());
+        }
+
         if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
@@ -1359,13 +1377,34 @@ impl MergePlan {
         }
     }
 
-    fn append_audio_codec(args: &mut Vec<String>, preset: ExportPreset, options: &PresetOptions) {
+    fn append_audio_codec(
+        args: &mut Vec<String>,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        output_ext: &str,
+    ) {
         match preset {
             ExportPreset::ProRes | ExportPreset::DnxHr => {
                 args.extend(["-c:a".into(), "pcm_s24le".into(), "-ar".into(), "48000".into()]);
             }
-            ExportPreset::Av1 => {
-                args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "192k".into()]);
+            ExportPreset::Av1 | ExportPreset::Vp9 => {
+                if matches!(output_ext, "mkv" | "webm") {
+                    args.extend([
+                        "-c:a".into(),
+                        "libopus".into(),
+                        "-b:a".into(),
+                        options.audio_bitrate.ffmpeg_value().into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        options.audio_bitrate.ffmpeg_value().into(),
+                        "-ar".into(),
+                        "48000".into(),
+                    ]);
+                }
             }
             _ => {
                 args.extend([

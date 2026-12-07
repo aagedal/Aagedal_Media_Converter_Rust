@@ -111,6 +111,13 @@ impl CropRect {
 
     /// Builds an FFmpeg `crop=w:h:x:y` filter clause with even pixel dimensions for codec safety.
     pub fn to_ffmpeg_filter(&self, source_dimensions: Option<(u32, u32)>) -> Option<String> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+        {
+            return None;
+        }
         if self.is_full_frame() {
             return None;
         }
@@ -154,5 +161,26 @@ mod tests {
         let crop = CropRect::centered_for_aspect(1920, 1080, CropAspectPreset::Ratio239x1).unwrap();
         let filter = crop.to_ffmpeg_filter(Some((1920, 1080))).unwrap();
         assert_eq!(filter, "crop=1920:802:0:138");
+    }
+
+    #[test]
+    fn non_finite_crop_returns_none_without_panicking() {
+        let nan_crop = CropRect {
+            x: f64::NAN,
+            y: 0.0,
+            width: 0.5,
+            height: 0.5,
+            preset: None,
+        };
+        assert!(nan_crop.to_ffmpeg_filter(Some((1920, 1080))).is_none());
+
+        let inf_crop = CropRect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::INFINITY,
+            height: 0.5,
+            preset: None,
+        };
+        assert!(inf_crop.to_ffmpeg_filter(None).is_none());
     }
 }

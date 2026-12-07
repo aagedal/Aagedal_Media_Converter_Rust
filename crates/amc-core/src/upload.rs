@@ -102,8 +102,6 @@ impl RcloneConfig {
         let dest = self.destination_spec()?;
         let mut args = vec![
             "copy".into(),
-            local_file.to_string_lossy().into_owned(),
-            dest,
             "--stats".into(),
             "1s".into(),
             "--stats-one-line".into(),
@@ -122,6 +120,9 @@ impl RcloneConfig {
             args.push("--bwlimit".into());
             args.push(bw.to_string());
         }
+        args.push("--".into());
+        args.push(local_file.to_string_lossy().into_owned());
+        args.push(dest);
         Some(args)
     }
 }
@@ -236,7 +237,7 @@ impl FileZillaServer {
                 }
             })
             .collect();
-        let trimmed = cleaned.trim_matches('_');
+        let trimmed = cleaned.trim_matches(|c| c == '_' || c == '-');
         if trimmed.is_empty() {
             "filezilla_remote".into()
         } else {
@@ -452,10 +453,12 @@ mod tests {
         );
         let args = cfg.build_copy_args(Path::new("/tmp/master.mov")).unwrap();
         assert_eq!(args[0], "copy");
-        assert_eq!(args[2], "s3-prod:deliveries/2026");
         assert!(args.contains(&"--checksum".to_string()));
         assert!(args.contains(&"--bwlimit".to_string()));
         assert!(args.contains(&"20M".to_string()));
+        let dd_idx = args.iter().position(|a| a == "--").expect("missing --");
+        assert_eq!(args[dd_idx + 1], "/tmp/master.mov");
+        assert_eq!(args[dd_idx + 2], "s3-prod:deliveries/2026");
     }
 
     #[test]

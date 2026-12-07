@@ -462,15 +462,15 @@ where
         TranscriptFormat::Srt => srt_path.clone(),
         TranscriptFormat::Vtt => {
             let p = output_dir.join(format!("{stem}.vtt"));
-            std::fs::write(
+            amc_core::atomic_write_string(
                 &p,
-                format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
+                &format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
             )?;
             p
         }
         TranscriptFormat::Txt => {
             let p = output_dir.join(format!("{stem}.txt"));
-            std::fs::write(&p, format_txt(&segments))?;
+            amc_core::atomic_write_string(&p, &format_txt(&segments))?;
             p
         }
     };

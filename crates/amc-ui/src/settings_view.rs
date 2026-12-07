@@ -1,13 +1,15 @@
 use amc_core::{
-    AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, CodecAudioFormat,
+    AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, Av2AudioCodec, Av2BitDepth,
+    Av2Container, Av2RateControl, CineFormProfile, CineFormQuality, CodecAudioFormat,
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
     DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
     ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode,
     OutputSubfolderMode, PackageMetadataSettings, PostConversionSettings, ProResProfile,
     ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat,
     SettingsSyncOutcome, ShortcutCommand, ShortcutMap, ShortcutScope, StreamCopyContainer,
-    TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind, WaveformColor,
-    WaveformResolution, WaveformStyle, WhisperModel, YtDlpCookieSource, YtDlpQuality, format_bytes,
+    TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind, Vp9BitDepth,
+    Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle, WhisperModel,
+    XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpQuality, format_bytes,
     render_filename_stem_full,
 };
 use amc_media::{
@@ -803,26 +805,35 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Cancels any active keyboard shortcut recording session (called when leaving Settings).
+    pub fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording_command.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn commit(&mut self, cx: &mut Context<Self>) {
-        let _ = self.settings.save();
         if self.settings.settings_sync_enabled
             && let Some(sync_folder) = self.settings.settings_sync_folder.clone()
             && let Ok(json) = serde_json::to_string_pretty(&self.settings)
         {
-            let _ = std::fs::create_dir_all(&sync_folder);
-            let _ = amc_core::atomic_write_string(
-                &sync_folder.join("aagedal-media-converter-settings.json"),
-                &json,
-            );
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = std::fs::create_dir_all(&sync_folder);
+                    let _ = amc_core::atomic_write_string(
+                        &sync_folder.join("aagedal-media-converter-settings.json"),
+                        &json,
+                    );
+                })
+                .detach();
         }
         cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
         cx.notify();
     }
 
     fn commit_and_redetect(&mut self, cx: &mut Context<Self>) {
-        let _ = self.settings.save();
         self.binaries = MediaBinaries::discover_from_settings(&self.settings);
-        // `SettingsEvent::Updated` already re-discovers binaries and syncs child views in `ConverterAppView`.
+        // `SettingsEvent::Updated` saves safely (preserving CLI --output-dir) and syncs child views.
         cx.emit(SettingsEvent::Updated(Box::new(self.settings.clone())));
         self.refresh_versions(cx);
         cx.notify();
@@ -2412,6 +2423,7 @@ impl SettingsView {
         );
 
         let sync_enabled = self.settings.settings_sync_enabled;
+        let hist_sync_enabled = self.settings.encode_history_sync_enabled;
         let has_sync_folder = self.settings.settings_sync_folder.is_some();
         let sync_card = self.section_box(
             "Settings Folder Sync (Cloud / Shared Folder)",
@@ -2542,6 +2554,25 @@ impl SettingsView {
                             b.disabled(!has_sync_folder).on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.settings_sync_enabled =
                                     !this.settings.settings_sync_enabled;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("gen-hist-sync-toggle").xsmall().label(
+                                if hist_sync_enabled {
+                                    "Sync Encode History: On"
+                                } else {
+                                    "Sync Encode History: Off"
+                                },
+                            );
+                            let b = if hist_sync_enabled {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.disabled(!has_sync_folder).on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.encode_history_sync_enabled =
+                                    !this.settings.encode_history_sync_enabled;
                                 this.commit(cx);
                             }))
                         })
@@ -3421,6 +3452,269 @@ impl SettingsView {
             cx,
         );
 
+        let extended_codecs_card = self.section_box(
+            "VP9, CineForm, XDCAM HD422 & AV2 (Experimental)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
+                    "VP9 Container",
+                    Vp9Container::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let b = Button::new(SharedString::from(format!("sp-vp9c-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let b = if opts.vp9_container == c {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.vp9_container = c;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "VP9 Bit Depth",
+                    Vp9BitDepth::ALL
+                        .iter()
+                        .copied()
+                        .map(|d| {
+                            let b = Button::new(SharedString::from(format!("sp-vp9d-{d:?}")))
+                                .xsmall()
+                                .label(d.label());
+                            let b = if opts.vp9_bit_depth == d {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.vp9_bit_depth = d;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "VP9 Speed",
+                    Vp9Speed::ALL
+                        .iter()
+                        .copied()
+                        .map(|s| {
+                            let b = Button::new(SharedString::from(format!("sp-vp9s-{s:?}")))
+                                .xsmall()
+                                .label(s.label());
+                            let b = if opts.vp9_speed == s {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.vp9_speed = s;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "CineForm Profile",
+                    CineFormProfile::ALL
+                        .iter()
+                        .copied()
+                        .map(|p| {
+                            let b = Button::new(SharedString::from(format!("sp-cfp-{p:?}")))
+                                .xsmall()
+                                .label(p.label());
+                            let b = if opts.cineform_profile == p {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.cineform_profile = p;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "CineForm Quality",
+                    CineFormQuality::ALL
+                        .iter()
+                        .copied()
+                        .map(|q| {
+                            let b = Button::new(SharedString::from(format!("sp-cfq-{q:?}")))
+                                .xsmall()
+                                .label(q.label());
+                            let b = if opts.cineform_quality == q {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.cineform_quality = q;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "XDCAM HD422 Format",
+                    XdcamFormat::ALL
+                        .iter()
+                        .copied()
+                        .map(|f| {
+                            let b = Button::new(SharedString::from(format!("sp-xdf-{f:?}")))
+                                .xsmall()
+                                .label(f.label());
+                            let b = if opts.xdcam_format == f {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.xdcam_format = f;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "XDCAM Audio Tracks",
+                    XdcamAudioChannels::ALL
+                        .iter()
+                        .copied()
+                        .map(|ch| {
+                            let b = Button::new(SharedString::from(format!("sp-xda-{ch:?}")))
+                                .xsmall()
+                                .label(ch.label());
+                            let b = if opts.xdcam_audio_channels == ch {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.xdcam_audio_channels = ch;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "AV2 Container",
+                    Av2Container::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let b = Button::new(SharedString::from(format!("sp-av2c-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let b = if opts.av2.container == c {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.av2.container = c;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "AV2 Bit Depth",
+                    Av2BitDepth::ALL
+                        .iter()
+                        .copied()
+                        .map(|d| {
+                            let b = Button::new(SharedString::from(format!("sp-av2d-{d:?}")))
+                                .xsmall()
+                                .label(d.label());
+                            let b = if opts.av2.bit_depth == d {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.av2.bit_depth = d;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "AV2 Rate Control",
+                    Av2RateControl::ALL
+                        .iter()
+                        .copied()
+                        .map(|rc| {
+                            let b = Button::new(SharedString::from(format!("sp-av2rc-{rc:?}")))
+                                .xsmall()
+                                .label(rc.label());
+                            let b = if opts.av2.rate_control == rc {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.av2.rate_control = rc;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "AV2 Audio Codec",
+                    Av2AudioCodec::ALL
+                        .iter()
+                        .copied()
+                        .map(|ac| {
+                            let b = Button::new(SharedString::from(format!("sp-av2a-{ac:?}")))
+                                .xsmall()
+                                .label(ac.label());
+                            let b = if opts.av2.audio_codec == ac {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.av2.audio_codec = ac;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -3428,6 +3722,7 @@ impl SettingsView {
             .child(delivery_card)
             .child(loudness_card)
             .child(broadcast_edit_card)
+            .child(extended_codecs_card)
             .child(cinema_misc_card)
             .child(group_defaults_card)
             .into_any_element()
