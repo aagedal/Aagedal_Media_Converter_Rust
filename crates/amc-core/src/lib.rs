@@ -51,9 +51,11 @@ pub use av2::{
     Av2AudioCodec, Av2BitDepth, Av2CommandPlan, Av2Container, Av2RateControl, Av2SegmentCommand,
     Av2SegmentPlan, Av2Settings, Av2SourceGeometry, Av2TrimPlan, IvfConcatResult, IvfError,
     IvfFrameRecord, IvfHeader, MatroskaAudioFrame, MatroskaAudioTrack, MatroskaAudioTrackInfo,
-    MatroskaMetadata, MatroskaMuxError, MatroskaVideoFrame, MatroskaVideoTrack, build_av2_command,
-    build_av2_segment_plan, concatenate_ivf_segments, parse_ivf_header, parse_ivf_header_file,
-    scan_ivf_frame_records, write_matroska_from_frames, write_matroska_from_ivf,
+    MatroskaColorMetadata, MatroskaMetadata, MatroskaMuxError, MatroskaVideoFrame,
+    MatroskaVideoTrack, build_av2_command, build_av2_segment_plan,
+    build_av2_waveform_avmenc_args, concatenate_ivf_segments, detect_ivf_keyframe_indices,
+    parse_ivf_header, parse_ivf_header_file, scan_ivf_frame_records, write_matroska_from_frames,
+    write_matroska_from_ivf,
 };
 pub use av2_audio::{
     AacAdtsTrack, Av2MemoryPressure, Av2MemorySnapshot, OggOpusTrack, Sha256Hasher,
@@ -72,14 +74,15 @@ pub use capture::{
     ScheduledCaptureQueue, generate_capture_output_path, generate_screenshot_output_path,
 };
 pub use cinema::{
-    DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfProfile,
-    Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_assetmap_xml_with_issuer,
-    build_cpl_xml, build_cpl_xml_with_metadata, build_pkl_xml, build_pkl_xml_with_metadata,
-    build_volindex_xml, detect_image_sequence, sha1_base64,
+    DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfCplParams,
+    ImfProfile, Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_assetmap_xml_with_issuer,
+    build_cpl_xml, build_cpl_xml_with_metadata, build_imf_cpl_xml, build_pkl_xml,
+    build_pkl_xml_with_metadata, build_volindex_xml, detect_image_sequence, sha1_base64,
 };
 pub use cinema_validate::{
     DcpCompositionSummary, DcpValidationIssue, DcpValidationReport, DcpValidationSeverity,
-    ImfPackageSummary, ImfTrackSummary, parse_imf_package, validate_dcp_directory,
+    ImfPackageSummary, ImfTrackSummary, ImfValidationReport, parse_imf_package,
+    validate_dcp_directory, validate_imf_package,
 };
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
@@ -116,10 +119,11 @@ pub use history::{
 };
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
-    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport, SilenceInterval,
-    VideoQualityMetrics, parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr,
-    parse_ssim_stderr, parse_ssimulacra2_score, parse_vmaf_stderr, parse_xpsnr_stderr,
-    suggest_non_silent_trim, summarize_ssimulacra2_scores,
+    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport,
+    PlaybackLoudnessMeter, PlaybackLoudnessSnapshot, SilenceInterval, VideoQualityMetrics,
+    parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr, parse_ssim_stderr,
+    parse_ssimulacra2_score, parse_vmaf_stderr, parse_xpsnr_stderr, suggest_non_silent_trim,
+    summarize_ssimulacra2_scores,
 };
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
@@ -137,7 +141,7 @@ pub use amc_metadata::{
 pub use metadata::{
     AttachmentStream, AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo,
     MediaMetadata, MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate,
-    format_bytes, format_duration, format_timecode,
+    format_bytes, format_duration, format_timecode, pixel_format_has_alpha,
 };
 pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, render_metadata_plain_text, render_metadata_report_html,
@@ -151,6 +155,7 @@ pub use mxf_broadcast::{
 pub use subtitles::{
     SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnStyle, SubtitleMappingPlan,
     SubtitleMode, SubtitleSrtMethod, SubtitleSrtOwnershipEntry, SubtitleSrtOwnershipLedger,
+    is_bitmap_subtitle_codec,
 };
 pub use transcription::{
     SpeakerSegment, SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat,
@@ -166,12 +171,13 @@ pub use upload::{
     discover_sidecar_files, discover_sidecar_files_filtered, parse_filezilla_sitemanager_xml,
 };
 pub use preset::{
-    AnimatedStillFormat, AudioBitrate, AudioOnlyFormat, CineFormProfile, CineFormQuality,
-    CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot,
-    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, MxfWrapperMode,
-    PresetOptions, ProResProfile, ProxyCodec, ProxyResolutionLimit, StreamCopyContainer,
-    TvFramerateMode, TvResolutionLimit, Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor,
-    WaveformResolution, WaveformStyle, XdcamAudioChannels, XdcamFormat, parse_shell_args,
+    AnimatedStillFormat, AnimatedStillOptions, AudioBitrate, AudioOnlyFormat, CineFormProfile,
+    CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit,
+    CustomPresetSlot, DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel,
+    MxfWrapperMode, PresetOptions, ProResProfile, ProxyCodec, ProxyResolutionLimit,
+    StreamCopyContainer, TvFramerateMode, TvResolutionLimit, Vp9BitDepth, Vp9Container, Vp9Speed,
+    WaveformColor, WaveformResolution, WaveformStyle, XdcamAudioChannels, XdcamFormat,
+    parse_preset_name, parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{ConversionStatus, FollowUpStatus, QueueItem, QueueItemId, QueueState};
@@ -180,9 +186,10 @@ pub use screenshot::{
     ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
 };
 pub use settings::{
-    AppSettings, CommentSettings, McpClientKind, OutputDestinationSettings, OutputSubfolderMode,
-    PackageMetadataSettings, PostConversionSettings, PreviewCacheCleanupPolicy,
-    SettingsSyncOutcome, YtDlpCookieSource, YtDlpQuality, atomic_write_string, default_capture_dir,
+    AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentSettings, McpClientKind,
+    OutputDestinationSettings, OutputSubfolderMode, PackageMetadataSettings,
+    PostConversionSettings, PreviewCacheCleanupPolicy, SettingsSyncOutcome, YtDlpCookieSource,
+    YtDlpQuality, atomic_write_string, default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,

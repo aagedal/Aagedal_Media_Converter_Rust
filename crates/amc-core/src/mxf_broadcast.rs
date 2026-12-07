@@ -292,11 +292,13 @@ pub fn compute_mxf_temporal_offsets(presentation_times: &[i64]) -> Option<Vec<i8
 /// `0..offsets.len()`.
 pub fn write_mxf_index_temporal_offsets(path: &Path, offsets: &[i8]) -> std::io::Result<bool> {
     const UL_PREFIX: [u8; 4] = [0x06, 0x0E, 0x2B, 0x34];
-    const INDEX_TABLE_SEGMENT_KEY: [u8; 16] = [
-        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x10, 0x01,
-        0x00,
-    ];
     const MAX_SEGMENT_LEN: u64 = 64 * 1024 * 1024;
+    let is_index_table_segment = |key: &[u8]| -> bool {
+        key.len() >= 16
+            && key[0..7] == [0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01]
+            && (0x01..=0x0D).contains(&key[7])
+            && key[8..16] == [0x0D, 0x01, 0x02, 0x01, 0x01, 0x10, 0x01, 0x00]
+    };
 
     if offsets.is_empty() {
         return Ok(false);
@@ -306,7 +308,17 @@ pub fn write_mxf_index_temporal_offsets(path: &Path, offsets: &[i8]) -> std::io:
     let file_size = file.metadata()?.len();
     let mut entry_offsets: std::collections::HashMap<usize, Vec<u64>> =
         std::collections::HashMap::new();
+    // Skip optional SMPTE ST 377-1 run-in up to 64 KiB
     let mut offset = 0u64;
+    let probe_len = file_size.min(64 * 1024) as usize;
+    if probe_len >= 16 {
+        let mut probe = vec![0u8; probe_len];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut probe)?;
+        if let Some(pos) = probe.windows(4).position(|w| w == UL_PREFIX) {
+            offset = pos as u64;
+        }
+    }
     let mut head = [0u8; 25];
 
     while offset + 17 <= file_size {
@@ -335,7 +347,7 @@ pub fn write_mxf_index_temporal_offsets(path: &Path, offsets: &[i8]) -> std::io:
             return Ok(false);
         }
 
-        if head[..16] == INDEX_TABLE_SEGMENT_KEY {
+        if is_index_table_segment(&head[..16]) {
             if length > MAX_SEGMENT_LEN {
                 return Ok(false);
             }

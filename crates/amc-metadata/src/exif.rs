@@ -30,13 +30,57 @@ impl ExifData {
         self.make.is_none()
             && self.model.is_none()
             && self.software.is_none()
+            && self.artist.is_none()
+            && self.copyright.is_none()
+            && self.date_time.is_none()
             && self.date_time_original.is_none()
+            && self.orientation.is_none()
             && self.iso.is_none()
+            && self.exposure_time.is_none()
             && self.f_number.is_none()
             && self.focal_length_mm.is_none()
+            && self.focal_length_35mm.is_none()
+            && self.lens_make.is_none()
             && self.lens_model.is_none()
             && self.gps_latitude.is_none()
+            && self.gps_longitude.is_none()
+            && self.gps_altitude.is_none()
     }
+}
+
+/// Extracts an embedded XMP packet stored in TIFF IFD0 tag `0x02BC` (700).
+pub fn extract_xmp_from_tiff(raw: &[u8]) -> Option<crate::xmp::XmpData> {
+    let tiff = raw.strip_prefix(b"Exif\0\0").unwrap_or(raw);
+    if tiff.len() < 8 {
+        return None;
+    }
+    let endian = match &tiff[0..2] {
+        b"II" => Endianness::Little,
+        b"MM" => Endianness::Big,
+        _ => return None,
+    };
+    let mut reader = BinaryReader::with_endian(tiff, endian);
+    reader.skip(2).ok()?;
+    if reader.read_u16().ok()? != 42 {
+        return None;
+    }
+    let ifd0_offset = reader.read_u32().ok()? as usize;
+    for entry in parse_ifd(tiff, endian, ifd0_offset) {
+        if entry.tag == 0x02BC && entry.count > 0 && entry.count <= 8 * 1024 * 1024 {
+            let offset = match endian {
+                Endianness::Little => u32::from_le_bytes(entry.value_bytes) as usize,
+                Endianness::Big => u32::from_be_bytes(entry.value_bytes) as usize,
+            };
+            let len = entry.count as usize;
+            if let Some(slice) = tiff.get(offset..offset.saturating_add(len)) {
+                let xml = String::from_utf8_lossy(slice);
+                if let Ok(xmp) = crate::xmp::parse_xmp(&xml) {
+                    return Some(xmp);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parses a TIFF/EXIF byte block (starting either with `Exif\0\0` or directly with `II`/`MM`).

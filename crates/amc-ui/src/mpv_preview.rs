@@ -1,11 +1,13 @@
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, CropAspectPreset, CropRect,
-    KeyframeIndex, METER_FLOOR_DB, MediaAdjustments, QueueItemId, SPECTRUM_BANDS, ShortcutCommand,
-    ShortcutMap, ShortcutScope, TrimPlan, db_to_meter_fraction, format_duration, format_timecode,
+    KeyframeIndex, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot, QueueItemId,
+    SPECTRUM_BANDS, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, db_to_meter_fraction,
+    format_duration, format_timecode,
 };
 use amc_media::{
-    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track, extract_audio_spectrum_track,
-    extract_filmstrip_png, extract_waveform_png, probe_keyframes,
+    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track_with_channels,
+    extract_audio_spectrum_track, extract_filmstrip_png, extract_playback_lufs_timeline,
+    extract_waveform_png, probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
@@ -192,6 +194,9 @@ pub(crate) fn render_stereo_audio_meter(
 
 /// Converts an RGBA8 `MpvFrame` into a GPUI `RenderImage` ready to paint via `img(...)`.
 pub fn mpv_frame_to_render_image(mut frame: MpvFrame) -> Option<Arc<RenderImage>> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
     for px in frame.rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // RGBA -> BGRA for GPUI RenderImage
     }
@@ -217,7 +222,9 @@ pub struct MpvPreviewView {
     waveform: Option<Arc<RenderImage>>,
     audio_meter: Option<AudioMeterTrack>,
     audio_spectrum: Option<AudioSpectrumTrack>,
+    session_lufs: Option<Vec<PlaybackLoudnessSnapshot>>,
     show_spectrum: bool,
+    show_session_lufs: bool,
     keyframes: KeyframeIndex,
     shortcuts: ShortcutMap,
     muted: bool,
@@ -260,7 +267,9 @@ impl MpvPreviewView {
             waveform: None,
             audio_meter: None,
             audio_spectrum: None,
+            session_lufs: None,
             show_spectrum: false,
+            show_session_lufs: false,
             keyframes: KeyframeIndex::default(),
             shortcuts: ShortcutMap::default(),
             muted: false,
@@ -352,6 +361,7 @@ impl MpvPreviewView {
         self.waveform = None;
         self.audio_meter = None;
         self.audio_spectrum = None;
+        self.session_lufs = None;
         self.keyframes = KeyframeIndex::default();
         self.peak_hold_l_db = METER_FLOOR_DB;
         self.peak_hold_r_db = METER_FLOOR_DB;
@@ -424,10 +434,15 @@ impl MpvPreviewView {
             let clip_meter = path.to_path_buf();
             let ffmpeg_spec = ffmpeg.clone();
             let clip_spec = path.to_path_buf();
+            let ffmpeg_lufs = ffmpeg.clone();
+            let clip_lufs = path.to_path_buf();
             cx.spawn(async move |this, cx| {
                 let track = cx
                     .background_executor()
-                    .spawn(async move { extract_audio_meter_track(&ffmpeg, &clip_meter, 50).ok() })
+                    .spawn(async move {
+                        extract_audio_meter_track_with_channels(&ffmpeg, &clip_meter, Some(2), 50)
+                            .ok()
+                    })
                     .await;
 
                 if let Some(meter) = track {
@@ -454,6 +469,25 @@ impl MpvPreviewView {
                     let _ = this.update(cx, |view, cx| {
                         if view.active_item_id == Some(item_id) {
                             view.audio_spectrum = Some(spectrum);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            cx.spawn(async move |this, cx| {
+                let lufs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_playback_lufs_timeline(&ffmpeg_lufs, &clip_lufs, Some(2)).ok()
+                    })
+                    .await;
+
+                if let Some(timeline) = lufs {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.active_item_id == Some(item_id) {
+                            view.session_lufs = Some(timeline);
                             cx.notify();
                         }
                     });
@@ -509,12 +543,14 @@ impl MpvPreviewView {
             let _ = guard.stop();
         }
         self.active_item_id = None;
+        self.loaded_file = None;
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
         self.keyframes = KeyframeIndex::default();
         self.audio_meter = None;
         self.audio_spectrum = None;
+        self.session_lufs = None;
         self.trim = TrimPlan::default();
         self.crop = None;
         self.state = MpvState::default();
@@ -1164,23 +1200,79 @@ impl Render for MpvPreviewView {
                     theme.border,
                     theme.muted_foreground,
                 );
-                if has_spectrum {
+                let lufs_badge = if self.show_session_lufs {
+                    self.session_lufs.as_ref().and_then(|tl| {
+                        let idx = ((self.state.position.max(0.0) * 10.0).floor() as usize)
+                            .min(tl.len().saturating_sub(1));
+                        tl.get(idx).map(|snap| {
+                            let fmt_v = |v: Option<f64>| {
+                                v.map(|x| format!("{x:.1}"))
+                                    .unwrap_or_else(|| "-∞".to_string())
+                            };
+                            format!(
+                                "Session LUFS · M {} · S {} · I {}",
+                                fmt_v(snap.momentary_lufs),
+                                fmt_v(snap.short_term_lufs),
+                                fmt_v(snap.integrated_lufs)
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+                let has_lufs = self.session_lufs.is_some();
+                if has_spectrum || has_lufs {
                     div()
                         .w_full()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap_1()
-                        .child(div().flex_1().min_w_0().child(vu))
                         .child(
-                            Button::new("mpv-viz-to-fft")
-                                .ghost()
-                                .xsmall()
-                                .label("FFT")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_spectrum = true;
-                                    cx.notify();
-                                })),
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_1().min_w_0().child(vu))
+                                .when(has_lufs, |el| {
+                                    let active = self.show_session_lufs;
+                                    let btn = Button::new("mpv-viz-lufs")
+                                        .xsmall()
+                                        .label("LUFS");
+                                    let btn = if active { btn.primary() } else { btn.ghost() };
+                                    el.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_session_lufs = !this.show_session_lufs;
+                                        cx.notify();
+                                    })))
+                                })
+                                .when(has_spectrum, |el| {
+                                    el.child(
+                                        Button::new("mpv-viz-to-fft")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("FFT")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_spectrum = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         )
+                        .when_some(lufs_badge, |el, badge| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x0d0e11))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(rgb(0x38bdf8))
+                                    .child(badge),
+                            )
+                        })
                         .into_any_element()
                 } else {
                     vu
@@ -1787,5 +1879,39 @@ impl Render for MpvPreviewView {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn timeline_layer_cycles_through_all_modes() {
+        assert_eq!(TimelineLayer::Both.next(), TimelineLayer::Waveform);
+        assert_eq!(TimelineLayer::Waveform.next(), TimelineLayer::Filmstrip);
+        assert_eq!(TimelineLayer::Filmstrip.next(), TimelineLayer::Both);
+        assert_eq!(TimelineLayer::Both.label(), "Strip+Wave");
+        assert_eq!(TimelineLayer::Waveform.label(), "Wave");
+        assert_eq!(TimelineLayer::Filmstrip.label(), "Strip");
+    }
+
+    #[::core::prelude::v1::test]
+    fn mpv_frame_to_render_image_rejects_empty_and_accepts_valid_rgba() {
+        let bad = MpvFrame {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+        assert!(mpv_frame_to_render_image(bad).is_none());
+
+        let good = MpvFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        };
+        assert!(mpv_frame_to_render_image(good).is_some());
     }
 }

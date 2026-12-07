@@ -338,7 +338,6 @@ impl ExportPreset {
 pub enum HardwareAccel {
     #[default]
     Software,
-    #[cfg(target_os = "macos")]
     VideoToolbox,
     Vaapi,
     Nvenc,
@@ -357,10 +356,28 @@ impl HardwareAccel {
         }
     }
 
+    /// Resolves this preference to a hardware accelerator supported on the current OS,
+    /// falling back to `Software` when a cross-machine synced config targets another OS.
+    pub fn effective_for_current_platform(self) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Self::VideoToolbox | Self::Software => self,
+                Self::Vaapi | Self::Nvenc => Self::Software,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                Self::Software | Self::Vaapi | Self::Nvenc => self,
+                Self::VideoToolbox => Self::Software,
+            }
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Software => "Software (CPU)",
-            #[cfg(target_os = "macos")]
             Self::VideoToolbox => "VideoToolbox",
             Self::Vaapi => "VA-API",
             Self::Nvenc => "NVENC",
@@ -894,6 +911,35 @@ pub enum AnimatedStillFormat {
     Gif,
     Apng,
     Webp,
+}
+
+/// Fine-grained animated still export controls shared across GIF, animated WebP (`libwebp_anim`),
+/// APNG, and animated AVIF.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimatedStillOptions {
+    /// Target frame rate (`0` keeps source frame rate for non-GIF formats; default `15` fps).
+    pub fps: u32,
+    /// Encoder quality (`0..=100` for WebP; mapped to CRF for AVIF; default `75`).
+    pub quality: u32,
+    /// Enable lossless mode for animated WebP (`-lossless 1`).
+    pub lossless: bool,
+    /// Loop count (`0` = infinite loop).
+    pub loop_count: u32,
+    /// Maximum short-edge dimension in pixels (`0` = source resolution; default `900`, GIF default `480`).
+    pub max_dimension: u32,
+}
+
+impl Default for AnimatedStillOptions {
+    fn default() -> Self {
+        Self {
+            fps: 15,
+            quality: 75,
+            lossless: false,
+            loop_count: 0,
+            max_dimension: 900,
+        }
+    }
 }
 
 impl AnimatedStillFormat {
@@ -1529,6 +1575,7 @@ impl XdcamAudioChannels {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PresetOptions {
     pub hardware_accel: HardwareAccel,
     pub container: CodecContainer,
@@ -1563,6 +1610,8 @@ pub struct PresetOptions {
     pub stream_copy_container: StreamCopyContainer,
     pub audio_only_format: AudioOnlyFormat,
     pub animated_still_format: AnimatedStillFormat,
+    #[serde(default)]
+    pub animated_still: AnimatedStillOptions,
     pub preserve_metadata: bool,
     #[serde(default = "CustomPresetSlot::defaults")]
     pub custom_slots: Vec<CustomPresetSlot>,
@@ -1601,6 +1650,85 @@ impl PresetOptions {
             self.custom_slots.push(defaults[idx].clone());
         }
     }
+
+    /// Returns a human-readable resolution tag (e.g. `"1080p"`, `"4K"`) for the active preset's
+    /// configured resolution limit, for use in `{resolution}` filename templates.
+    pub fn effective_resolution_label(&self, preset: ExportPreset) -> Option<String> {
+        match preset {
+            ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 | ExportPreset::Vp9 => {
+                self.resolution_limit
+                    .max_short_edge()
+                    .map(|h| format!("{h}p"))
+            }
+            ExportPreset::Av2 => self
+                .av2
+                .resolution_limit
+                .max_short_edge()
+                .map(|h| format!("{h}p")),
+            ExportPreset::Proxy => self
+                .proxy_resolution
+                .max_short_edge()
+                .map(|h| format!("{h}p")),
+            ExportPreset::TvHevc | ExportPreset::TvAvcIntra => self
+                .tv_resolution
+                .dimensions()
+                .map(|(_, h)| format!("{h}p")),
+            ExportPreset::XdcamHd422 => Some(self.xdcam_format.label().to_string()),
+            ExportPreset::WaveformVideo => {
+                let (_, h) = self.waveform_resolution.dimensions();
+                Some(format!("{h}p"))
+            }
+            ExportPreset::Dcp => Some(self.dcp_resolution.label().to_string()),
+            ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound => Some("1080p".to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves a user-supplied preset name, alias, file suffix, or custom slot label into an
+/// `ExportPreset`. Shared across CLI (`amc-app`), MCP (`amc-mcp`), and UI.
+pub fn parse_preset_name(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = trimmed.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    for &p in ExportPreset::ALL {
+        let disp = p
+            .display_name()
+            .to_ascii_lowercase()
+            .replace([' ', '-', '_'], "");
+        let resolved = p
+            .resolved_display_name(options)
+            .to_ascii_lowercase()
+            .replace([' ', '-', '_'], "");
+        let dbg = format!("{p:?}").to_ascii_lowercase();
+        let suffix = p
+            .file_suffix(options)
+            .trim_start_matches('_')
+            .to_ascii_lowercase()
+            .replace([' ', '-', '_'], "");
+        if norm == disp || norm == resolved || norm == dbg || (!suffix.is_empty() && norm == suffix)
+        {
+            return Some(p);
+        }
+    }
+    match norm.as_str() {
+        "hevc" | "x265" | "h.265" => Some(ExportPreset::H265),
+        "x264" | "h.264" | "avc" => Some(ExportPreset::H264),
+        "copy" | "remux" | "streamcopy" => Some(ExportPreset::StreamCopy),
+        "audio" | "audioonly" => Some(ExportPreset::AudioOnly),
+        "loop" | "videoloop" => Some(ExportPreset::VideoLoop),
+        "loopaudio" | "loopsound" | "videoloopwithsound" => Some(ExportPreset::VideoLoopWithSound),
+        "ffv1" | "lossless" => Some(ExportPreset::LosslessFfv1),
+        "tv" | "tvhevc" => Some(ExportPreset::TvHevc),
+        "avcintra" | "tvavcintra" => Some(ExportPreset::TvAvcIntra),
+        "xdcam" | "xdcamhd" | "xdcamhd422" => Some(ExportPreset::XdcamHd422),
+        "gif" | "webp" | "avif" | "apng" | "animatedstill" => Some(ExportPreset::AnimatedStill),
+        "waveform" | "waveformvideo" => Some(ExportPreset::WaveformVideo),
+        "sequence" | "imagesequence" | "imgseq" => Some(ExportPreset::ImageSequence),
+        _ => None,
+    }
 }
 
 impl Default for PresetOptions {
@@ -1631,6 +1759,7 @@ impl Default for PresetOptions {
             stream_copy_container: StreamCopyContainer::KeepCurrent,
             audio_only_format: AudioOnlyFormat::Wav,
             animated_still_format: AnimatedStillFormat::Gif,
+            animated_still: AnimatedStillOptions::default(),
             preserve_metadata: true,
             custom_slots: CustomPresetSlot::defaults(),
             loudness: LoudnessConfig::default(),

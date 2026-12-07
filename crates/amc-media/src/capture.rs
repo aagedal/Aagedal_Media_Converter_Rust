@@ -584,12 +584,16 @@ impl ScreenCaptureSession {
         if self.child.try_wait()?.is_none() {
             #[cfg(unix)]
             {
-                let pid = self.child.id().to_string();
-                let _ = Command::new("kill")
-                    .args(["-INT", &pid])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let pid = self.child.id();
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    unsafe extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    const SIGINT: i32 = 2;
+                    unsafe {
+                        let _ = kill(pid as i32, SIGINT);
+                    }
+                }
             }
             #[cfg(not(unix))]
             {

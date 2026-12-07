@@ -340,7 +340,18 @@ pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
         ));
     };
 
-    let footer_offset = scan_partition_metadata(&mut file, header_pos, file_len, &mut meta)?;
+    let mut seen_picture_uids: Vec<[u8; 16]> = Vec::new();
+    let mut seen_sound_uids: Vec<[u8; 16]> = Vec::new();
+
+    let footer_offset = scan_partition_metadata(
+        &mut file,
+        header_pos,
+        file_len,
+        &mut meta,
+        &mut seen_picture_uids,
+        &mut seen_sound_uids,
+        false,
+    )?;
 
     // If Header Partition was open/incomplete (missing duration or descriptors) and FooterPartition
     // points further into the file, jump straight to FooterPartition without reading body essence.
@@ -352,7 +363,15 @@ pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
     {
         let footer_abs = header_pos.saturating_add(footer_rel);
         if footer_abs > header_pos && footer_abs < file_len {
-            let _ = scan_partition_metadata(&mut file, footer_abs, file_len, &mut meta);
+            let _ = scan_partition_metadata(
+                &mut file,
+                footer_abs,
+                file_len,
+                &mut meta,
+                &mut seen_picture_uids,
+                &mut seen_sound_uids,
+                true,
+            );
         }
     }
 
@@ -391,6 +410,9 @@ fn scan_partition_metadata(
     start_offset: u64,
     file_len: u64,
     meta: &mut MxfMetadata,
+    seen_picture_uids: &mut Vec<[u8; 16]>,
+    seen_sound_uids: &mut Vec<[u8; 16]>,
+    is_secondary_partition: bool,
 ) -> Result<Option<u64>> {
     let mut pos = start_offset;
     let scan_end = start_offset
@@ -450,13 +472,23 @@ fn scan_partition_metadata(
                 let payload = read_bytes(file, val_pos, val_len as usize)?;
                 match class_lo {
                     // Picture descriptors: GenericPicture(0x27), CDCI(0x28), RGBA(0x29), MPEGVideo(0x51)
-                    0x27 | 0x28 | 0x29 | 0x51 => parse_picture_descriptor(&payload, meta),
+                    0x27 | 0x28 | 0x29 | 0x51 => parse_picture_descriptor(
+                        &payload,
+                        meta,
+                        seen_picture_uids,
+                        is_secondary_partition,
+                    ),
                     // Sound descriptors: GenericSound(0x42), AES3(0x47), WaveAudio(0x48)
-                    0x42 | 0x47 | 0x48 => parse_sound_descriptor(&payload, meta),
+                    0x42 | 0x47 | 0x48 => parse_sound_descriptor(
+                        &payload,
+                        meta,
+                        seen_sound_uids,
+                        is_secondary_partition,
+                    ),
                     // Timecode Component (0x14)
                     0x14 => parse_timecode_component(&payload, meta),
-                    // MCA Audio Labels: AudioChannelLabel(0x6A), SoundfieldGroup(0x6B), GroupOfSoundfield(0x6C)
-                    0x6A..=0x6C => parse_mca_label(&payload, meta),
+                    // MCA Audio Labels: AudioChannelLabel(0x6A/0x6B), SoundfieldGroup(0x6C), GroupOfSoundfield(0x6D)
+                    0x6A..=0x6D => parse_mca_label(&payload, meta),
                     _ => {}
                 }
             }
@@ -544,8 +576,14 @@ fn iter_local_tags(data: &[u8]) -> Vec<(u16, &[u8])> {
     out
 }
 
-fn parse_picture_descriptor(data: &[u8], meta: &mut MxfMetadata) {
+fn parse_picture_descriptor(
+    data: &[u8],
+    meta: &mut MxfMetadata,
+    seen_uids: &mut Vec<[u8; 16]>,
+    is_secondary_partition: bool,
+) {
     let mut track = NativeVideoTrack::default();
+    let mut instance_uid: Option<[u8; 16]> = None;
     let mut sample_rate: Option<(u32, u32)> = None;
     let mut container_duration: Option<u64> = None;
     let mut stored_w: Option<u32> = None;
@@ -557,6 +595,11 @@ fn parse_picture_descriptor(data: &[u8], meta: &mut MxfMetadata) {
 
     for (tag, val) in iter_local_tags(data) {
         match tag {
+            0x3C0A if val.len() == 16 => {
+                let mut uid = [0u8; 16];
+                uid.copy_from_slice(val);
+                instance_uid = Some(uid);
+            }
             0x3001 if val.len() == 8 => {
                 let num = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
                 let den = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
@@ -660,8 +703,19 @@ fn parse_picture_descriptor(data: &[u8], meta: &mut MxfMetadata) {
     }
 
     if !track.codec.is_empty() || track.width.is_some() {
-        // Avoid duplicating identical tracks when scanning both Header and Footer partitions.
-        if let Some(existing) = meta.video_tracks.first_mut() {
+        // Deduplicate by InstanceUID (0x3C0A) when present, or merge across Header/Footer
+        // partitions when no InstanceUID was written.
+        let existing_idx = if let Some(uid) = instance_uid {
+            seen_uids.iter().position(|u| *u == uid)
+        } else if is_secondary_partition && !meta.video_tracks.is_empty() {
+            Some(0)
+        } else {
+            None
+        };
+
+        if let Some(idx) = existing_idx
+            && let Some(existing) = meta.video_tracks.get_mut(idx)
+        {
             if existing.codec.is_empty() && !track.codec.is_empty() {
                 existing.codec = track.codec;
             }
@@ -687,19 +741,40 @@ fn parse_picture_descriptor(data: &[u8], meta: &mut MxfMetadata) {
             if existing.has_alpha.is_none() {
                 existing.has_alpha = track.has_alpha;
             }
+            if existing.color_primaries.is_none() {
+                existing.color_primaries = track.color_primaries;
+            }
+            if existing.color_transfer.is_none() {
+                existing.color_transfer = track.color_transfer;
+            }
+            if existing.color_matrix.is_none() {
+                existing.color_matrix = track.color_matrix;
+            }
         } else {
+            seen_uids.push(instance_uid.unwrap_or([0u8; 16]));
             meta.video_tracks.push(track);
         }
     }
 }
 
-fn parse_sound_descriptor(data: &[u8], meta: &mut MxfMetadata) {
+fn parse_sound_descriptor(
+    data: &[u8],
+    meta: &mut MxfMetadata,
+    seen_uids: &mut Vec<[u8; 16]>,
+    is_secondary_partition: bool,
+) {
     let mut track = NativeAudioTrack::default();
+    let mut instance_uid: Option<[u8; 16]> = None;
     let mut sample_rate: Option<(u32, u32)> = None;
     let mut container_duration: Option<u64> = None;
 
     for (tag, val) in iter_local_tags(data) {
         match tag {
+            0x3C0A if val.len() == 16 => {
+                let mut uid = [0u8; 16];
+                uid.copy_from_slice(val);
+                instance_uid = Some(uid);
+            }
             0x3001 if val.len() == 8 => {
                 let num = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
                 let den = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
@@ -758,14 +833,24 @@ fn parse_sound_descriptor(data: &[u8], meta: &mut MxfMetadata) {
     }
 
     if !track.codec.is_empty() || track.channels.is_some() {
-        // Deduplicate sound descriptors when scanning both open Header and Footer partitions:
-        // if an existing track already matches on codec/channels/sample_rate, merge missing fields.
-        if let Some(existing) = meta.audio_tracks.iter_mut().find(|t| {
-            t.codec == track.codec
-                && t.channels == track.channels
-                && t.sample_rate == track.sample_rate
-                && t.bit_depth == track.bit_depth
-        }) {
+        // Deduplicate by InstanceUID (0x3C0A) across Header and Footer partitions, while
+        // preserving distinct mono/stereo tracks within the same partition (e.g., 8-track PCM).
+        let existing_idx = if let Some(uid) = instance_uid {
+            seen_uids.iter().position(|u| *u == uid)
+        } else if is_secondary_partition {
+            meta.audio_tracks.iter().position(|t| {
+                t.codec == track.codec
+                    && t.channels == track.channels
+                    && t.sample_rate == track.sample_rate
+                    && t.bit_depth == track.bit_depth
+            })
+        } else {
+            None
+        };
+
+        if let Some(idx) = existing_idx
+            && let Some(existing) = meta.audio_tracks.get_mut(idx)
+        {
             if existing.codec.is_empty() {
                 existing.codec = track.codec;
             }
@@ -779,6 +864,7 @@ fn parse_sound_descriptor(data: &[u8], meta: &mut MxfMetadata) {
                 existing.bit_depth = track.bit_depth;
             }
         } else {
+            seen_uids.push(instance_uid.unwrap_or([0u8; 16]));
             meta.audio_tracks.push(track);
         }
     }
@@ -886,42 +972,63 @@ fn decode_utf16be_or_ascii(bytes: &[u8]) -> String {
 }
 
 fn mxf_primaries_ul_name(ul: &[u8]) -> Option<&'static str> {
-    if ul.len() < 16 {
+    // SMPTE RP 224 Color Primaries UL: 060e2b34.040101xx.04010101.03<enum>0000
+    if ul.len() < 16
+        || ul[0..6] != [0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01]
+        || ul[8..13] != [0x04, 0x01, 0x01, 0x01, 0x03]
+    {
         return None;
     }
-    match ul[14] {
-        0x01 => Some("bt709"),
-        0x04 => Some("bt470bg"),
-        0x06 => Some("bt2020"),
-        0x07 => Some("smpte428"),
+    match ul[13] {
+        0x01 => Some("smpte170m"),
+        0x02 => Some("bt470bg"),
+        0x03 => Some("bt709"),
+        0x04 => Some("bt2020"),
+        0x05 => Some("smpte428"),
+        0x06 => Some("smpte431"),
+        0x07 => Some("smpte432"),
         _ => None,
     }
 }
 
 fn mxf_transfer_ul_name(ul: &[u8]) -> Option<&'static str> {
-    if ul.len() < 16 {
+    // SMPTE RP 224 Transfer Characteristic UL: 060e2b34.040101xx.04010101.01<enum>0000
+    if ul.len() < 16
+        || ul[0..6] != [0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01]
+        || ul[8..13] != [0x04, 0x01, 0x01, 0x01, 0x01]
+    {
         return None;
     }
-    match ul[14] {
-        0x01 => Some("bt709"),
-        0x02 => Some("gamma22"),
-        0x04 => Some("smpte170m"),
-        0x05 => Some("linear"),
-        0x06 => Some("bt2020-10"),
-        0x08 => Some("smpte2084"),
+    match ul[13] {
+        0x01 => Some("gamma22"),
+        0x02 => Some("bt709"),
+        0x03 => Some("smpte240m"),
+        0x06 => Some("linear"),
+        0x08 => Some("gamma28"),
+        0x09 => Some("bt2020-10"),
+        0x0A => Some("smpte2084"),
         0x0B => Some("arib-std-b67"),
+        0x0C => Some("iec61966-2-1"),
         _ => None,
     }
 }
 
 fn mxf_matrix_ul_name(ul: &[u8]) -> Option<&'static str> {
-    if ul.len() < 16 {
+    // SMPTE RP 224 Coding Equations (Matrix) UL: 060e2b34.040101xx.04010101.02<enum>0000
+    if ul.len() < 16
+        || ul[0..6] != [0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01]
+        || ul[8..13] != [0x04, 0x01, 0x01, 0x01, 0x02]
+    {
         return None;
     }
-    match ul[14] {
+    match ul[13] {
         0x01 => Some("bt470bg"),
         0x02 => Some("bt709"),
-        0x05 | 0x06 => Some("bt2020nc"),
+        0x03 => Some("smpte240m"),
+        0x04 => Some("ycgco"),
+        0x05 => Some("gbr"),
+        0x06 => Some("bt2020nc"),
+        0x07 => Some("bt2020c"),
         _ => None,
     }
 }
@@ -1151,5 +1258,48 @@ mod tests {
         assert_eq!(format_smpte_timecode(107_892, 30, true), "01:00:00;00");
         // 59.94 DF (base 60): skips 4 frames at 1-minute mark
         assert_eq!(format_smpte_timecode(3600, 60, true), "00:01:00;04");
+    }
+
+    #[test]
+    fn decodes_rp224_colorimetry_ul_byte_13_and_preserves_multi_mono_audio_tracks() {
+        // SMPTE RP 224 BT.2020 primaries, PQ transfer, BT.2020nc matrix (enum in byte 13)
+        let bt2020_prim = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0D, 0x04, 0x01, 0x01, 0x01, 0x03, 0x04,
+            0x00, 0x00,
+        ];
+        let pq_trc = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0D, 0x04, 0x01, 0x01, 0x01, 0x01, 0x0A,
+            0x00, 0x00,
+        ];
+        let bt2020_mat = [
+            0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x0D, 0x04, 0x01, 0x01, 0x01, 0x02, 0x06,
+            0x00, 0x00,
+        ];
+        assert_eq!(mxf_primaries_ul_name(&bt2020_prim), Some("bt2020"));
+        assert_eq!(mxf_transfer_ul_name(&pq_trc), Some("smpte2084"));
+        assert_eq!(mxf_matrix_ul_name(&bt2020_mat), Some("bt2020nc"));
+
+        // Verify 4 distinct mono PCM sound descriptors in the same partition are preserved
+        let mut meta = MxfMetadata::default();
+        let mut seen = Vec::new();
+        for idx in 1u8..=4 {
+            let mut set = Vec::new();
+            let mut uid = [0u8; 16];
+            uid[15] = idx;
+            push_tag(&mut set, 0x3C0A, &uid);
+            push_tag(&mut set, 0x3D03, &[0x00, 0x00, 0xBB, 0x80, 0, 0, 0, 1]);
+            push_tag(&mut set, 0x3D07, &1u32.to_be_bytes());
+            push_tag(&mut set, 0x3D01, &24u32.to_be_bytes());
+            parse_sound_descriptor(&set, &mut meta, &mut seen, false);
+        }
+        assert_eq!(meta.audio_tracks.len(), 4);
+        // Re-scanning the same UID in a footer partition should deduplicate
+        let mut dup = Vec::new();
+        let mut uid1 = [0u8; 16];
+        uid1[15] = 1;
+        push_tag(&mut dup, 0x3C0A, &uid1);
+        push_tag(&mut dup, 0x3D07, &1u32.to_be_bytes());
+        parse_sound_descriptor(&dup, &mut meta, &mut seen, true);
+        assert_eq!(meta.audio_tracks.len(), 4);
     }
 }

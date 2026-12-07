@@ -153,6 +153,254 @@ fn write_smpte_manifests(
     Ok(())
 }
 
+/// Writes SMPTE ST 2067-3 IMF manifests (`CPL_*.xml` with `EssenceDescriptorList` +
+/// `SourceEncoding` + rational `EditRate`, `PKL_*.xml`, `VOLINDEX.xml`, `ASSETMAP.xml`).
+fn write_imf_smpte_manifests(
+    pkg_dir: &Path,
+    config: &ImfConfig,
+    duration_secs: f64,
+    video_mxf: &Path,
+    audio_mxf: Option<&Path>,
+) -> Result<(), ConversionError> {
+    let video_uuid = Uuid::new_v4();
+    let audio_uuid = audio_mxf.map(|_| Uuid::new_v4());
+    let cpl_uuid = Uuid::new_v4();
+    let pkl_uuid = Uuid::new_v4();
+    let map_uuid = Uuid::new_v4();
+
+    let v_meta = amc_metadata::read_mxf_metadata(video_mxf).ok();
+    let v_ess = amc_core::inspect_mxf_essence(video_mxf).ok();
+    let edit_rate = v_meta
+        .as_ref()
+        .and_then(|m| m.edit_rate)
+        .or_else(|| {
+            v_ess.as_ref().and_then(|e| {
+                e.edit_rate.and_then(|(n, d)| {
+                    (n > 0 && d > 0).then_some((n as u32, d as u32))
+                })
+            })
+        })
+        .unwrap_or((24, 1));
+    let fps_f = (edit_rate.0 as f64 / edit_rate.1.max(1) as f64).clamp(1.0, 240.0);
+    let duration_frames: u64 = v_ess
+        .as_ref()
+        .and_then(|e| e.container_duration)
+        .filter(|&d| d > 0)
+        .map(|d| d as u64)
+        .unwrap_or_else(|| ((duration_secs.max(0.1)) * fps_f).round().max(1.0) as u64);
+
+    let v_track = v_meta.as_ref().and_then(|m| m.video_tracks.first());
+    let video_width = v_track
+        .and_then(|v| v.width)
+        .or_else(|| v_ess.as_ref().and_then(|e| e.stored_width))
+        .unwrap_or(1920);
+    let video_height = v_track
+        .and_then(|v| v.height)
+        .or_else(|| v_ess.as_ref().and_then(|e| e.stored_height))
+        .unwrap_or(1080);
+    let video_bit_depth = v_track.and_then(|v| v.bit_depth).unwrap_or(10);
+
+    let (audio_channels, audio_sample_rate, audio_bit_depth) = audio_mxf
+        .and_then(|p| amc_metadata::read_mxf_metadata(p).ok())
+        .and_then(|m| m.audio_tracks.into_iter().next())
+        .map(|a| {
+            (
+                a.channels.unwrap_or(2),
+                a.sample_rate.unwrap_or(48_000),
+                a.bit_depth.unwrap_or(24),
+            )
+        })
+        .unwrap_or((2, 48_000, 24));
+
+    let ann_opt = (!config.annotation.trim().is_empty()).then_some(config.annotation.clone());
+    let cpl_name = format!("CPL_{cpl_uuid}.xml");
+    let cpl_path = pkg_dir.join(&cpl_name);
+    let cpl_xml = amc_core::build_imf_cpl_xml(&amc_core::ImfCplParams {
+        cpl_uuid,
+        title: config.content_title.clone(),
+        content_kind: config.content_kind.clone(),
+        issuer: config.issuer.clone(),
+        annotation: ann_opt.clone(),
+        edit_rate,
+        duration_frames,
+        video_track_uuid: video_uuid,
+        video_width,
+        video_height,
+        video_bit_depth,
+        video_profile: config.profile,
+        audio_track_uuid: audio_uuid,
+        audio_channels,
+        audio_sample_rate,
+        audio_bit_depth,
+    });
+    std::fs::write(&cpl_path, cpl_xml)?;
+
+    let mut assets = vec![hash_file_asset(
+        video_mxf,
+        video_mxf
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video_imf.mxf")
+            .to_string(),
+        "application/mxf",
+        video_uuid,
+        false,
+    )?];
+
+    if let (Some(a_path), Some(a_id)) = (audio_mxf, audio_uuid) {
+        assets.push(hash_file_asset(
+            a_path,
+            a_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audio_imf.mxf")
+                .to_string(),
+            "application/mxf",
+            a_id,
+            false,
+        )?);
+    }
+
+    assets.push(hash_file_asset(
+        &cpl_path,
+        cpl_name,
+        "text/xml",
+        cpl_uuid,
+        false,
+    )?);
+
+    let pkl_name = format!("PKL_{pkl_uuid}.xml");
+    let pkl_path = pkg_dir.join(&pkl_name);
+    std::fs::write(
+        &pkl_path,
+        build_pkl_xml_with_metadata(
+            pkl_uuid,
+            &config.content_title,
+            &config.issuer,
+            ann_opt.as_deref(),
+            &assets,
+        ),
+    )?;
+
+    assets.push(hash_file_asset(
+        &pkl_path,
+        pkl_name,
+        "text/xml",
+        pkl_uuid,
+        true,
+    )?);
+
+    std::fs::write(pkg_dir.join("VOLINDEX.xml"), build_volindex_xml())?;
+    std::fs::write(
+        pkg_dir.join("ASSETMAP.xml"),
+        build_assetmap_xml_with_issuer(map_uuid, &config.issuer, &assets),
+    )?;
+    Ok(())
+}
+
+/// Encodes audio from `input` into a SMPTE DCP/IMF PCM 48 kHz 24-bit MXF file.
+/// Uses `raw2bmx` when available to preserve multi-channel (stereo / 5.1 / 7.1) PCM in true
+/// SMPTE OPAtom MXF; otherwise falls back to FFmpeg's single-channel `mxf_opatom` muxer.
+#[allow(clippy::too_many_arguments)]
+fn encode_cinema_audio_mxf<F>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    a_mxf: &Path,
+    trim: &TrimPlan,
+    eff_dur: f64,
+    is_imf: bool,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<(), ConversionError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    if let Ok(raw2bmx) = which::which("raw2bmx") {
+        let scratch = tempfile::tempdir()?;
+        let wav_path = scratch.path().join("audio_24bit_48k.wav");
+        let mut w_args = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-nostdin".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-stats_period".into(),
+            "0.25".into(),
+        ];
+        push_trim_input(&mut w_args, input, trim);
+        w_args.extend([
+            "-map".into(),
+            "0:a:0".into(),
+            "-vn".into(),
+            "-c:a".into(),
+            "pcm_s24le".into(),
+            "-ar".into(),
+            "48000".into(),
+            wav_path.to_string_lossy().into_owned(),
+        ]);
+        let w_cmd = FfmpegCommand {
+            args: w_args,
+            output_path: wav_path.clone(),
+            effective_duration: Some(eff_dur),
+            source_fps: None,
+        };
+        run_conversion(ffmpeg_path, &w_cmd, cancel.clone(), |mut p| {
+            p.fraction = 0.85 + p.fraction * 0.08;
+            p.finished = false;
+            on_progress(p);
+        })?;
+        let bmx_type = if is_imf { "imf" } else { "dcp" };
+        let out = std::process::Command::new(raw2bmx)
+            .args(["-t", bmx_type, "-o"])
+            .arg(a_mxf)
+            .args(["--wave"])
+            .arg(&wav_path)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if out.status.success() && a_mxf.is_file() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(a_mxf);
+    }
+
+    // Fallback: stock FFmpeg `mxf_opatom` only supports single-channel PCM audio.
+    let mut a_args = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-nostdin".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-stats_period".into(),
+        "0.25".into(),
+    ];
+    push_trim_input(&mut a_args, input, trim);
+    a_args.extend([
+        "-map".into(),
+        "0:a:0".into(),
+        "-vn".into(),
+        "-c:a".into(),
+        "pcm_s24le".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "1".into(),
+        "-f".into(),
+        "mxf_opatom".into(),
+        a_mxf.to_string_lossy().into_owned(),
+    ]);
+    let a_cmd = FfmpegCommand {
+        args: a_args,
+        output_path: a_mxf.to_path_buf(),
+        effective_duration: Some(eff_dur),
+        source_fps: None,
+    };
+    run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
+        p.fraction = 0.85 + p.fraction * 0.12;
+        p.finished = false;
+        on_progress(p);
+    })
+}
+
 /// Generates a structured Digital Cinema Package (DCP) directory containing JPEG 2000 XYZ
 /// video MXF, 24-bit 48 kHz PCM audio MXF (when audio is present), and SMPTE XML manifests
 /// (`ASSETMAP.xml`, `VOLINDEX.xml`, `PKL_*.xml`, `CPL_*.xml`).
@@ -219,51 +467,29 @@ where
         args: v_args,
         output_path: video_mxf.clone(),
         effective_duration: Some(eff_dur),
-        source_fps: Some(config.fps as f64),
+        source_fps: Some(fps as f64),
     };
-    run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
+    if let Err(err) = run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
         p.fraction *= if has_audio { 0.85 } else { 0.95 };
         p.finished = false;
         on_progress(p);
-    })?;
+    }) {
+        let _ = std::fs::remove_file(&video_mxf);
+        return Err(err);
+    }
 
     let audio_mxf_opt = if has_audio {
         let a_mxf = package_dir.join("audio.mxf");
-        let mut a_args = vec![
-            "-hide_banner".into(),
-            "-y".into(),
-            "-nostdin".into(),
-            "-progress".into(),
-            "pipe:1".into(),
-            "-stats_period".into(),
-            "0.25".into(),
-        ];
-        push_trim_input(&mut a_args, input, trim);
-        a_args.extend([
-            "-map".into(),
-            "0:a:0".into(),
-            "-vn".into(),
-            "-c:a".into(),
-            "pcm_s24le".into(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "1".into(),
-            "-f".into(),
-            "mxf_opatom".into(),
-            a_mxf.to_string_lossy().into_owned(),
-        ]);
-        let a_cmd = FfmpegCommand {
-            args: a_args,
-            output_path: a_mxf.clone(),
-            effective_duration: Some(eff_dur),
-            source_fps: None,
-        };
-        if let Err(err) = run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
-            p.fraction = 0.85 + p.fraction * 0.12;
-            p.finished = false;
-            on_progress(p);
-        }) {
+        if let Err(err) = encode_cinema_audio_mxf(
+            ffmpeg_path,
+            input,
+            &a_mxf,
+            trim,
+            eff_dur,
+            false,
+            cancel,
+            &mut on_progress,
+        ) {
             let _ = std::fs::remove_file(&video_mxf);
             let _ = std::fs::remove_file(&a_mxf);
             return Err(err);
@@ -370,49 +596,27 @@ where
         effective_duration: Some(eff_dur),
         source_fps: None,
     };
-    run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
+    if let Err(err) = run_conversion(ffmpeg_path, &v_cmd, cancel.clone(), |mut p| {
         p.fraction *= if has_audio { 0.85 } else { 0.95 };
         p.finished = false;
         on_progress(p);
-    })?;
+    }) {
+        let _ = std::fs::remove_file(&video_mxf);
+        return Err(err);
+    }
 
     let audio_mxf_opt = if has_audio {
         let a_mxf = package_dir.join("audio_imf.mxf");
-        let mut a_args = vec![
-            "-hide_banner".into(),
-            "-y".into(),
-            "-nostdin".into(),
-            "-progress".into(),
-            "pipe:1".into(),
-            "-stats_period".into(),
-            "0.25".into(),
-        ];
-        push_trim_input(&mut a_args, input, trim);
-        a_args.extend([
-            "-map".into(),
-            "0:a:0".into(),
-            "-vn".into(),
-            "-c:a".into(),
-            "pcm_s24le".into(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "1".into(),
-            "-f".into(),
-            "mxf_opatom".into(),
-            a_mxf.to_string_lossy().into_owned(),
-        ]);
-        let a_cmd = FfmpegCommand {
-            args: a_args,
-            output_path: a_mxf.clone(),
-            effective_duration: Some(eff_dur),
-            source_fps: None,
-        };
-        if let Err(err) = run_conversion(ffmpeg_path, &a_cmd, cancel, |mut p| {
-            p.fraction = 0.85 + p.fraction * 0.12;
-            p.finished = false;
-            on_progress(p);
-        }) {
+        if let Err(err) = encode_cinema_audio_mxf(
+            ffmpeg_path,
+            input,
+            &a_mxf,
+            trim,
+            eff_dur,
+            true,
+            cancel,
+            &mut on_progress,
+        ) {
             let _ = std::fs::remove_file(&video_mxf);
             let _ = std::fs::remove_file(&a_mxf);
             return Err(err);
@@ -422,25 +626,9 @@ where
         None
     };
 
-    let imf_fps = amc_metadata::read_mxf_metadata(&video_mxf)
-        .ok()
-        .and_then(|m| m.video_tracks.first().and_then(|v| v.frame_rate))
-        .or_else(|| {
-            amc_metadata::probe_path(input)
-                .ok()
-                .and_then(|m| m.video_tracks.first().and_then(|v| v.frame_rate))
-        })
-        .filter(|f| f.is_finite() && *f >= 1.0 && *f <= 240.0)
-        .map(|f| f.round() as u32)
-        .unwrap_or(24);
-
-    write_smpte_manifests(
+    write_imf_smpte_manifests(
         package_dir,
-        &config.content_title,
-        &config.content_kind,
-        &config.issuer,
-        &config.annotation,
-        imf_fps,
+        config,
         eff_dur,
         &video_mxf,
         audio_mxf_opt.as_deref(),
@@ -647,5 +835,9 @@ mod tests {
         let imf_pkg = amc_core::parse_imf_package(&imf_dir).unwrap();
         assert_eq!(imf_pkg.title, "TestFilm_IMF");
         assert_eq!(imf_pkg.essence_files.len(), 2);
+        let imf_report = amc_core::validate_imf_package(&imf_dir, true);
+        assert!(imf_report.valid, "IMF validation issues: {:?}", imf_report.issues);
+        assert_eq!(imf_report.descriptor_count, 2);
+        assert_eq!(imf_report.hashes_verified, 3);
     }
 }

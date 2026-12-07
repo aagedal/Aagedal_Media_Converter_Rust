@@ -18,11 +18,10 @@ use amc_core::{
     suggest_non_silent_trim, validate_dcp_directory,
 };
 use amc_media::{
-    CancelFlag, CompletedOutputLedger, MediaBinaries, QualityMetricsSelection,
-    align_segments_with_wav2vec2, analyze_audio_peaks, analyze_audio_phase, analyze_bitrate,
-    analyze_loudness, capture_frame_screenshot, check_conversion_preflight,
-    cleanup_old_outputs_with_ledger, detect_silence, detect_video_events,
-    embed_subtitle_into_video, ffmpeg_supports_filter, ffmpeg_supports_whisper,
+    CancelFlag, CompletedOutputLedger, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
+    analyze_audio_phase, analyze_bitrate, analyze_loudness, capture_frame_screenshot,
+    check_conversion_preflight, cleanup_old_outputs_with_ledger, detect_silence,
+    detect_video_events, embed_subtitle_into_video, ffmpeg_supports_whisper,
     find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url_routed_with_policy,
     list_bitmap_subtitle_tracks, list_rclone_remotes, list_tesseract_languages,
     measure_video_quality_with_selection, probe_card_entries, probe_ffmpeg_capabilities,
@@ -48,6 +47,7 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 enum McpJobState {
     Queued,
     Running,
+    Cancelling,
     Done,
     Failed,
     Cancelled,
@@ -58,10 +58,15 @@ impl McpJobState {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::Cancelling => "cancelling",
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
+    }
+
+    fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Cancelling)
     }
 }
 
@@ -156,6 +161,32 @@ fn main() {
         if let Some(resp) = handle_request(&req, &settings, &binaries) {
             let _ = writeln!(out, "{resp}");
             let _ = out.flush();
+        }
+    }
+
+    // Cancel and reap any active background jobs on stdin EOF so no orphaned FFmpeg/AVM/BMX
+    // child processes keep running after the MCP client disconnects.
+    let mut had_active = false;
+    if let Ok(mut guard) = mcp_jobs().lock() {
+        for rec in guard.values_mut() {
+            if rec.state.is_active() {
+                rec.cancel_flag.store(true, Ordering::Release);
+                rec.state = McpJobState::Cancelling;
+                had_active = true;
+            }
+        }
+    }
+    if had_active {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let still_active = mcp_jobs()
+                .lock()
+                .map(|g| g.values().any(|r| r.state.is_active()))
+                .unwrap_or(false);
+            if !still_active {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
         }
     }
 }
@@ -420,6 +451,20 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "inputs": {
                         "type": "array",
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": { "type": "string" },
+                                        "trim_start": { "type": "number" },
+                                        "trim_end": { "type": "number" }
+                                    },
+                                    "required": ["path"]
+                                }
+                            ]
+                        },
                         "description": "Array of file path strings OR objects { path, trim_start?, trim_end? }."
                     },
                     "output_path": { "type": "string" },
@@ -479,6 +524,7 @@ fn tool_definitions() -> Value {
                     "input_path": { "type": "string", "description": "Absolute path to the audio/video file." },
                     "srt_path": { "type": "string", "description": "Absolute path to an existing SRT transcript to align." },
                     "model_dir": { "type": "string", "description": "HuggingFace wav2vec2/MMS safetensors directory." },
+                    "audio_stream_index": { "type": "integer", "description": "Optional 0-based audio track index (0:a:<n>) for multi-track media." },
                     "write_srt": { "type": "boolean", "description": "Overwrite srt_path with refined segment timings (default false)." }
                 },
                 "required": ["input_path", "srt_path"]
@@ -928,6 +974,16 @@ fn tool_definitions() -> Value {
                     "format": { "type": "string", "description": "edl, csv, fcpxml, or ffmetadata (default edl)." },
                     "markers": {
                         "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "time_secs": { "type": "number" },
+                                "label": { "type": "string" },
+                                "note": { "type": "string" },
+                                "color": { "type": "string" }
+                            },
+                            "required": ["time_secs"]
+                        },
                         "description": "Array of { time_secs, label, note?, color? } objects."
                     },
                     "output_path": { "type": "string", "description": "Optional file path to write the formatted export." }
@@ -961,26 +1017,24 @@ fn tool_definitions() -> Value {
                     "dry_run": { "type": "boolean", "description": "If true (default), reports what would be removed without deleting any files." }
                 }
             }
+        },
+        {
+            "name": "validate_imf",
+            "description": "Validates a SMPTE ST 2067-3 IMF package directory (ASSETMAP, PKL SHA-1 hashes, EssenceDescriptorList, SourceEncoding linkage, and MXF essence headers).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "directory": { "type": "string", "description": "Path to IMF package directory." },
+                    "verify_hashes": { "type": "boolean", "description": "Verify PKL SHA-1 file digests (default true)." }
+                },
+                "required": ["directory"]
+            }
         }
     ])
 }
 
 fn parse_preset(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
-    let normalize = |s: &str| {
-        s.trim()
-            .to_ascii_lowercase()
-            .replace([' ', '-', '_', '/', '(', ')'], "")
-    };
-    let key = normalize(raw);
-    for p in ExportPreset::ALL {
-        let variant = format!("{p:?}").to_ascii_lowercase();
-        let display = normalize(p.display_name());
-        let resolved = normalize(&p.resolved_display_name(options));
-        if key == variant || key == display || key == resolved {
-            return Some(*p);
-        }
-    }
-    None
+    amc_core::parse_preset_name(raw, options)
 }
 
 fn parse_loudness_target(raw: &str) -> Option<LoudnessTarget> {
@@ -1219,8 +1273,16 @@ fn record_mcp_completed_output(
             let _ = ledger.save_to(&ledger_path);
         }
     }
-    let input_size_bytes = std::fs::metadata(input_path).map(|m| m.len()).unwrap_or(0);
-    let output_size_bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let input_size_bytes = if input_path.is_dir() {
+        amc_media::measure_dir_bytes(input_path)
+    } else {
+        std::fs::metadata(input_path).map(|m| m.len()).unwrap_or(0)
+    };
+    let output_size_bytes = if output_path.is_dir() {
+        amc_media::measure_dir_bytes(output_path)
+    } else {
+        std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0)
+    };
     let (device_id, machine_name) = local_history_device_identity();
     let mut history = EncodeHistoryStore::load();
     history.record(EncodeHistoryEntry {
@@ -1237,6 +1299,10 @@ fn record_mcp_completed_output(
         error_message: None,
         device_id: Some(device_id),
         machine_name: Some(machine_name),
+        source_paths: Vec::new(),
+        is_merge: false,
+        package_metadata: None,
+        source_url: None,
     });
     let _ = history.save();
 }
@@ -1265,22 +1331,13 @@ fn dispatch_tool(
             Ok(json!({ "presets": list }))
         }
         "check_binaries" => {
-            let vmaf = binaries
-                .ffmpeg
-                .as_deref()
-                .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
-            let xpsnr = binaries
-                .ffmpeg
-                .as_deref()
-                .is_some_and(|ff| ffmpeg_supports_filter(ff, "xpsnr"));
-            let ff_whisper = binaries
-                .ffmpeg
-                .as_deref()
-                .is_some_and(ffmpeg_supports_whisper);
             let ff_caps = binaries
                 .ffmpeg
                 .as_deref()
                 .map(probe_ffmpeg_capabilities);
+            let vmaf = ff_caps.as_ref().is_some_and(|c| c.libvmaf);
+            let xpsnr = ff_caps.as_ref().is_some_and(|c| c.xpsnr_filter);
+            let ff_whisper = ff_caps.as_ref().is_some_and(|c| c.whisper_filter);
             Ok(json!({
                 "ffmpeg": binaries.ffmpeg.as_ref().map(|p| p.display().to_string()),
                 "ffprobe": binaries.ffprobe.as_ref().map(|p| p.display().to_string()),
@@ -1465,10 +1522,10 @@ fn dispatch_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(settings.overwrite_existing);
 
-            let meta = binaries
-                .ffprobe
-                .as_deref()
-                .and_then(|p| probe_file(p, &input_path).ok());
+            let meta = amc_media::probe_with_native_fallback(
+                binaries.ffprobe.as_deref(),
+                &input_path,
+            );
             let dims = meta
                 .as_ref()
                 .and_then(|m| m.primary_video())
@@ -1665,6 +1722,13 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    record_mcp_completed_output(
+                        &input_path,
+                        &out,
+                        &preset.resolved_display_name(&options),
+                        duration,
+                        started_at.elapsed().as_secs_f64(),
+                    );
                     return Ok(json!({ "status": "done", "package_dir": out.display().to_string() }));
                 }
                 ExportPreset::Imf => {
@@ -1700,6 +1764,13 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    record_mcp_completed_output(
+                        &input_path,
+                        &out,
+                        &preset.resolved_display_name(&options),
+                        duration,
+                        started_at.elapsed().as_secs_f64(),
+                    );
                     return Ok(json!({ "status": "done", "package_dir": out.display().to_string() }));
                 }
                 ExportPreset::ImageSequence => {
@@ -1715,13 +1786,23 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    record_mcp_completed_output(
+                        &input_path,
+                        &out,
+                        &preset.resolved_display_name(&options),
+                        duration,
+                        started_at.elapsed().as_secs_f64(),
+                    );
                     return Ok(json!({ "status": "done", "sequence_dir": out.display().to_string() }));
                 }
                 _ => {}
             }
 
             let mut warnings: Vec<String> = Vec::new();
-            let measured = if loudness.is_enabled() && loudness.two_pass {
+            let measured = if loudness.is_enabled()
+                && loudness.two_pass
+                && amc_media::preset_supports_two_pass_loudness(preset, false)
+            {
                 match analyze_loudness(ffmpeg, &input_path, &loudness, Some(&trim), cancel.clone())
                 {
                     Ok(m) => Some(m),
@@ -1789,6 +1870,15 @@ fn dispatch_tool(
                         .and_then(|v| v.frame_rate.as_ref())
                         .map(|f| f.as_f64()),
                     stream_copy_end_cut,
+                    source_subtitle_codecs: meta
+                        .as_ref()
+                        .map(|m| {
+                            m.subtitle_streams
+                                .iter()
+                                .filter_map(|s| s.codec.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
                 dims,
                 duration,
@@ -2293,10 +2383,15 @@ fn dispatch_tool(
                     "No valid SRT subtitle cues found in {srt_str}; refusing to align or overwrite."
                 ));
             }
-            let aligned_words = align_segments_with_wav2vec2(
+            let audio_stream_index = args
+                .get("audio_stream_index")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let aligned_words = amc_media::align_segments_with_wav2vec2_track(
                 ffmpeg,
                 &model_dir,
                 Path::new(input_str),
+                audio_stream_index,
                 &mut segments,
                 cancel,
                 |_, _| {},
@@ -2459,6 +2554,18 @@ fn dispatch_tool(
                 .ok_or("Missing required argument `directory`")?;
             let summary = parse_imf_package(Path::new(dir))?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "validate_imf" => {
+            let dir = args
+                .get("directory")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `directory`")?;
+            let verify_hashes = args
+                .get("verify_hashes")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let report = amc_core::validate_imf_package(Path::new(dir), verify_hashes);
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "ocr_bitmap_subtitles" => {
             let input = PathBuf::from(
@@ -3016,10 +3123,10 @@ fn dispatch_tool(
                 .get("overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(settings.overwrite_existing);
-            let meta = binaries
-                .ffprobe
-                .as_deref()
-                .and_then(|p| probe_file(p, &input_path).ok());
+            let meta = amc_media::probe_with_native_fallback(
+                binaries.ffprobe.as_deref(),
+                &input_path,
+            );
             let dims = meta
                 .as_ref()
                 .and_then(|m| m.primary_video())
@@ -3049,6 +3156,9 @@ fn dispatch_tool(
                 loudness.two_pass = tp;
             }
             let adjustments_opt = parse_media_adjustments(args)?;
+            if let Some(adj) = &adjustments_opt {
+                adj.validate_for_preset(preset)?;
+            }
             let output_path = resolve_output_path_with_processing(
                 &input_path,
                 &out_dir,
@@ -3062,6 +3172,7 @@ fn dispatch_tool(
                 &settings.filename_processing,
                 overwrite,
             );
+            let effective_out = amc_media::effective_output_target(preset, &output_path);
             let preflight_error = check_conversion_preflight(preset, &options, binaries).err();
             let pipeline = match preset {
                 ExportPreset::Av2 => "av2_avmenc",
@@ -3085,6 +3196,15 @@ fn dispatch_tool(
             };
             let meta_edits_opt = (!meta_edits_val.is_empty()).then_some(meta_edits_val);
             let subtitle_opt = parse_subtitle_attachment(args)?;
+            let source_subtitle_codecs: Vec<String> = meta
+                .as_ref()
+                .map(|m| {
+                    m.subtitle_streams
+                        .iter()
+                        .filter_map(|s| s.codec.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             let cmd = FfmpegCommandBuilder::build_with_extras(
                 &input_path,
                 &output_path,
@@ -3111,6 +3231,7 @@ fn dispatch_tool(
                         .and_then(|m| m.primary_video())
                         .and_then(|v| v.frame_rate.as_ref())
                         .map(|f| f.as_f64()),
+                    source_subtitle_codecs,
                     ..Default::default()
                 },
                 dims,
@@ -3125,7 +3246,7 @@ fn dispatch_tool(
             Ok(json!({
                 "input_path": input_path.display().to_string(),
                 "output_dir": out_dir.display().to_string(),
-                "output_path": output_path.display().to_string(),
+                "output_path": effective_out.display().to_string(),
                 "preset": format!("{preset:?}"),
                 "preset_display_name": preset.resolved_display_name(&options),
                 "pipeline": pipeline,
@@ -3162,10 +3283,10 @@ fn dispatch_tool(
                 .get("overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(settings.overwrite_existing);
-            let meta = binaries
-                .ffprobe
-                .as_deref()
-                .and_then(|p| probe_file(p, &input_path).ok());
+            let meta = amc_media::probe_with_native_fallback(
+                binaries.ffprobe.as_deref(),
+                &input_path,
+            );
             let dims = meta
                 .as_ref()
                 .and_then(|m| m.primary_video())
@@ -3233,7 +3354,7 @@ fn dispatch_tool(
             let record = McpJobRecord {
                 id: job_id,
                 input_path: input_path.clone(),
-                output_path: output_path.clone(),
+                output_path: amc_media::effective_output_target(preset, &output_path),
                 preset: format!("{preset:?}"),
                 state: McpJobState::Queued,
                 progress: 0.0,
@@ -3252,7 +3373,7 @@ fn dispatch_tool(
                     .map_err(|_| "Job registry lock poisoned".to_string())?;
                 let active_count = guard
                     .values()
-                    .filter(|r| matches!(r.state, McpJobState::Queued | McpJobState::Running))
+                    .filter(|r| r.state.is_active())
                     .count();
                 if active_count >= MAX_CONCURRENT_MCP_JOBS {
                     return Err(format!(
@@ -3277,6 +3398,7 @@ fn dispatch_tool(
                 .map(str::to_string);
             let pkg_meta = settings.package_metadata.clone();
             std::thread::spawn(move || {
+                let job_started = std::time::Instant::now();
                 if let Ok(mut guard) = mcp_jobs().lock()
                     && let Some(rec) = guard.get_mut(&job_id)
                     && rec.state == McpJobState::Queued
@@ -3459,7 +3581,10 @@ fn dispatch_tool(
                         }
                     }
                     _ => {
-                        let measured = if loudness.is_enabled() && loudness.two_pass {
+                        let measured = if loudness.is_enabled()
+                            && loudness.two_pass
+                            && amc_media::preset_supports_two_pass_loudness(preset, false)
+                        {
                             match analyze_loudness(
                                 &ffmpeg,
                                 &input_path,
@@ -3468,6 +3593,9 @@ fn dispatch_tool(
                                 job_cancel.clone(),
                             ) {
                                 Ok(m) => Some(m),
+                                Err(amc_media::AnalyticsError::Cancelled) => {
+                                    None
+                                }
                                 Err(err) => {
                                     warnings.push(format!(
                                         "Pass-1 loudness failed ({err}); used single-pass."
@@ -3478,6 +3606,9 @@ fn dispatch_tool(
                         } else {
                             None
                         };
+                        if job_cancel.load(Ordering::Relaxed) {
+                            Err("__CANCELLED__".into())
+                        } else {
                         let stream_copy_end_cut = if preset == ExportPreset::StreamCopy
                             && let Some(end) = trim.end
                         {
@@ -3625,6 +3756,7 @@ fn dispatch_tool(
                                 Err(e) => Err(e.to_string()),
                             },
                         }
+                        }
                     }
                 };
 
@@ -3634,7 +3766,7 @@ fn dispatch_tool(
                         final_path,
                         &preset_display,
                         duration,
-                        0.0,
+                        job_started.elapsed().as_secs_f64(),
                     );
                 }
 
@@ -3643,8 +3775,10 @@ fn dispatch_tool(
                 {
                     rec.warnings = warnings;
                     rec.finished_at_utc = Some(now_utc_secs());
-                    // Never clobber an explicit `Cancelled` state set by `cancel_job`.
-                    if rec.state != McpJobState::Cancelled {
+                    if rec.state == McpJobState::Cancelling {
+                        rec.state = McpJobState::Cancelled;
+                        rec.eta = None;
+                    } else if rec.state != McpJobState::Cancelled {
                         match run_res {
                             Ok(final_path) => {
                                 rec.output_path = final_path;
@@ -3704,9 +3838,8 @@ fn dispatch_tool(
                 .get_mut(&id)
                 .ok_or_else(|| format!("Unknown job_id `{raw_id}`"))?;
             if matches!(rec.state, McpJobState::Queued | McpJobState::Running) {
-                rec.cancel_flag.store(true, Ordering::Relaxed);
-                rec.state = McpJobState::Cancelled;
-                rec.finished_at_utc = Some(now_utc_secs());
+                rec.cancel_flag.store(true, Ordering::Release);
+                rec.state = McpJobState::Cancelling;
             }
             Ok(rec.to_json())
         }
@@ -3984,11 +4117,19 @@ fn dispatch_tool(
                     .get("time_secs")
                     .and_then(Value::as_f64)
                     .ok_or("Each marker requires numeric `time_secs`")?;
-                let label = m
+                let mut label = m
                     .get("label")
                     .and_then(Value::as_str)
                     .unwrap_or("Marker")
                     .to_string();
+                if let Some(note) = m
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    label = format!("{label} — {note}");
+                }
                 let color = m
                     .get("color")
                     .and_then(Value::as_str)
@@ -4096,7 +4237,21 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 49);
+        assert_eq!(tools.len(), 50);
+        // Every array property in every MCP tool schema must declare `items` for strict JSON Schema validators
+        for tool in tools {
+            if let Some(props) = tool["inputSchema"]["properties"].as_object() {
+                for (prop_name, prop_schema) in props {
+                    if prop_schema.get("type").and_then(Value::as_str) == Some("array") {
+                        assert!(
+                            prop_schema.get("items").is_some(),
+                            "Tool `{}` array property `{prop_name}` is missing `items` schema",
+                            tool["name"]
+                        );
+                    }
+                }
+            }
+        }
 
         // 2b. diagnose_tools + route_download_url + format_subtitle_cues
         let diag_resp = handle_request(

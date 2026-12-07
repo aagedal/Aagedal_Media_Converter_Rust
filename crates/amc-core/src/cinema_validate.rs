@@ -558,7 +558,51 @@ fn validate_mxf_track_essence(
                         file: Some(fname.clone()),
                     });
                 }
+                if j2k.progression_order != crate::dcp_essence::J2kCodestreamInfo::PROGRESSION_CPRL {
+                    issues.push(DcpValidationIssue {
+                        severity: DcpValidationSeverity::Bv21,
+                        code: "J2K_PROGRESSION_ORDER".into(),
+                        message: format!(
+                            "JPEG 2000 progression order is {} (DCI SMPTE 429-2 requires CPRL = 4).",
+                            j2k.progression_order
+                        ),
+                        file: Some(fname.clone()),
+                    });
+                }
+                if j2k.layers != 1 {
+                    issues.push(DcpValidationIssue {
+                        severity: DcpValidationSeverity::Bv21,
+                        code: "J2K_QUALITY_LAYERS".into(),
+                        message: format!(
+                            "JPEG 2000 codestream has {} quality layers (DCI expects 1 layer).",
+                            j2k.layers
+                        ),
+                        file: Some(fname.clone()),
+                    });
+                }
+                if j2k.code_block_width > 32 || j2k.code_block_height > 32 {
+                    issues.push(DcpValidationIssue {
+                        severity: DcpValidationSeverity::Bv21,
+                        code: "J2K_CODEBLOCK_SIZE".into(),
+                        message: format!(
+                            "JPEG 2000 code-block size {}x{} exceeds DCI 32x32 limit.",
+                            j2k.code_block_width, j2k.code_block_height
+                        ),
+                        file: Some(fname.clone()),
+                    });
+                }
             }
+        }
+        ("MainPicture", MxfEssenceKind::Sound) | ("MainSound", MxfEssenceKind::Picture) => {
+            issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "ESSENCE_KIND_MISMATCH".into(),
+                message: format!(
+                    "CPL {track_tag} references an MXF file whose essence kind is {:?}.",
+                    info.kind
+                ),
+                file: Some(fname),
+            });
         }
         ("MainSound", MxfEssenceKind::Sound) => {
             if let Some(sr) = info.audio_sample_rate
@@ -616,6 +660,210 @@ pub struct ImfPackageSummary {
     pub cpl_path: PathBuf,
     pub tracks: Vec<ImfTrackSummary>,
     pub essence_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub essence_descriptor_ids: Vec<String>,
+    #[serde(default)]
+    pub source_encoding_refs: Vec<String>,
+}
+
+/// SMPTE ST 2067-3 IMF package validation report (ASSETMAP, PKL SHA-1, EssenceDescriptorList,
+/// SourceEncoding references, and MXF header conformance).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImfValidationReport {
+    pub directory: PathBuf,
+    pub valid: bool,
+    pub title: Option<String>,
+    pub edit_rate: Option<String>,
+    pub descriptor_count: usize,
+    pub resource_count: usize,
+    pub hashes_verified: usize,
+    pub issues: Vec<DcpValidationIssue>,
+}
+
+/// Validates an IMF package directory against SMPTE ST 2067-2/3 rules:
+/// - `ASSETMAP.xml` & `CPL` presence
+/// - Optional PKL SHA-1 digest verification
+/// - `<EssenceDescriptorList>` coverage and `<SourceEncoding>` → `<EssenceDescriptor><Id>` linkage
+/// - `<TrackFileId>` asset resolution and MXF essence header inspection
+pub fn validate_imf_package(dir: &Path, verify_hashes: bool) -> ImfValidationReport {
+    let mut issues = Vec::new();
+    let mut hashes_verified = 0usize;
+
+    let summary = match parse_imf_package(dir) {
+        Ok(s) => s,
+        Err(err) => {
+            issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "IMF_PARSE_FAILED".into(),
+                message: err,
+                file: None,
+            });
+            return ImfValidationReport {
+                directory: dir.to_path_buf(),
+                valid: false,
+                title: None,
+                edit_rate: None,
+                descriptor_count: 0,
+                resource_count: 0,
+                hashes_verified: 0,
+                issues,
+            };
+        }
+    };
+
+    if summary.essence_descriptor_ids.is_empty() {
+        issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Warning,
+            code: "MISSING_ESSENCE_DESCRIPTOR_LIST".into(),
+            message: "IMF CPL does not contain any <EssenceDescriptor> entries (required by SMPTE ST 2067-3).".into(),
+            file: summary
+                .cpl_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned()),
+        });
+    }
+
+    for src_enc in &summary.source_encoding_refs {
+        if !summary.essence_descriptor_ids.contains(src_enc) {
+            issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "DANGLING_SOURCE_ENCODING".into(),
+                message: format!(
+                    "Resource <SourceEncoding>{src_enc}</SourceEncoding> does not match any <EssenceDescriptor><Id> in EssenceDescriptorList."
+                ),
+                file: summary
+                    .cpl_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned()),
+            });
+        }
+    }
+
+    if !summary.tracks.is_empty() && summary.source_encoding_refs.is_empty() {
+        issues.push(DcpValidationIssue {
+            severity: DcpValidationSeverity::Warning,
+            code: "MISSING_SOURCE_ENCODING".into(),
+            message: "IMF CPL resources omit <SourceEncoding> links to EssenceDescriptorList.".into(),
+            file: summary
+                .cpl_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned()),
+        });
+    }
+
+    for track in &summary.tracks {
+        if !track.file_path.is_file() {
+            issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Error,
+                code: "MISSING_TRACK_FILE".into(),
+                message: format!("Referenced track file '{}' is missing.", track.file_path.display()),
+                file: track
+                    .file_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned()),
+            });
+            continue;
+        }
+        if let Ok(info) = inspect_mxf_essence(&track.file_path) {
+            if track.kind == "Video" && info.kind == MxfEssenceKind::Sound {
+                issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Error,
+                    code: "IMF_ESSENCE_KIND_MISMATCH".into(),
+                    message: "MainImageSequence references a Sound MXF track file.".into(),
+                    file: track
+                        .file_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned()),
+                });
+            } else if track.kind == "Audio" && info.kind == MxfEssenceKind::Picture {
+                issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Error,
+                    code: "IMF_ESSENCE_KIND_MISMATCH".into(),
+                    message: "MainAudioSequence references a Picture MXF track file.".into(),
+                    file: track
+                        .file_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned()),
+                });
+            }
+        }
+    }
+
+    // Optional PKL SHA-1 digest verification
+    if verify_hashes
+        && let Some(assetmap_path) = find_case_insensitive_file(dir, &["ASSETMAP.xml", "ASSETMAP"])
+        && let Ok(am_xml) = fs::read_to_string(&assetmap_path)
+    {
+        let mut id_to_path: HashMap<String, PathBuf> = HashMap::new();
+        let mut pkl_paths = Vec::new();
+        for block in extract_tag_blocks(&am_xml, "Asset") {
+            if let (Some(id), Some(rel)) =
+                (extract_tag_text(&block, "Id"), extract_tag_text(&block, "Path"))
+                && let Some(full) = resolve_safe_package_path(dir, &rel)
+            {
+                if block.contains("PackingList") {
+                    pkl_paths.push(full.clone());
+                }
+                id_to_path.insert(id, full);
+            }
+        }
+        for pkl_path in pkl_paths {
+            if let Ok(pkl_xml) = fs::read_to_string(&pkl_path) {
+                for asset in extract_tag_blocks(&pkl_xml, "Asset") {
+                    if let (Some(id), Some(expected_hash)) = (
+                        extract_tag_text(&asset, "Id"),
+                        extract_tag_text(&asset, "Hash"),
+                    ) && let Some(file_path) = id_to_path.get(&id)
+                        && file_path.is_file()
+                    {
+                        match sha1_base64_file(file_path) {
+                            Ok(actual) if actual == expected_hash => {
+                                hashes_verified += 1;
+                            }
+                            Ok(actual) => {
+                                issues.push(DcpValidationIssue {
+                                    severity: DcpValidationSeverity::Error,
+                                    code: "PKL_HASH_MISMATCH".into(),
+                                    message: format!(
+                                        "SHA-1 mismatch for '{}' (expected {expected_hash}, got {actual}).",
+                                        file_path.display()
+                                    ),
+                                    file: file_path
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned()),
+                                });
+                            }
+                            Err(e) => {
+                                issues.push(DcpValidationIssue {
+                                    severity: DcpValidationSeverity::Error,
+                                    code: "PKL_HASH_IO_ERROR".into(),
+                                    message: format!("Failed to hash '{}': {e}", file_path.display()),
+                                    file: file_path
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let valid = !issues
+        .iter()
+        .any(|i| i.severity == DcpValidationSeverity::Error);
+
+    ImfValidationReport {
+        directory: dir.to_path_buf(),
+        valid,
+        title: Some(summary.title),
+        edit_rate: Some(summary.edit_rate),
+        descriptor_count: summary.essence_descriptor_ids.len(),
+        resource_count: summary.tracks.len(),
+        hashes_verified,
+        issues,
+    }
 }
 
 /// Parses an IMF package directory (`ASSETMAP.xml` + `CPL*.xml`) and resolves MXF essence files.
@@ -668,6 +916,16 @@ pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
 
     let mut tracks = Vec::new();
     let mut essence_files = Vec::new();
+    let mut essence_descriptor_ids = Vec::new();
+    let mut source_encoding_refs = Vec::new();
+
+    for ed in extract_tag_blocks(&cpl_xml, "EssenceDescriptor") {
+        if let Some(id) = extract_tag_text(&ed, "Id")
+            && !essence_descriptor_ids.contains(&id)
+        {
+            essence_descriptor_ids.push(id);
+        }
+    }
 
     for (tag, kind) in [
         ("MainImageSequence", "Video"),
@@ -678,6 +936,11 @@ pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
     ] {
         for seq in extract_tag_blocks(&cpl_xml, tag) {
             for res in extract_tag_blocks(&seq, "Resource") {
+                if let Some(src_enc) = extract_tag_text(&res, "SourceEncoding")
+                    && !source_encoding_refs.contains(&src_enc)
+                {
+                    source_encoding_refs.push(src_enc);
+                }
                 let tid = extract_tag_text(&res, "TrackFileId")
                     .or_else(|| extract_tag_text(&res, "Id"));
                 if let Some(tid) = tid
@@ -740,6 +1003,8 @@ pub fn parse_imf_package(dir: &Path) -> Result<ImfPackageSummary, String> {
         cpl_path,
         tracks,
         essence_files,
+        essence_descriptor_ids,
+        source_encoding_refs,
     })
 }
 
@@ -1031,5 +1296,102 @@ mod tests {
             .count();
         assert_eq!(traversal_errors, 2);
         assert_eq!(report.assets_checked, 0);
+    }
+
+    #[test]
+    fn validates_st2067_3_imf_cpl_with_source_encoding_and_detects_dangling_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let v_uuid = Uuid::new_v4();
+        let a_uuid = Uuid::new_v4();
+        let cpl_uuid = Uuid::new_v4();
+        let pkl_uuid = Uuid::new_v4();
+
+        let v_bytes = b"synthetic-video-mxf";
+        let a_bytes = b"synthetic-audio-mxf";
+        fs::write(dir.path().join("video.mxf"), v_bytes).unwrap();
+        fs::write(dir.path().join("audio.mxf"), a_bytes).unwrap();
+
+        let cpl_xml = crate::cinema::build_imf_cpl_xml(&crate::cinema::ImfCplParams {
+            cpl_uuid,
+            title: "ST2067_SHOW".into(),
+            content_kind: "feature".into(),
+            issuer: "AMC Test".into(),
+            annotation: Some("IMF Master".into()),
+            edit_rate: (24000, 1001),
+            duration_frames: 240,
+            video_track_uuid: v_uuid,
+            video_width: 3840,
+            video_height: 2160,
+            video_bit_depth: 10,
+            video_profile: crate::cinema::ImfProfile::App2eJ2k,
+            audio_track_uuid: Some(a_uuid),
+            audio_channels: 6,
+            audio_sample_rate: 48_000,
+            audio_bit_depth: 24,
+        });
+        let cpl_name = format!("CPL_{cpl_uuid}.xml");
+        fs::write(dir.path().join(&cpl_name), &cpl_xml).unwrap();
+
+        let assets = vec![
+            SmptePackageAsset {
+                uuid: v_uuid,
+                filename: "video.mxf".into(),
+                mime_type: "application/mxf".into(),
+                size_bytes: v_bytes.len() as u64,
+                sha1_b64: sha1_base64(v_bytes),
+                is_packing_list: false,
+            },
+            SmptePackageAsset {
+                uuid: a_uuid,
+                filename: "audio.mxf".into(),
+                mime_type: "application/mxf".into(),
+                size_bytes: a_bytes.len() as u64,
+                sha1_b64: sha1_base64(a_bytes),
+                is_packing_list: false,
+            },
+            SmptePackageAsset {
+                uuid: cpl_uuid,
+                filename: cpl_name.clone(),
+                mime_type: "text/xml".into(),
+                size_bytes: cpl_xml.len() as u64,
+                sha1_b64: sha1_base64(cpl_xml.as_bytes()),
+                is_packing_list: false,
+            },
+        ];
+        let pkl_xml = build_pkl_xml(pkl_uuid, "ST2067_SHOW", &assets);
+        let pkl_name = format!("PKL_{pkl_uuid}.xml");
+        fs::write(dir.path().join(&pkl_name), &pkl_xml).unwrap();
+        let mut am_assets = assets;
+        am_assets.push(SmptePackageAsset {
+            uuid: pkl_uuid,
+            filename: pkl_name,
+            mime_type: "text/xml".into(),
+            size_bytes: pkl_xml.len() as u64,
+            sha1_b64: sha1_base64(pkl_xml.as_bytes()),
+            is_packing_list: true,
+        });
+        fs::write(
+            dir.path().join("ASSETMAP.xml"),
+            build_assetmap_xml(Uuid::new_v4(), &am_assets),
+        )
+        .unwrap();
+
+        let report = validate_imf_package(dir.path(), true);
+        assert!(report.valid, "issues: {:?}", report.issues);
+        assert_eq!(report.descriptor_count, 2);
+        assert_eq!(report.resource_count, 2);
+        assert_eq!(report.hashes_verified, 3);
+        assert_eq!(report.edit_rate.as_deref(), Some("24000 1001"));
+
+        // Corrupt a SourceEncoding reference and verify validator catches it
+        let broken_cpl = cpl_xml.replacen(
+            "<SourceEncoding>urn:uuid:",
+            "<SourceEncoding>urn:uuid:00000000-0000-0000-0000-000000000000#",
+            1,
+        );
+        fs::write(dir.path().join(&cpl_name), broken_cpl).unwrap();
+        let bad_report = validate_imf_package(dir.path(), false);
+        assert!(!bad_report.valid);
+        assert!(bad_report.issues.iter().any(|i| i.code == "DANGLING_SOURCE_ENCODING"));
     }
 }

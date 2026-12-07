@@ -33,7 +33,13 @@ pub enum MergeEvent {
         clips: Vec<MergeClip>,
         master_name: String,
     },
-    Completed(PathBuf),
+    Completed {
+        output_path: PathBuf,
+        source_paths: Vec<PathBuf>,
+        preset_name: String,
+        media_duration_secs: Option<f64>,
+        encode_duration_secs: f64,
+    },
     EnqueueOutput(PathBuf),
     Close,
 }
@@ -68,9 +74,14 @@ impl Render for TimelineClipGhost {
 const MERGE_PRESETS: &[ExportPreset] = &[
     ExportPreset::H264,
     ExportPreset::H265,
+    ExportPreset::Av1,
+    ExportPreset::Vp9,
     ExportPreset::ProRes,
     ExportPreset::DnxHr,
-    ExportPreset::Av1,
+    ExportPreset::CineForm,
+    ExportPreset::Proxy,
+    ExportPreset::TvHevc,
+    ExportPreset::XdcamHd422,
 ];
 
 const MERGE_FPS_OPTIONS: &[u32] = &[24, 25, 30, 50, 60];
@@ -870,6 +881,13 @@ impl MergeView {
         let bmx = self.binaries.bmxtranswrap.clone();
         let options = self.preset_options.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        let source_paths: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+        let media_duration_secs = Some(plan.total_duration()).filter(|&d| d > 0.0);
+        let preset_name = match self.mode {
+            MergeMode::StreamCopy => "Merge (Stream Copy)".to_string(),
+            MergeMode::Reencode => format!("Merge ({})", self.preset.resolved_display_name(&options)),
+        };
+        let started_at = std::time::Instant::now();
 
         self.is_merging = true;
         self.progress = 0.0;
@@ -933,7 +951,13 @@ impl MergeView {
                         view.eta_label = None;
                         view.last_output = Some(output_path.clone());
                         view.notice = None;
-                        cx.emit(MergeEvent::Completed(output_path));
+                        cx.emit(MergeEvent::Completed {
+                            output_path,
+                            source_paths,
+                            preset_name,
+                            media_duration_secs,
+                            encode_duration_secs: started_at.elapsed().as_secs_f64(),
+                        });
                     }
                     Err(MergeError::Conversion(amc_media::ConversionError::Cancelled)) => {
                         view.notice = Some("Merge cancelled.".into());
@@ -979,6 +1003,13 @@ impl MergeView {
         let bmx = self.binaries.bmxtranswrap.clone();
         let options = self.preset_options.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        let source_paths: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+        let media_duration_secs = Some(plan.total_duration()).filter(|&d| d > 0.0);
+        let ref_idx = self
+            .selected_clip_id
+            .and_then(|sel| self.clips.iter().position(|c| c.id == sel))
+            .unwrap_or(0);
+        let started_at = std::time::Instant::now();
 
         self.is_merging = true;
         self.progress = 0.0;
@@ -998,7 +1029,7 @@ impl MergeView {
                     &ffmpeg,
                     bmx.as_deref(),
                     &plan,
-                    0,
+                    ref_idx,
                     &options,
                     worker_cancel,
                     |prog| {
@@ -1045,7 +1076,13 @@ impl MergeView {
                         view.notice = Some(format!(
                             "Conformance merge complete ({conformed} clip(s) conformed, rest lossless)."
                         ));
-                        cx.emit(MergeEvent::Completed(output_path));
+                        cx.emit(MergeEvent::Completed {
+                            output_path,
+                            source_paths,
+                            preset_name: "Conformance Merge (Lossless)".to_string(),
+                            media_duration_secs,
+                            encode_duration_secs: started_at.elapsed().as_secs_f64(),
+                        });
                     }
                     Err(MergeError::Conversion(amc_media::ConversionError::Cancelled)) => {
                         view.notice = Some("Conformance merge cancelled.".into());
@@ -1071,7 +1108,8 @@ impl MergeView {
         if self.output_stem_input.focus_handle(cx).is_focused(window) {
             return;
         }
-        let key = event.keystroke.key.as_str();
+        let key_norm = amc_core::normalize_key(event.keystroke.key.as_str());
+        let key = key_norm.as_str();
         let mods = event.keystroke.modifiers;
         if (mods.control || mods.platform) && key.eq_ignore_ascii_case("z") {
             if mods.shift {
@@ -1133,7 +1171,11 @@ impl Render for MergeView {
         let can_merge = !self.clips.is_empty() && !self.is_merging;
         let clip_count = self.clips.len();
         let compat = check_stream_copy_compatibility(&self.clips);
-        let conformance = analyze_conformance(&self.clips, 0);
+        let conformance_ref_idx = self
+            .selected_clip_id
+            .and_then(|sel| self.clips.iter().position(|c| c.id == sel))
+            .unwrap_or(0);
+        let conformance = analyze_conformance(&self.clips, conformance_ref_idx);
         let native_mxf = self.mode == MergeMode::StreamCopy
             && self.binaries.bmxtranswrap.is_some()
             && self.clips.len() >= 2
@@ -2443,5 +2485,27 @@ impl Render for MergeView {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn nearest_merge_fps_picks_closest_standard_rate() {
+        assert_eq!(nearest_merge_fps(23.976), 24);
+        assert_eq!(nearest_merge_fps(25.0), 25);
+        assert_eq!(nearest_merge_fps(29.97), 30);
+        assert_eq!(nearest_merge_fps(50.0), 50);
+        assert_eq!(nearest_merge_fps(59.94), 60);
+    }
+
+    #[::core::prelude::v1::test]
+    fn merge_presets_cover_common_and_broadcast_codecs() {
+        assert!(MERGE_PRESETS.contains(&ExportPreset::Vp9));
+        assert!(MERGE_PRESETS.contains(&ExportPreset::CineForm));
+        assert!(MERGE_PRESETS.contains(&ExportPreset::Proxy));
+        assert!(MERGE_PRESETS.contains(&ExportPreset::XdcamHd422));
     }
 }

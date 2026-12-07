@@ -86,6 +86,8 @@ pub struct QueueItem {
     pub include_date_tag: bool,
     pub subtitle: Option<SubtitleAttachment>,
     pub image_sequence: Option<ImageSequenceImport>,
+    /// Optional source URL retained when a clip was downloaded via `yt-dlp` / `yt-dlp-rs`.
+    pub source_url: Option<String>,
     pub metadata: Option<MediaMetadata>,
     pub output_metadata: Option<MediaMetadata>,
     pub metadata_loaded: bool,
@@ -126,6 +128,7 @@ impl QueueItem {
             include_date_tag: false,
             subtitle: None,
             image_sequence: None,
+            source_url: None,
             metadata: None,
             output_metadata: None,
             metadata_loaded: false,

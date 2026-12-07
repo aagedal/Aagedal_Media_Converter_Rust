@@ -463,7 +463,13 @@ pub fn concatenate_ivf_segments(
         fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = output.with_extension("ivf.partial");
+    let mut tmp_os = output.as_os_str().to_os_string();
+    tmp_os.push(format!(
+        ".ivf.partial.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let tmp_path = PathBuf::from(tmp_os);
     let mut out = BufWriter::new(File::create(&tmp_path)?);
     let write_res: Result<IvfConcatResult, IvfError> = (|| {
         // Placeholder 32-byte header (frame_count patched once total is known)
@@ -527,9 +533,138 @@ pub fn concatenate_ivf_segments(
     }
 }
 
+/// Scans an `.ivf` file's AV1/AV2 OBU headers to locate every keyframe index (always including
+/// frame 0). Used for single-shot AV2 Matroska muxing so seeking across the full timeline works.
+pub fn detect_ivf_keyframe_indices(ivf_path: &Path) -> Result<Vec<usize>, IvfError> {
+    let (_header, records) = scan_ivf_frame_records(ivf_path)?;
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(ivf_path)?;
+    let mut keys = Vec::with_capacity((records.len() / 60).max(1));
+    let mut head_buf = [0u8; 64];
+
+    for (idx, rec) in records.iter().enumerate() {
+        if idx == 0 {
+            keys.push(0);
+            continue;
+        }
+        let to_read = rec.payload_size.min(head_buf.len());
+        if to_read < 2 {
+            continue;
+        }
+        file.seek(SeekFrom::Start(rec.payload_offset))?;
+        file.read_exact(&mut head_buf[..to_read])?;
+        if obu_buffer_starts_with_keyframe(&head_buf[..to_read]) {
+            keys.push(idx);
+        }
+    }
+    Ok(keys)
+}
+
+/// Checks if a raw AV1/AV2 temporal unit OBU prefix begins with a Sequence Header (`type == 1`)
+/// or a Frame/FrameHeader OBU signalling a keyframe.
+fn obu_buffer_starts_with_keyframe(buf: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut seen_obuf = 0usize;
+    while pos < buf.len() && seen_obuf < 6 {
+        seen_obuf += 1;
+        let hdr = buf[pos];
+        // Forbidden bit (MSB) must be 0
+        if (hdr & 0x80) != 0 {
+            return false;
+        }
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        pos += 1;
+        if has_ext {
+            pos += 1;
+        }
+        if pos >= buf.len() {
+            break;
+        }
+        // OBU_SEQUENCE_HEADER (type 1) marks a random-access point / keyframe temporal unit
+        if obu_type == 1 {
+            return true;
+        }
+        let payload_len = if has_size {
+            let mut val = 0usize;
+            let mut shift = 0u32;
+            let mut ok = false;
+            while pos < buf.len() && shift <= 28 {
+                let b = buf[pos];
+                pos += 1;
+                val |= ((b & 0x7F) as usize) << shift;
+                if (b & 0x80) == 0 {
+                    ok = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !ok {
+                break;
+            }
+            val
+        } else {
+            buf.len().saturating_sub(pos)
+        };
+        if pos < buf.len() && (obu_type == 3 || obu_type == 6) {
+            // OBU_FRAME_HEADER (3) or OBU_FRAME (6):
+            // Uncompressed header starts with show_existing_frame(1), frame_type(2):
+            // 0 = KEY_FRAME -> top 3 bits are 000.
+            let b0 = buf[pos];
+            let show_existing = (b0 & 0x80) != 0;
+            let frame_type = (b0 >> 5) & 0x03;
+            if !show_existing && frame_type == 0 {
+                return true;
+            }
+        }
+        match pos.checked_add(payload_len) {
+            Some(next) if next > pos && next <= buf.len() => pos = next,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Builds `avmenc` CLI arguments for piping synthesized/waveform Y4M video into AV2.
+pub fn build_av2_waveform_avmenc_args(
+    width: u32,
+    height: u32,
+    fps: u32,
+    settings: &Av2Settings,
+    output_ivf: &Path,
+) -> Vec<String> {
+    let bit_depth = settings.bit_depth.resolve(Some(8));
+    let threads = if settings.threads > 0 {
+        settings.threads
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| (n.get() as u32).min(8))
+            .unwrap_or(4)
+    };
+    let mut args = base_avmenc_args(width, height, bit_depth, fps.max(1), 1, settings, threads);
+    args.push("-o".to_string());
+    args.push(output_ivf.to_string_lossy().into_owned());
+    args.push("-".to_string());
+    args
+}
+
 // ---------------------------------------------------------------------------
 // Pure-Rust Streaming EBML Matroska (.mkv) Muxer
 // ---------------------------------------------------------------------------
+
+/// Matroska `Colour` (`0x55B0`) signaling metadata (ITU-T H.273 / CICP code points).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatroskaColorMetadata {
+    pub bits_per_channel: Option<u32>,
+    pub matrix_coefficients: Option<u32>,
+    pub transfer_characteristics: Option<u32>,
+    pub primaries: Option<u32>,
+    /// 1 = broadcast/limited, 2 = full range.
+    pub range: Option<u32>,
+}
 
 #[derive(Debug, Clone)]
 pub struct MatroskaVideoTrack {
@@ -539,6 +674,7 @@ pub struct MatroskaVideoTrack {
     pub height: u32,
     pub fps_numerator: u32,
     pub fps_denominator: u32,
+    pub color: Option<MatroskaColorMetadata>,
 }
 
 impl MatroskaVideoTrack {
@@ -556,7 +692,13 @@ impl MatroskaVideoTrack {
             height,
             fps_numerator,
             fps_denominator,
+            color: None,
         }
+    }
+
+    pub fn with_color(mut self, color: MatroskaColorMetadata) -> Self {
+        self.color = Some(color);
+        self
     }
 }
 
@@ -937,6 +1079,27 @@ fn build_video_track_entry(video: &MatroskaVideoTrack, default_duration_ns: u64)
     let mut vsub = Vec::new();
     vsub.extend_from_slice(&ebml_elem(0xB0, &ebml_uint(video.width as u64)));
     vsub.extend_from_slice(&ebml_elem(0xBA, &ebml_uint(video.height as u64)));
+    if let Some(col) = &video.color {
+        let mut csub = Vec::new();
+        if let Some(m) = col.matrix_coefficients {
+            csub.extend_from_slice(&ebml_elem(0x55B1, &ebml_uint(m as u64)));
+        }
+        if let Some(b) = col.bits_per_channel {
+            csub.extend_from_slice(&ebml_elem(0x55B2, &ebml_uint(b as u64)));
+        }
+        if let Some(r) = col.range {
+            csub.extend_from_slice(&ebml_elem(0x55B9, &ebml_uint(r as u64)));
+        }
+        if let Some(t) = col.transfer_characteristics {
+            csub.extend_from_slice(&ebml_elem(0x55BA, &ebml_uint(t as u64)));
+        }
+        if let Some(p) = col.primaries {
+            csub.extend_from_slice(&ebml_elem(0x55BB, &ebml_uint(p as u64)));
+        }
+        if !csub.is_empty() {
+            vsub.extend_from_slice(&ebml_elem(0x55B0, &csub));
+        }
+    }
     entry.extend_from_slice(&ebml_elem(0xE0, &vsub));
     ebml_elem(0xAE, &entry)
 }

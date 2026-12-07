@@ -99,6 +99,7 @@ impl SettingsTab {
                 "h264",
                 "h265",
                 "av1",
+                "av2",
                 "prores",
                 "dnxhr",
                 "mxf",
@@ -126,6 +127,7 @@ impl SettingsTab {
                 "hotkey",
                 "keybinding",
                 "shortcut",
+                "azerty",
                 "player keys",
                 "queue keys",
             ],
@@ -172,6 +174,7 @@ impl SettingsTab {
                 "bmxtranswrap",
                 "avmenc",
                 "ssimulacra2",
+                "xpsnr",
                 "diagnostics",
                 "versions",
                 "models",
@@ -805,7 +808,12 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Cancels any active keyboard shortcut recording session (called when leaving Settings).
+    /// Returns `true` when the user is currently recording a keyboard shortcut in Settings → Shortcuts.
+    pub fn is_recording_shortcut(&self) -> bool {
+        self.recording_command.is_some()
+    }
+
+    /// Cancels any active keyboard shortcut recording session (called when pressing Escape or leaving Settings).
     pub fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
         if self.recording_command.take().is_some() {
             cx.notify();
@@ -4024,11 +4032,14 @@ impl SettingsView {
                     })
                     .await;
                 let _ = this.update(cx, |view, cx| match res {
-                    Ok(restored) => {
+                    Ok(mut restored) => {
+                        // Protect machine-local binary paths, AI model paths, local folders, and
+                        // platform hardware acceleration so imported backups cannot hijack executed binaries.
+                        restored.preserve_machine_local_overrides_from(&view.settings);
                         view.settings = restored;
                         view.pending_sync_inputs = true;
                         view.settings_notice = Some(format!(
-                            "Imported settings backup from {}.",
+                            "Imported settings backup from {} (local binary/folder overrides preserved).",
                             path.display()
                         ));
                         view.commit_and_redetect(cx);
@@ -5518,13 +5529,26 @@ impl SettingsView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(25))
                     .await;
-                if let Ok(report) = rx.try_recv() {
-                    let _ = this.update(cx, |view, cx| {
-                        view.mcp_test_running = false;
-                        view.mcp_test_report = Some(report);
-                        cx.notify();
-                    });
-                    break;
+                match rx.try_recv() {
+                    Ok(report) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.mcp_test_running = false;
+                            view.mcp_test_report = Some(report);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.mcp_test_running = false;
+                            view.settings_notice = Some(
+                                "MCP self-test worker terminated unexpectedly.".to_string(),
+                            );
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
         })
@@ -6269,7 +6293,7 @@ impl SettingsView {
                 })
                 .child({
                     let caps = &self.versions.ffmpeg_caps;
-                    let cap_badges: [(&str, bool); 14] = [
+                    let cap_badges: [(&str, bool); 15] = [
                         ("libx264", caps.libx264),
                         ("libx265", caps.libx265),
                         ("SVT-AV1", caps.libsvtav1),
@@ -6282,6 +6306,7 @@ impl SettingsView {
                         ("H.264 VideoToolbox", caps.h264_videotoolbox),
                         ("HEVC VideoToolbox", caps.hevc_videotoolbox),
                         ("libvmaf", caps.libvmaf),
+                        ("XPSNR", caps.xpsnr_filter),
                         ("af_whisper", caps.whisper_filter),
                         ("loudnorm", caps.loudnorm_filter),
                     ];
@@ -6509,5 +6534,23 @@ impl Render for SettingsView {
                             .child(body),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn settings_tab_search_matches_relevant_tabs() {
+        assert!(SettingsTab::Agent.matches_query("mcp").is_some());
+        assert!(SettingsTab::Shortcuts.matches_query("azerty").is_some());
+        assert!(SettingsTab::Presets.matches_query("av2").is_some());
+        assert!(SettingsTab::Tools.matches_query("xpsnr").is_some());
+        assert!(
+            SettingsTab::General
+                .matches_query("nonexistent_xyz_setting")
+                .is_none()
+        );
     }
 }

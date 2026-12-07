@@ -652,10 +652,62 @@ impl ConverterAppView {
                 this.active_page = ActivePage::Queue;
                 cx.notify();
             }
-            MergeEvent::Completed(path) => {
+            MergeEvent::Completed {
+                output_path,
+                source_paths,
+                preset_name,
+                media_duration_secs,
+                encode_duration_secs,
+            } => {
+                if this.settings.post_conversion.record_encode_history {
+                    let (dev_id, host) = local_history_device_identity();
+                    let input_size_bytes: u64 = source_paths
+                        .iter()
+                        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                        .sum();
+                    let output_size_bytes = if output_path.is_dir() {
+                        amc_media::measure_dir_bytes(output_path)
+                    } else {
+                        std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0)
+                    };
+                    let primary_src = source_paths
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| output_path.clone());
+                    this.encode_history.record(EncodeHistoryEntry {
+                        id: uuid::Uuid::new_v4(),
+                        timestamp_utc: now_utc_secs(),
+                        source_path: primary_src,
+                        output_path: Some(output_path.clone()),
+                        preset_name: preset_name.clone(),
+                        outcome: EncodeOutcome::Succeeded,
+                        input_size_bytes,
+                        output_size_bytes,
+                        media_duration_secs: *media_duration_secs,
+                        encode_duration_secs: *encode_duration_secs,
+                        error_message: None,
+                        device_id: Some(dev_id),
+                        machine_name: Some(host),
+                        source_paths: source_paths.clone(),
+                        is_merge: true,
+                        package_metadata: None,
+                        source_url: None,
+                    });
+                    let _ = this.encode_history.save();
+                    this.sync_history_view(cx);
+                    this.sync_encode_history_if_enabled(cx);
+                }
+                if output_path.is_file() {
+                    let ledger_path = amc_media::CompletedOutputLedger::default_path();
+                    let mut ledger = amc_media::CompletedOutputLedger::load_from(&ledger_path);
+                    if ledger.mark_completed(output_path) {
+                        let _ = ledger.save_to(&ledger_path);
+                    }
+                }
                 this.status_notice = Some(format!(
                     "Merged clip saved: {}",
-                    path.file_name()
+                    output_path
+                        .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("merged output")
                 ));
@@ -899,12 +951,12 @@ impl ConverterAppView {
                     .chain(this.groups.iter().flat_map(|g| g.items.iter()))
                     .filter(|i| i.status == ConversionStatus::Done)
                     .filter_map(|i| i.output_path.clone())
-                    .filter(|p| p.is_file())
+                    .filter(|p| p.is_file() || p.is_dir())
                     .collect();
                 for g in &this.groups {
                     if g.effective_status() == ConversionStatus::Done
                         && let Some(p) = &g.output_path
-                        && p.is_file()
+                        && (p.is_file() || p.is_dir())
                         && !completed.contains(p)
                     {
                         completed.push(p.clone());
@@ -929,9 +981,22 @@ impl ConverterAppView {
 
         let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
             match event {
-                DownloadEvent::Completed { path, auto_enqueue } => {
+                DownloadEvent::Completed {
+                    path,
+                    url,
+                    auto_enqueue,
+                } => {
                     if *auto_enqueue {
                         this.enqueue_paths(vec![path.clone()], cx);
+                        if let Some(item) = this
+                            .items
+                            .iter_mut()
+                            .rev()
+                            .find(|i| i.source_path == *path)
+                        {
+                            item.source_url = Some(url.clone());
+                        }
+                        this.persist_last_session();
                         this.status_notice = Some(format!(
                             "Downloaded and queued: {}",
                             path.file_name()
@@ -2733,7 +2798,7 @@ impl ConverterAppView {
             .as_ref()
             .and_then(|m| m.primary_video())
             .and_then(|v| v.pixel_format.as_deref())
-            .is_some_and(|pf| pf.contains('a') || pf.contains("rgba") || pf.contains("bgra"));
+            .is_some_and(amc_core::pixel_format_has_alpha);
         let audio_tracks = item
             .metadata
             .as_ref()
@@ -2783,6 +2848,7 @@ impl ConverterAppView {
                             view.mpv_preview.update(cx, |pv, cx| {
                                 pv.sync_item_edits(id, next_trim, crop, cx);
                             });
+                            view.persist_last_session();
                             cx.notify();
                         }
                     });
@@ -2871,7 +2937,7 @@ impl ConverterAppView {
             .as_ref()
             .and_then(|m| m.primary_video())
             .and_then(|v| v.pixel_format.as_deref())
-            .is_some_and(|pf| pf.contains('a') || pf.contains("rgba") || pf.contains("bgra"));
+            .is_some_and(amc_core::pixel_format_has_alpha);
         let item_preset = item.effective_preset(self.selected_preset);
         let fallback_dir = self
             .settings
@@ -3136,6 +3202,8 @@ impl ConverterAppView {
                             .sum();
                         let total_dur = grp.total_duration();
                         let grp_comment = grp.items.first().and_then(|i| i.comment.clone());
+                        let grp_source_paths: Vec<PathBuf> =
+                            grp.items.iter().map(|i| i.source_path.clone()).collect();
                         grp.status = ConversionStatus::Converting;
                         grp.progress = 0.0;
                         grp.error_message = None;
@@ -3148,6 +3216,7 @@ impl ConverterAppView {
                             options,
                             upload,
                             first_src,
+                            grp_source_paths,
                             first_meta,
                             total_input_bytes,
                             total_dur,
@@ -3164,6 +3233,7 @@ impl ConverterAppView {
                     options,
                     group_upload,
                     first_src,
+                    grp_source_paths,
                     first_meta,
                     total_input_bytes,
                     total_dur,
@@ -3299,6 +3369,10 @@ impl ConverterAppView {
                                 error_message: err_msg,
                                 device_id: Some(dev_id),
                                 machine_name: Some(host),
+                                source_paths: grp_source_paths.clone(),
+                                is_merge: true,
+                                package_metadata: None,
+                                source_url: None,
                             });
                             let _ = view.encode_history.save();
                             view.sync_history_view(cx);
@@ -3410,6 +3484,7 @@ impl ConverterAppView {
                             .and_then(|m| m.duration)
                             .or_else(|| image_sequence.as_ref().map(|s| s.estimated_duration()));
 
+                        let source_url = item.source_url.clone();
                         item.status = ConversionStatus::Converting;
                         item.progress = 0.0;
                         item.error_message = None;
@@ -3431,6 +3506,7 @@ impl ConverterAppView {
                             comment,
                             subtitle,
                             image_sequence,
+                            source_url,
                             source_meta,
                             has_audio,
                             dims,
@@ -3457,6 +3533,7 @@ impl ConverterAppView {
                     comment,
                     subtitle,
                     image_sequence,
+                    source_url,
                     source_meta,
                     has_audio,
                     dims,
@@ -3562,14 +3639,23 @@ impl ConverterAppView {
                         fps_denominator: fps_den,
                         duration_secs: duration,
                     };
-                    let mkv_meta = metadata_edits.as_ref().map(|m| MatroskaMetadata {
-                        comment: m.comment.clone().or_else(|| comment.clone()),
-                        timecode: m.timecode_override.clone(),
-                        description: None,
-                        title: m.title.clone(),
-                        artist: m.artist.clone(),
-                        source_url: None,
-                    });
+                    let mkv_meta = if metadata_edits.is_some() || source_url.is_some() {
+                        Some(MatroskaMetadata {
+                            comment: metadata_edits
+                                .as_ref()
+                                .and_then(|m| m.comment.clone())
+                                .or_else(|| comment.clone()),
+                            timecode: metadata_edits
+                                .as_ref()
+                                .and_then(|m| m.timecode_override.clone()),
+                            description: None,
+                            title: metadata_edits.as_ref().and_then(|m| m.title.clone()),
+                            artist: metadata_edits.as_ref().and_then(|m| m.artist.clone()),
+                            source_url: source_url.clone(),
+                        })
+                    } else {
+                        None
+                    };
                     cx.background_executor().spawn(async move {
                         let Some(avm) = avm_bin else {
                             return Err(ConversionError::FfmpegFailed {
@@ -3771,6 +3857,15 @@ impl ConverterAppView {
                                 .and_then(|v| v.frame_rate.as_ref())
                                 .map(|f| f.as_f64()),
                             stream_copy_end_cut: probed_end_cut,
+                            source_subtitle_codecs: source_meta
+                                .as_ref()
+                                .map(|m| {
+                                    m.subtitle_streams
+                                        .iter()
+                                        .filter_map(|s| s.codec.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         },
                         dims,
                         duration,
@@ -3981,8 +4076,10 @@ impl ConverterAppView {
                                 item.eta_label = None;
                                 item.output_path = Some(final_path.clone());
                             }
-                            if final_path.is_file() {
-                                if let Ok(mut guard) = view.watch_scanner.lock() {
+                            if final_path.is_file() || final_path.is_dir() {
+                                if final_path.is_file()
+                                    && let Ok(mut guard) = view.watch_scanner.lock()
+                                {
                                     guard.mark_processed(final_path.clone());
                                 }
                                 probed_output = Some(final_path.clone());
@@ -4026,9 +4123,33 @@ impl ConverterAppView {
                         let (dev_id, host) = local_history_device_identity();
                         let output_size = final_out_opt
                             .as_ref()
-                            .and_then(|p| std::fs::metadata(p).ok())
-                            .map(|m| m.len())
+                            .map(|p| {
+                                if p.is_dir() {
+                                    amc_media::measure_dir_bytes(p)
+                                } else {
+                                    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+                                }
+                            })
                             .unwrap_or(0);
+                        let package_metadata = match preset {
+                            ExportPreset::Dcp => Some(format!(
+                                "DCP {} {}fps {}Mbps ({})",
+                                options.dcp_resolution.label(),
+                                options.dcp_fps,
+                                options.dcp_max_bitrate_mbps,
+                                view.settings.package_metadata.dcp_content_kind
+                            )),
+                            ExportPreset::Imf => Some(format!(
+                                "{} ({})",
+                                options.imf_profile.label(),
+                                view.settings.package_metadata.imf_content_kind
+                            )),
+                            ExportPreset::ImageSequence => Some(format!(
+                                "Image Sequence ({})",
+                                options.image_sequence_format.label()
+                            )),
+                            _ => None,
+                        };
                         view.encode_history.record(EncodeHistoryEntry {
                             id: uuid::Uuid::new_v4(),
                             timestamp_utc: now_utc_secs(),
@@ -4043,6 +4164,10 @@ impl ConverterAppView {
                             error_message: err_msg,
                             device_id: Some(dev_id),
                             machine_name: Some(host),
+                            source_paths: Vec::new(),
+                            is_merge: false,
+                            package_metadata,
+                            source_url: source_url.clone(),
                         });
                         let _ = view.encode_history.save();
                         view.sync_history_view(cx);
@@ -6209,6 +6334,16 @@ impl ConverterAppView {
                         .and_then(|v| v.frame_rate.as_ref())
                         .map(|f| f.as_f64()),
                     stream_copy_end_cut: None,
+                    source_subtitle_codecs: item
+                        .metadata
+                        .as_ref()
+                        .map(|m| {
+                            m.subtitle_streams
+                                .iter()
+                                .filter_map(|s| s.codec.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
@@ -6624,6 +6759,7 @@ impl ConverterAppView {
                                 let sub_lang = sub.language.clone();
                                 let sub_mode = sub.mode;
                                 let sub_font_size = sub.burn_style.font_size;
+                                let sub_margin_v = sub.burn_style.margin_v;
                                 el.child(
                                     div()
                                         .flex()
@@ -6731,6 +6867,39 @@ impl ConverterAppView {
                                                         && let Some(s) = it.subtitle.as_mut()
                                                     {
                                                         s.burn_style.font_size = sz;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("Bottom Margin:"),
+                                            )
+                                            .children([12u16, 28, 48, 72].into_iter().map(|mv| {
+                                                let active = sub_margin_v == mv;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "submv-{mv}"
+                                                )))
+                                                .xsmall()
+                                                .label(format!("{mv}px"));
+                                                let btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(it) = this.find_item_mut(item_id)
+                                                        && let Some(s) = it.subtitle.as_mut()
+                                                    {
+                                                        s.burn_style.margin_v = mv;
                                                         cx.notify();
                                                     }
                                                 }))
@@ -7536,6 +7705,13 @@ impl ConverterAppView {
                     inp.set_value(String::new(), window, cx);
                 });
                 cx.notify();
+            } else if self.active_page == ActivePage::Settings
+                && self.settings_view.read(cx).is_recording_shortcut()
+            {
+                // Only exit shortcut recording mode; keep Settings open.
+                self.settings_view
+                    .update(cx, |sv, cx| sv.cancel_shortcut_recording(cx));
+                cx.notify();
             } else if self.active_page != ActivePage::Queue {
                 if self.active_page == ActivePage::Merge {
                     self.merge_view.update(cx, |mv, cx| mv.pause_playback(cx));
@@ -7559,7 +7735,8 @@ impl ConverterAppView {
         if self.show_preset_quick_select {
             let count = ExportPreset::ALL.len();
             if count > 0 {
-                let key = event.keystroke.key.as_str();
+                let key_norm = amc_core::normalize_key(event.keystroke.key.as_str());
+                let key = key_norm.as_str();
                 match key {
                     "right" | "down" => {
                         self.preset_quick_select_index =
@@ -9660,5 +9837,53 @@ impl Render for ConverterAppView {
             .when(self.show_about_modal, |el| {
                 el.child(self.render_about_modal(cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn queue_filter_matches_expected_statuses() {
+        assert!(QueueFilter::All.matches(ConversionStatus::Waiting));
+        assert!(QueueFilter::All.matches(ConversionStatus::Failed));
+        assert!(QueueFilter::Waiting.matches(ConversionStatus::Waiting));
+        assert!(QueueFilter::Waiting.matches(ConversionStatus::Converting));
+        assert!(!QueueFilter::Waiting.matches(ConversionStatus::Done));
+        assert!(QueueFilter::Done.matches(ConversionStatus::Done));
+        assert!(QueueFilter::Failed.matches(ConversionStatus::Failed));
+        assert!(QueueFilter::Failed.matches(ConversionStatus::Cancelled));
+        assert!(!QueueFilter::Failed.matches(ConversionStatus::Done));
+    }
+
+    #[::core::prelude::v1::test]
+    fn reset_item_with_policy_respects_clear_edits_flag() {
+        let mut item = QueueItem::new(PathBuf::from("/tmp/sample.mov"));
+        item.status = ConversionStatus::Failed;
+        item.error_message = Some("error".into());
+        item.trim = TrimPlan {
+            start: Some(2.0),
+            end: Some(8.0),
+        };
+        item.crop = Some(amc_core::CropRect {
+            x: 0.1,
+            y: 0.1,
+            width: 0.8,
+            height: 0.8,
+            preset: None,
+        });
+
+        ConverterAppView::reset_item_with_policy(&mut item, false);
+        assert_eq!(item.status, ConversionStatus::Waiting);
+        assert!(item.error_message.is_none());
+        assert_eq!(item.trim.start, Some(2.0));
+        assert!(item.crop.is_some());
+
+        item.status = ConversionStatus::Done;
+        ConverterAppView::reset_item_with_policy(&mut item, true);
+        assert_eq!(item.status, ConversionStatus::Waiting);
+        assert!(item.trim.start.is_none());
+        assert!(item.crop.is_none());
     }
 }

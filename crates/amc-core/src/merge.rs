@@ -549,18 +549,24 @@ pub fn build_clip_conformance_command(
         args.push("-vf".into());
         args.push(vf);
 
-        // Map target video codec to an FFmpeg encoder
+        // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder
         let codec_lc = target.video_codec.to_ascii_lowercase();
         let (v_enc, extra_v): (&str, Vec<&str>) = match codec_lc.as_str() {
-            "hevc" | "h265" => ("libx265", vec!["-crf", "18", "-preset", "medium"]),
-            "prores" => ("prores_ks", vec!["-profile:v", "3"]),
+            "hevc" | "h265" | "hvc1" | "hev1" => (
+                "libx265",
+                vec!["-crf", "18", "-preset", "medium", "-tag:v", "hvc1"],
+            ),
+            "prores" | "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
+                ("prores_ks", vec!["-profile:v", "3"])
+            }
             "dnxhd" | "dnxhr" => ("dnxhd", vec!["-profile:v", "dnxhr_hq"]),
             "mpeg2video" => (
                 "mpeg2video",
                 vec!["-b:v", "50M", "-maxrate", "50M", "-bufsize", "17825792"],
             ),
             "vp9" => ("libvpx-vp9", vec!["-crf", "24", "-b:v", "0"]),
-            "av1" => ("libsvtav1", vec!["-crf", "26", "-preset", "6"]),
+            "av1" | "av01" => ("libsvtav1", vec!["-crf", "26", "-preset", "6"]),
+            "cfhd" | "cineform" => ("cfhd", vec!["-quality", "film1"]),
             _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
         };
         args.push("-c:v".into());
@@ -654,11 +660,17 @@ impl TimelineMarker {
 }
 
 /// Undo/redo edit stack for non-destructive timeline operations.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TimelineEditHistory {
     undo_stack: Vec<Vec<MergeClip>>,
     redo_stack: Vec<Vec<MergeClip>>,
     max_entries: usize,
+}
+
+impl Default for TimelineEditHistory {
+    fn default() -> Self {
+        Self::new(50)
+    }
 }
 
 impl TimelineEditHistory {
@@ -1242,19 +1254,19 @@ impl MergePlan {
         args.push("-filter_complex".into());
         args.push(filters.join(";"));
 
-        if any_video {
-            args.extend(["-map".into(), final_video_label.into()]);
-            Self::append_video_codec(&mut args, self.preset, options);
-        } else {
-            args.push("-vn".into());
-        }
-
         let ext = self
             .output_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("mp4")
             .to_ascii_lowercase();
+
+        if any_video {
+            args.extend(["-map".into(), final_video_label.into()]);
+            Self::append_video_codec(&mut args, self.preset, options, &ext);
+        } else {
+            args.push("-vn".into());
+        }
 
         if any_audio {
             args.extend(["-map".into(), final_audio_label.into()]);
@@ -1277,25 +1289,45 @@ impl MergePlan {
         })
     }
 
-    fn append_video_codec(args: &mut Vec<String>, preset: ExportPreset, options: &PresetOptions) {
+    fn append_video_codec(
+        args: &mut Vec<String>,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        output_ext: &str,
+    ) {
         let crf = options.quality.h264_crf();
+        let hevc_crf = options.quality.h265_crf();
         let speed = options.speed.x26x_preset();
+        let hw = options.hardware_accel.effective_for_current_platform();
         match preset {
-            ExportPreset::H265 => {
-                match options.hardware_accel {
-                    #[cfg(target_os = "macos")]
+            ExportPreset::H265 | ExportPreset::TvHevc => {
+                match hw {
                     HardwareAccel::VideoToolbox => {
-                        args.extend(["-c:v".into(), "hevc_videotoolbox".into(), "-q:v".into(), "65".into()]);
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_videotoolbox".into(),
+                            "-q:v".into(),
+                            "65".into(),
+                        ]);
                     }
                     HardwareAccel::Nvenc => {
-                        args.extend(["-c:v".into(), "hevc_nvenc".into(), "-cq".into(), format!("{}", crf + 3)]);
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_nvenc".into(),
+                            "-rc".into(),
+                            "vbr".into(),
+                            "-cq".into(),
+                            format!("{hevc_crf}"),
+                            "-b:v".into(),
+                            "0".into(),
+                        ]);
                     }
                     HardwareAccel::Vaapi => {
                         args.extend([
                             "-c:v".into(),
                             "hevc_vaapi".into(),
                             "-qp".into(),
-                            format!("{}", options.quality.h265_crf()),
+                            format!("{hevc_crf}"),
                         ]);
                     }
                     HardwareAccel::Software => {
@@ -1303,13 +1335,34 @@ impl MergePlan {
                             "-c:v".into(),
                             "libx265".into(),
                             "-crf".into(),
-                            format!("{}", crf + 3),
+                            format!("{hevc_crf}"),
                             "-preset".into(),
                             speed.into(),
                         ]);
                     }
                 }
-                args.extend(["-tag:v".into(), "hvc1".into()]);
+                if matches!(output_ext, "mp4" | "mov" | "m4v") {
+                    args.extend(["-tag:v".into(), "hvc1".into()]);
+                }
+            }
+            ExportPreset::Vp9 => {
+                args.extend([
+                    "-c:v".into(),
+                    "libvpx-vp9".into(),
+                    "-pix_fmt".into(),
+                    options.vp9_bit_depth.pixel_format().into(),
+                    "-profile:v".into(),
+                    options.vp9_bit_depth.profile().into(),
+                    "-crf".into(),
+                    format!("{}", options.quality.av1_crf()),
+                    "-b:v".into(),
+                    "0".into(),
+                    "-row-mt".into(),
+                    "1".into(),
+                ]);
+                for a in options.vp9_speed.ffmpeg_args() {
+                    args.push((*a).into());
+                }
             }
             ExportPreset::ProRes => {
                 args.extend([
@@ -1331,6 +1384,44 @@ impl MergePlan {
                     options.dnxhr_profile.pixel_format().into(),
                 ]);
             }
+            ExportPreset::CineForm => {
+                args.extend([
+                    "-c:v".into(),
+                    "cfhd".into(),
+                    "-quality".into(),
+                    options.cineform_quality.ffmpeg_name().into(),
+                    "-pix_fmt".into(),
+                    options.cineform_profile.pixel_format().into(),
+                ]);
+            }
+            ExportPreset::LosslessFfv1 => {
+                args.extend([
+                    "-c:v".into(),
+                    "ffv1".into(),
+                    "-level".into(),
+                    "3".into(),
+                    "-coder".into(),
+                    "1".into(),
+                    "-context".into(),
+                    "1".into(),
+                    "-slicecrc".into(),
+                    "1".into(),
+                ]);
+            }
+            ExportPreset::XdcamHd422 => {
+                args.extend([
+                    "-c:v".into(),
+                    "mpeg2video".into(),
+                    "-pix_fmt".into(),
+                    "yuv422p".into(),
+                    "-b:v".into(),
+                    "50M".into(),
+                    "-maxrate".into(),
+                    "50M".into(),
+                    "-bufsize".into(),
+                    "17825792".into(),
+                ]);
+            }
             ExportPreset::Av1 => {
                 args.extend([
                     "-c:v".into(),
@@ -1343,13 +1434,26 @@ impl MergePlan {
             }
             _ => {
                 // Default to H.264
-                match options.hardware_accel {
-                    #[cfg(target_os = "macos")]
+                match hw {
                     HardwareAccel::VideoToolbox => {
-                        args.extend(["-c:v".into(), "h264_videotoolbox".into(), "-q:v".into(), "65".into()]);
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_videotoolbox".into(),
+                            "-q:v".into(),
+                            "65".into(),
+                        ]);
                     }
                     HardwareAccel::Nvenc => {
-                        args.extend(["-c:v".into(), "h264_nvenc".into(), "-cq".into(), format!("{crf}")]);
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_nvenc".into(),
+                            "-rc".into(),
+                            "vbr".into(),
+                            "-cq".into(),
+                            format!("{crf}"),
+                            "-b:v".into(),
+                            "0".into(),
+                        ]);
                     }
                     HardwareAccel::Vaapi => {
                         args.extend([
@@ -1370,7 +1474,7 @@ impl MergePlan {
                         ]);
                     }
                 }
-                if options.hardware_accel != HardwareAccel::Vaapi {
+                if hw != HardwareAccel::Vaapi {
                     args.extend(["-pix_fmt".into(), "yuv420p".into()]);
                 }
             }

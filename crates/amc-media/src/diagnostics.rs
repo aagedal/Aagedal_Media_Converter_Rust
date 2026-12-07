@@ -363,10 +363,23 @@ pub fn run_model_diagnostics(settings: &AppSettings, binaries: &MediaBinaries) -
     let w2v_ok = w2v_dir
         .as_deref()
         .is_some_and(is_valid_wav2vec2_model_dir);
-    let w2v_size = w2v_dir
-        .as_deref()
-        .filter(|_| w2v_ok)
-        .and_then(|d| fs::metadata(d.join("model.safetensors")).ok().map(|m| m.len()));
+    let w2v_size = w2v_dir.as_deref().filter(|_| w2v_ok).and_then(|d| {
+        if let Ok(meta) = fs::metadata(d.join("model.safetensors")) {
+            return Some(meta.len());
+        }
+        // Support sharded safetensors weights (e.g. model-00001-of-00002.safetensors)
+        let sum: u64 = fs::read_dir(d)
+            .ok()?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".safetensors"))
+            })
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        (sum > 0).then_some(sum)
+    });
     out.push(ModelDiagnostic {
         id: "wav2vec2-model".to_string(),
         name: "Wav2Vec2 Alignment Model".to_string(),

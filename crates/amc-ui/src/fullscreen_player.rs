@@ -2,13 +2,14 @@ use crate::mpv_preview::{
     mpv_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
 };
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments, QueueItemId,
-    ScreenshotSettings, ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, format_duration,
-    format_timecode,
+    AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments,
+    PlaybackLoudnessSnapshot, QueueItemId, ScreenshotSettings, ShortcutCommand, ShortcutMap,
+    ShortcutScope, TrimPlan, format_duration, format_timecode,
 };
 use amc_media::{
-    MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot, extract_audio_meter_track,
-    extract_filmstrip_png, extract_waveform_png,
+    MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot,
+    extract_audio_meter_track_with_channels, extract_filmstrip_png, extract_playback_lufs_timeline,
+    extract_waveform_png,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
@@ -47,6 +48,7 @@ pub struct FullscreenPlayerView {
     filmstrip: Option<Arc<RenderImage>>,
     waveform: Option<Arc<RenderImage>>,
     audio_meter: Option<AudioMeterTrack>,
+    session_lufs: Option<Vec<PlaybackLoudnessSnapshot>>,
     peak_hold_l_db: f32,
     peak_hold_r_db: f32,
     notice: Option<String>,
@@ -132,6 +134,7 @@ impl FullscreenPlayerView {
             filmstrip: None,
             waveform: None,
             audio_meter: None,
+            session_lufs: None,
             peak_hold_l_db: METER_FLOOR_DB,
             peak_hold_r_db: METER_FLOOR_DB,
             notice: None,
@@ -192,14 +195,34 @@ impl FullscreenPlayerView {
             })
             .detach();
 
+            let ffmpeg_lufs = ffmpeg.clone();
+            let path_lufs = path.clone();
             cx.spawn(async move |this, cx| {
                 let track = cx
                     .background_executor()
-                    .spawn(async move { extract_audio_meter_track(&ffmpeg, &path, 50).ok() })
+                    .spawn(async move {
+                        extract_audio_meter_track_with_channels(&ffmpeg, &path, Some(2), 50).ok()
+                    })
                     .await;
                 if let Some(meter) = track {
                     let _ = this.update(cx, |view, cx| {
                         view.audio_meter = Some(meter);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+
+            cx.spawn(async move |this, cx| {
+                let lufs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_playback_lufs_timeline(&ffmpeg_lufs, &path_lufs, Some(2)).ok()
+                    })
+                    .await;
+                if let Some(timeline) = lufs {
+                    let _ = this.update(cx, |view, cx| {
+                        view.session_lufs = Some(timeline);
                         cx.notify();
                     });
                 }
@@ -755,6 +778,24 @@ impl Render for FullscreenPlayerView {
                     .when_some(self.current_frame.clone(), |el, frame| {
                         el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                     })
+                    // Active crop bounding-box preview overlay
+                    .when_some(self.crop.clone().filter(|c| !c.is_full_frame()), |el, c| {
+                        let x = c.x.clamp(0.0, 0.99) as f32;
+                        let y = c.y.clamp(0.0, 0.99) as f32;
+                        let w = c.width.clamp(0.01, 1.0 - x as f64) as f32;
+                        let h = c.height.clamp(0.01, 1.0 - y as f64) as f32;
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(relative(x))
+                                .top(relative(y))
+                                .w(relative(w))
+                                .h(relative(h))
+                                .border_2()
+                                .border_color(rgb(0x38bdf8))
+                                .rounded(px(2.0)),
+                        )
+                    })
                     .when(self.current_frame.is_none(), |el| {
                         let msg = self
                             .init_error
@@ -764,6 +805,22 @@ impl Render for FullscreenPlayerView {
                     })
                     // Large SMPTE Timecode HUD overlay
                     .when(self.show_hud, |el| {
+                        let fs_lufs = self.session_lufs.as_ref().and_then(|tl| {
+                            let idx = ((self.state.position.max(0.0) * 10.0).floor() as usize)
+                                .min(tl.len().saturating_sub(1));
+                            tl.get(idx).map(|snap| {
+                                let fmt_v = |v: Option<f64>| {
+                                    v.map(|x| format!("{x:.1}"))
+                                        .unwrap_or_else(|| "-∞".to_string())
+                                };
+                                format!(
+                                    "Session LUFS · M {} · S {} · I {}",
+                                    fmt_v(snap.momentary_lufs),
+                                    fmt_v(snap.short_term_lufs),
+                                    fmt_v(snap.integrated_lufs)
+                                )
+                            })
+                        });
                         el.child(
                             div()
                                 .absolute()
@@ -786,6 +843,15 @@ impl Render for FullscreenPlayerView {
                                         .text_color(rgb(0xf8fafc))
                                         .child(tc.clone()),
                                 )
+                                .when_some(fs_lufs, |hud, lufs_text| {
+                                    hud.child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_color(rgb(0x38bdf8))
+                                            .child(lufs_text),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
@@ -1118,5 +1184,16 @@ impl Render for FullscreenPlayerView {
                             ),
                     ),
             )
+    }
+}
+
+impl Drop for FullscreenPlayerView {
+    fn drop(&mut self) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_paused(true);
+            let _ = guard.stop();
+        }
     }
 }

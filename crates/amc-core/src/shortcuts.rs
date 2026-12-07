@@ -506,11 +506,28 @@ impl ShortcutMap {
     }
 
     /// Imports bindings from a `.amckeys` JSON document, storing only non-default overrides.
+    /// Unknown command IDs from newer/older versions are skipped gracefully instead of failing
+    /// the entire import, and imported keys are normalized.
     pub fn import_amckeys_json(raw: &str) -> Result<(String, Self), serde_json::Error> {
-        let doc: ShortcutExportFile = serde_json::from_str(raw)?;
+        #[derive(Deserialize)]
+        struct RawShortcutExportFile {
+            #[allow(dead_code)]
+            #[serde(default)]
+            version: u32,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            bindings: BTreeMap<String, KeyBinding>,
+        }
+        let doc: RawShortcutExportFile = serde_json::from_str(raw)?;
         let mut map = Self::default();
-        for (cmd, binding) in doc.bindings {
-            map.set_binding(cmd, binding);
+        for (cmd_key, mut binding) in doc.bindings {
+            if let Ok(cmd) = serde_json::from_value::<ShortcutCommand>(serde_json::Value::String(
+                cmd_key,
+            )) {
+                binding.key = normalize_key(&binding.key);
+                map.set_binding(cmd, binding);
+            }
         }
         Ok((doc.name, map))
     }

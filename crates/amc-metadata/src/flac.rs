@@ -74,6 +74,7 @@ pub fn read_flac_metadata(path: &Path) -> Result<FlacMetadata> {
                     meta.audio_tracks.push(NativeAudioTrack {
                         codec: "flac".to_string(),
                         channels: Some(channels),
+                        channel_layout: None,
                         sample_rate: (sr > 0).then_some(sr),
                         bit_depth: Some(bps),
                         language: None,

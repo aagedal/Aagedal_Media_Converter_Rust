@@ -114,18 +114,27 @@ pub fn read_wav_metadata(path: &Path) -> Result<WavMetadata> {
                     sample_rate = (sr > 0).then_some(sr);
                     byte_rate = (br > 0).then_some(br);
 
-                    let effective_tag = if format_tag == 0xFFFE && buf.len() >= 26 {
-                        u16::from_le_bytes([buf[24], buf[25]])
-                    } else {
-                        format_tag
-                    };
+                    let (effective_tag, valid_bits, channel_layout) =
+                        if format_tag == 0xFFFE && buf.len() >= 26 {
+                            let valid = u16::from_le_bytes([buf[18], buf[19]]) as u32;
+                            let mask = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                            let sub_tag = u16::from_le_bytes([buf[24], buf[25]]);
+                            (
+                                sub_tag,
+                                if valid > 0 { valid } else { bits_per_sample },
+                                wav_channel_mask_layout(mask).map(str::to_string),
+                            )
+                        } else {
+                            (format_tag, bits_per_sample, None)
+                        };
 
-                    let codec = wav_format_tag_name(effective_tag, bits_per_sample);
+                    let codec = wav_format_tag_name(effective_tag, valid_bits);
                     meta.audio_tracks.push(NativeAudioTrack {
                         codec,
                         channels: (channels > 0).then_some(channels),
+                        channel_layout,
                         sample_rate,
-                        bit_depth: (bits_per_sample > 0).then_some(bits_per_sample),
+                        bit_depth: (valid_bits > 0).then_some(valid_bits),
                         language: None,
                         title: None,
                     });
@@ -447,6 +456,7 @@ fn parse_avi_strl(data: &[u8], meta: &mut AviMetadata) {
                 meta.audio_tracks.push(NativeAudioTrack {
                     codec: wav_format_tag_name(tag, bits),
                     channels: (channels > 0).then_some(channels),
+                    channel_layout: None,
                     sample_rate: (sr > 0).then_some(sr),
                     bit_depth: (bits > 0).then_some(bits),
                     language: None,
@@ -590,6 +600,85 @@ fn clean_fixed_ascii(bytes: &[u8]) -> Option<String> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
     (!s.is_empty()).then_some(s)
+}
+
+/// Maps a Microsoft `WAVE_FORMAT_EXTENSIBLE` / CoreAudio `dwChannelMask` speaker bitmask
+/// to a canonical FFmpeg-compatible channel layout name.
+pub(crate) fn wav_channel_mask_layout(mask: u32) -> Option<&'static str> {
+    match mask {
+        0x0004 => Some("mono"),                  // FC
+        0x0003 => Some("stereo"),                // FL | FR
+        0x0007 => Some("3.0"),                   // FL | FR | FC
+        0x000B => Some("2.1"),                   // FL | FR | LFE
+        0x0033 => Some("quad"),                  // FL | FR | BL | BR
+        0x0107 => Some("4.0"),                   // FL | FR | FC | BC
+        0x0037 | 0x0607 => Some("5.0"),          // FL | FR | FC | (BL|BR or SL|SR)
+        0x003F | 0x060F => Some("5.1"),          // FL | FR | FC | LFE | (BL|BR or SL|SR)
+        0x070F | 0x013F => Some("6.1"),          // 5.1 + BC
+        0x063F => Some("7.1"),                   // FL | FR | FC | LFE | BL | BR | SL | SR
+        _ => None,
+    }
+}
+
+/// Extracts embedded `EXIF` and `XMP ` RIFF chunks from a WebP container (`RIFF....WEBP`).
+pub(crate) fn read_webp_exif_xmp(
+    path: &Path,
+) -> Result<(Option<crate::exif::ExifData>, Option<crate::xmp::XmpData>)> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 12 {
+        return Ok((None, None));
+    }
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        return Ok((None, None));
+    }
+
+    let mut exif_out = None;
+    let mut xmp_out = None;
+    let mut pos = 12u64;
+    let mut chunks_seen = 0usize;
+
+    while pos + 8 <= file_len && chunks_seen < 256 {
+        chunks_seen += 1;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut ch = [0u8; 8];
+        if file.read_exact(&mut ch).is_err() {
+            break;
+        }
+        let id = &ch[0..4];
+        let size = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+        let payload_start = pos + 8;
+        let effective = size.min(file_len.saturating_sub(payload_start));
+        match id {
+            b"EXIF" if exif_out.is_none() && (8..=MAX_METADATA_CHUNK).contains(&effective) => {
+                let mut buf = vec![0u8; effective as usize];
+                if file.read_exact(&mut buf).is_ok()
+                    && let Ok(ex) = crate::exif::parse_exif(&buf)
+                {
+                    exif_out = Some(ex);
+                }
+            }
+            b"XMP " if xmp_out.is_none() && (8..=MAX_METADATA_CHUNK).contains(&effective) => {
+                let mut buf = vec![0u8; effective as usize];
+                if file.read_exact(&mut buf).is_ok() {
+                    let xml = String::from_utf8_lossy(&buf);
+                    if let Ok(x) = crate::xmp::parse_xmp(&xml) {
+                        xmp_out = Some(x);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let padded = effective + (effective & 1);
+        pos = match payload_start.checked_add(padded) {
+            Some(next) if next > pos => next,
+            _ => break,
+        };
+    }
+
+    Ok((exif_out, xmp_out))
 }
 
 fn wav_format_tag_name(tag: u16, bits: u32) -> String {

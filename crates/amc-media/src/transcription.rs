@@ -518,6 +518,7 @@ fn count_existing_subtitle_streams(ffmpeg_path: &Path, video_path: &Path) -> usi
                 "csv=p=0",
             ])
             .arg(video_path)
+            .stdin(Stdio::null())
             .output()
         && out.status.success()
     {
@@ -527,8 +528,9 @@ fn count_existing_subtitle_streams(ffmpeg_path: &Path, video_path: &Path) -> usi
             .count();
     }
     if let Ok(out) = Command::new(ffmpeg_path)
-        .args(["-hide_banner", "-i"])
+        .args(["-hide_banner", "-nostdin", "-i"])
         .arg(video_path)
+        .stdin(Stdio::null())
         .output()
     {
         return String::from_utf8_lossy(&out.stderr)

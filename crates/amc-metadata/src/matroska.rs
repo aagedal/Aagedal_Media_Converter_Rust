@@ -43,7 +43,9 @@ const ID_TRACK_TYPE: u32 = 0x83;
 const ID_DEFAULT_DURATION: u32 = 0x0023_E383;
 const ID_NAME: u32 = 0x536E;
 const ID_LANGUAGE: u32 = 0x0022_B59C;
+const ID_LANGUAGE_BCP47: u32 = 0x0022_B59D;
 const ID_CODEC_ID: u32 = 0x86;
+const ID_CODEC_PRIVATE: u32 = 0x63A2;
 const ID_VIDEO: u32 = 0xE0;
 const ID_AUDIO: u32 = 0xE1;
 
@@ -51,6 +53,7 @@ const ID_AUDIO: u32 = 0xE1;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
 const ID_SAMPLING_FREQ: u32 = 0xB5;
+const ID_OUTPUT_SAMPLING_FREQ: u32 = 0x78B5;
 const ID_CHANNELS: u32 = 0x9F;
 const ID_BIT_DEPTH: u32 = 0x6264;
 
@@ -377,7 +380,9 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
         }
         let mut track_type = 0u64;
         let mut codec = String::new();
+        let mut codec_private: Option<&[u8]> = None;
         let mut language = None;
+        let mut language_bcp47 = None;
         let mut name = None;
         let mut default_dur_ns = 0u64;
         let mut video_block: Option<&[u8]> = None;
@@ -387,10 +392,17 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
             match cid {
                 ID_TRACK_TYPE => track_type = ebml_uint(payload),
                 ID_CODEC_ID => codec = ebml_str(payload),
+                ID_CODEC_PRIVATE => codec_private = Some(payload),
                 ID_LANGUAGE => {
                     let s = ebml_str(payload);
                     if !s.is_empty() && s != "und" {
                         language = Some(s);
+                    }
+                }
+                ID_LANGUAGE_BCP47 => {
+                    let s = ebml_str(payload);
+                    if !s.is_empty() && s != "und" {
+                        language_bcp47 = Some(s);
                     }
                 }
                 ID_NAME => {
@@ -405,6 +417,7 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
                 _ => {}
             }
         }
+        let resolved_language = language_bcp47.or(language);
 
         match track_type {
             1 => {
@@ -426,9 +439,10 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
                 meta.video_tracks.push(vt);
             }
             2 => {
+                let mut output_sr: Option<u32> = None;
                 let mut at = NativeAudioTrack {
-                    codec,
-                    language,
+                    codec: codec.clone(),
+                    language: resolved_language,
                     title: name,
                     ..Default::default()
                 };
@@ -442,9 +456,47 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
                                     at.sample_rate = Some(sr.round() as u32);
                                 }
                             }
+                            ID_OUTPUT_SAMPLING_FREQ => {
+                                if let Some(sr) = ebml_float(ap)
+                                    && sr > 0.0
+                                {
+                                    output_sr = Some(sr.round() as u32);
+                                }
+                            }
                             ID_CHANNELS => at.channels = Some(ebml_uint(ap) as u32),
                             ID_BIT_DEPTH => at.bit_depth = Some(ebml_uint(ap) as u32),
                             _ => {}
+                        }
+                    }
+                }
+                if let Some(sr) = output_sr {
+                    at.sample_rate = Some(sr);
+                }
+                // Decode exact channel layout from CodecPrivate (OpusHead or AAC AudioSpecificConfig/PCE)
+                // instead of falling back to channel-count inference.
+                if let Some(priv_bytes) = codec_private {
+                    let codec_upper = codec.to_ascii_uppercase();
+                    if codec_upper.contains("OPUS")
+                        && priv_bytes.len() >= 19
+                        && &priv_bytes[0..8] == b"OpusHead"
+                    {
+                        let ch = priv_bytes[9] as u32;
+                        let family = priv_bytes[18];
+                        if ch > 0 {
+                            at.channels = Some(ch);
+                        }
+                        if let Some(layout) = crate::mp4::decode_opus_channel_layout(ch, family) {
+                            at.channel_layout = Some(layout.to_string());
+                        }
+                    } else if codec_upper.contains("AAC")
+                        && let Some((ch, layout)) =
+                            crate::mp4::decode_aac_audio_specific_config(priv_bytes)
+                    {
+                        if ch > 0 {
+                            at.channels = Some(ch);
+                        }
+                        if let Some(l) = layout {
+                            at.channel_layout = Some(l.to_string());
                         }
                     }
                 }
@@ -453,7 +505,7 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
             17 => {
                 meta.subtitle_tracks.push(NativeSubtitleTrack {
                     codec,
-                    language,
+                    language: resolved_language,
                     title: name,
                 });
             }
@@ -720,5 +772,51 @@ mod tests {
         assert_eq!(parsed.attachments[1].file_name, "cover.jpg");
         assert_eq!(parsed.attachments[1].mime_type.as_deref(), Some("image/jpeg"));
         assert_eq!(parsed.attachments[1].size_bytes, 128);
+    }
+
+    #[test]
+    fn parses_opus_and_aac_codec_private_channel_layouts_and_bcp47_language() {
+        // OpusHead 5.1 (family 1, 6 channels)
+        let mut opus_head = Vec::new();
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // version
+        opus_head.push(6); // channels
+        opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes()); // input sr
+        opus_head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        opus_head.push(1); // mapping family 1 (Vorbis order -> 5.1)
+
+        // AAC-LC 48kHz 5.1 AudioSpecificConfig: AOT=2 (00010), sr_idx=3 (0011), ch_cfg=6 (0110)
+        // Bits: 00010_0011_0110_000 = 0x11, 0xB0
+        let aac_asc = [0x11u8, 0xB0];
+
+        let mut audio_el = Vec::new();
+        audio_el.extend_from_slice(&ebml_el(ID_SAMPLING_FREQ, &48_000.0f64.to_be_bytes()));
+        audio_el.extend_from_slice(&ebml_el(ID_CHANNELS, &[6]));
+
+        let mut te_opus = Vec::new();
+        te_opus.extend_from_slice(&ebml_el(ID_TRACK_TYPE, &[2]));
+        te_opus.extend_from_slice(&ebml_el(ID_CODEC_ID, b"A_OPUS"));
+        te_opus.extend_from_slice(&ebml_el(ID_CODEC_PRIVATE, &opus_head));
+        te_opus.extend_from_slice(&ebml_el(ID_LANGUAGE_BCP47, b"nb-NO"));
+        te_opus.extend_from_slice(&ebml_el(ID_AUDIO, &audio_el));
+
+        let mut te_aac = Vec::new();
+        te_aac.extend_from_slice(&ebml_el(ID_TRACK_TYPE, &[2]));
+        te_aac.extend_from_slice(&ebml_el(ID_CODEC_ID, b"A_AAC"));
+        te_aac.extend_from_slice(&ebml_el(ID_CODEC_PRIVATE, &aac_asc));
+        te_aac.extend_from_slice(&ebml_el(ID_AUDIO, &audio_el));
+
+        let mut tracks_payload = Vec::new();
+        tracks_payload.extend_from_slice(&ebml_el(ID_TRACK_ENTRY, &te_opus));
+        tracks_payload.extend_from_slice(&ebml_el(ID_TRACK_ENTRY, &te_aac));
+
+        let mut meta = MatroskaMetadata::default();
+        parse_tracks(&tracks_payload, &mut meta);
+
+        assert_eq!(meta.audio_tracks.len(), 2);
+        assert_eq!(meta.audio_tracks[0].channel_layout.as_deref(), Some("5.1"));
+        assert_eq!(meta.audio_tracks[0].language.as_deref(), Some("nb-NO"));
+        assert_eq!(meta.audio_tracks[1].channel_layout.as_deref(), Some("5.1"));
     }
 }

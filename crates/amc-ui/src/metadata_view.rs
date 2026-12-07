@@ -1283,3 +1283,37 @@ fn render_metadata_comparison_html(
         esc(right_name),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn renders_escaped_metadata_comparison_html_with_diff_filtering() {
+        let rows = vec![
+            amc_core::MetadataDiffRow {
+                section: "Video",
+                label: "Codec",
+                left: "h264 <8bit>".into(),
+                right: "hevc & 10bit".into(),
+                differs: true,
+            },
+            amc_core::MetadataDiffRow {
+                section: "Audio",
+                label: "Sample Rate",
+                left: "48000 Hz".into(),
+                right: "48000 Hz".into(),
+                differs: false,
+            },
+        ];
+        let diff_html = render_metadata_comparison_html("A<1>", "B&2", &rows, true);
+        assert!(diff_html.contains("A&lt;1&gt;"));
+        assert!(diff_html.contains("B&amp;2"));
+        assert!(diff_html.contains("h264 &lt;8bit&gt;"));
+        assert!(diff_html.contains("hevc &amp; 10bit"));
+        assert!(!diff_html.contains("Sample Rate"));
+
+        let all_html = render_metadata_comparison_html("A", "B", &rows, false);
+        assert!(all_html.contains("Sample Rate"));
+    }
+}

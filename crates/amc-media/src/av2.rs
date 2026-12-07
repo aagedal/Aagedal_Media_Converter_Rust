@@ -790,7 +790,7 @@ fn run_ffmpeg_to_avmenc_pipe(
     });
 
     let avm_status = wait_child_cancellable(&mut avm_child, cancel)?;
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) || !avm_status.success() {
         let _ = ff_child.kill();
     }
     let ff_status = wait_child_cancellable(&mut ff_child, cancel)?;
@@ -860,9 +860,11 @@ where
     {
         let total = plan.segments.len();
         let recovery_root = Av2RecoveryStore::default_root();
-        let recovery = Av2RecoveryStore::open(input, &plan, ffmpeg_path, avmenc_path, &recovery_root)
-            .ok()
-            .flatten();
+        let recovery = match Av2RecoveryStore::open(input, &plan, ffmpeg_path, avmenc_path, &recovery_root) {
+            Ok(store) => store,
+            Err(err @ Av2RunError::SourceChanged) => return Err(err),
+            Err(_) => None,
+        };
         let recovery_mutex = Mutex::new(recovery);
 
         let mem_snap = read_system_memory_snapshot();
@@ -949,8 +951,28 @@ where
                 results
             });
 
+            // Surface real worker failures ahead of sibling cancellation errors.
+            let mut first_real_err: Option<Av2RunError> = None;
+            let mut saw_cancel = false;
+            let mut ok_segments = Vec::with_capacity(wave_results.len());
             for res in wave_results {
-                let (idx, path) = res?;
+                match res {
+                    Ok(pair) => ok_segments.push(pair),
+                    Err(Av2RunError::Cancelled) => saw_cancel = true,
+                    Err(err) => {
+                        if first_real_err.is_none() {
+                            first_real_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_real_err {
+                return Err(err);
+            }
+            if saw_cancel {
+                return Err(Av2RunError::Cancelled);
+            }
+            for (idx, path) in ok_segments {
                 seg_paths[idx] = path;
                 completed += 1;
                 on_progress(FfmpegProgress {
@@ -976,23 +998,30 @@ where
             fraction: 0.05,
             ..Default::default()
         });
-        run_ffmpeg_to_avmenc_pipe(
+        if let Err(err) = run_ffmpeg_to_avmenc_pipe(
             ffmpeg_path,
             avmenc_path,
             &cmd.ffmpeg_args,
             &cmd.avmenc_args,
             &cancel,
-        )?;
+        ) {
+            if settings.container == Av2Container::Ivf {
+                let _ = fs::remove_file(output);
+            }
+            return Err(err);
+        }
         on_progress(FfmpegProgress {
             fraction: 0.88,
             ..Default::default()
         });
+        let detected_keys = amc_core::detect_ivf_keyframe_indices(&target_ivf)
+            .unwrap_or_else(|_| vec![0]);
         (
             cmd.output_width,
             cmd.output_height,
             cmd.fps_numerator,
             cmd.fps_denominator,
-            vec![0],
+            detected_keys,
         )
     };
 
@@ -1016,15 +1045,27 @@ where
             fraction: 0.94,
             ..Default::default()
         });
-        let video_track = MatroskaVideoTrack::av2(out_w, out_h, fps_num, fps_den, None);
-        write_matroska_from_ivf(
+        let resolved_bits = settings.bit_depth.resolve(geometry.bit_depth);
+        let video_track = MatroskaVideoTrack::av2(out_w, out_h, fps_num, fps_den, None).with_color(
+            amc_core::MatroskaColorMetadata {
+                bits_per_channel: Some(resolved_bits),
+                matrix_coefficients: Some(1),
+                transfer_characteristics: Some(1),
+                primaries: Some(1),
+                range: Some(1),
+            },
+        );
+        if let Err(err) = write_matroska_from_ivf(
             output,
             &video_track,
             &target_ivf,
             &keyframe_indices,
             &audio_tracks,
             metadata,
-        )?;
+        ) {
+            let _ = fs::remove_file(output);
+            return Err(err.into());
+        }
     }
 
     if let Some(store) = active_recovery_store {

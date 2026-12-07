@@ -145,6 +145,25 @@ impl VideoStream {
     }
 }
 
+/// Returns `true` when an FFmpeg pixel format name genuinely carries an alpha channel.
+/// Avoids false positives on formats containing `'a'` such as `gray`, `pal8`, `vaapi`, or `cuda`.
+pub fn pixel_format_has_alpha(pix_fmt: &str) -> bool {
+    let pf = pix_fmt.trim().to_ascii_lowercase();
+    if pf.is_empty() {
+        return false;
+    }
+    pf.starts_with("rgba")
+        || pf.starts_with("bgra")
+        || pf.starts_with("argb")
+        || pf.starts_with("abgr")
+        || pf.starts_with("yuva")
+        || pf.starts_with("gbra")
+        || pf.starts_with("ya8")
+        || pf.starts_with("ya16")
+        || pf.starts_with("ayuv")
+        || pf.starts_with("vuya")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioStream {
     pub index: Option<usize>,

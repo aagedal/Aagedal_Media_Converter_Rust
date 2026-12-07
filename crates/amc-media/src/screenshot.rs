@@ -183,6 +183,70 @@ pub fn extract_audio_meter_track_with_channels(
     Ok(track)
 }
 
+/// Extracts a 10 Hz (`100 ms`) ITU-R BS.1770-4 K-weighted playback-session LUFS timeline
+/// (`Momentary`, `Short-Term`, and gated session `Integrated`) for live player metering,
+/// clearly separate from offline whole-program loudness analysis.
+pub fn extract_playback_lufs_timeline(
+    ffmpeg_path: &Path,
+    input: &Path,
+    source_channels: Option<u32>,
+) -> Result<Vec<amc_core::PlaybackLoudnessSnapshot>, ScreenshotError> {
+    const SAMPLE_RATE: u32 = 48_000;
+    let af = match source_channels {
+        Some(n) if n >= 2 => format!(
+            "{},aresample={SAMPLE_RATE}:async=1:first_pts=0",
+            build_pinned_channel_pan_filter(2)
+        ),
+        _ => format!("aresample={SAMPLE_RATE}:async=1:first_pts=0"),
+    };
+    let out = Command::new(ffmpeg_path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-threads",
+            "1",
+            "-i",
+        ])
+        .arg(input)
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-t",
+            "600", // Cap at 10 minutes to bound memory
+            "-af",
+            &af,
+            "-ac",
+            "2",
+            "-ar",
+            &SAMPLE_RATE.to_string(),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+
+    if !out.status.success() || out.stdout.len() < 8 {
+        return Err(ScreenshotError::NoAudio);
+    }
+    let mut samples = Vec::with_capacity(out.stdout.len() / 4);
+    for chunk in out.stdout.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(*chunk));
+    }
+    let timeline = amc_core::PlaybackLoudnessMeter::compute_timeline_from_pcm(
+        &samples,
+        SAMPLE_RATE,
+        2,
+    );
+    if timeline.is_empty() {
+        return Err(ScreenshotError::NoAudio);
+    }
+    Ok(timeline)
+}
+
 /// Extracts a logarithmic 24-band FFT audio frequency spectrum timeline (`AudioSpectrumTrack`)
 /// by streaming mono `f32le` PCM at 48 kHz from FFmpeg into `AudioFrequencyAnalyzer`
 /// (capped at 10 minutes to bound memory on very long master files).

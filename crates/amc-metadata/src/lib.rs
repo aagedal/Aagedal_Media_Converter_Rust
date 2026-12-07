@@ -225,9 +225,19 @@ pub fn probe_path(path: &Path) -> Result<ParsedMetadata> {
         Some(MediaFormat::Image(ImageFormat::Tiff | ImageFormat::Dng | ImageFormat::Raw)) => {
             if file_size <= 64 * 1024 * 1024
                 && let Ok(bytes) = std::fs::read(path)
-                && let Ok(ex) = parse_exif(&bytes)
             {
-                parsed.exif = Some(ex);
+                if let Ok(ex) = parse_exif(&bytes) {
+                    parsed.exif = Some(ex);
+                }
+                if let Some(x) = exif::extract_xmp_from_tiff(&bytes) {
+                    parsed.xmp = Some(x);
+                }
+            }
+        }
+        Some(MediaFormat::Image(ImageFormat::Webp)) => {
+            if let Ok((ex, x)) = riff::read_webp_exif_xmp(path) {
+                parsed.exif = ex;
+                parsed.xmp = x;
             }
         }
         Some(MediaFormat::XmpSidecar) => {

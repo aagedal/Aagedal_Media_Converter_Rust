@@ -472,7 +472,11 @@ pub fn parse_xpsnr_stderr(stderr: &str) -> Option<f64> {
             if y.is_finite() && u.is_finite() && v.is_finite() {
                 return Some((4.0 * y + u + v) / 6.0);
             }
-            return Some(y);
+            let finite_min = [y, u, v]
+                .into_iter()
+                .filter(|val| val.is_finite())
+                .fold(f64::INFINITY, f64::min);
+            return Some(finite_min);
         }
         if let (Some(r), Some(g), Some(b)) = (
             parse_channel(line, "r:"),
@@ -485,7 +489,11 @@ pub fn parse_xpsnr_stderr(stderr: &str) -> Option<f64> {
             if r.is_finite() && g.is_finite() && b.is_finite() {
                 return Some((r + g + b) / 3.0);
             }
-            return Some(r);
+            let finite_min = [r, g, b]
+                .into_iter()
+                .filter(|val| val.is_finite())
+                .fold(f64::INFINITY, f64::min);
+            return Some(finite_min);
         }
         if let Some(min_v) = parse_channel(line, "minimum:") {
             return Some(min_v);
@@ -523,6 +531,282 @@ pub fn summarize_ssimulacra2_scores(scores: &[f64]) -> Option<(f64, f64, f64, f6
     let p5_idx = ((vals.len() as f64 * 0.05).floor() as usize).min(vals.len() - 1);
     let p5 = vals[p5_idx];
     Some((mean, min, p5, max))
+}
+
+/// Real-time playback-session ITU-R BS.1770-4 loudness readout (Momentary 400 ms,
+/// Short-Term 3 s, and gated session Integrated LUFS — explicitly separate from whole-program
+/// offline loudness analysis).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlaybackLoudnessSnapshot {
+    /// 400 ms K-weighted momentary loudness in LUFS (`None` when below -70 LUFS / silent).
+    pub momentary_lufs: Option<f64>,
+    /// 3.0 s K-weighted short-term loudness in LUFS.
+    pub short_term_lufs: Option<f64>,
+    /// Gated (-70 LUFS absolute, -10 LU relative) running session integrated loudness in LUFS.
+    pub integrated_lufs: Option<f64>,
+    /// Total audio seconds accumulated in the current playback session.
+    pub session_secs: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BiquadState {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl BiquadState {
+    fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// ITU-R BS.1770-4 Stage 1 high-shelf pre-filter (+4 dB @ 1681.97 Hz) computed via bilinear transform.
+    fn k_weight_shelf(sample_rate: f64) -> Self {
+        let f0 = 1681.974450955533_f64;
+        let g = 3.999843853973347_f64;
+        let q = 0.7071752369554196_f64;
+        let k = (std::f64::consts::PI * f0 / sample_rate.max(8000.0)).tan();
+        let vh = 10.0_f64.powf(g / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1.0 + k / q + k * k;
+        let b0 = (vh + vb * k / q + k * k) / a0;
+        let b1 = 2.0 * (k * k - vh) / a0;
+        let b2 = (vh - vb * k / q + k * k) / a0;
+        let a1 = 2.0 * (k * k - 1.0) / a0;
+        let a2 = (1.0 - k / q + k * k) / a0;
+        Self::new(b0, b1, b2, a1, a2)
+    }
+
+    /// ITU-R BS.1770-4 Stage 2 RLB high-pass filter (38.135 Hz, Q=0.5003) computed via bilinear transform.
+    fn k_weight_rlb(sample_rate: f64) -> Self {
+        let f0 = 38.13547087602444_f64;
+        let q = 0.5003270373238773_f64;
+        let k = (std::f64::consts::PI * f0 / sample_rate.max(8000.0)).tan();
+        let a0 = 1.0 + k / q + k * k;
+        let b0 = 1.0 / a0;
+        let b1 = -2.0 / a0;
+        let b2 = 1.0 / a0;
+        let a1 = 2.0 * (k * k - 1.0) / a0;
+        let a2 = (1.0 - k / q + k * k) / a0;
+        Self::new(b0, b1, b2, a1, a2)
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// Streaming ITU-R BS.1770-4 K-weighted playback-session LUFS meter supporting arbitrary sample
+/// rates, 100 ms overlapping blocks (400 ms momentary, 3 s short-term), and EBU R128 dual-gated
+/// session integrated loudness.
+#[derive(Debug, Clone)]
+pub struct PlaybackLoudnessMeter {
+    sample_rate: u32,
+    channels: usize,
+    block_frames: usize,
+    shelf: Vec<BiquadState>,
+    rlb: Vec<BiquadState>,
+    acc_sq: Vec<f64>,
+    acc_frames: usize,
+    /// Rolling 100 ms block mean-square energies (weighted channel sum), kept up to 30 blocks (3 s).
+    recent_blocks: Vec<f64>,
+    /// All 400 ms overlapping block energies exceeding the -70 LUFS absolute gate for session Integrated.
+    gated_blocks_400ms: Vec<f64>,
+    total_blocks_100ms: u64,
+}
+
+impl PlaybackLoudnessMeter {
+    pub fn new(sample_rate: u32, channels: usize) -> Self {
+        let sr = sample_rate.max(8000);
+        let ch = channels.clamp(1, 8);
+        let sr_f = sr as f64;
+        Self {
+            sample_rate: sr,
+            channels: ch,
+            block_frames: ((sr as f64) * 0.1).round().max(1.0) as usize,
+            shelf: (0..ch).map(|_| BiquadState::k_weight_shelf(sr_f)).collect(),
+            rlb: (0..ch).map(|_| BiquadState::k_weight_rlb(sr_f)).collect(),
+            acc_sq: vec![0.0; ch],
+            acc_frames: 0,
+            recent_blocks: Vec::with_capacity(32),
+            gated_blocks_400ms: Vec::with_capacity(256),
+            total_blocks_100ms: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for f in &mut self.shelf {
+            f.reset();
+        }
+        for f in &mut self.rlb {
+            f.reset();
+        }
+        self.acc_sq.fill(0.0);
+        self.acc_frames = 0;
+        self.recent_blocks.clear();
+        self.gated_blocks_400ms.clear();
+        self.total_blocks_100ms = 0;
+    }
+
+    /// Feeds interleaved `f32` PCM samples (`channels` samples per frame) into the K-weighted meter.
+    pub fn feed_interleaved_f32(&mut self, samples: &[f32]) {
+        if self.channels == 0 || samples.len() < self.channels {
+            return;
+        }
+        for frame in samples.chunks_exact(self.channels) {
+            for (c, &s) in frame.iter().enumerate() {
+                let x = if s.is_finite() { s as f64 } else { 0.0 };
+                let y = self.rlb[c].process(self.shelf[c].process(x));
+                self.acc_sq[c] += y * y;
+            }
+            self.acc_frames += 1;
+            if self.acc_frames >= self.block_frames {
+                self.commit_100ms_block();
+            }
+        }
+    }
+
+    /// Convenience helper for pre-extracted stereo PCM buffers: computes the playback-session
+    /// LUFS timeline sampled at 10 Hz (`100 ms` intervals) from interleaved `f32` samples.
+    pub fn compute_timeline_from_pcm(
+        samples: &[f32],
+        sample_rate: u32,
+        channels: usize,
+    ) -> Vec<PlaybackLoudnessSnapshot> {
+        let mut meter = Self::new(sample_rate, channels);
+        let frames_per_block = meter.block_frames;
+        let stride = frames_per_block * meter.channels;
+        if stride == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(samples.len() / stride + 1);
+        for chunk in samples.chunks(stride) {
+            meter.feed_interleaved_f32(chunk);
+            out.push(meter.snapshot());
+        }
+        out
+    }
+
+    fn commit_100ms_block(&mut self) {
+        let denom = self.acc_frames.max(1) as f64;
+        // ITU-R BS.1770-4 channel weights: L/R/C = 1.0, LFE (ch 3 in 5.1) = 0.0, Ls/Rs (ch 4..5) = 1.41
+        let mut energy = 0.0;
+        for (c, &sum_sq) in self.acc_sq.iter().enumerate() {
+            let weight = if self.channels >= 6 {
+                match c {
+                    3 => 0.0,
+                    4 | 5 => 1.41,
+                    _ => 1.0,
+                }
+            } else {
+                1.0
+            };
+            energy += weight * (sum_sq / denom);
+        }
+        self.acc_sq.fill(0.0);
+        self.acc_frames = 0;
+        self.total_blocks_100ms += 1;
+
+        self.recent_blocks.push(energy);
+        if self.recent_blocks.len() > 30 {
+            self.recent_blocks.remove(0);
+        }
+
+        if self.recent_blocks.len() >= 4 {
+            let start = self.recent_blocks.len() - 4;
+            let mean_400ms = self.recent_blocks[start..].iter().sum::<f64>() / 4.0;
+            // Absolute gate at -70 LUFS: -0.691 + 10*log10(e) > -70 => e > 10^((-70 + 0.691)/10)
+            let abs_gate_energy = 10.0_f64.powf((-70.0 + 0.691) / 10.0);
+            if mean_400ms > abs_gate_energy {
+                // Bound memory on multi-hour sessions (~10 hours = 360,000 blocks -> ~2.8 MB)
+                if self.gated_blocks_400ms.len() < 360_000 {
+                    self.gated_blocks_400ms.push(mean_400ms);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn energy_to_lufs(energy: f64) -> Option<f64> {
+        if energy <= 1e-12 {
+            return None;
+        }
+        let lufs = -0.691 + 10.0 * energy.log10();
+        (lufs.is_finite() && lufs > -70.0).then_some(lufs)
+    }
+
+    pub fn snapshot(&self) -> PlaybackLoudnessSnapshot {
+        let momentary_lufs = if self.recent_blocks.len() >= 4 {
+            let start = self.recent_blocks.len() - 4;
+            let mean = self.recent_blocks[start..].iter().sum::<f64>() / 4.0;
+            Self::energy_to_lufs(mean)
+        } else if !self.recent_blocks.is_empty() {
+            let mean =
+                self.recent_blocks.iter().sum::<f64>() / (self.recent_blocks.len() as f64);
+            Self::energy_to_lufs(mean)
+        } else {
+            None
+        };
+
+        let short_term_lufs = if !self.recent_blocks.is_empty() {
+            let mean =
+                self.recent_blocks.iter().sum::<f64>() / (self.recent_blocks.len() as f64);
+            Self::energy_to_lufs(mean)
+        } else {
+            None
+        };
+
+        let integrated_lufs = if !self.gated_blocks_400ms.is_empty() {
+            let ungated_mean = self.gated_blocks_400ms.iter().sum::<f64>()
+                / (self.gated_blocks_400ms.len() as f64);
+            // Relative gate: -10 LU below ungated mean (i.e. energy * 0.1)
+            let rel_threshold = ungated_mean * 0.1;
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            for &e in &self.gated_blocks_400ms {
+                if e > rel_threshold {
+                    sum += e;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                Self::energy_to_lufs(sum / (count as f64))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        PlaybackLoudnessSnapshot {
+            momentary_lufs,
+            short_term_lufs,
+            integrated_lufs,
+            session_secs: (self.total_blocks_100ms as f64) * 0.1
+                + (self.acc_frames as f64) / (self.sample_rate as f64),
+        }
+    }
 }
 
 /// Suggests a non-silent trim range `(start, end)` given total duration and silence intervals.
@@ -640,5 +924,45 @@ mod tests {
         assert!((min - 72.0).abs() < 1e-6);
         assert!((p5 - 72.0).abs() < 1e-6);
         assert!((max - 91.0).abs() < 1e-6);
+
+        // Mixed inf luma + finite chroma must not mask chroma error as inf
+        let mixed = "[Parsed_xpsnr_0 @ 0x1] XPSNR  y: inf  u: 44.50  v: 46.00\n";
+        assert!((parse_xpsnr_stderr(mixed).unwrap() - 44.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn playback_loudness_meter_measures_k_weighted_session_lufs_and_resets() {
+        let sr = 48_000u32;
+        let mut meter = PlaybackLoudnessMeter::new(sr, 2);
+        // Feed 1 second of silence -> gated out
+        let silence = vec![0.0f32; sr as usize * 2];
+        meter.feed_interleaved_f32(&silence);
+        let snap_silent = meter.snapshot();
+        assert!(snap_silent.momentary_lufs.is_none());
+        assert!(snap_silent.integrated_lufs.is_none());
+
+        // Feed 3 seconds of stereo 1 kHz sine at -18 dBFS peak (~-21 dBFS RMS each channel;
+        // dual-channel sum +3 dB -> ~-18.0 LUFS with 1 kHz K-weighting gain ~0 dB).
+        let amp = 10.0_f32.powf(-18.0 / 20.0);
+        let total_frames = sr as usize * 3;
+        let mut tone = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let v = amp * (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / (sr as f32)).sin();
+            tone.push(v);
+            tone.push(v);
+        }
+        meter.feed_interleaved_f32(&tone);
+        let snap = meter.snapshot();
+        let m = snap.momentary_lufs.expect("momentary LUFS");
+        let s = snap.short_term_lufs.expect("short-term LUFS");
+        let i_val = snap.integrated_lufs.expect("integrated LUFS");
+        assert!((-20.5..=-16.0).contains(&m), "unexpected momentary LUFS: {m}");
+        assert!((-20.5..=-16.0).contains(&s), "unexpected short-term LUFS: {s}");
+        assert!((-20.5..=-16.0).contains(&i_val), "unexpected integrated LUFS: {i_val}");
+        assert!((snap.session_secs - 4.0).abs() < 0.05);
+
+        meter.reset();
+        assert!(meter.snapshot().integrated_lufs.is_none());
+        assert_eq!(meter.snapshot().session_secs, 0.0);
     }
 }

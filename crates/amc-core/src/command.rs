@@ -106,6 +106,8 @@ pub struct CommandExtras<'a> {
     pub source_fps: Option<f64>,
     /// Optional clean B-frame end-cut decision probed via `framecrc` for Stream Copy trims.
     pub stream_copy_end_cut: Option<StreamCopyEndCut>,
+    /// Probed source subtitle stream codecs (used to skip bitmap subs when encoding `mov_text`/`webvtt`).
+    pub source_subtitle_codecs: Vec<String>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -223,6 +225,7 @@ impl FfmpegCommandBuilder {
                 source_attachment_count: None,
                 source_fps: None,
                 stream_copy_end_cut: None,
+                source_subtitle_codecs: Vec::new(),
             },
             source_dimensions,
             source_duration,
@@ -291,6 +294,14 @@ impl FfmpegCommandBuilder {
             .or(raw_trimmed_duration);
         let crop = extras.crop;
         let audio_routing = extras.audio_routing;
+        if preset == ExportPreset::AudioOnly
+            && let Some(routing) = audio_routing
+            && (routing.mute_all || routing.enabled_tracks().is_empty())
+        {
+            return Err(CommandBuildError::IncompatibleAdjustments(
+                "Audio Only preset cannot mute all audio tracks.".into(),
+            ));
+        }
         let loudness = extras.loudness;
         let loudness_measurement = extras.loudness_measurement;
         let metadata_edits = extras.metadata_edits;
@@ -300,13 +311,10 @@ impl FfmpegCommandBuilder {
             && !matches!(
                 preset,
                 ExportPreset::StreamCopy
-                    | ExportPreset::VideoLoop
-                    | ExportPreset::AnimatedStill
                     | ExportPreset::WaveformVideo
                     | ExportPreset::Dcp
                     | ExportPreset::Imf
                     | ExportPreset::Av2
-                    | ExportPreset::ImageSequence
             );
 
         let preset_supports_soft_subtitles = !matches!(
@@ -571,7 +579,11 @@ impl FfmpegCommandBuilder {
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("mp4");
-            let sub_plan = SubtitleMappingPlan::for_output(true, ext);
+            let sub_plan = SubtitleMappingPlan::for_output_with_codecs(
+                true,
+                ext,
+                &extras.source_subtitle_codecs,
+            );
             if sub_plan != SubtitleMappingPlan::Omit {
                 if preset == ExportPreset::StreamCopy {
                     // Remove StreamCopy's default `-map -0:s?` exclusion before applying plan.
@@ -582,17 +594,32 @@ impl FfmpegCommandBuilder {
                         args.drain(pos..pos + 2);
                     }
                     // If custom audio routing replaced `-map 0` with explicit video/audio maps,
-                    // explicitly map source subtitle streams back in.
+                    // or if we need to selectively map text subtitles, emit explicit subtitle maps.
                     let has_whole_map = args.windows(2).any(|w| w[0] == "-map" && w[1] == "0");
+                    let sub_args = sub_plan.arguments_for_codecs(&extras.source_subtitle_codecs);
                     if !has_whole_map {
-                        args.extend(["-map".into(), "0:s?".into()]);
-                    }
-                    // For StreamCopy + MP4/MOV, transcode subtitles to mov_text while keeping video/audio copy.
-                    if sub_plan == SubtitleMappingPlan::QuickTimeText {
-                        args.extend(["-c:s".into(), "mov_text".into()]);
+                        args.extend(sub_args);
+                    } else if matches!(
+                        sub_plan,
+                        SubtitleMappingPlan::QuickTimeText | SubtitleMappingPlan::WebVtt
+                    ) {
+                        // Exclude bitmap streams if mixed with text streams under `-map 0`.
+                        for (idx, sub_codec) in extras.source_subtitle_codecs.iter().enumerate() {
+                            if crate::subtitles::is_bitmap_subtitle_codec(sub_codec) {
+                                args.extend(["-map".into(), format!("-0:s:{idx}")]);
+                            }
+                        }
+                        args.extend([
+                            "-c:s".into(),
+                            if sub_plan == SubtitleMappingPlan::QuickTimeText {
+                                "mov_text".into()
+                            } else {
+                                "webvtt".into()
+                            },
+                        ]);
                     }
                 } else {
-                    args.extend(sub_plan.arguments());
+                    args.extend(sub_plan.arguments_for_codecs(&extras.source_subtitle_codecs));
                 }
                 let attach_plan = SubtitleAttachmentPlan::new(
                     sub_plan,
@@ -832,10 +859,13 @@ impl FfmpegCommandBuilder {
         container: CodecContainer,
         options: &PresetOptions,
     ) {
-        let resolved = if format == CodecAudioFormat::Opus && container != CodecContainer::Mkv {
-            CodecAudioFormat::Aac
-        } else {
-            format
+        let resolved = match (format, container) {
+            // Opus requires MKV in this preset container set; PCM (`pcm_s24le`) is rejected by MP4 muxer.
+            (CodecAudioFormat::Opus, CodecContainer::Mp4 | CodecContainer::Mov) => {
+                CodecAudioFormat::Aac
+            }
+            (CodecAudioFormat::Pcm24, CodecContainer::Mp4) => CodecAudioFormat::Aac,
+            _ => format,
         };
         match resolved {
             CodecAudioFormat::Aac => {
@@ -933,8 +963,7 @@ impl FfmpegCommandBuilder {
                 ]);
             }
             ExportPreset::H264 => {
-                match options.hardware_accel {
-                    #[cfg(target_os = "macos")]
+                match options.hardware_accel.effective_for_current_platform() {
                     HardwareAccel::VideoToolbox => {
                         args.extend([
                             "-c:v".into(),
@@ -951,8 +980,12 @@ impl FfmpegCommandBuilder {
                         args.extend([
                             "-c:v".into(),
                             "h264_nvenc".into(),
+                            "-rc".into(),
+                            "vbr".into(),
                             "-cq".into(),
                             options.quality.h264_crf().to_string(),
+                            "-b:v".into(),
+                            "0".into(),
                             "-preset".into(),
                             "p5".into(),
                             "-pix_fmt".into(),
@@ -995,8 +1028,7 @@ impl FfmpegCommandBuilder {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
             ExportPreset::H265 => {
-                match options.hardware_accel {
-                    #[cfg(target_os = "macos")]
+                match options.hardware_accel.effective_for_current_platform() {
                     HardwareAccel::VideoToolbox => {
                         args.extend([
                             "-c:v".into(),
@@ -1013,8 +1045,12 @@ impl FfmpegCommandBuilder {
                         args.extend([
                             "-c:v".into(),
                             "hevc_nvenc".into(),
+                            "-rc".into(),
+                            "vbr".into(),
                             "-cq".into(),
                             options.quality.h265_crf().to_string(),
+                            "-b:v".into(),
+                            "0".into(),
                             "-preset".into(),
                             "p5".into(),
                             "-tag:v".into(),
@@ -1136,8 +1172,9 @@ impl FfmpegCommandBuilder {
                 ]);
             }
             ExportPreset::ProRes => {
-                #[cfg(target_os = "macos")]
-                if options.hardware_accel == HardwareAccel::VideoToolbox {
+                if options.hardware_accel.effective_for_current_platform()
+                    == HardwareAccel::VideoToolbox
+                {
                     args.extend([
                         "-pix_fmt".into(),
                         options.prores_profile.pixel_format().into(),
@@ -1147,17 +1184,6 @@ impl FfmpegCommandBuilder {
                         options.prores_profile.videotoolbox_name().into(),
                     ]);
                 } else {
-                    args.extend([
-                        "-pix_fmt".into(),
-                        options.prores_profile.pixel_format().into(),
-                        "-c:v".into(),
-                        "prores_ks".into(),
-                        "-profile:v".into(),
-                        options.prores_profile.ks_profile_index().into(),
-                    ]);
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
                     args.extend([
                         "-pix_fmt".into(),
                         options.prores_profile.pixel_format().into(),
@@ -1263,7 +1289,7 @@ impl FfmpegCommandBuilder {
                     "-map".into(),
                     "0:a?".into(),
                 ]);
-                Self::append_tv_vf_and_fps(args, vf, options.tv_framerate);
+                Self::append_tv_vf_and_fps(args, vf, options.tv_framerate, true);
             }
             ExportPreset::TvAvcIntra => {
                 let (w, h) = options.tv_resolution.dimensions().unwrap_or((1920, 1080));
@@ -1273,6 +1299,10 @@ impl FfmpegCommandBuilder {
                     "yuv422p10le".into(),
                     "-c:v".into(),
                     "libx264".into(),
+                    "-x264opts".into(),
+                    "avcintra-class=100:colorprim=bt709:transfer=bt709:colormatrix=bt709:force-cfr=1".into(),
+                    "-coder".into(),
+                    "0".into(),
                     "-b:v".into(),
                     "100M".into(),
                     "-g".into(),
@@ -1292,7 +1322,7 @@ impl FfmpegCommandBuilder {
                     "-ar".into(),
                     "48000".into(),
                 ]);
-                Self::append_tv_vf_and_fps(args, vf, options.tv_framerate);
+                Self::append_tv_vf_and_fps(args, vf, options.tv_framerate, false);
             }
             ExportPreset::XdcamHd422 => {
                 let fmt = options.xdcam_format;
@@ -1469,56 +1499,83 @@ impl FfmpegCommandBuilder {
                     }
                 }
             }
-            ExportPreset::AnimatedStill => match options.animated_still_format {
-                AnimatedStillFormat::Avif => {
-                    args.extend([
-                        "-pix_fmt".into(),
-                        "yuv420p10le".into(),
-                        "-c:v".into(),
-                        "libsvtav1".into(),
-                        "-preset".into(),
-                        "6".into(),
-                        "-crf".into(),
-                        "28".into(),
-                        "-an".into(),
-                        "-vf".into(),
-                        Self::desqueeze_filter(Some(900)),
-                    ]);
+            ExportPreset::AnimatedStill => {
+                let anim = &options.animated_still;
+                let max_dim = (anim.max_dimension > 0).then_some(anim.max_dimension);
+                let fps_prefix = if anim.fps > 0 {
+                    format!("fps={},", anim.fps.clamp(1, 60))
+                } else {
+                    String::new()
+                };
+                match options.animated_still_format {
+                    AnimatedStillFormat::Avif => {
+                        let crf = (63u32.saturating_sub((anim.quality.min(100) * 50) / 100))
+                            .clamp(12, 55);
+                        args.extend([
+                            "-pix_fmt".into(),
+                            "yuv420p10le".into(),
+                            "-c:v".into(),
+                            "libsvtav1".into(),
+                            "-preset".into(),
+                            "6".into(),
+                            "-crf".into(),
+                            crf.to_string(),
+                            "-f".into(),
+                            "avif".into(),
+                            "-an".into(),
+                            "-vf".into(),
+                            format!("{fps_prefix}{}", Self::desqueeze_filter(max_dim)),
+                        ]);
+                    }
+                    AnimatedStillFormat::Gif => {
+                        let gif_fps = if anim.fps > 0 {
+                            anim.fps.clamp(1, 50)
+                        } else {
+                            15
+                        };
+                        let gif_w = if anim.max_dimension > 0 && anim.max_dimension < 900 {
+                            anim.max_dimension
+                        } else {
+                            480
+                        };
+                        args.extend([
+                            "-vf".into(),
+                            format!(
+                                "fps={gif_fps},scale={gif_w}:-1:flags=lanczos,split[s0][s1];\
+                                 [s0]palettegen=max_colors=256:stats_mode=diff[p];\
+                                 [s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
+                            ),
+                            "-loop".into(),
+                            anim.loop_count.to_string(),
+                            "-an".into(),
+                        ]);
+                    }
+                    AnimatedStillFormat::Apng => {
+                        args.extend([
+                            "-plays".into(),
+                            anim.loop_count.to_string(),
+                            "-vf".into(),
+                            format!("{fps_prefix}{}", Self::desqueeze_filter(max_dim)),
+                            "-an".into(),
+                        ]);
+                    }
+                    AnimatedStillFormat::Webp => {
+                        args.extend([
+                            "-c:v".into(),
+                            "libwebp_anim".into(),
+                            "-lossless".into(),
+                            if anim.lossless { "1" } else { "0" }.into(),
+                            "-q:v".into(),
+                            anim.quality.min(100).to_string(),
+                            "-loop".into(),
+                            anim.loop_count.to_string(),
+                            "-vf".into(),
+                            format!("{fps_prefix}{}", Self::desqueeze_filter(max_dim)),
+                            "-an".into(),
+                        ]);
+                    }
                 }
-                AnimatedStillFormat::Gif => {
-                    args.extend([
-                        "-vf".into(),
-                        "fps=15,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle".into(),
-                        "-loop".into(),
-                        "0".into(),
-                        "-an".into(),
-                    ]);
-                }
-                AnimatedStillFormat::Apng => {
-                    args.extend([
-                        "-plays".into(),
-                        "0".into(),
-                        "-vf".into(),
-                        Self::desqueeze_filter(Some(900)),
-                        "-an".into(),
-                    ]);
-                }
-                AnimatedStillFormat::Webp => {
-                    args.extend([
-                        "-c:v".into(),
-                        "libwebp".into(),
-                        "-lossless".into(),
-                        "0".into(),
-                        "-q:v".into(),
-                        "75".into(),
-                        "-loop".into(),
-                        "0".into(),
-                        "-vf".into(),
-                        Self::desqueeze_filter(Some(900)),
-                        "-an".into(),
-                    ]);
-                }
-            },
+            }
             ExportPreset::WaveformVideo => {
                 let (w, h) = options.waveform_resolution.dimensions();
                 let mode = options.waveform_style.ffmpeg_mode();
@@ -1579,7 +1636,12 @@ impl FfmpegCommandBuilder {
         }
     }
 
-    fn append_tv_vf_and_fps(args: &mut Vec<String>, base_vf: String, mode: TvFramerateMode) {
+    fn append_tv_vf_and_fps(
+        args: &mut Vec<String>,
+        base_vf: String,
+        mode: TvFramerateMode,
+        is_hevc: bool,
+    ) {
         match mode {
             TvFramerateMode::Source => {
                 args.extend(["-vf".into(), base_vf]);
@@ -1591,9 +1653,12 @@ impl FfmpegCommandBuilder {
                 args.extend(["-vf".into(), base_vf, "-r".into(), "50".into()]);
             }
             TvFramerateMode::I50 => {
+                if is_hevc {
+                    args.extend(["-x265-params".into(), "interlace=tff".into()]);
+                } else {
+                    args.extend(["-flags".into(), "+ilme+ildct".into()]);
+                }
                 args.extend([
-                    "-flags".into(),
-                    "+ilme+ildct".into(),
                     "-r".into(),
                     "25".into(),
                     "-vf".into(),
@@ -1607,9 +1672,12 @@ impl FfmpegCommandBuilder {
                 args.extend(["-vf".into(), base_vf, "-r".into(), "60000/1001".into()]);
             }
             TvFramerateMode::I5994 => {
+                if is_hevc {
+                    args.extend(["-x265-params".into(), "interlace=tff".into()]);
+                } else {
+                    args.extend(["-flags".into(), "+ilme+ildct".into()]);
+                }
                 args.extend([
-                    "-flags".into(),
-                    "+ilme+ildct".into(),
                     "-r".into(),
                     "30000/1001".into(),
                     "-vf".into(),
@@ -1714,10 +1782,7 @@ pub fn resolve_output_path_with_processing(
                 .unwrap_or("output");
             let suffix = preset.file_suffix(options);
             let preset_tag = suffix.trim_start_matches('_');
-            let res_label = options
-                .resolution_limit
-                .max_short_edge()
-                .map(|h| format!("{h}p"));
+            let res_label = options.effective_resolution_label(preset);
             render_filename_stem_full(
                 filename_template,
                 base,
@@ -2242,5 +2307,93 @@ mod tests {
         assert!(xd_cmd.args.windows(2).any(|w| w[0] == "-mpv_flags" && w[1] == "+strict_gop"));
         assert!(xd_cmd.args.windows(2).any(|w| w[0] == "-ac" && w[1] == "8"));
         assert!(xd_cmd.args.windows(2).any(|w| w[0] == "-g" && w[1] == "15"));
+    }
+
+    #[test]
+    fn animated_webp_uses_libwebp_anim_nvenc_uses_vbr_and_pcm_mp4_coerces() {
+        // 1. Animated WebP uses libwebp_anim and honors AnimatedStillOptions
+        let webp_opts = PresetOptions {
+            animated_still_format: AnimatedStillFormat::Webp,
+            animated_still: crate::preset::AnimatedStillOptions {
+                fps: 20,
+                quality: 82,
+                lossless: true,
+                loop_count: 3,
+                max_dimension: 720,
+            },
+            ..Default::default()
+        };
+        let webp_cmd = FfmpegCommandBuilder::build(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.webp"),
+            ExportPreset::AnimatedStill,
+            &webp_opts,
+            &TrimPlan::default(),
+            Some(5.0),
+        )
+        .unwrap();
+        assert!(webp_cmd.args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libwebp_anim"));
+        assert!(webp_cmd.args.windows(2).any(|w| w[0] == "-lossless" && w[1] == "1"));
+        assert!(webp_cmd.args.windows(2).any(|w| w[0] == "-q:v" && w[1] == "82"));
+        assert!(webp_cmd.args.windows(2).any(|w| w[0] == "-loop" && w[1] == "3"));
+        let vf = webp_cmd.args.windows(2).find(|w| w[0] == "-vf").unwrap()[1].as_str();
+        assert!(vf.contains("fps=20,"));
+
+        // 2. NVENC uses -rc vbr -b:v 0 alongside -cq, and PCM in MP4 coerces to AAC
+        let nv_opts = PresetOptions {
+            hardware_accel: HardwareAccel::Nvenc,
+            container: CodecContainer::Mp4,
+            audio_format: CodecAudioFormat::Pcm24,
+            ..Default::default()
+        };
+        let nv_cmd = FfmpegCommandBuilder::build(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &nv_opts,
+            &TrimPlan::default(),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-rc" && w[1] == "vbr"));
+        assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "0"));
+        assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
+
+        // 3. Bitmap subtitle codecs are skipped when muxing MP4 mov_text
+        let sub_extras = CommandExtras {
+            keep_subtitles: true,
+            source_subtitle_codecs: vec!["hdmv_pgs_subtitle".into(), "subrip".into()],
+            ..Default::default()
+        };
+        let sub_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mkv"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &sub_extras,
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(sub_cmd.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:s:1?"));
+        assert!(!sub_cmd.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:s:0?"));
+
+        // 4. Pixel format alpha helper rejects gray/vaapi/cuda and accepts real alpha formats
+        assert!(!crate::metadata::pixel_format_has_alpha("gray"));
+        assert!(!crate::metadata::pixel_format_has_alpha("vaapi"));
+        assert!(!crate::metadata::pixel_format_has_alpha("cuda"));
+        assert!(crate::metadata::pixel_format_has_alpha("rgba"));
+        assert!(crate::metadata::pixel_format_has_alpha("yuva444p10le"));
+        assert!(crate::metadata::pixel_format_has_alpha("gbrap12le"));
+
+        // 5. Cross-platform settings snapshot with VideoToolbox deserializes cleanly everywhere
+        let mac_json = r#"{"preset_options":{"hardware_accel":"VideoToolbox"}}"#;
+        let imported = crate::settings::AppSettings::import_snapshot(mac_json).unwrap();
+        assert_eq!(imported.schema_version, crate::settings::CURRENT_SETTINGS_SCHEMA_VERSION);
+        assert_eq!(
+            crate::preset::parse_preset_name("hevc", &imported.preset_options),
+            Some(ExportPreset::H265)
+        );
     }
 }
