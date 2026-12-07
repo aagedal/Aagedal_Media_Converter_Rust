@@ -422,13 +422,25 @@ where
         None
     };
 
+    let imf_fps = amc_metadata::read_mxf_metadata(&video_mxf)
+        .ok()
+        .and_then(|m| m.video_tracks.first().and_then(|v| v.frame_rate))
+        .or_else(|| {
+            amc_metadata::probe_path(input)
+                .ok()
+                .and_then(|m| m.video_tracks.first().and_then(|v| v.frame_rate))
+        })
+        .filter(|f| f.is_finite() && *f >= 1.0 && *f <= 240.0)
+        .map(|f| f.round() as u32)
+        .unwrap_or(24);
+
     write_smpte_manifests(
         package_dir,
         &config.content_title,
         &config.content_kind,
         &config.issuer,
         &config.annotation,
-        24,
+        imf_fps,
         eff_dur,
         &video_mxf,
         audio_mxf_opt.as_deref(),

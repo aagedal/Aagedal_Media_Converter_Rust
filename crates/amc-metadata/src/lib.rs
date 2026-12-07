@@ -211,9 +211,9 @@ pub fn probe_path(path: &Path) -> Result<ParsedMetadata> {
             {
                 parsed.exif = Some(ex);
             }
-            if let Some(itxt) = c2pa::extract_png_chunk(&mut file, file_size, b"iTXt")
-                && itxt.starts_with(b"XML:com.adobe.xmp\0")
-            {
+            if let Some(itxt) = c2pa::extract_png_chunk_matching(&mut file, file_size, b"iTXt", |b| {
+                b.starts_with(b"XML:com.adobe.xmp\0")
+            }) {
                 let xml_str = String::from_utf8_lossy(&itxt);
                 if let Some(idx) = xml_str.find("<x:xmpmeta").or_else(|| xml_str.find("<rdf:RDF"))
                     && let Ok(x) = parse_xmp(&xml_str[idx..])

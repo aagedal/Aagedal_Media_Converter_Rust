@@ -923,8 +923,11 @@ where
                                     return Err(err);
                                 }
                                 let mut guard = rec_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(store) = guard.as_mut() {
-                                    let _ = store.store(seg);
+                                if let Some(store) = guard.as_mut()
+                                    && let Err(err) = store.store(seg)
+                                {
+                                    cancel_ref.store(true, Ordering::Release);
+                                    return Err(err);
                                 }
                             }
                             Ok((seg.index, seg.output_ivf.clone()))

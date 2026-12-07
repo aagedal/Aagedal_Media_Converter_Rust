@@ -863,6 +863,19 @@ impl Render for UploadView {
                                                 this.import_filezilla_xml(cx);
                                             })),
                                     )
+                                    .when(!self.pending_paths.is_empty(), |el| {
+                                        let pending_count = self.pending_paths.len();
+                                        el.child(
+                                            Button::new("rc-clear-pending")
+                                                .ghost()
+                                                .small()
+                                                .label(format!("Clear Pending ({pending_count})"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pending_paths.clear();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("rc-upload-pick")
                                             .outline()

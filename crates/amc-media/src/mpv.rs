@@ -64,6 +64,8 @@ pub struct MpvState {
     pub speed: f64,
     pub reverse: bool,
     pub loaded_path: Option<String>,
+    /// `true` once libmpv has delivered `MPV_EVENT_FILE_LOADED` for the most recent `load_file`.
+    pub file_loaded: bool,
 }
 
 impl Default for MpvState {
@@ -75,6 +77,7 @@ impl Default for MpvState {
             speed: 1.0,
             reverse: false,
             loaded_path: None,
+            file_loaded: false,
         }
     }
 }
@@ -97,6 +100,7 @@ struct MpvEvent {
 }
 
 const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
 
 #[derive(Clone)]
 struct MpvVtable {
@@ -293,6 +297,7 @@ pub struct MpvPlayer {
     render_ctx: *mut MpvRenderContext,
     loaded_path: Option<String>,
     reverse: bool,
+    file_loaded: std::sync::atomic::AtomicBool,
 }
 
 // `MpvPlayer` owns its private mpv core and is synchronized externally via `Mutex` when shared.
@@ -313,6 +318,7 @@ impl MpvPlayer {
             render_ctx: ptr::null_mut(),
             loaded_path: None,
             reverse: false,
+            file_loaded: std::sync::atomic::AtomicBool::new(false),
         };
 
         // Configure headless libmpv VO so all video frames route through mpv_render_context.
@@ -422,6 +428,8 @@ impl MpvPlayer {
                 let _ = self.set_property_str("start", "none");
             }
         }
+        self.file_loaded
+            .store(false, std::sync::atomic::Ordering::Release);
         self.command(&["loadfile", &s, "replace"])?;
         self.loaded_path = Some(s);
         self.set_paused(false)?;
@@ -433,8 +441,16 @@ impl MpvPlayer {
     pub fn drain_events(&self) {
         for _ in 0..64 {
             let ev = unsafe { (self.vt.mpv_wait_event)(self.handle, 0.0) };
-            if ev.is_null() || unsafe { (*ev).event_id } == MPV_EVENT_NONE {
+            if ev.is_null() {
                 break;
+            }
+            let event_id = unsafe { (*ev).event_id };
+            if event_id == MPV_EVENT_NONE {
+                break;
+            }
+            if event_id == MPV_EVENT_FILE_LOADED {
+                self.file_loaded
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -676,6 +692,7 @@ impl MpvPlayer {
             speed: self.get_double_prop("speed").unwrap_or(1.0),
             reverse: self.reverse,
             loaded_path: self.loaded_path.clone(),
+            file_loaded: self.file_loaded.load(std::sync::atomic::Ordering::Acquire),
         }
     }
 

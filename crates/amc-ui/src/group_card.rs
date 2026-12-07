@@ -717,6 +717,11 @@ pub fn render_group_card(
                                     .unwrap_or_else(|| "End".to_string())
                             ));
                         }
+                        if child.status == ConversionStatus::Failed
+                            && let Some(err) = &child.error_message
+                        {
+                            parts.push(format!("Error: {err}"));
+                        }
 
                         let child_done_out = if !group.concat_enabled
                             && child.status == ConversionStatus::Done

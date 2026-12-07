@@ -22,6 +22,8 @@ use thiserror::Error;
 pub enum CommandBuildError {
     #[error("End trim ({end:.3}s) must be greater than start trim ({start:.3}s)")]
     InvalidTrimRange { start: f64, end: f64 },
+    #[error("{0}")]
+    IncompatibleAdjustments(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -279,6 +281,11 @@ impl FfmpegCommandBuilder {
         let trim = TrimPlan::normalized(trim.start, trim.end)?;
         let raw_trimmed_duration = trim.effective_duration(source_duration);
         let adjustments = extras.adjustments.filter(|a| a.is_active());
+        if let Some(adj) = adjustments
+            && let Err(msg) = adj.validate_for_preset(preset)
+        {
+            return Err(CommandBuildError::IncompatibleAdjustments(msg));
+        }
         let effective_duration = adjustments
             .and_then(|a| a.adjusted_duration(raw_trimmed_duration))
             .or(raw_trimmed_duration);
@@ -289,15 +296,35 @@ impl FfmpegCommandBuilder {
         let metadata_edits = extras.metadata_edits;
         let subtitle = extras.subtitle;
 
+        let has_speed_change = adjustments.is_some_and(|a| a.has_speed_change())
+            && !matches!(
+                preset,
+                ExportPreset::StreamCopy
+                    | ExportPreset::VideoLoop
+                    | ExportPreset::AnimatedStill
+                    | ExportPreset::WaveformVideo
+                    | ExportPreset::Dcp
+                    | ExportPreset::Imf
+                    | ExportPreset::Av2
+                    | ExportPreset::ImageSequence
+            );
+
+        let preset_supports_soft_subtitles = !matches!(
+            preset,
+            ExportPreset::AudioOnly
+                | ExportPreset::AnimatedStill
+                | ExportPreset::VideoLoop
+                | ExportPreset::WaveformVideo
+                | ExportPreset::ImageSequence
+                | ExportPreset::XdcamHd422
+                | ExportPreset::TvAvcIntra
+                | ExportPreset::Dcp
+                | ExportPreset::Imf
+        ) && !(preset == ExportPreset::DnxHr && options.dnxhr_container == DnxHrContainer::Mxf);
+
+        // Speed changes invalidate subtitle & chapter timestamps (Swift 4.8).
         let soft_mux_sub = subtitle.filter(|s| {
-            s.mode == SubtitleMode::SoftMux
-                && !matches!(
-                    preset,
-                    ExportPreset::AudioOnly
-                        | ExportPreset::AnimatedStill
-                        | ExportPreset::VideoLoop
-                        | ExportPreset::WaveformVideo
-                )
+            s.mode == SubtitleMode::SoftMux && preset_supports_soft_subtitles && !has_speed_change
         });
 
         let mut args: Vec<String> = vec![
@@ -320,9 +347,6 @@ impl FfmpegCommandBuilder {
                 .unwrap_or_else(|| "/dev/dri/renderD128".to_string());
             args.extend(["-vaapi_device".into(), vaapi_dev]);
         }
-
-        let has_speed_change = preset.supports_video_filters()
-            && adjustments.is_some_and(|a| (a.speed - 1.0).abs() > 0.005);
 
         // Input-side seek when trimming
         if let Some(start) = trim.start {
@@ -396,21 +420,40 @@ impl FfmpegCommandBuilder {
             Self::inject_crop_filter(&mut args, &crop_filter);
         }
 
-        // Inject per-item video adjustments (deinterlace, rotation, flips, speed, fades)
+        // Inject picture geometry & deinterlace adjustments (deinterlace, rotation, flips)
+        // BEFORE broadcast scaling/padding and mod-16 padding so rotated clips still fit frame constraints.
         if preset.supports_video_filters()
             && let Some(adj) = adjustments
-            && adj.has_video_adjustments()
         {
-            for vf_clause in adj.video_filters(raw_trimmed_duration) {
-                Self::append_video_filter(&mut args, &vf_clause);
+            for vf_clause in adj.transform_video_filters() {
+                Self::insert_video_transform_filter(&mut args, &vf_clause);
             }
         }
 
-        // Inject hard subtitle burn-in filter into `-vf`
+        // Inject hard subtitle burn-in filter into `-vf` on the upright source timeline.
+        // Input-side `-ss` resets PTS to 0 while SRT/ASS/VTT cues keep source times, so shift PTS
+        // into source time around the `subtitles=` filter when trimmed (Swift 4.8).
         if preset.supports_video_filters()
             && let Some(sub) = subtitle.filter(|s| s.mode == SubtitleMode::BurnIn)
         {
-            Self::append_video_filter(&mut args, &sub.ffmpeg_burn_filter());
+            let burn = sub.ffmpeg_burn_filter();
+            if let Some(start) = trim.start
+                && start > 0.0005
+            {
+                let shifted = format!("setpts=PTS+{start:.3}/TB,{burn},setpts=PTS-STARTPTS");
+                Self::append_video_filter(&mut args, &shifted);
+            } else {
+                Self::append_video_filter(&mut args, &burn);
+            }
+        }
+
+        // Inject timeline adjustments (speed `setpts`, fade-in, fade-out) after subtitle burn-in.
+        if preset.supports_video_filters()
+            && let Some(adj) = adjustments
+        {
+            for vf_clause in adj.post_subtitle_video_filters(raw_trimmed_duration) {
+                Self::append_video_filter(&mut args, &vf_clause);
+            }
         }
 
         // Upload frames to VA-API hardware surfaces at the end of `-vf` (after crop & subtitle burn-in)
@@ -512,16 +555,17 @@ impl FfmpegCommandBuilder {
             args.push(format!("comment={comment}"));
         }
 
+        // Speed changes invalidate source chapters (Swift 4.8).
+        if has_speed_change {
+            args.push("-map_chapters".into());
+            args.push("-1".into());
+        }
+
         // Preserve source subtitle streams & Matroska font attachments when enabled
         if soft_mux_sub.is_none()
+            && !has_speed_change
             && extras.keep_subtitles
-            && !matches!(
-                preset,
-                ExportPreset::AudioOnly
-                    | ExportPreset::AnimatedStill
-                    | ExportPreset::VideoLoop
-                    | ExportPreset::WaveformVideo
-            )
+            && preset_supports_soft_subtitles
         {
             let ext = output
                 .extension()
@@ -697,6 +741,40 @@ impl FfmpegCommandBuilder {
         } else {
             args.push("-af".into());
             args.push(audio_filter.to_string());
+        }
+    }
+
+    /// Inserts picture geometry/deinterlace filters BEFORE forced 16:9 broadcast scale+pad,
+    /// CineForm mod-16 pad, GIF palette split, broadcast re-interlacing, or hardware upload so
+    /// rotated clips still conform to target frame dimensions.
+    fn insert_video_transform_filter(args: &mut Vec<String>, vf_clause: &str) {
+        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+            && vf_idx + 1 < args.len()
+        {
+            let existing = &args[vf_idx + 1];
+            let anchor = existing
+                .find(",pad=w=ceil(iw/16)*16")
+                .or_else(|| {
+                    existing
+                        .find(":force_original_aspect_ratio=decrease")
+                        .and_then(|pos| existing[..pos].rfind(",scale="))
+                })
+                .or_else(|| existing.find(",split[s0][s1]"))
+                .or_else(|| {
+                    existing
+                        .find(",fps=50,tinterlace=")
+                        .or_else(|| existing.find(",fps=60000/1001,tinterlace="))
+                        .or_else(|| existing.find(",tinterlace="))
+                });
+            if let Some(pos) = anchor {
+                let (before, after) = existing.split_at(pos);
+                args[vf_idx + 1] = format!("{before},{vf_clause}{after}");
+            } else {
+                args[vf_idx + 1] = format!("{existing},{vf_clause}");
+            }
+        } else {
+            args.push("-vf".into());
+            args.push(vf_clause.to_string());
         }
     }
 
@@ -1029,17 +1107,22 @@ impl FfmpegCommandBuilder {
             ExportPreset::Vp9 => {
                 args.extend([
                     "-pix_fmt".into(),
-                    "yuv420p".into(),
+                    options.vp9_bit_depth.pixel_format().into(),
                     "-c:v".into(),
                     "libvpx-vp9".into(),
+                    "-profile:v".into(),
+                    options.vp9_bit_depth.profile().into(),
                     "-crf".into(),
                     options.quality.av1_crf().to_string(),
                     "-b:v".into(),
                     "0".into(),
                     "-row-mt".into(),
                     "1".into(),
-                    "-cpu-used".into(),
-                    "2".into(),
+                ]);
+                for a in options.vp9_speed.ffmpeg_args() {
+                    args.push((*a).into());
+                }
+                args.extend([
                     "-vf".into(),
                     Self::desqueeze_filter(options.resolution_limit.max_short_edge()),
                     "-map".into(),
@@ -1119,11 +1202,11 @@ impl FfmpegCommandBuilder {
             ExportPreset::CineForm => {
                 args.extend([
                     "-pix_fmt".into(),
-                    "yuv422p10le".into(),
+                    options.cineform_profile.pixel_format().into(),
                     "-c:v".into(),
                     "cfhd".into(),
                     "-quality".into(),
-                    "film1".into(),
+                    options.cineform_quality.ffmpeg_name().into(),
                     "-vf".into(),
                     format!(
                         "{},pad=w=ceil(iw/16)*16:h=ih:x=(ow-iw)/2",
@@ -1212,7 +1295,14 @@ impl FfmpegCommandBuilder {
                 Self::append_tv_vf_and_fps(args, vf, options.tv_framerate);
             }
             ExportPreset::XdcamHd422 => {
-                let vf = Self::desqueeze_forced_16x9(1920, 1080);
+                let fmt = options.xdcam_format;
+                let (w, h) = fmt.dimensions();
+                let mut vf = Self::desqueeze_forced_16x9(w, h);
+                if let Some(field_rate) = fmt.field_rate() {
+                    vf.push_str(&format!(
+                        ",fps={field_rate},tinterlace=interleave_top,fieldorder=tff"
+                    ));
+                }
                 args.extend([
                     "-pix_fmt".into(),
                     "yuv422p".into(),
@@ -1230,18 +1320,45 @@ impl FfmpegCommandBuilder {
                     "50M".into(),
                     "-bufsize".into(),
                     "17825792".into(),
+                    "-rc_init_occupancy".into(),
+                    "17825792".into(),
+                    "-rc_max_vbv_use".into(),
+                    "1".into(),
+                    "-rc_min_vbv_use".into(),
+                    "1".into(),
                     "-g".into(),
-                    "12".into(),
+                    fmt.gop_size().to_string(),
                     "-bf".into(),
                     "2".into(),
-                    "-flags".into(),
-                    "+cgop".into(),
                     "-sc_threshold".into(),
                     "1000000000".into(),
+                    "-mpv_flags".into(),
+                    "+strict_gop".into(),
+                    "-flags".into(),
+                    if fmt.is_interlaced() {
+                        "+ilme+ildct+cgop".into()
+                    } else {
+                        "+cgop".into()
+                    },
+                ]);
+                if fmt.is_interlaced() {
+                    args.extend(["-alternate_scan".into(), "1".into()]);
+                }
+                args.extend([
+                    "-intra_vlc".into(),
+                    "1".into(),
+                    "-non_linear_quant".into(),
+                    "1".into(),
+                    "-intra_dc_precision".into(),
+                    "2".into(),
+                    "-qmin".into(),
+                    "1".into(),
+                    "-qmax".into(),
+                    "28".into(),
                     "-vf".into(),
                     vf,
                     "-r".into(),
-                    "25".into(),
+                    fmt.frame_rate().into(),
                     "-map".into(),
                     "0:v:0".into(),
                     "-map".into(),
@@ -1251,7 +1368,7 @@ impl FfmpegCommandBuilder {
                     "-ar".into(),
                     "48000".into(),
                     "-ac".into(),
-                    "2".into(),
+                    options.xdcam_audio_channels.count().to_string(),
                     "-f".into(),
                     "mxf".into(),
                 ]);
@@ -1589,9 +1706,7 @@ pub fn resolve_output_path_with_processing(
     overwrite: bool,
 ) -> PathBuf {
     let stem = custom_stem
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .and_then(crate::filename::sanitize_output_stem)
         .unwrap_or_else(|| {
             let base = source
                 .file_stem()
@@ -1948,5 +2063,184 @@ mod tests {
             sc.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:s?"),
             "StreamCopy + custom audio routing + keep_subtitles must map 0:s?"
         );
+    }
+
+    #[test]
+    fn custom_stem_path_traversal_cannot_escape_output_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Path::new("/media/input.mov");
+        let opts = PresetOptions::default();
+        let proc = FileNameProcessingSettings::default();
+        for bad in ["../../evil", "../outside", "/etc/passwd", "..", ".", "..."] {
+            let resolved = resolve_output_path_with_processing(
+                src,
+                dir.path(),
+                ExportPreset::H264,
+                &opts,
+                "{name}{suffix}",
+                Some(bad),
+                None,
+                None,
+                None,
+                &proc,
+                true,
+            );
+            assert_eq!(
+                resolved.parent(),
+                Some(dir.path()),
+                "resolved path {resolved:?} escaped output_dir for stem {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn speed_change_strips_chapters_and_subtitles_and_shifts_burnin_pts() {
+        let opts = PresetOptions::default();
+        let trim = TrimPlan {
+            start: Some(5.0),
+            end: Some(15.0),
+        };
+        let adj = MediaAdjustments {
+            speed: 2.0,
+            ..Default::default()
+        };
+        let mut sub = SubtitleAttachment::new(PathBuf::from("/tmp/captions.srt"));
+        sub.mode = SubtitleMode::BurnIn;
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &trim,
+            &CommandExtras {
+                adjustments: Some(&adj),
+                subtitle: Some(&sub),
+                keep_subtitles: true,
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(30.0),
+        )
+        .unwrap();
+
+        assert!(
+            cmd.args.windows(2).any(|w| w[0] == "-map_chapters" && w[1] == "-1"),
+            "speed change must strip stale chapters"
+        );
+        assert!(
+            !cmd.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:s?"),
+            "speed change must omit soft subtitles"
+        );
+        let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
+        let vf = &cmd.args[vf_idx + 1];
+        assert!(
+            vf.contains("setpts=PTS+5.000/TB,subtitles="),
+            "burn-in subtitle with trim.start must shift PTS forward, got: {vf}"
+        );
+        assert!(
+            vf.contains(",setpts=PTS-STARTPTS,setpts=0.500000*PTS"),
+            "burn-in subtitle must reset PTS before speed setpts, got: {vf}"
+        );
+
+        // AudioOnly + speed + trim must also place -t before -i
+        let audio_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.wav"),
+            Path::new("/tmp/out.wav"),
+            ExportPreset::AudioOnly,
+            &opts,
+            &trim,
+            &CommandExtras {
+                adjustments: Some(&adj),
+                ..Default::default()
+            },
+            None,
+            Some(30.0),
+        )
+        .unwrap();
+        let t_idx = audio_cmd.args.iter().position(|a| a == "-t").unwrap();
+        let in_idx = audio_cmd.args.iter().position(|a| a == "-i").unwrap();
+        assert!(t_idx < in_idx, "AudioOnly speed+trim must place -t on input");
+    }
+
+    #[test]
+    fn rotation_runs_before_cineform_pad_and_broadcast_scale_and_vp9_xdcam_options_emit() {
+        use crate::{
+            CineFormProfile, CineFormQuality, VideoRotation, Vp9BitDepth, Vp9Container, Vp9Speed,
+            XdcamAudioChannels, XdcamFormat,
+        };
+
+        // 1. CineForm quality + profile + rotation ordering
+        let cf_opts = PresetOptions {
+            cineform_profile: CineFormProfile::Rgba4444,
+            cineform_quality: CineFormQuality::FilmScan2,
+            ..Default::default()
+        };
+        let rot = MediaAdjustments {
+            rotation: VideoRotation::Clockwise90,
+            ..Default::default()
+        };
+        let cf_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mov"),
+            ExportPreset::CineForm,
+            &cf_opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                adjustments: Some(&rot),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        let vf_idx = cf_cmd.args.iter().position(|a| a == "-vf").unwrap();
+        let vf = &cf_cmd.args[vf_idx + 1];
+        assert!(
+            vf.find("transpose=1").unwrap() < vf.find("pad=w=ceil").unwrap(),
+            "rotation must precede CineForm mod-16 padding, got: {vf}"
+        );
+        assert!(cf_cmd.args.windows(2).any(|w| w[0] == "-quality" && w[1] == "film2"));
+        assert!(cf_cmd.args.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "gbrap12le"));
+
+        // 2. VP9 10-bit + speed + MKV container
+        let vp9_opts = PresetOptions {
+            vp9_container: Vp9Container::Mkv,
+            vp9_bit_depth: Vp9BitDepth::Bit10,
+            vp9_speed: Vp9Speed::Slow,
+            ..Default::default()
+        };
+        let vp9_cmd = FfmpegCommandBuilder::build(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mkv"),
+            ExportPreset::Vp9,
+            &vp9_opts,
+            &TrimPlan::default(),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(vp9_cmd.args.windows(2).any(|w| w[0] == "-profile:v" && w[1] == "2"));
+        assert!(vp9_cmd.args.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "yuv420p10le"));
+        assert!(vp9_cmd.args.windows(2).any(|w| w[0] == "-cpu-used" && w[1] == "0"));
+        assert!(vp9_cmd.args.windows(2).any(|w| w[0] == "-deadline" && w[1] == "good"));
+
+        // 3. XDCAM HD422 Sony broadcast flags + 8-channel format
+        let xd_opts = PresetOptions {
+            xdcam_format: XdcamFormat::I5994_1080,
+            xdcam_audio_channels: XdcamAudioChannels::Ch8,
+            ..Default::default()
+        };
+        let xd_cmd = FfmpegCommandBuilder::build(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mxf"),
+            ExportPreset::XdcamHd422,
+            &xd_opts,
+            &TrimPlan::default(),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(xd_cmd.args.windows(2).any(|w| w[0] == "-rc_init_occupancy" && w[1] == "17825792"));
+        assert!(xd_cmd.args.windows(2).any(|w| w[0] == "-mpv_flags" && w[1] == "+strict_gop"));
+        assert!(xd_cmd.args.windows(2).any(|w| w[0] == "-ac" && w[1] == "8"));
+        assert!(xd_cmd.args.windows(2).any(|w| w[0] == "-g" && w[1] == "15"));
     }
 }

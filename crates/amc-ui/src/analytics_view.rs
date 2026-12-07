@@ -275,12 +275,11 @@ impl AnalyticsView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(m) => {
                         view.loudness_result = Some(m);
@@ -331,12 +330,11 @@ impl AnalyticsView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(intervals) => {
                         view.silence_results = Some(intervals);
@@ -407,12 +405,11 @@ impl AnalyticsView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(metrics) => {
                         view.quality_result = Some(metrics);
@@ -501,12 +498,11 @@ impl AnalyticsView {
                 .spawn(async move { analyze_bitrate(&ffprobe, &path, 1.0, cancel) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(report) => {
                         view.bitrate_result = Some(report);
@@ -552,12 +548,11 @@ impl AnalyticsView {
                 .spawn(async move { analyze_audio_peaks(&ffmpeg, &path, -0.5, cancel) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(report) => {
                         view.audio_peak_result = Some(report);
@@ -603,12 +598,11 @@ impl AnalyticsView {
                 .spawn(async move { analyze_audio_phase(&ffmpeg, &path, 0.0, cancel) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(report) => {
                         view.audio_phase_result = Some(report);
@@ -654,12 +648,11 @@ impl AnalyticsView {
                 .spawn(async move { detect_video_events(&ffmpeg, &path, 0.25, 1.0, 12.0, cancel) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(report) => {
                         view.video_events_result = Some(report);
@@ -829,7 +822,15 @@ impl Render for AnalyticsView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(self.build_combined_report().has_any(), |el| {
+                            .when(
+                                self.loudness_result.is_some()
+                                    || self.silence_results.is_some()
+                                    || self.quality_result.is_some()
+                                    || self.bitrate_result.is_some()
+                                    || self.audio_peak_result.is_some()
+                                    || self.audio_phase_result.is_some()
+                                    || self.video_events_result.is_some(),
+                                |el| {
                                 el.child(
                                     Button::new("an-export-json")
                                         .ghost()

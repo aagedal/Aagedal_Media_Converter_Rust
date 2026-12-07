@@ -195,6 +195,54 @@ fn extract_http_host_and_path(raw: &str) -> Option<(String, String)> {
     Some((host_lower, path))
 }
 
+fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+}
+
+/// Parses non-canonical IPv4 literals accepted by POSIX `inet_aton` / Python / curl
+/// (e.g. `127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`).
+fn parse_noncanonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    if host.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            part.parse::<u64>().ok()?
+        };
+        nums.push(val);
+    }
+    let ip_u32: u32 = match nums.as_slice() {
+        [a] if *a <= u32::MAX as u64 => *a as u32,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => ((*a as u32) << 24) | (*b as u32),
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | (*c as u32)
+        }
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | ((*c as u32) << 8) | (*d as u32)
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(ip_u32))
+}
+
 /// Returns `true` when `url` targets a loopback, private LAN, link-local, or `.local` host.
 /// Used to guard against accidental SSRF/LAN downloads unless `allow_private_network` is enabled
 /// (ported from Swift 4.8 `Allow private network downloads`).
@@ -210,33 +258,41 @@ pub fn is_private_or_local_url(url: &str) -> bool {
     {
         return true;
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    // Strip IPv6 zone identifier (e.g. `fe80::1%25eth0` or `fe80::1%eth0`) before parsing.
+    let host_no_zone = host.split('%').next().unwrap_or(&host);
+    if let Ok(ip) = host_no_zone.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => {
-                let [a, b, _, _] = v4.octets();
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
-            }
+            std::net::IpAddr::V4(v4) => is_private_ipv4(v4),
             std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
+                let segs = v6.segments();
+                let seg0 = segs[0];
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
                     || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                    || v6.to_ipv4_mapped().is_some_and(|v4| {
-                        let [a, b, _, _] = v4.octets();
-                        v4.is_loopback()
-                            || v4.is_private()
-                            || v4.is_link_local()
-                            || v4.is_unspecified()
-                            || (a == 100 && (64..=127).contains(&b))
-                    })
+                    || v6.to_ipv4_mapped().is_some_and(is_private_ipv4)
+                    || (segs[0..6] == [0, 0, 0, 0, 0, 0]
+                        && (segs[6] != 0 || segs[7] > 1)
+                        && is_private_ipv4(std::net::Ipv4Addr::new(
+                            (segs[6] >> 8) as u8,
+                            segs[6] as u8,
+                            (segs[7] >> 8) as u8,
+                            segs[7] as u8,
+                        )))
+                    || (segs[0] == 0x0064
+                        && segs[1] == 0xff9b
+                        && segs[2..6] == [0, 0, 0, 0]
+                        && is_private_ipv4(std::net::Ipv4Addr::new(
+                            (segs[6] >> 8) as u8,
+                            segs[6] as u8,
+                            (segs[7] >> 8) as u8,
+                            segs[7] as u8,
+                        )))
             }
         };
+    }
+    if let Some(v4) = parse_noncanonical_ipv4(host_no_zone) {
+        return is_private_ipv4(v4);
     }
     false
 }
@@ -950,5 +1006,16 @@ mod tests {
         assert!(is_private_or_local_url("http://nas.local/movies/test.mkv"));
         assert!(!is_private_or_local_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
         assert!(!is_private_or_local_url("https://vimeo.com/123456"));
+
+        // Non-canonical IPv4 and IPv6 SSRF bypass forms must also be caught
+        assert!(is_private_or_local_url("http://127.1/stream"));
+        assert!(is_private_or_local_url("http://2130706433/stream"));
+        assert!(is_private_or_local_url("http://0x7f000001/stream"));
+        assert!(is_private_or_local_url("http://0177.0.0.1/stream"));
+        assert!(is_private_or_local_url("http://[fe80::1%25eth0]/stream"));
+        assert!(is_private_or_local_url("http://[::ffff:127.0.0.1]/stream"));
+        assert!(is_private_or_local_url("http://[::127.0.0.1]/stream"));
+        assert!(is_private_or_local_url("http://[64:ff9b::10.0.0.1]/stream"));
+        assert!(!is_private_or_local_url("http://8.8.8.8/public"));
     }
 }

@@ -425,8 +425,16 @@ fn read_index_segment_entries(
     }
     let start_u = start as usize;
     for entry in 0..count {
-        let pos = value_offset + (array_off + entry * entry_len) as u64;
-        entry_offsets.entry(start_u + entry).or_default().push(pos);
+        let Some(index_key) = start_u.checked_add(entry) else {
+            return false;
+        };
+        let Some(byte_off) = entry.checked_mul(entry_len).and_then(|o| array_off.checked_add(o)) else {
+            return false;
+        };
+        let Some(pos) = value_offset.checked_add(byte_off as u64) else {
+            return false;
+        };
+        entry_offsets.entry(index_key).or_default().push(pos);
     }
     true
 }

@@ -1,8 +1,8 @@
 use amc_core::{
     BitmapSubtitleTrack, QueueItemId, SpeakerSegment, SubtitleCueBuilder, SubtitleOcrConfig,
-    SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript, TranscriptSegment, WhisperConfig,
-    WhisperModel, assign_speaker_segments_to_words, format_duration, format_txt, format_vtt,
-    parse_diarization_auto, words_from_segments,
+    SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript, TranscriptSegment, TrimPlan,
+    WhisperConfig, WhisperModel, assign_speaker_segments_to_words, format_duration, format_txt,
+    format_vtt, parse_diarization_auto, words_from_segments,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError,
@@ -26,6 +26,7 @@ pub struct TranscribeItemOption {
     pub id: QueueItemId,
     pub label: String,
     pub path: PathBuf,
+    pub trim: TrimPlan,
 }
 
 #[derive(Debug, Clone)]
@@ -430,10 +431,15 @@ impl TranscriptionView {
         let ffmpeg = self.binaries.ffmpeg.clone();
         let ffprobe = self.binaries.ffprobe.clone();
         let track_idx = self.selected_bitmap_track;
+        let active_trim = self
+            .selected_item_id
+            .and_then(|id| self.items.iter().find(|i| i.id == id))
+            .map(|i| i.trim.clone())
+            .unwrap_or_default();
         let ocr_cfg = SubtitleOcrConfig {
             language: self.ocr_language.clone(),
-            trim_start: None,
-            trim_end: None,
+            trim_start: active_trim.start,
+            trim_end: active_trim.end,
         };
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -494,12 +500,11 @@ impl TranscriptionView {
             drop(poll_task);
 
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(res) => {
                         view.progress = 1.0;
@@ -561,7 +566,15 @@ impl TranscriptionView {
             .detach();
         }
         self.output_dir = output_dir;
+        // Preserve active session selections (audio track, broadcast cue style, line width)
+        // when global settings change.
+        let prev_track = self.config.audio_stream_index;
+        let prev_speaker_style = self.config.speaker_style;
+        let prev_max_line = self.config.max_line_length;
         self.config = config;
+        self.config.audio_stream_index = prev_track;
+        self.config.speaker_style = prev_speaker_style;
+        self.config.max_line_length = prev_max_line;
         self.refresh_model_cache();
         self.scan_bitmap_tracks(cx);
         cx.notify();
@@ -607,6 +620,10 @@ impl TranscriptionView {
             && self.items.iter().any(|i| i.id == id)
         {
             if self.selected_item_id != Some(id) || self.custom_file_path.is_some() {
+                if let Some(flag) = self.cancel_flag.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.is_running = false;
                 self.selected_item_id = Some(id);
                 self.custom_file_path = None;
                 self.generation = self.generation.wrapping_add(1);
@@ -619,6 +636,10 @@ impl TranscriptionView {
         {
             let next = self.items.first().map(|i| i.id);
             if self.selected_item_id != next {
+                if let Some(flag) = self.cancel_flag.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.is_running = false;
                 self.selected_item_id = next;
                 self.generation = self.generation.wrapping_add(1);
                 self.clear_transcript_results();
@@ -828,12 +849,11 @@ impl TranscriptionView {
             drop(poll_task);
 
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok((aligned_segs, word_count)) => {
                         view.progress = 1.0;
@@ -882,6 +902,7 @@ impl TranscriptionView {
         let out_dir = self.output_dir.clone();
         let config = self.config.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        self.generation = self.generation.wrapping_add(1);
         let run_gen = self.generation;
         let input_for_result = input.clone();
 
@@ -937,12 +958,11 @@ impl TranscriptionView {
             drop(poll_task);
 
             let _ = this.update(cx, |view, cx| {
-                view.is_running = false;
-                view.cancel_flag = None;
                 if view.generation != run_gen {
-                    cx.notify();
                     return;
                 }
+                view.is_running = false;
+                view.cancel_flag = None;
                 match result {
                     Ok(res) => {
                         view.progress = 1.0;

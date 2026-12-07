@@ -43,6 +43,8 @@ impl GroupSortMode {
 pub struct EncodingGroup {
     pub id: EncodingGroupId,
     pub name: String,
+    /// Optional explicit output filename stem (falls back to `name` when `None` or blank).
+    pub output_name: Option<String>,
     pub items: Vec<QueueItem>,
     pub is_expanded: bool,
     pub preset: Option<ExportPreset>,
@@ -64,6 +66,7 @@ impl EncodingGroup {
         Self {
             id: Uuid::new_v4(),
             name: name.into(),
+            output_name: None,
             items,
             is_expanded: false,
             preset: None,
@@ -81,18 +84,14 @@ impl EncodingGroup {
     }
 
     pub fn sanitized_name(&self) -> String {
-        let trimmed = self.name.trim();
-        let raw = if trimmed.is_empty() {
-            "Encoding_Group"
-        } else {
-            trimmed
-        };
-        raw.chars()
-            .map(|c| match c {
-                '/' | '\\' | ':' | '\0' => '_',
-                other => other,
-            })
-            .collect()
+        let preferred = self
+            .output_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.name.trim());
+        crate::filename::sanitize_output_stem(preferred)
+            .unwrap_or_else(|| "Encoding_Group".to_string())
     }
 
     pub fn effective_preset(&self, global_preset: ExportPreset) -> ExportPreset {
@@ -130,16 +129,39 @@ impl EncodingGroup {
                 _ => 0.0,
             };
         }
-        let sum: f64 = self
-            .items
-            .iter()
-            .map(|i| match i.status {
+        // Duration-weighted progress over non-failed/non-cancelled items (matching QueueState::overall_progress_with_groups).
+        let mut total_weight = 0.0f64;
+        let mut weighted_done = 0.0f64;
+        for item in &self.items {
+            if matches!(
+                item.status,
+                ConversionStatus::Failed | ConversionStatus::Cancelled
+            ) {
+                continue;
+            }
+            let raw_dur = item
+                .trim
+                .effective_duration(item.metadata.as_ref().and_then(|m| m.duration));
+            let w = item
+                .adjustments
+                .as_ref()
+                .and_then(|a| a.adjusted_duration(raw_dur))
+                .or(raw_dur)
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(1.0);
+            let frac = match item.status {
                 ConversionStatus::Done => 1.0,
-                ConversionStatus::Converting => i.progress.clamp(0.0, 1.0),
+                ConversionStatus::Converting => item.progress.clamp(0.0, 1.0),
                 _ => 0.0,
-            })
-            .sum();
-        (sum / self.items.len() as f64).clamp(0.0, 1.0)
+            };
+            total_weight += w;
+            weighted_done += w * frac;
+        }
+        if total_weight <= 0.0 {
+            0.0
+        } else {
+            (weighted_done / total_weight).clamp(0.0, 1.0)
+        }
     }
 
     pub fn has_waiting_work(&self) -> bool {
@@ -167,8 +189,13 @@ impl EncodingGroup {
         self.items
             .iter()
             .filter_map(|i| {
-                i.trim
-                    .effective_duration(i.metadata.as_ref().and_then(|m| m.duration))
+                let raw = i
+                    .trim
+                    .effective_duration(i.metadata.as_ref().and_then(|m| m.duration));
+                i.adjustments
+                    .as_ref()
+                    .and_then(|a| a.adjusted_duration(raw))
+                    .or(raw)
             })
             .sum()
     }
@@ -217,6 +244,23 @@ impl EncodingGroup {
         options: &PresetOptions,
         filename_template: &str,
     ) {
+        self.assign_collision_indices_with_processing(
+            output_dir,
+            global_preset,
+            options,
+            filename_template,
+            &crate::filename::FileNameProcessingSettings::default(),
+        );
+    }
+
+    pub fn assign_collision_indices_with_processing(
+        &mut self,
+        output_dir: &Path,
+        global_preset: ExportPreset,
+        options: &PresetOptions,
+        filename_template: &str,
+        processing: &crate::filename::FileNameProcessingSettings,
+    ) {
         let effective_preset = self.effective_preset(global_preset);
         if self.concat_enabled {
             for item in &mut self.items {
@@ -239,11 +283,13 @@ impl EncodingGroup {
                 ConversionStatus::Converting | ConversionStatus::Done
             ) {
                 let p = item.output_path.clone().unwrap_or_else(|| {
-                    item.expected_output_path_with_template(
+                    item.expected_output_path_with_processing(
                         output_dir,
                         effective_preset,
                         options,
                         filename_template,
+                        processing,
+                        None,
                         true,
                     )
                 });
@@ -260,11 +306,13 @@ impl EncodingGroup {
                 continue;
             }
             item.output_name_index = None;
-            let base = item.expected_output_path_with_template(
+            let base = item.expected_output_path_with_processing(
                 output_dir,
                 effective_preset,
                 options,
                 filename_template,
+                processing,
+                None,
                 true,
             );
             let base_key = base.to_string_lossy().to_ascii_lowercase();
@@ -273,11 +321,13 @@ impl EncodingGroup {
             }
             for idx in 2..10_000usize {
                 item.output_name_index = Some(idx);
-                let cand = item.expected_output_path_with_template(
+                let cand = item.expected_output_path_with_processing(
                     output_dir,
                     effective_preset,
                     options,
                     filename_template,
+                    processing,
+                    None,
                     true,
                 );
                 let cand_key = cand.to_string_lossy().to_ascii_lowercase();

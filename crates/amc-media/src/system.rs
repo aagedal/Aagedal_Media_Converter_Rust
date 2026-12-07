@@ -323,17 +323,25 @@ pub fn preview_cache_dir() -> PathBuf {
     std::env::temp_dir().join("aagedal-media-converter-previews")
 }
 
-/// Measures total disk usage in bytes under `dir` (recursively).
+/// Measures total disk usage in bytes under `dir` (recursively, never following symlinks).
 pub fn measure_dir_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             total = total.saturating_add(measure_dir_bytes(&p));
-        } else if let Ok(meta) = entry.metadata() {
+        } else if ft.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
             total = total.saturating_add(meta.len());
         }
     }
@@ -373,11 +381,19 @@ pub fn apply_preview_cache_policy_in_dir(
             return;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 walk_clean(&p, now, cutoff, purge_all, report);
                 let _ = std::fs::remove_dir(&p);
-            } else if let Ok(meta) = entry.metadata() {
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
                 let size = meta.len();
                 let expired = if purge_all {
                     true
@@ -625,6 +641,29 @@ mod tests {
         assert_eq!(purge.removed_files, 2);
         assert_eq!(purge.reclaimed_bytes, 768);
         assert_eq!(purge.remaining_bytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_cache_policy_skips_symlinks_pointing_outside_cache_dir() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let secret = outside_dir.path().join("important.mov");
+        std::fs::write(&secret, vec![9u8; 1024]).unwrap();
+
+        let link_file = cache_dir.path().join("escape_file.mov");
+        std::os::unix::fs::symlink(&secret, &link_file).unwrap();
+        let link_dir = cache_dir.path().join("escape_dir");
+        std::os::unix::fs::symlink(outside_dir.path(), &link_dir).unwrap();
+
+        // Symlinks must not be counted or traversed/deleted
+        assert_eq!(measure_dir_bytes(cache_dir.path()), 0);
+        let report = apply_preview_cache_policy_in_dir(
+            cache_dir.path(),
+            PreviewCacheCleanupPolicy::PurgeOnLaunch,
+        );
+        assert_eq!(report.removed_files, 0);
+        assert!(secret.exists(), "external symlink target must never be deleted");
     }
 
     #[test]

@@ -279,7 +279,7 @@ impl ExportPreset {
             Self::VideoLoop | Self::VideoLoopWithSound => "mp4".to_string(),
             Self::H264 | Self::H265 | Self::Av1 => options.container.extension().to_string(),
             Self::Av2 => options.av2.container.extension().to_string(),
-            Self::Vp9 => "webm".to_string(),
+            Self::Vp9 => options.vp9_container.extension().to_string(),
             Self::ProRes | Self::CineForm | Self::TvHevc => "mov".to_string(),
             Self::DnxHr => options.dnxhr_container.extension().to_string(),
             Self::LosslessFfv1 => "mkv".to_string(),
@@ -1274,6 +1274,260 @@ fn default_dcp_bitrate_mbps() -> u32 {
     200
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Vp9Container {
+    #[default]
+    WebM,
+    Mkv,
+}
+
+impl Vp9Container {
+    pub const ALL: &'static [Self] = &[Self::WebM, Self::Mkv];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WebM => "WebM",
+            Self::Mkv => "MKV",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::WebM => "webm",
+            Self::Mkv => "mkv",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Vp9BitDepth {
+    #[default]
+    Bit8,
+    Bit10,
+}
+
+impl Vp9BitDepth {
+    pub const ALL: &'static [Self] = &[Self::Bit8, Self::Bit10];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bit8 => "8-bit",
+            Self::Bit10 => "10-bit",
+        }
+    }
+
+    pub fn pixel_format(self) -> &'static str {
+        match self {
+            Self::Bit8 => "yuv420p",
+            Self::Bit10 => "yuv420p10le",
+        }
+    }
+
+    pub fn profile(self) -> &'static str {
+        match self {
+            Self::Bit8 => "0",
+            Self::Bit10 => "2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Vp9Speed {
+    Fast,
+    #[default]
+    Balanced,
+    Slow,
+}
+
+impl Vp9Speed {
+    pub const ALL: &'static [Self] = &[Self::Fast, Self::Balanced, Self::Slow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Slow => "Slow (Best)",
+        }
+    }
+
+    pub fn ffmpeg_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Fast => &["-cpu-used", "4"],
+            Self::Balanced => &["-cpu-used", "2"],
+            Self::Slow => &["-cpu-used", "0", "-deadline", "good"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CineFormProfile {
+    #[default]
+    Yuv422,
+    Rgb444,
+    Rgba4444,
+}
+
+impl CineFormProfile {
+    pub const ALL: &'static [Self] = &[Self::Yuv422, Self::Rgb444, Self::Rgba4444];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Yuv422 => "10-bit 4:2:2 YUV",
+            Self::Rgb444 => "12-bit 4:4:4 RGB",
+            Self::Rgba4444 => "12-bit 4:4:4:4 RGBA",
+        }
+    }
+
+    pub fn pixel_format(self) -> &'static str {
+        match self {
+            Self::Yuv422 => "yuv422p10le",
+            Self::Rgb444 => "gbrp12le",
+            Self::Rgba4444 => "gbrap12le",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CineFormQuality {
+    Low,
+    Medium,
+    High,
+    #[default]
+    FilmScan1,
+    FilmScan2,
+    FilmScan3,
+    FilmScan3Plus,
+}
+
+impl CineFormQuality {
+    pub const ALL: &'static [Self] = &[
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::FilmScan1,
+        Self::FilmScan2,
+        Self::FilmScan3,
+        Self::FilmScan3Plus,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::FilmScan1 => "Film Scan 1",
+            Self::FilmScan2 => "Film Scan 2",
+            Self::FilmScan3 => "Film Scan 3",
+            Self::FilmScan3Plus => "Film Scan 3+",
+        }
+    }
+
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::FilmScan1 => "film1",
+            Self::FilmScan2 => "film2",
+            Self::FilmScan3 => "film3",
+            Self::FilmScan3Plus => "film3+",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum XdcamFormat {
+    #[default]
+    I50_1080,
+    P25_1080,
+    I5994_1080,
+    P2997_1080,
+    P50_720,
+    P5994_720,
+}
+
+impl XdcamFormat {
+    pub const ALL: &'static [Self] = &[
+        Self::I50_1080,
+        Self::P25_1080,
+        Self::I5994_1080,
+        Self::P2997_1080,
+        Self::P50_720,
+        Self::P5994_720,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::I50_1080 => "1080i50",
+            Self::P25_1080 => "1080p25",
+            Self::I5994_1080 => "1080i59.94",
+            Self::P2997_1080 => "1080p29.97",
+            Self::P50_720 => "720p50",
+            Self::P5994_720 => "720p59.94",
+        }
+    }
+
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::P50_720 | Self::P5994_720 => (1280, 720),
+            _ => (1920, 1080),
+        }
+    }
+
+    pub fn frame_rate(self) -> &'static str {
+        match self {
+            Self::I50_1080 | Self::P25_1080 => "25",
+            Self::I5994_1080 | Self::P2997_1080 => "30000/1001",
+            Self::P50_720 => "50",
+            Self::P5994_720 => "60000/1001",
+        }
+    }
+
+    pub fn field_rate(self) -> Option<&'static str> {
+        match self {
+            Self::I50_1080 => Some("50"),
+            Self::I5994_1080 => Some("60000/1001"),
+            _ => None,
+        }
+    }
+
+    pub fn is_interlaced(self) -> bool {
+        self.field_rate().is_some()
+    }
+
+    pub fn gop_size(self) -> u32 {
+        match self {
+            Self::I50_1080 | Self::P25_1080 | Self::P50_720 => 12,
+            Self::I5994_1080 | Self::P2997_1080 | Self::P5994_720 => 15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum XdcamAudioChannels {
+    Ch4,
+    #[default]
+    Ch8,
+}
+
+impl XdcamAudioChannels {
+    pub const ALL: &'static [Self] = &[Self::Ch4, Self::Ch8];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ch4 => "4 ch PCM",
+            Self::Ch8 => "8 ch PCM",
+        }
+    }
+
+    pub fn count(self) -> u32 {
+        match self {
+            Self::Ch4 => 4,
+            Self::Ch8 => 8,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresetOptions {
     pub hardware_accel: HardwareAccel,
@@ -1286,6 +1540,20 @@ pub struct PresetOptions {
     pub prores_profile: ProResProfile,
     pub dnxhr_profile: DnxHrProfile,
     pub dnxhr_container: DnxHrContainer,
+    #[serde(default)]
+    pub vp9_container: Vp9Container,
+    #[serde(default)]
+    pub vp9_bit_depth: Vp9BitDepth,
+    #[serde(default)]
+    pub vp9_speed: Vp9Speed,
+    #[serde(default)]
+    pub cineform_profile: CineFormProfile,
+    #[serde(default)]
+    pub cineform_quality: CineFormQuality,
+    #[serde(default)]
+    pub xdcam_format: XdcamFormat,
+    #[serde(default)]
+    pub xdcam_audio_channels: XdcamAudioChannels,
     pub tv_resolution: TvResolutionLimit,
     pub tv_framerate: TvFramerateMode,
     #[serde(default)]
@@ -1348,6 +1616,13 @@ impl Default for PresetOptions {
             prores_profile: ProResProfile::Standard,
             dnxhr_profile: DnxHrProfile::Hq,
             dnxhr_container: DnxHrContainer::Mov,
+            vp9_container: Vp9Container::default(),
+            vp9_bit_depth: Vp9BitDepth::default(),
+            vp9_speed: Vp9Speed::default(),
+            cineform_profile: CineFormProfile::default(),
+            cineform_quality: CineFormQuality::default(),
+            xdcam_format: XdcamFormat::default(),
+            xdcam_audio_channels: XdcamAudioChannels::default(),
             tv_resolution: TvResolutionLimit::R1080,
             tv_framerate: TvFramerateMode::P50,
             mxf_wrapper: MxfWrapperMode::default(),

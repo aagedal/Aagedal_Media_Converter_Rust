@@ -758,7 +758,29 @@ fn parse_sound_descriptor(data: &[u8], meta: &mut MxfMetadata) {
     }
 
     if !track.codec.is_empty() || track.channels.is_some() {
-        meta.audio_tracks.push(track);
+        // Deduplicate sound descriptors when scanning both open Header and Footer partitions:
+        // if an existing track already matches on codec/channels/sample_rate, merge missing fields.
+        if let Some(existing) = meta.audio_tracks.iter_mut().find(|t| {
+            t.codec == track.codec
+                && t.channels == track.channels
+                && t.sample_rate == track.sample_rate
+                && t.bit_depth == track.bit_depth
+        }) {
+            if existing.codec.is_empty() {
+                existing.codec = track.codec;
+            }
+            if existing.channels.is_none() {
+                existing.channels = track.channels;
+            }
+            if existing.sample_rate.is_none() {
+                existing.sample_rate = track.sample_rate;
+            }
+            if existing.bit_depth.is_none() {
+                existing.bit_depth = track.bit_depth;
+            }
+        } else {
+            meta.audio_tracks.push(track);
+        }
     }
 }
 
@@ -792,15 +814,47 @@ fn parse_timecode_component(data: &[u8], meta: &mut MxfMetadata) {
     }
 
     if let (Some(frames), Some(base)) = (start_frames, rounded_base) {
-        let base = base as u64;
-        let ff = frames % base;
-        let total_secs = frames / base;
-        let ss = total_secs % 60;
-        let mm = (total_secs / 60) % 60;
-        let hh = (total_secs / 3600) % 24;
-        let sep = if drop_frame { ';' } else { ':' };
-        meta.start_timecode = Some(format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}"));
+        meta.start_timecode = Some(format_smpte_timecode(frames, base as u64, drop_frame));
     }
+}
+
+/// Formats a SMPTE frame counter as `HH:MM:SS:FF` (NDF) or `HH:MM:SS;FF` (SMPTE 12M drop-frame
+/// for 30 / 60 fps timebases, dropping 2 or 4 frame numbers at the start of every minute except
+/// every 10th minute).
+fn format_smpte_timecode(frames: u64, base: u64, drop_frame: bool) -> String {
+    let base = base.max(1);
+    let drop_frames: u64 = if drop_frame {
+        match base {
+            30 => 2,
+            60 => 4,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+
+    let adjusted = if drop_frames > 0 {
+        let frames_per_minute = base * 60 - drop_frames;
+        let frames_per_10_min = base * 600 - drop_frames * 9;
+        let d = frames / frames_per_10_min;
+        let m = frames % frames_per_10_min;
+        let extra_drops = if m >= drop_frames {
+            drop_frames * 9 * d + drop_frames * ((m - drop_frames) / frames_per_minute)
+        } else {
+            drop_frames * 9 * d
+        };
+        frames.saturating_add(extra_drops)
+    } else {
+        frames
+    };
+
+    let ff = adjusted % base;
+    let total_secs = adjusted / base;
+    let ss = total_secs % 60;
+    let mm = (total_secs / 60) % 60;
+    let hh = (total_secs / 3600) % 24;
+    let sep = if drop_frame { ';' } else { ':' };
+    format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}")
 }
 
 fn parse_mca_label(data: &[u8], meta: &mut MxfMetadata) {
@@ -1081,5 +1135,21 @@ mod tests {
         assert_eq!(parsed.audio_tracks[0].sample_rate, Some(48000));
         assert_eq!(parsed.audio_tracks[0].channels, Some(2));
         assert_eq!(parsed.audio_tracks[0].bit_depth, Some(24));
+    }
+
+    #[test]
+    fn formats_smpte_12m_drop_frame_and_non_drop_frame_timecodes() {
+        // Non-drop 25 fps
+        assert_eq!(format_smpte_timecode(90_000, 25, false), "01:00:00:00");
+        // Drop-frame 29.97 (base 30):
+        // Frame 1799 is 00:00:59;29; frame 1800 skips ;00 and ;01 -> 00:01:00;02
+        assert_eq!(format_smpte_timecode(1799, 30, true), "00:00:59;29");
+        assert_eq!(format_smpte_timecode(1800, 30, true), "00:01:00;02");
+        // 10-minute boundary does NOT drop frames: 17982 frames = 00:10:00;00
+        assert_eq!(format_smpte_timecode(17_982, 30, true), "00:10:00;00");
+        // 1 hour at 29.97 DF = 107892 frames = 01:00:00;00
+        assert_eq!(format_smpte_timecode(107_892, 30, true), "01:00:00;00");
+        // 59.94 DF (base 60): skips 4 frames at 1-minute mark
+        assert_eq!(format_smpte_timecode(3600, 60, true), "00:01:00;04");
     }
 }

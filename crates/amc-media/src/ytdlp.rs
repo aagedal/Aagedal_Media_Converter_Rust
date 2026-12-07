@@ -153,15 +153,28 @@ pub fn parse_ytdlp_inspect_json(
 }
 
 /// Inspects a URL (single media item, live stream/premiere, or playlist) without downloading media bytes.
+/// Blocks loopback/private/LAN URLs by default; use `inspect_ytdlp_url_routed_with_policy` to opt in.
 pub fn inspect_ytdlp_url(
     ytdlp_path: &Path,
     url: &str,
     cookie_source: YtDlpCookieSource,
 ) -> Result<YtDlpInspectResult, YtDlpError> {
+    inspect_ytdlp_url_inner(ytdlp_path, url, cookie_source, false)
+}
+
+fn inspect_ytdlp_url_inner(
+    ytdlp_path: &Path,
+    url: &str,
+    cookie_source: YtDlpCookieSource,
+    allow_private_network: bool,
+) -> Result<YtDlpInspectResult, YtDlpError> {
     let clean_url = url.trim();
     let lower = clean_url.to_ascii_lowercase();
     if clean_url.is_empty() || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
         return Err(YtDlpError::InvalidUrl);
+    }
+    if !allow_private_network && amc_core::is_private_or_local_url(clean_url) {
+        return Err(YtDlpError::PrivateNetworkBlocked(clean_url.to_string()));
     }
 
     let mut args = vec![
@@ -451,6 +464,8 @@ where
     )
 }
 
+/// Downloads a URL using `yt-dlp` / `yt-dlp-rs` with optional clip section & live-from-start flags.
+/// Blocks loopback/private/LAN URLs by default; use `run_download_routed_with_policy` to opt in.
 #[allow(clippy::too_many_arguments)]
 pub fn run_download_with_options<F>(
     ytdlp_path: &Path,
@@ -461,6 +476,36 @@ pub fn run_download_with_options<F>(
     cookie_source: YtDlpCookieSource,
     options: &DownloadRequestOptions,
     cancel: CancelFlag,
+    on_progress: F,
+) -> Result<PathBuf, YtDlpError>
+where
+    F: FnMut(YtDlpProgress),
+{
+    run_download_with_options_inner(
+        ytdlp_path,
+        ffmpeg_path,
+        url,
+        download_dir,
+        quality,
+        cookie_source,
+        options,
+        false,
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_download_with_options_inner<F>(
+    ytdlp_path: &Path,
+    ffmpeg_path: Option<&Path>,
+    url: &str,
+    download_dir: &Path,
+    quality: YtDlpQuality,
+    cookie_source: YtDlpCookieSource,
+    options: &DownloadRequestOptions,
+    allow_private_network: bool,
+    cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<PathBuf, YtDlpError>
 where
@@ -470,6 +515,9 @@ where
     let lower = clean_url.to_ascii_lowercase();
     if clean_url.is_empty() || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
         return Err(YtDlpError::InvalidUrl);
+    }
+    if !allow_private_network && amc_core::is_private_or_local_url(clean_url) {
+        return Err(YtDlpError::PrivateNetworkBlocked(clean_url.to_string()));
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(YtDlpError::Cancelled);
@@ -678,7 +726,7 @@ pub fn inspect_ytdlp_url_routed_with_policy(
     if decision.engine == YtDlpEngine::YtDlpRs
         && let Some(rs_bin) = ytdlp_rs_path
     {
-        match inspect_ytdlp_url(rs_bin, url, cookie_source) {
+        match inspect_ytdlp_url_inner(rs_bin, url, cookie_source, allow_private_network) {
             Ok(res) => return Ok((res, YtDlpEngine::YtDlpRs)),
             Err(err @ YtDlpError::Failed { code: Some(2), .. }) => {
                 mem.disable_for_session();
@@ -703,7 +751,7 @@ pub fn inspect_ytdlp_url_routed_with_policy(
     } else {
         YtDlpEngine::YtDlpRs
     };
-    let res = inspect_ytdlp_url(bin, url, cookie_source)?;
+    let res = inspect_ytdlp_url_inner(bin, url, cookie_source, allow_private_network)?;
     Ok((res, engine))
 }
 
@@ -834,7 +882,7 @@ where
         && let Some(rs_bin) = ytdlp_rs_path
     {
         let preexisting = snapshot_download_dir(download_dir);
-        match run_download_with_options(
+        match run_download_with_options_inner(
             rs_bin,
             ffmpeg_path,
             url,
@@ -842,6 +890,7 @@ where
             quality,
             cookie_source,
             options,
+            allow_private_network,
             Arc::clone(&cancel),
             &mut on_progress,
         ) {
@@ -873,7 +922,7 @@ where
         YtDlpEngine::YtDlpRs
     };
     let preexisting = snapshot_download_dir(download_dir);
-    let path = match run_download_with_options(
+    let path = match run_download_with_options_inner(
         bin,
         ffmpeg_path,
         url,
@@ -881,6 +930,7 @@ where
         quality,
         cookie_source,
         options,
+        allow_private_network,
         cancel,
         on_progress,
     ) {

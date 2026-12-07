@@ -200,19 +200,29 @@ pub fn render_filename_stem_full(
         .replace("{date}", &date)
         .replace("{comment}", comment_clean);
 
-    let sanitized: String = expanded
+    if let Some(clean) = sanitize_output_stem(&expanded) {
+        clean
+    } else {
+        sanitize_output_stem(&format!("{clean_stem}{effective_suffix}"))
+            .unwrap_or_else(|| "output".to_string())
+    }
+}
+
+/// Sanitizes a single output filename stem so it can never contain path separators,
+/// NUL bytes, colons, or traversal-only names like `"."` / `".."`.
+pub fn sanitize_output_stem(raw: &str) -> Option<String> {
+    let sanitized: String = raw
         .chars()
         .map(|c| match c {
             '/' | '\\' | '\0' | ':' => '_',
             other => other,
         })
         .collect();
-
     let trimmed = sanitized.trim();
-    if trimmed.is_empty() {
-        format!("{clean_stem}{effective_suffix}")
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.chars().all(|c| c == '.') {
+        None
     } else {
-        trimmed.to_string()
+        Some(trimmed.to_string())
     }
 }
 

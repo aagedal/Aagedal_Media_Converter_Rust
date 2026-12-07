@@ -45,6 +45,12 @@ pub struct EncodeHistoryEntry {
     pub media_duration_secs: Option<f64>,
     pub encode_duration_secs: f64,
     pub error_message: Option<String>,
+    /// Optional stable device ID for cross-machine Encode History Sync (Swift 4.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// Optional human-readable hostname for cross-machine Encode History Sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
 }
 
 impl EncodeHistoryEntry {
@@ -518,11 +524,207 @@ impl SavedQueueItem {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedHistoryDevice {
+    pub device_id: String,
+    pub machine_name: String,
+    pub entry_count: usize,
+    pub updated_at_utc: u64,
+    pub is_local: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SyncedHistoryFile {
+    device_id: String,
+    machine_name: String,
+    updated_at_utc: u64,
+    entries: Vec<EncodeHistoryEntry>,
+}
+
+/// Returns a stable per-machine device identifier + display hostname for Encode History Sync.
+pub fn local_history_device_identity() -> (String, String) {
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "this-machine".to_string());
+
+    let raw_id = fs::read_to_string("/etc/machine-id")
+        .or_else(|_| fs::read_to_string("/var/lib/dbus/machine-id"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{hostname}:{}", std::env::var("USER").unwrap_or_default()));
+
+    let full_hex = crate::av2_audio::sha256_hex(
+        format!("AagedalMediaConverter.history:{raw_id}").as_bytes(),
+    );
+    let id_hex = full_hex[..32.min(full_hex.len())].to_string();
+    (id_hex, hostname)
+}
+
+impl EncodeHistoryStore {
+    /// Syncs this machine's encode history to `<sync_folder>/History/<device_id>.json`
+    /// without ever modifying another machine's file, and returns `(merged_entries, devices)`.
+    pub fn sync_with_folder(
+        &self,
+        sync_folder: &Path,
+        device_id: &str,
+        machine_name: &str,
+    ) -> std::io::Result<(Vec<EncodeHistoryEntry>, Vec<SyncedHistoryDevice>)> {
+        let hist_dir = sync_folder.join("History");
+        fs::create_dir_all(&hist_dir)?;
+        let safe_id: String = device_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let safe_id = if safe_id.is_empty() {
+            "local".to_string()
+        } else {
+            safe_id
+        };
+
+        let mut local_entries = self.entries.clone();
+        for e in &mut local_entries {
+            if e.device_id.is_none() {
+                e.device_id = Some(safe_id.clone());
+            }
+            if e.machine_name.is_none() {
+                e.machine_name = Some(machine_name.to_string());
+            }
+        }
+        let now = now_utc_secs();
+        let local_file = SyncedHistoryFile {
+            device_id: safe_id.clone(),
+            machine_name: machine_name.to_string(),
+            updated_at_utc: now,
+            entries: local_entries.clone(),
+        };
+        let local_path = hist_dir.join(format!("{safe_id}.json"));
+        let encoded = serde_json::to_string_pretty(&local_file)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        crate::settings::atomic_write_string(&local_path, &encoded)?;
+
+        let mut devices = vec![SyncedHistoryDevice {
+            device_id: safe_id.clone(),
+            machine_name: machine_name.to_string(),
+            entry_count: local_entries.len(),
+            updated_at_utc: now,
+            is_local: true,
+        }];
+        let mut merged = local_entries;
+        let mut seen_ids: std::collections::HashSet<Uuid> =
+            merged.iter().map(|e| e.id).collect();
+
+        if let Ok(read_dir) = fs::read_dir(&hist_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if stem == safe_id || stem.is_empty() {
+                    continue;
+                }
+                if let Ok(raw) = fs::read_to_string(&path)
+                    && let Ok(mut remote) = serde_json::from_str::<SyncedHistoryFile>(&raw)
+                {
+                    devices.push(SyncedHistoryDevice {
+                        device_id: remote.device_id.clone(),
+                        machine_name: remote.machine_name.clone(),
+                        entry_count: remote.entries.len(),
+                        updated_at_utc: remote.updated_at_utc,
+                        is_local: false,
+                    });
+                    for mut e in remote.entries.drain(..) {
+                        if seen_ids.insert(e.id) {
+                            if e.device_id.is_none() {
+                                e.device_id = Some(remote.device_id.clone());
+                            }
+                            if e.machine_name.is_none() {
+                                e.machine_name = Some(remote.machine_name.clone());
+                            }
+                            merged.push(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        merged.sort_by_key(|a| std::cmp::Reverse(a.timestamp_utc));
+        Ok((merged, devices))
+    }
+
+    /// Removes a stale remote machine's history file from `<sync_folder>/History/`.
+    pub fn remove_synced_device(sync_folder: &Path, device_id: &str) -> std::io::Result<bool> {
+        let safe_id: String = device_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_id.is_empty() {
+            return Ok(false);
+        }
+        let path = sync_folder.join("History").join(format!("{safe_id}.json"));
+        if path.is_file() {
+            fs::remove_file(path)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedEncodingGroup {
+    pub name: String,
+    #[serde(default)]
+    pub output_name: Option<String>,
+    pub preset: Option<ExportPreset>,
+    pub concat_enabled: bool,
+    pub sequential_naming_enabled: bool,
+    pub upload_enabled: bool,
+    pub items: Vec<SavedQueueItem>,
+}
+
+impl SavedEncodingGroup {
+    pub fn from_group(group: &crate::group::EncodingGroup) -> Self {
+        Self {
+            name: group.name.clone(),
+            output_name: group.output_name.clone(),
+            preset: group.preset,
+            concat_enabled: group.concat_enabled,
+            sequential_naming_enabled: group.sequential_naming_enabled,
+            upload_enabled: group.upload_enabled,
+            items: group.items.iter().map(SavedQueueItem::from_queue_item).collect(),
+        }
+    }
+
+    pub fn into_group(self) -> crate::group::EncodingGroup {
+        let items = self
+            .items
+            .into_iter()
+            .map(SavedQueueItem::into_queue_item)
+            .collect();
+        let mut g = crate::group::EncodingGroup::new(self.name, items);
+        g.output_name = self.output_name;
+        g.preset = self.preset;
+        g.concat_enabled = self.concat_enabled;
+        g.sequential_naming_enabled = self.sequential_naming_enabled;
+        g.upload_enabled = self.upload_enabled;
+        g
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LastSessionSnapshot {
     pub saved_at_utc: u64,
     pub selected_preset: Option<ExportPreset>,
     pub items: Vec<SavedQueueItem>,
+    #[serde(default)]
+    pub groups: Vec<SavedEncodingGroup>,
 }
 
 impl LastSessionSnapshot {
@@ -532,10 +734,19 @@ impl LastSessionSnapshot {
     }
 
     pub fn from_queue(selected_preset: ExportPreset, items: &[QueueItem]) -> Self {
+        Self::from_queue_and_groups(selected_preset, items, &[])
+    }
+
+    pub fn from_queue_and_groups(
+        selected_preset: ExportPreset,
+        items: &[QueueItem],
+        groups: &[crate::group::EncodingGroup],
+    ) -> Self {
         Self {
             saved_at_utc: now_utc_secs(),
             selected_preset: Some(selected_preset),
             items: items.iter().map(SavedQueueItem::from_queue_item).collect(),
+            groups: groups.iter().map(SavedEncodingGroup::from_group).collect(),
         }
     }
 
@@ -570,6 +781,35 @@ impl LastSessionSnapshot {
             .filter(|item| item.source_path.exists())
             .cloned()
             .collect()
+    }
+
+    /// Returns groups filtered to child items whose source files still exist on disk.
+    pub fn existing_groups(&self) -> Vec<SavedEncodingGroup> {
+        self.groups
+            .iter()
+            .filter_map(|g| {
+                let items: Vec<SavedQueueItem> = g
+                    .items
+                    .iter()
+                    .filter(|item| item.source_path.exists())
+                    .cloned()
+                    .collect();
+                if items.is_empty() {
+                    None
+                } else {
+                    Some(SavedEncodingGroup {
+                        items,
+                        ..g.clone()
+                    })
+                }
+            })
+            .collect()
+    }
+
+    pub fn clear_saved() {
+        if let Some(path) = Self::default_path() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -642,6 +882,8 @@ mod tests {
             media_duration_secs: Some(60.0),
             encode_duration_secs: 15.0,
             error_message: None,
+            device_id: None,
+            machine_name: None,
         });
         store.record(EncodeHistoryEntry {
             id: Uuid::new_v4(),
@@ -655,6 +897,8 @@ mod tests {
             media_duration_secs: Some(30.0),
             encode_duration_secs: 2.0,
             error_message: Some("Disk full".into()),
+            device_id: None,
+            machine_name: None,
         });
 
         let stats = store.statistics();
@@ -703,5 +947,96 @@ mod tests {
         assert_eq!(restored.preset_override, Some(ExportPreset::ProRes));
         assert_eq!(restored.trim.start, Some(1.5));
         assert_eq!(restored.comment.as_deref(), Some("Director cut"));
+    }
+
+    #[test]
+    fn syncs_per_machine_history_without_modifying_remote_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist_dir = dir.path().join("History");
+        fs::create_dir_all(&hist_dir).unwrap();
+
+        let remote_entry = EncodeHistoryEntry {
+            id: Uuid::new_v4(),
+            timestamp_utc: 1_760_000_500,
+            source_path: PathBuf::from("/remote/a.mov"),
+            output_path: Some(PathBuf::from("/remote/a_h264.mp4")),
+            preset_name: "H.264".into(),
+            outcome: EncodeOutcome::Succeeded,
+            input_size_bytes: 1000,
+            output_size_bytes: 500,
+            media_duration_secs: Some(10.0),
+            encode_duration_secs: 2.0,
+            error_message: None,
+            device_id: Some("remote-mac".into()),
+            machine_name: Some("Studio Mac".into()),
+        };
+        let remote_json = serde_json::to_string_pretty(&serde_json::json!({
+            "device_id": "remote-mac",
+            "machine_name": "Studio Mac",
+            "updated_at_utc": 1_760_000_500u64,
+            "entries": [remote_entry],
+        }))
+        .unwrap();
+        let remote_path = hist_dir.join("remote-mac.json");
+        fs::write(&remote_path, &remote_json).unwrap();
+
+        let mut local_store = EncodeHistoryStore::default();
+        local_store.record(EncodeHistoryEntry {
+            id: Uuid::new_v4(),
+            timestamp_utc: 1_760_000_200,
+            source_path: PathBuf::from("/local/b.mov"),
+            output_path: Some(PathBuf::from("/local/b_prores.mov")),
+            preset_name: "ProRes".into(),
+            outcome: EncodeOutcome::Succeeded,
+            input_size_bytes: 2000,
+            output_size_bytes: 1500,
+            media_duration_secs: Some(20.0),
+            encode_duration_secs: 4.0,
+            error_message: None,
+            device_id: None,
+            machine_name: None,
+        });
+
+        let (merged, devices) = local_store
+            .sync_with_folder(dir.path(), "local-linux", "Workstation")
+            .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(devices.len(), 2);
+        // Newest entry first (remote @ 500 > local @ 200)
+        assert_eq!(merged[0].machine_name.as_deref(), Some("Studio Mac"));
+        assert_eq!(merged[1].machine_name.as_deref(), Some("Workstation"));
+        // Remote file bytes untouched
+        assert_eq!(fs::read_to_string(&remote_path).unwrap(), remote_json);
+        // Remove remote device works cleanly
+        assert!(EncodeHistoryStore::remove_synced_device(dir.path(), "remote-mac").unwrap());
+        assert!(!remote_path.exists());
+    }
+
+    #[test]
+    fn last_session_snapshot_round_trips_encoding_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip_a = dir.path().join("clip_a.mp4");
+        let clip_b = dir.path().join("clip_b.mp4");
+        fs::write(&clip_a, b"a").unwrap();
+        fs::write(&clip_b, b"b").unwrap();
+
+        let mut grp = crate::group::EncodingGroup::new(
+            "Roll A",
+            vec![QueueItem::new(clip_a.clone()), QueueItem::new(clip_b.clone())],
+        );
+        grp.preset = Some(ExportPreset::ProRes);
+        grp.concat_enabled = true;
+
+        let snap = LastSessionSnapshot::from_queue_and_groups(ExportPreset::H265, &[], &[grp]);
+        let snap_path = dir.path().join("last_session.json");
+        snap.save_to(&snap_path).unwrap();
+
+        let loaded = LastSessionSnapshot::load_from(&snap_path).unwrap();
+        let restored = loaded.existing_groups();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].name, "Roll A");
+        assert_eq!(restored[0].preset, Some(ExportPreset::ProRes));
+        assert!(restored[0].concat_enabled);
+        assert_eq!(restored[0].items.len(), 2);
     }
 }

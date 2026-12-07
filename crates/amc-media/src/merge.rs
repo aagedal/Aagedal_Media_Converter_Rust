@@ -265,6 +265,12 @@ where
         .first()
         .and_then(|c| find_sony_nrt_sidecar_path(&c.path));
 
+    if let Some(parent) = plan.output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
     let mut cmd = Command::new(bmxtranswrap_path);
     cmd.arg("-p")
         .arg("-t")

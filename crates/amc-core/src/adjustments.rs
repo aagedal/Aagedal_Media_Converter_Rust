@@ -132,6 +132,15 @@ impl MediaAdjustments {
             || self.video_fade_out > 0.001
     }
 
+    pub fn has_video_only_adjustments(&self) -> bool {
+        self.rotation != VideoRotation::None
+            || self.flip_horizontal
+            || self.flip_vertical
+            || self.deinterlace
+            || self.video_fade_in > 0.001
+            || self.video_fade_out > 0.001
+    }
+
     pub fn has_audio_adjustments(&self) -> bool {
         self.has_speed_change()
             || self.audio_fade_in > 0.001
@@ -151,9 +160,38 @@ impl MediaAdjustments {
         Some((dur / speed).max(0.01))
     }
 
-    /// Builds ordered FFmpeg video filter clauses for these adjustments.
-    /// `trimmed_duration` is the pre-speed trimmed duration (used to compute fade-out start).
-    pub fn video_filters(&self, trimmed_duration: Option<f64>) -> Vec<String> {
+    /// Validates whether these adjustments are compatible with `preset` (Swift 4.8 policy).
+    /// Stream Copy, DCP, IMF, AV2, and Waveform Video refuse active adjustments before encoding;
+    /// Image Sequence accepts picture adjustments only.
+    pub fn validate_for_preset(&self, preset: crate::preset::ExportPreset) -> Result<(), String> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        use crate::preset::ExportPreset;
+        match preset {
+            ExportPreset::StreamCopy
+            | ExportPreset::Dcp
+            | ExportPreset::Imf
+            | ExportPreset::Av2
+            | ExportPreset::WaveformVideo => Err(format!(
+                "Adjustments require a re-encoding preset and are not supported by {}.",
+                preset.display_name()
+            )),
+            ExportPreset::ImageSequence if self.has_audio_adjustments() => Err(
+                "Image Sequence supports picture adjustments only; clear audio adjustments before encoding."
+                    .to_string(),
+            ),
+            ExportPreset::AudioOnly if self.has_video_only_adjustments() => Err(
+                "Audio Only supports audio and speed adjustments only; clear picture adjustments before encoding."
+                    .to_string(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Picture geometry & deinterlace filters that must run BEFORE broadcast scaling/padding
+    /// and BEFORE upright subtitle burn-in.
+    pub fn transform_video_filters(&self) -> Vec<String> {
         let mut filters = Vec::new();
         if self.deinterlace {
             filters.push("bwdif=mode=0:parity=-1:deint=1".to_string());
@@ -167,6 +205,12 @@ impl MediaAdjustments {
         if self.flip_vertical {
             filters.push("vflip".to_string());
         }
+        filters
+    }
+
+    /// Timeline filters (speed `setpts` and fades) that run AFTER subtitle burn-in on the output timeline.
+    pub fn post_subtitle_video_filters(&self, trimmed_duration: Option<f64>) -> Vec<String> {
+        let mut filters = Vec::new();
         if self.has_speed_change() {
             let factor = 1.0 / self.clamped_speed();
             filters.push(format!("setpts={factor:.6}*PTS"));
@@ -186,6 +230,14 @@ impl MediaAdjustments {
         filters
     }
 
+    /// Builds ordered FFmpeg video filter clauses for these adjustments.
+    /// `trimmed_duration` is the pre-speed trimmed duration (used to compute fade-out start).
+    pub fn video_filters(&self, trimmed_duration: Option<f64>) -> Vec<String> {
+        let mut filters = self.transform_video_filters();
+        filters.extend(self.post_subtitle_video_filters(trimmed_duration));
+        filters
+    }
+
     /// Builds ordered FFmpeg audio filter clauses for these adjustments.
     pub fn audio_filters(&self, trimmed_duration: Option<f64>) -> Vec<String> {
         let mut filters = Vec::new();
@@ -194,7 +246,7 @@ impl MediaAdjustments {
             let ms = self.audio_offset_ms.min(30_000);
             filters.push(format!("adelay={ms}:all=1"));
         } else if self.audio_offset_ms < 0 {
-            let trim_s = ((-self.audio_offset_ms).min(30_000) as f64) / 1000.0;
+            let trim_s = ((-(self.audio_offset_ms as i64)).min(30_000) as f64) / 1000.0;
             filters.push(format!("atrim=start={trim_s:.3},asetpts=PTS-STARTPTS"));
         }
 
@@ -348,5 +400,40 @@ mod tests {
         };
         let af = adj.audio_filters(Some(10.0));
         assert_eq!(af, vec!["atrim=start=0.250,asetpts=PTS-STARTPTS"]);
+    }
+
+    #[test]
+    fn i32_min_audio_offset_does_not_overflow() {
+        let adj = MediaAdjustments {
+            audio_offset_ms: i32::MIN,
+            ..Default::default()
+        };
+        let af = adj.audio_filters(Some(10.0));
+        assert_eq!(af, vec!["atrim=start=30.000,asetpts=PTS-STARTPTS"]);
+    }
+
+    #[test]
+    fn validates_adjustments_against_preset_capabilities() {
+        use crate::ExportPreset;
+
+        let video_adj = MediaAdjustments {
+            rotation: VideoRotation::Clockwise90,
+            ..Default::default()
+        };
+        assert!(video_adj.validate_for_preset(ExportPreset::H264).is_ok());
+        assert!(video_adj.validate_for_preset(ExportPreset::StreamCopy).is_err());
+        assert!(video_adj.validate_for_preset(ExportPreset::Av2).is_err());
+        assert!(video_adj.validate_for_preset(ExportPreset::Dcp).is_err());
+        assert!(video_adj.validate_for_preset(ExportPreset::Imf).is_err());
+        assert!(video_adj.validate_for_preset(ExportPreset::WaveformVideo).is_err());
+        assert!(video_adj.validate_for_preset(ExportPreset::AudioOnly).is_err());
+        assert!(video_adj.validate_for_preset(ExportPreset::ImageSequence).is_ok());
+
+        let audio_adj = MediaAdjustments {
+            audio_gain_db: 3.0,
+            ..Default::default()
+        };
+        assert!(audio_adj.validate_for_preset(ExportPreset::AudioOnly).is_ok());
+        assert!(audio_adj.validate_for_preset(ExportPreset::ImageSequence).is_err());
     }
 }

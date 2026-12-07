@@ -1,9 +1,28 @@
+use crate::cinema::Sha1Hasher;
+#[cfg(test)]
 use crate::cinema::sha1_base64;
 use crate::dcp_essence::{MxfEssenceKind, inspect_mxf_essence};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Streams a file in 256 KiB chunks through `Sha1Hasher` so multi-gigabyte DCP MXF assets
+/// can be verified without loading them into memory.
+fn sha1_base64_file(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha1Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_base64())
+}
 
 /// Finding severity mirroring Swift `DCPValidationIssue.Severity` / libdcp `VerificationNote`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -328,9 +347,8 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
             }
 
             if verify_hashes && let Some(expected_b64) = expected_hash {
-                match fs::read(asset_path) {
-                    Ok(bytes) => {
-                        let actual_b64 = sha1_base64(&bytes);
+                match sha1_base64_file(asset_path) {
+                    Ok(actual_b64) => {
                         report.hashes_verified += 1;
                         if actual_b64 != expected_b64.trim() {
                             report.issues.push(DcpValidationIssue {

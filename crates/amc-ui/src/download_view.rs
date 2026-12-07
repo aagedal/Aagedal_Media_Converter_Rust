@@ -43,6 +43,7 @@ pub struct DownloadJob {
     pub id: Uuid,
     pub url: String,
     pub quality: YtDlpQuality,
+    pub options: DownloadRequestOptions,
     pub status: DownloadStatus,
     pub progress: f64,
     pub stage: String,
@@ -522,6 +523,7 @@ impl DownloadView {
                 id: job_id,
                 url: url.clone(),
                 quality,
+                options: options.clone(),
                 status: DownloadStatus::Running,
                 progress: 0.0,
                 stage: "Starting download…".to_string(),
@@ -797,6 +799,7 @@ impl Render for DownloadView {
                                     .when(job.status == DownloadStatus::Failed, |el| {
                                         let retry_url = job.url.clone();
                                         let retry_q = job.quality;
+                                        let retry_opts = job.options.clone();
                                         el.child(
                                             Button::new(SharedString::from(format!("dl-retry-{id}")))
                                                 .outline()
@@ -804,9 +807,10 @@ impl Render for DownloadView {
                                                 .label("Retry")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.remove_job(id, cx);
-                                                    this.start_download_url(
+                                                    this.start_download_url_with_options(
                                                         retry_url.clone(),
                                                         retry_q,
+                                                        retry_opts.clone(),
                                                         cx,
                                                     );
                                                 })),
@@ -1459,6 +1463,41 @@ impl Render for DownloadView {
                         )
                     }),
             )
+            // Pending playlist queue banner (if items are waiting behind the active download)
+            .when(!self.pending_playlist_queue.is_empty(), |el| {
+                let pending_count = self.pending_playlist_queue.len();
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(0x38bdf818))
+                        .border_1()
+                        .border_color(rgba(0x38bdf844))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xbae6fd))
+                                .child(format!(
+                                    "{pending_count} playlist item(s) queued for sequential download"
+                                )),
+                        )
+                        .child(
+                            Button::new("dl-clear-pending-playlist")
+                                .ghost()
+                                .xsmall()
+                                .label("Clear Pending")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pending_playlist_queue.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             // Downloads, Scheduled & Persistent History List
             .child({
                 let now = now_utc_secs();

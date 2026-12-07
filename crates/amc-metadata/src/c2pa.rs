@@ -656,6 +656,18 @@ pub(crate) fn extract_png_chunk(
     file_len: u64,
     target_type: &[u8; 4],
 ) -> Option<Vec<u8>> {
+    extract_png_chunk_matching(file, file_len, target_type, |_| true)
+}
+
+pub(crate) fn extract_png_chunk_matching<F>(
+    file: &mut File,
+    file_len: u64,
+    target_type: &[u8; 4],
+    mut predicate: F,
+) -> Option<Vec<u8>>
+where
+    F: FnMut(&[u8]) -> bool,
+{
     let mut pos = 8u64;
     while pos + 12 <= file_len {
         file.seek(SeekFrom::Start(pos)).ok()?;
@@ -666,7 +678,9 @@ pub(crate) fn extract_png_chunk(
         if &chunk_type == target_type && len <= 64 * 1024 * 1024 {
             let mut buf = vec![0u8; len as usize];
             file.read_exact(&mut buf).ok()?;
-            return Some(buf);
+            if predicate(&buf) {
+                return Some(buf);
+            }
         }
         if &chunk_type == b"IEND" {
             break;

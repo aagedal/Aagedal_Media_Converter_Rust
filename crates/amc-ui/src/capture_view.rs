@@ -660,23 +660,7 @@ fn now_epoch_secs() -> u64 {
 }
 
 fn reveal_path_in_os(path: &std::path::Path) {
-    let target = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(target).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer").arg(target).spawn();
-    }
+    crate::reveal_path_on_disk(path);
 }
 
 impl Render for CaptureView {

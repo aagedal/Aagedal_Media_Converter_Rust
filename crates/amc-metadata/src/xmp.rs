@@ -154,6 +154,18 @@ impl XmpData {
                 format_xmp_gps(lon, 'E', 'W')
             ));
         }
+        for (k, v) in &self.extra {
+            if matches!(
+                k.as_str(),
+                "photoshop:Credit"
+                    | "photoshop:Source"
+                    | "photoshop:Headline"
+                    | "photoshop:City"
+                    | "photoshop:Country"
+            ) {
+                out.push_str(&format!("  <{k}>{}</{k}>\n", xml_escape(v)));
+            }
+        }
 
         out.push_str("</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>\n");
         out
@@ -170,8 +182,8 @@ pub fn parse_xmp(raw: &str) -> Result<XmpData> {
 
     let mut data = XmpData::default();
 
-    // Parse attribute-form properties on `<rdf:Description ...>`
-    if let Some(desc_attrs) = extract_tag_attributes(raw, "rdf:Description") {
+    // Parse attribute-form properties across ALL `<rdf:Description ...>` elements
+    for desc_attrs in extract_all_tag_attributes(raw, "rdf:Description") {
         for (k, v) in desc_attrs {
             let val = xml_unescape(&v);
             match k.as_str() {
@@ -250,6 +262,19 @@ pub fn parse_xmp(raw: &str) -> Result<XmpData> {
         && let Some(v) = extract_element_text(raw, "exif:GPSLongitude")
     {
         data.gps_longitude = parse_xmp_gps(&v);
+    }
+    for tag in [
+        "photoshop:Credit",
+        "photoshop:Source",
+        "photoshop:Headline",
+        "photoshop:City",
+        "photoshop:Country",
+    ] {
+        if !data.extra.contains_key(tag)
+            && let Some(v) = extract_element_text(raw, tag)
+        {
+            data.extra.insert(tag.to_string(), v);
+        }
     }
 
     Ok(data)
@@ -372,9 +397,13 @@ fn extract_element_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn non_empty_text(raw: &str) -> Option<String> {
-    let clean = xml_unescape(raw.trim());
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() || trimmed_raw.contains('<') {
+        return None;
+    }
+    let clean = xml_unescape(trimmed_raw);
     let clean = clean.trim();
-    (!clean.is_empty() && !clean.contains('<')).then(|| clean.to_string())
+    (!clean.is_empty()).then(|| clean.to_string())
 }
 
 fn first_rdf_li(block: &str) -> Option<String> {
@@ -400,13 +429,22 @@ fn all_rdf_li(block: &str) -> Vec<String> {
     items
 }
 
-pub(crate) fn extract_tag_attributes(xml: &str, tag: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn extract_all_tag_attributes(xml: &str, tag: &str) -> Vec<Vec<(String, String)>> {
     let needle = format!("<{tag}");
-    let start = xml.find(&needle)?;
-    let after = &xml[start + needle.len()..];
-    let gt = after.find('>')?;
-    let attr_str = &after[..gt];
-    Some(parse_xml_attributes(attr_str))
+    let mut results = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&needle) {
+        let after = &rest[start + needle.len()..];
+        let Some(gt) = after.find('>') else { break };
+        results.push(parse_xml_attributes(&after[..gt]));
+        rest = &after[gt + 1..];
+    }
+    results
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_tag_attributes(xml: &str, tag: &str) -> Option<Vec<(String, String)>> {
+    extract_all_tag_attributes(xml, tag).into_iter().next()
 }
 
 pub(crate) fn parse_xml_attributes(raw: &str) -> Vec<(String, String)> {
@@ -494,7 +532,32 @@ mod tests {
         assert_eq!(parsed.creators, vec!["Truls Aagedal"]);
         assert_eq!(parsed.keywords, vec!["broadcast", "hdr"]);
         assert_eq!(parsed.rating, Some(5));
+        assert_eq!(parsed.make.as_deref(), Some("Sony"));
+        assert_eq!(parsed.model.as_deref(), Some("FX9"));
         assert!((parsed.gps_latitude.unwrap() - 59.91386).abs() < 1e-4);
         assert!((parsed.gps_longitude.unwrap() - 10.75224).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_escaped_angle_brackets_multiple_descriptions_and_round_trips_extra() {
+        let raw = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmp:Rating="4">
+                    <dc:description>A &lt; B &amp; C</dc:description>
+                </rdf:Description>
+                <rdf:Description rdf:about="" tiff:Make="ARRI" tiff:Model="ALEXA 35" photoshop:City="Oslo"/>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let parsed = parse_xmp(raw).unwrap();
+        assert_eq!(parsed.rating, Some(4));
+        assert_eq!(parsed.description.as_deref(), Some("A < B & C"));
+        assert_eq!(parsed.make.as_deref(), Some("ARRI"));
+        assert_eq!(parsed.model.as_deref(), Some("ALEXA 35"));
+        assert_eq!(parsed.extra.get("photoshop:City").map(String::as_str), Some("Oslo"));
+
+        // Verify extra photoshop:* tags round-trip through to_xml()
+        let xml = parsed.to_xml();
+        let reparsed = parse_xmp(&xml).unwrap();
+        assert_eq!(reparsed.extra.get("photoshop:City").map(String::as_str), Some("Oslo"));
     }
 }
