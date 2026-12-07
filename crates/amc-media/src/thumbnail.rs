@@ -47,7 +47,8 @@ pub fn extract_thumbnail_png(
                 "-vcodec",
                 "png",
                 "pipe:1",
-            ]);
+            ])
+            .stdin(std::process::Stdio::null());
         let output = cmd.output()?;
         if !output.status.success() || !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Ok(Vec::new());

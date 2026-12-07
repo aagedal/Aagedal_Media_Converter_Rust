@@ -244,6 +244,11 @@ where
             "pcm_s24le".into(),
         ]);
     } else {
+        let ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4")
+            .to_ascii_lowercase();
         enc_args.extend([
             "-c:v".into(),
             "libx264".into(),
@@ -257,9 +262,10 @@ where
             "aac".into(),
             "-b:a".into(),
             "192k".into(),
-            "-movflags".into(),
-            "+faststart".into(),
         ]);
+        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+            enc_args.extend(["-movflags".into(), "+faststart".into()]);
+        }
     }
     enc_args.push(output.to_string_lossy().into_owned());
 
@@ -336,9 +342,315 @@ where
         let msg = extract_ffmpeg_error_reason(&enc_err_text, enc_status.code());
         return Err(WaveformError::EncodeFailed(msg));
     }
-    if let Some(e) = write_err {
+    if let Some(e) = write_err
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
         let _ = std::fs::remove_file(output);
         return Err(WaveformError::Spawn(e));
+    }
+
+    on_progress(FfmpegProgress {
+        fraction: 1.0,
+        finished: true,
+        ..Default::default()
+    });
+    Ok(())
+}
+
+/// Renders a native 7-style waveform visualizer directly into an experimental **AV2**
+/// (`.mkv` or `.ivf`) video via `BGRA -> ffmpeg (yuv4mpegpipe) | avmenc` + pure-Rust Matroska
+/// muxing with Opus/AAC audio (resolving Swift `IMPROVEMENT_PLAN.md` AV2 waveform support).
+#[allow(clippy::too_many_arguments)]
+pub fn render_native_waveform_av2<F>(
+    ffmpeg_path: &Path,
+    avmenc_path: &Path,
+    input: &Path,
+    output: &Path,
+    config: &NativeWaveformRenderConfig,
+    av2_settings: &amc_core::Av2Settings,
+    trim: &TrimPlan,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<(), WaveformError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(WaveformError::Cancelled);
+    }
+
+    const SAMPLE_RATE: u32 = 48_000;
+    let fps = config.fps.clamp(15, 60);
+    let w = (config.width.max(320) / 2) * 2;
+    let h = (config.height.max(180) / 2) * 2;
+    let band_count = 32usize;
+
+    // 1. Decode mono f32le PCM for FFT animation frames
+    let mut dec_args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+    ];
+    if let Some(start) = trim.start.filter(|&s| s.is_finite() && s > 0.0005) {
+        dec_args.push("-ss".into());
+        dec_args.push(format!("{start:.6}"));
+    }
+    dec_args.push("-i".into());
+    dec_args.push(input.to_string_lossy().into_owned());
+    if let Some(end) = trim.end.filter(|&e| e.is_finite() && e > 0.0) {
+        let start = trim.start.unwrap_or(0.0).max(0.0);
+        if end > start {
+            dec_args.push("-t".into());
+            dec_args.push(format!("{:.6}", end - start));
+        }
+    }
+    dec_args.extend([
+        "-vn".into(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        SAMPLE_RATE.to_string(),
+        "-f".into(),
+        "f32le".into(),
+        "pipe:1".into(),
+    ]);
+
+    let dec_out = Command::new(ffmpeg_path)
+        .args(&dec_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(WaveformError::Cancelled);
+    }
+    if !dec_out.status.success() {
+        let stderr = String::from_utf8_lossy(&dec_out.stderr);
+        return Err(WaveformError::EncodeFailed(extract_ffmpeg_error_reason(
+            &stderr,
+            dec_out.status.code(),
+        )));
+    }
+    if dec_out.stdout.len() < 4 {
+        return Err(WaveformError::EncodeFailed(
+            "Input contains no decodable audio samples".into(),
+        ));
+    }
+
+    let mut samples = Vec::with_capacity(dec_out.stdout.len() / 4);
+    for chunk in dec_out.stdout.as_chunks::<4>().0 {
+        samples.push(f32::from_le_bytes(*chunk));
+    }
+    let hop = (SAMPLE_RATE / fps).max(1) as usize;
+    let total_frames = samples.len().div_ceil(hop).max(1);
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let scratch = tempfile::tempdir()?;
+    let target_ivf = match av2_settings.container {
+        amc_core::Av2Container::Ivf => output.to_path_buf(),
+        amc_core::Av2Container::Mkv => scratch.path().join("waveform.ivf"),
+    };
+
+    let bit_depth = av2_settings.bit_depth.resolve(Some(8));
+    let pix_fmt = if bit_depth >= 10 {
+        "yuv420p10le"
+    } else {
+        "yuv420p"
+    };
+
+    // 2. Pipe BGRA frames -> ffmpeg (yuv4mpegpipe) -> avmenc
+    let ff_args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pixel_format".to_string(),
+        "bgra".to_string(),
+        "-video_size".to_string(),
+        format!("{w}x{h}"),
+        "-framerate".to_string(),
+        fps.to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-pix_fmt".to_string(),
+        pix_fmt.to_string(),
+        "-f".to_string(),
+        "yuv4mpegpipe".to_string(),
+        "-strict".to_string(),
+        "-1".to_string(),
+        "pipe:1".to_string(),
+    ];
+    let avm_args =
+        amc_core::build_av2_waveform_avmenc_args(w, h, fps, av2_settings, &target_ivf);
+
+    let mut ff_child = Command::new(ffmpeg_path)
+        .args(&ff_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let ff_stdout = ff_child
+        .stdout
+        .take()
+        .ok_or_else(|| WaveformError::EncodeFailed("Failed to capture ffmpeg y4m stdout".into()))?;
+    let ff_stderr = ff_child.stderr.take();
+    let ff_err_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = ff_stderr {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let mut avm_child = match Command::new(avmenc_path)
+        .args(&avm_args)
+        .stdin(Stdio::from(ff_stdout))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ff_child.kill();
+            let _ = ff_child.wait();
+            let _ = ff_err_handle.join();
+            return Err(WaveformError::Spawn(err));
+        }
+    };
+    let avm_stderr = avm_child.stderr.take();
+    let avm_err_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = avm_stderr {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let mut analyzer = AudioFrequencyAnalyzer::new(band_count, 2048, SAMPLE_RATE as f64);
+    let mut anim = WaveformAnimationState::new(band_count);
+    let mut canvas = BgraCanvas::new(w, h);
+    let fft_len = analyzer.fft_size();
+    let mut write_err: Option<std::io::Error> = None;
+
+    if let Some(mut stdin) = ff_child.stdin.take() {
+        for frame_idx in 0..total_frames {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let center = frame_idx * hop;
+            let start = center.saturating_sub(fft_len / 2);
+            let end = (start + fft_len).min(samples.len());
+            let slice = if start < end {
+                &samples[start..end]
+            } else {
+                &[]
+            };
+            let bands = analyzer.process_frame(slice);
+            render_waveform_frame(&mut canvas, config, bands, &mut anim);
+            if let Err(e) = stdin.write_all(&canvas.data) {
+                write_err = Some(e);
+                break;
+            }
+            if frame_idx % 5 == 0 || frame_idx + 1 == total_frames {
+                on_progress(FfmpegProgress {
+                    fraction: ((frame_idx + 1) as f64 / total_frames as f64) * 0.88,
+                    out_time_secs: (frame_idx + 1) as f64 / fps as f64,
+                    ..Default::default()
+                });
+            }
+        }
+        let _ = stdin.flush();
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = ff_child.kill();
+        let _ = avm_child.kill();
+    }
+    let avm_status = wait_child_cancellable(&mut avm_child, &cancel)?;
+    if !avm_status.success() {
+        let _ = ff_child.kill();
+    }
+    let ff_status = wait_child_cancellable(&mut ff_child, &cancel)?;
+    let avm_err_text = avm_err_handle.join().unwrap_or_default();
+    let ff_err_text = ff_err_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(output);
+        return Err(WaveformError::Cancelled);
+    }
+    if !avm_status.success() {
+        let _ = std::fs::remove_file(output);
+        return Err(WaveformError::EncodeFailed(
+            amc_core::extract_avmenc_error_reason(&avm_err_text, avm_status.code()),
+        ));
+    }
+    if !ff_status.success() {
+        let _ = std::fs::remove_file(output);
+        return Err(WaveformError::EncodeFailed(extract_ffmpeg_error_reason(
+            &ff_err_text,
+            ff_status.code(),
+        )));
+    }
+    if let Some(e) = write_err
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = std::fs::remove_file(output);
+        return Err(WaveformError::Spawn(e));
+    }
+
+    // 3. Mux AV2 IVF + Opus/AAC audio into Matroska when MKV container is requested
+    if av2_settings.container == amc_core::Av2Container::Mkv {
+        let audio_bitrate_kbps = match av2_settings.audio_bitrate {
+            amc_core::AudioBitrate::K128 => 128,
+            amc_core::AudioBitrate::K192 => 192,
+            amc_core::AudioBitrate::K256 => 256,
+            amc_core::AudioBitrate::K320 => 320,
+        };
+        let av2_trim = amc_core::Av2TrimPlan {
+            start: trim.start.unwrap_or(0.0).max(0.0),
+            end: trim.end,
+        };
+        let audio_tracks = crate::av2::extract_av2_audio_tracks(
+            ffmpeg_path,
+            input,
+            scratch.path(),
+            av2_trim,
+            av2_settings.audio_codec,
+            audio_bitrate_kbps,
+            &cancel,
+        )
+        .map_err(|e| WaveformError::EncodeFailed(e.to_string()))?;
+
+        let key_indices = amc_core::detect_ivf_keyframe_indices(&target_ivf)
+            .unwrap_or_else(|_| vec![0]);
+        let video_track = amc_core::MatroskaVideoTrack::av2(w, h, fps, 1, None).with_color(
+            amc_core::MatroskaColorMetadata {
+                bits_per_channel: Some(bit_depth),
+                matrix_coefficients: Some(1),
+                transfer_characteristics: Some(1),
+                primaries: Some(1),
+                range: Some(1),
+            },
+        );
+        if let Err(err) = amc_core::write_matroska_from_ivf(
+            output,
+            &video_track,
+            &target_ivf,
+            &key_indices,
+            &audio_tracks,
+            None,
+        ) {
+            let _ = std::fs::remove_file(output);
+            return Err(WaveformError::EncodeFailed(err.to_string()));
+        }
     }
 
     on_progress(FfmpegProgress {

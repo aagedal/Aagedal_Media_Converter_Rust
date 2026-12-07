@@ -678,6 +678,7 @@ pub fn extract_f32_mono_16k_track(
         crate::converter::spawn_cancel_watchdog(child.id(), std::sync::Arc::clone(&cancel));
 
     let mut samples = Vec::new();
+    let mut read_err: Option<std::io::Error> = None;
     if let Some(mut stdout) = child.stdout.take() {
         let mut buf = vec![0u8; 64 * 1024];
         let mut carry = [0u8; 4];
@@ -687,7 +688,14 @@ pub fn extract_f32_mono_16k_track(
                 let _ = child.kill();
                 break;
             }
-            let n = stdout.read(&mut buf)?;
+            let n = match stdout.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    read_err = Some(e);
+                    let _ = child.kill();
+                    break;
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -722,6 +730,11 @@ pub fn extract_f32_mono_16k_track(
     }
     let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
+    if let Some(e) = read_err
+        && !cancel.load(Ordering::Relaxed)
+    {
+        return Err(e.into());
+    }
 
     if cancel.load(Ordering::Relaxed) {
         return Err(Wav2Vec2Error::Cancelled);

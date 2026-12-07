@@ -48,6 +48,7 @@ impl XmpData {
             && self.model.is_none()
             && self.lens.is_none()
             && self.gps_latitude.is_none()
+            && self.gps_longitude.is_none()
             && self.extra.is_empty()
     }
 
@@ -377,16 +378,32 @@ fn format_xmp_gps(val: f64, pos_hem: char, neg_hem: char) -> String {
     format!("{deg},{mins:.5}{hem}")
 }
 
-fn extract_element_inner(xml: &str, tag: &str) -> Option<String> {
+fn find_open_tag(xml: &str, tag: &str) -> Option<usize> {
     let open = format!("<{tag}");
+    let mut search_from = 0usize;
+    while let Some(rel) = xml[search_from..].find(&open) {
+        let idx = search_from + rel;
+        let after = idx + open.len();
+        if let Some(&next) = xml.as_bytes().get(after)
+            && (next.is_ascii_whitespace() || next == b'>' || next == b'/')
+        {
+            return Some(idx);
+        }
+        search_from = after;
+    }
+    None
+}
+
+fn extract_element_inner(xml: &str, tag: &str) -> Option<String> {
+    let open_len = tag.len() + 1;
     let close = format!("</{tag}>");
-    let start_idx = xml.find(&open)?;
-    let after_open = &xml[start_idx + open.len()..];
+    let start_idx = find_open_tag(xml, tag)?;
+    let after_open = &xml[start_idx + open_len..];
     let gt = after_open.find('>')?;
     if gt > 0 && after_open.as_bytes()[gt - 1] == b'/' {
         return None; // self-closing
     }
-    let body_start = start_idx + open.len() + gt + 1;
+    let body_start = start_idx + open_len + gt + 1;
     let rel_end = xml[body_start..].find(&close)?;
     Some(xml[body_start..body_start + rel_end].to_string())
 }
@@ -430,21 +447,16 @@ fn all_rdf_li(block: &str) -> Vec<String> {
 }
 
 pub(crate) fn extract_all_tag_attributes(xml: &str, tag: &str) -> Vec<Vec<(String, String)>> {
-    let needle = format!("<{tag}");
+    let open_len = tag.len() + 1;
     let mut results = Vec::new();
     let mut rest = xml;
-    while let Some(start) = rest.find(&needle) {
-        let after = &rest[start + needle.len()..];
+    while let Some(start) = find_open_tag(rest, tag) {
+        let after = &rest[start + open_len..];
         let Some(gt) = after.find('>') else { break };
         results.push(parse_xml_attributes(&after[..gt]));
         rest = &after[gt + 1..];
     }
     results
-}
-
-#[allow(dead_code)]
-pub(crate) fn extract_tag_attributes(xml: &str, tag: &str) -> Option<Vec<(String, String)>> {
-    extract_all_tag_attributes(xml, tag).into_iter().next()
 }
 
 pub(crate) fn parse_xml_attributes(raw: &str) -> Vec<(String, String)> {
@@ -559,5 +571,19 @@ mod tests {
         let xml = parsed.to_xml();
         let reparsed = parse_xmp(&xml).unwrap();
         assert_eq!(reparsed.extra.get("photoshop:City").map(String::as_str), Some("Oslo"));
+    }
+
+    #[test]
+    fn exact_tag_boundary_prevents_prefix_collisions() {
+        let raw = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="">
+                    <xmp:RatingExtra>99</xmp:RatingExtra>
+                    <xmp:Rating>3</xmp:Rating>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let parsed = parse_xmp(raw).unwrap();
+        assert_eq!(parsed.rating, Some(3));
     }
 }

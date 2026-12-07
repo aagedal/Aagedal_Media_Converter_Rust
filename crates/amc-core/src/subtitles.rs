@@ -106,6 +106,23 @@ impl SubtitleAttachment {
     }
 }
 
+/// Returns `true` when a subtitle codec is bitmap-based (PGS, VOBSUB, DVB, XSUB) and cannot
+/// be transcoded directly to text-based `mov_text` or `webvtt`.
+pub fn is_bitmap_subtitle_codec(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_lowercase().as_str(),
+        "hdmv_pgs_subtitle"
+            | "pgssub"
+            | "dvd_subtitle"
+            | "dvdsub"
+            | "vobsub"
+            | "dvb_subtitle"
+            | "dvbsub"
+            | "xsub"
+            | "hdmv_text_subtitle"
+    )
+}
+
 /// Plans optional source subtitle stream preservation together with a container-compatible
 /// encoder (ported from Swift `SubtitleExportSettings.swift`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +130,7 @@ pub enum SubtitleMappingPlan {
     Omit,
     Copy,
     QuickTimeText,
+    WebVtt,
 }
 
 impl SubtitleMappingPlan {
@@ -123,20 +141,67 @@ impl SubtitleMappingPlan {
         match output_extension.to_ascii_lowercase().as_str() {
             "mkv" => Self::Copy,
             "mp4" | "mov" | "m4v" => Self::QuickTimeText,
+            "webm" => Self::WebVtt,
             _ => Self::Omit,
         }
     }
 
+    /// Plans subtitle mapping taking probed source subtitle codecs into account so bitmap
+    /// subtitles (PGS/VOBSUB/DVB) are never fed to text-only `mov_text`/`webvtt` encoders.
+    pub fn for_output_with_codecs(
+        keep_subtitles: bool,
+        output_extension: &str,
+        source_subtitle_codecs: &[String],
+    ) -> Self {
+        let base = Self::for_output(keep_subtitles, output_extension);
+        if matches!(base, Self::QuickTimeText | Self::WebVtt)
+            && !source_subtitle_codecs.is_empty()
+            && source_subtitle_codecs
+                .iter()
+                .all(|c| is_bitmap_subtitle_codec(c))
+        {
+            return Self::Omit;
+        }
+        base
+    }
+
     pub fn arguments(self) -> Vec<String> {
+        self.arguments_for_codecs(&[])
+    }
+
+    /// Builds FFmpeg `-map` and `-c:s` arguments, skipping bitmap subtitle streams when
+    /// encoding to text-only containers (`mov_text` / `webvtt`).
+    pub fn arguments_for_codecs(self, source_subtitle_codecs: &[String]) -> Vec<String> {
         match self {
             Self::Omit => Vec::new(),
             Self::Copy => vec!["-map".into(), "0:s?".into(), "-c:s".into(), "copy".into()],
-            Self::QuickTimeText => vec![
-                "-map".into(),
-                "0:s?".into(),
-                "-c:s".into(),
-                "mov_text".into(),
-            ],
+            Self::QuickTimeText | Self::WebVtt => {
+                let codec = if self == Self::QuickTimeText {
+                    "mov_text"
+                } else {
+                    "webvtt"
+                };
+                if source_subtitle_codecs.is_empty()
+                    || !source_subtitle_codecs
+                        .iter()
+                        .any(|c| is_bitmap_subtitle_codec(c))
+                {
+                    vec!["-map".into(), "0:s?".into(), "-c:s".into(), codec.into()]
+                } else {
+                    let mut out = Vec::new();
+                    for (idx, sub_codec) in source_subtitle_codecs.iter().enumerate() {
+                        if !is_bitmap_subtitle_codec(sub_codec) {
+                            out.push("-map".into());
+                            out.push(format!("0:s:{idx}?"));
+                        }
+                    }
+                    if !out.is_empty() {
+                        out.push("-c:s".into());
+                        out.push(codec.into());
+                    }
+                    out
+                }
+            }
         }
     }
 }

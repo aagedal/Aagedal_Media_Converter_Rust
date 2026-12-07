@@ -112,6 +112,7 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
             "-show_chapters",
         ])
         .arg(input)
+        .stdin(std::process::Stdio::null())
         .output()?;
 
     if !output.status.success() {
@@ -268,6 +269,7 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
             codec: (!a.codec.is_empty()).then_some(a.codec),
             sample_rate: a.sample_rate,
             channels: a.channels,
+            channel_layout: a.channel_layout,
             bit_depth: a.bit_depth,
             ..Default::default()
         });
@@ -427,7 +429,15 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
         }
     }
 
+    let mut fallback_stream_duration: Option<f64> = None;
     for stream in raw.streams {
+        if fallback_stream_duration.is_none() {
+            fallback_stream_duration = stream
+                .duration
+                .as_deref()
+                .and_then(|d| d.parse::<f64>().ok())
+                .filter(|d| d.is_finite() && *d > 0.0);
+        }
         let is_attached_pic = stream
             .disposition
             .as_ref()
@@ -476,7 +486,7 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                 let has_alpha = stream
                     .pix_fmt
                     .as_deref()
-                    .map(|pf| pf.contains("rgba") || pf.contains("bgra") || pf.contains("yuva") || pf.contains("argb"))
+                    .map(amc_core::pixel_format_has_alpha)
                     .unwrap_or(false);
 
                 if meta.timecode.is_none() {
@@ -561,7 +571,8 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
         meta.duration = meta
             .video_streams
             .first()
-            .and_then(|v| v.duration);
+            .and_then(|v| v.duration)
+            .or(fallback_stream_duration);
     }
 
     Ok(meta)

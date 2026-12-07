@@ -218,6 +218,9 @@ pub(crate) fn spawn_cancel_watchdog(
 
 #[cfg(unix)]
 pub(crate) fn terminate_pid(pid: u32) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -232,6 +235,9 @@ pub(crate) fn terminate_pid(_pid: u32) {}
 
 #[cfg(unix)]
 pub(crate) fn kill_pid(pid: u32) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

@@ -1,4 +1,4 @@
-use amc_core::{ExportPreset, PresetOptions};
+use amc_core::{AppSettings, ExportPreset, PresetOptions};
 use amc_ui::CliLaunchOptions;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -21,32 +21,19 @@ struct LaunchArgs {
     log_level: Option<String>,
 }
 
-fn parse_preset_name(raw: &str) -> Option<ExportPreset> {
-    let normalize = |s: &str| {
-        s.trim()
-            .to_ascii_lowercase()
-            .replace([' ', '-', '_', '/', '(', ')'], "")
-    };
-    let key = normalize(raw);
-    let defaults = PresetOptions::default();
-    for &preset in ExportPreset::ALL {
-        let variant = format!("{preset:?}").to_ascii_lowercase();
-        let display = normalize(&preset.resolved_display_name(&defaults));
-        let suffix = normalize(&preset.file_suffix(&defaults));
-        if key == variant || key == display || (!suffix.is_empty() && key == suffix) {
-            return Some(preset);
-        }
-    }
-    match key.as_str() {
-        "hevc" => Some(ExportPreset::H265),
-        "copy" | "remux" => Some(ExportPreset::StreamCopy),
-        "audio" => Some(ExportPreset::AudioOnly),
-        "loop" => Some(ExportPreset::VideoLoop),
-        _ => None,
-    }
+fn parse_preset_name(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
+    amc_core::parse_preset_name(raw, options)
 }
 
 fn parse_cli_args<I>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let loaded_options = AppSettings::load().preset_options;
+    parse_cli_args_with_options(args, &loaded_options)
+}
+
+fn parse_cli_args_with_options<I>(args: I, options: &PresetOptions) -> Result<CliAction, String>
 where
     I: IntoIterator<Item = OsString>,
 {
@@ -70,11 +57,13 @@ where
             "--quit-on-complete" => out.quit_on_complete = true,
             "--" => positional_only = true,
             "-p" | "--preset" => {
-                let val = iter
+                let raw_val = iter
                     .next()
-                    .and_then(|v| v.into_string().ok())
                     .ok_or_else(|| "Missing value for --preset".to_string())?;
-                let preset = parse_preset_name(&val)
+                let val = raw_val
+                    .into_string()
+                    .map_err(|_| "Invalid non-UTF-8 value for --preset".to_string())?;
+                let preset = parse_preset_name(&val, options)
                     .ok_or_else(|| format!("Unknown preset '{val}'. Run --help to list presets."))?;
                 out.preset = Some(preset);
             }
@@ -95,26 +84,22 @@ where
                 out.output_dir = Some(PathBuf::from(val));
             }
             "--log-level" => {
-                let val = iter
+                let raw_val = iter
                     .next()
-                    .and_then(|v| v.into_string().ok())
                     .ok_or_else(|| "Missing value for --log-level".to_string())?;
-                let lower = val.trim().to_ascii_lowercase();
-                if !matches!(lower.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
-                    return Err(format!(
-                        "Invalid --log-level '{val}'. Expected one of: error, warn, info, debug, trace."
-                    ));
-                }
-                out.log_level = Some(lower);
+                let val = raw_val
+                    .into_string()
+                    .map_err(|_| "Invalid non-UTF-8 value for --log-level".to_string())?;
+                out.log_level = Some(validate_log_level(&val)?);
             }
-            other if other.starts_with("--preset=") => {
-                let val = &other["--preset=".len()..];
-                let preset = parse_preset_name(val)
+            other if other.starts_with("--preset=") || other.starts_with("-p=") => {
+                let val = other.split_once('=').map(|(_, v)| v).unwrap_or("");
+                let preset = parse_preset_name(val, options)
                     .ok_or_else(|| format!("Unknown preset '{val}'. Run --help to list presets."))?;
                 out.preset = Some(preset);
             }
-            other if other.starts_with("--output-dir=") => {
-                let val = &other["--output-dir=".len()..];
+            other if other.starts_with("--output-dir=") || other.starts_with("-o=") => {
+                let val = other.split_once('=').map(|(_, v)| v).unwrap_or("");
                 if val.trim().is_empty() {
                     return Err("Empty path for --output-dir".to_string());
                 }
@@ -122,13 +107,7 @@ where
             }
             other if other.starts_with("--log-level=") => {
                 let val = &other["--log-level=".len()..];
-                let lower = val.trim().to_ascii_lowercase();
-                if !matches!(lower.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
-                    return Err(format!(
-                        "Invalid --log-level '{val}'. Expected one of: error, warn, info, debug, trace."
-                    ));
-                }
-                out.log_level = Some(lower);
+                out.log_level = Some(validate_log_level(val)?);
             }
             other if other.starts_with('-') => {
                 return Err(format!(
@@ -139,7 +118,40 @@ where
         }
     }
 
+    if out.quit_on_complete && !out.auto_start {
+        return Err("--quit-on-complete requires --auto-start".to_string());
+    }
+
     Ok(CliAction::Launch(out))
+}
+
+fn validate_log_level(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Invalid --log-level ''. Expected error, warn, info, debug, trace, or a tracing filter directive."
+                .to_string(),
+        );
+    }
+    let is_compound = trimmed.contains('=') || trimmed.contains(',') || trimmed.contains('[');
+    if !is_compound {
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "off" | "error" | "warn" | "info" | "debug" | "trace"
+        ) {
+            return Ok(lower);
+        }
+        return Err(format!(
+            "Invalid --log-level '{raw}'. Expected error, warn, info, debug, trace, or a tracing filter directive (e.g. amc_media=debug,info)."
+        ));
+    }
+    if EnvFilter::try_new(trimmed).is_err() {
+        return Err(format!(
+            "Invalid --log-level '{raw}'. Expected error, warn, info, debug, trace, or a valid tracing filter directive."
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn print_help() {
@@ -252,5 +264,7 @@ mod tests {
         assert!(parse_cli_args(os(&["-o", "--auto-start"])).is_err());
         assert!(parse_cli_args(os(&["-o", ""])).is_err());
         assert!(parse_cli_args(os(&["--log-level", "verbose"])).is_err());
+        assert!(parse_cli_args(os(&["--quit-on-complete"])).is_err());
+        assert!(parse_cli_args(os(&["--log-level=amc_media=debug,info"])).is_ok());
     }
 }

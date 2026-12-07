@@ -193,7 +193,11 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace(['\r', '\n'], " ")
+        };
         let script = format!(
             "display notification \"{}\" with title \"{}\"",
             esc(body),

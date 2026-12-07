@@ -11,6 +11,7 @@ pub mod filmstrip;
 pub mod keyframes;
 pub mod merge;
 pub mod mpv;
+pub mod pipeline;
 pub mod probe;
 pub mod screenshot;
 pub mod subtitle_ocr;
@@ -63,6 +64,10 @@ pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
 pub use merge::{MergeError, run_conformance_merge, run_merge, run_merge_with_bmx};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
+pub use pipeline::{
+    apply_post_encode_mxf_processing, build_mxf_mca_labels_for_output, effective_output_target,
+    preset_is_directory_output, preset_supports_two_pass_loudness, probe_with_native_fallback,
+};
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,
     probe_file_with_bmx,
@@ -70,7 +75,7 @@ pub use probe::{
 pub use screenshot::{
     ScreenshotError, build_pinned_channel_pan_filter, capture_frame_screenshot,
     extract_audio_meter_track, extract_audio_meter_track_with_channels,
-    extract_audio_spectrum_track,
+    extract_audio_spectrum_track, extract_playback_lufs_timeline,
 };
 pub use subtitle_ocr::{
     SubtitleOcrError, SubtitleOcrProgress, SubtitleOcrResult, encode_frame_for_ocr_png,
@@ -105,7 +110,7 @@ pub use wav2vec2::{
 };
 pub use waveform::{
     WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
-    render_native_waveform_video,
+    render_native_waveform_av2, render_native_waveform_video,
 };
 pub use ytdlp::{
     YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,

@@ -51,15 +51,33 @@ pub struct EncodeHistoryEntry {
     /// Optional human-readable hostname for cross-machine Encode History Sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_name: Option<String>,
+    /// All input source paths for multi-input merges, stitches, or group concatenations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_paths: Vec<PathBuf>,
+    /// Marks entries produced by a multi-clip merge/stitch workflow.
+    #[serde(default)]
+    pub is_merge: bool,
+    /// Optional package descriptor (e.g. DCP/IMF content kind, issuer, profile, or image-sequence info).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_metadata: Option<String>,
+    /// Optional source URL preserved from `yt-dlp` / `yt-dlp-rs` downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 impl EncodeHistoryEntry {
     pub fn file_name(&self) -> String {
-        self.source_path
+        let base = self
+            .source_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled")
-            .to_string()
+            .to_string();
+        if self.source_paths.len() > 1 {
+            format!("{base} (+{} clips)", self.source_paths.len() - 1)
+        } else {
+            base
+        }
     }
 
     /// Bytes saved (`input - output`), negative if output grew larger.
@@ -475,7 +493,21 @@ pub struct SavedQueueItem {
     pub trim_end: Option<f64>,
     pub crop: Option<CropRect>,
     pub adjustments: Option<MediaAdjustments>,
+    #[serde(default)]
+    pub audio_routing: Option<crate::audio_routing::AudioRoutingConfig>,
+    #[serde(default)]
+    pub loudness_override: Option<crate::loudness::LoudnessConfig>,
+    #[serde(default)]
+    pub metadata_edits: Option<crate::metadata_edit::MetadataEdits>,
     pub comment: Option<String>,
+    #[serde(default)]
+    pub include_date_tag: bool,
+    #[serde(default)]
+    pub subtitle: Option<crate::subtitles::SubtitleAttachment>,
+    #[serde(default)]
+    pub image_sequence: Option<crate::cinema::ImageSequenceImport>,
+    #[serde(default)]
+    pub source_url: Option<String>,
     #[serde(default)]
     pub auto_analytics: bool,
     #[serde(default)]
@@ -496,7 +528,14 @@ impl SavedQueueItem {
             trim_end: item.trim.end,
             crop: item.crop.clone(),
             adjustments: item.adjustments.clone(),
+            audio_routing: item.audio_routing.clone(),
+            loudness_override: item.loudness_override.clone(),
+            metadata_edits: item.metadata_edits.clone(),
             comment: item.comment.clone(),
+            include_date_tag: item.include_date_tag,
+            subtitle: item.subtitle.clone(),
+            image_sequence: item.image_sequence.clone(),
+            source_url: item.source_url.clone(),
             auto_analytics: item.auto_analytics,
             auto_transcribe: item.auto_transcribe,
             embed_subtitles: item.embed_subtitles,
@@ -514,7 +553,14 @@ impl SavedQueueItem {
         };
         item.crop = self.crop;
         item.adjustments = self.adjustments;
+        item.audio_routing = self.audio_routing;
+        item.loudness_override = self.loudness_override;
+        item.metadata_edits = self.metadata_edits;
         item.comment = self.comment;
+        item.include_date_tag = self.include_date_tag;
+        item.subtitle = self.subtitle;
+        item.image_sequence = self.image_sequence;
+        item.source_url = self.source_url;
         item.auto_analytics = self.auto_analytics;
         item.auto_transcribe = self.auto_transcribe;
         item.embed_subtitles = self.embed_subtitles;
@@ -884,6 +930,10 @@ mod tests {
             error_message: None,
             device_id: None,
             machine_name: None,
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
         });
         store.record(EncodeHistoryEntry {
             id: Uuid::new_v4(),
@@ -899,6 +949,10 @@ mod tests {
             error_message: Some("Disk full".into()),
             device_id: None,
             machine_name: None,
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
         });
 
         let stats = store.statistics();
@@ -969,6 +1023,10 @@ mod tests {
             error_message: None,
             device_id: Some("remote-mac".into()),
             machine_name: Some("Studio Mac".into()),
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
         };
         let remote_json = serde_json::to_string_pretty(&serde_json::json!({
             "device_id": "remote-mac",
@@ -995,6 +1053,10 @@ mod tests {
             error_message: None,
             device_id: None,
             machine_name: None,
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
         });
 
         let (merged, devices) = local_store

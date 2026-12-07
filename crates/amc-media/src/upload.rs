@@ -205,11 +205,38 @@ where
 }
 
 /// Creates a new `rclone` remote from an imported FileZilla `sitemanager.xml` server entry.
+/// Obscures any plaintext password via `rclone obscure -` over stdin so the password never
+/// appears in process `argv` (`/proc/<pid>/cmdline`).
 pub fn import_filezilla_server_to_rclone(
     rclone_path: &Path,
     server: &FileZillaServer,
 ) -> Result<String, UploadError> {
-    let args = server.rclone_create_args();
+    let mut args = server.rclone_create_args();
+    // If a plaintext `pass=<secret>` argument is present, obscure it via stdin first so no
+    // plaintext credential ever appears in process argv.
+    if let Some(pos) = args.iter().position(|a| a.starts_with("pass=")) {
+        let raw_pass = args[pos].trim_start_matches("pass=").to_string();
+        if !raw_pass.is_empty() {
+            let mut obs_child = Command::new(rclone_path)
+                .args(["obscure", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = obs_child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(raw_pass.as_bytes());
+            }
+            let obs_out = obs_child.wait_with_output()?;
+            if obs_out.status.success() {
+                let obscured = String::from_utf8_lossy(&obs_out.stdout).trim().to_string();
+                if !obscured.is_empty() {
+                    args[pos] = format!("pass={obscured}");
+                    args.push("--obscure=false".to_string());
+                }
+            }
+        }
+    }
     let out = Command::new(rclone_path)
         .args(&args)
         .stdin(Stdio::null())

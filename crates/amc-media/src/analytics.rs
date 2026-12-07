@@ -314,8 +314,8 @@ pub fn measure_video_quality_with_selection(
             format!(
                 "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
                  [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-                 [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
-                 [dist_s][ref_s]{f}"
+                 [dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s];\
+                 [dist_s][ref_raw]{f}"
             )
         } else {
             let d_outs: String = (1..=count).map(|i| format!("[d{i}]")).collect();
@@ -329,9 +329,9 @@ pub fn measure_video_quality_with_selection(
             format!(
                 "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
                  [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-                 [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
+                 [dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s];\
                  [dist_s]split={count}{d_outs};\
-                 [ref_s]split={count}{r_outs};\
+                 [ref_raw]split={count}{r_outs};\
                  {filters}"
             )
         };
@@ -392,8 +392,8 @@ pub fn measure_video_quality_with_selection(
                 }
             }
             Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
-            Err(err) => {
-                eprintln!("[amc-media] SSIMULACRA2 frame measurement skipped: {err}");
+            Err(_err) => {
+                // Non-fatal: partial metrics from PSNR/SSIM/VMAF/XPSNR are still preserved.
             }
         }
     }
@@ -422,10 +422,18 @@ pub fn measure_ssimulacra2_frames(
     let ref_pattern = dir.path().join("ref_%04d.png");
     let dist_pattern = dir.path().join("dist_%04d.png");
 
-    // Extract synchronized frames at 1 fps (capped at max_frames), scaling distorted to reference.
-    let graph = "[0:v]setpts=PTS-STARTPTS,fps=1[dist_raw];\
-                 [1:v]setpts=PTS-STARTPTS,fps=1[ref_raw];\
-                 [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s]";
+    // Distribute sampled frames evenly across the full clip duration (fallback to 1 fps if unknown).
+    let sample_fps_expr = amc_metadata::probe_path(reference)
+        .ok()
+        .and_then(|m| m.duration_secs)
+        .filter(|&d| d.is_finite() && d > max_frames as f64)
+        .map(|d| format!("{max_frames}/{d:.3}"))
+        .unwrap_or_else(|| "1".to_string());
+    let graph = format!(
+        "[0:v]setpts=PTS-STARTPTS,fps={sample_fps_expr}[dist_raw];\
+         [1:v]setpts=PTS-STARTPTS,fps={sample_fps_expr}[ref_raw];\
+         [dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s]"
+    );
     let args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -437,9 +445,9 @@ pub fn measure_ssimulacra2_frames(
         "-i".into(),
         reference.to_string_lossy().into_owned(),
         "-filter_complex".into(),
-        graph.into(),
+        graph,
         "-map".into(),
-        "[ref_s]".into(),
+        "[ref_raw]".into(),
         "-frames:v".into(),
         max_frames.to_string(),
         ref_pattern.to_string_lossy().into_owned(),

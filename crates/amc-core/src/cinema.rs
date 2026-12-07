@@ -666,6 +666,192 @@ pub fn build_cpl_xml_with_metadata(
     )
 }
 
+/// Parameters describing MXF essence descriptors and rational edit rates for a SMPTE ST 2067-3
+/// IMF Composition Playlist (`CPL`).
+#[derive(Debug, Clone)]
+pub struct ImfCplParams {
+    pub cpl_uuid: Uuid,
+    pub title: String,
+    pub content_kind: String,
+    pub issuer: String,
+    pub annotation: Option<String>,
+    /// Rational edit rate `(numerator, denominator)`, e.g. `(24000, 1001)` or `(24, 1)`.
+    pub edit_rate: (u32, u32),
+    pub duration_frames: u64,
+    pub video_track_uuid: Uuid,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub video_bit_depth: u32,
+    pub video_profile: ImfProfile,
+    pub audio_track_uuid: Option<Uuid>,
+    pub audio_channels: u32,
+    pub audio_sample_rate: u32,
+    pub audio_bit_depth: u32,
+}
+
+/// Generates a SMPTE ST 2067-3 compliant IMF Composition Playlist (`CPL`) with
+/// `<EssenceDescriptorList>`, `<SegmentList>`/`<SequenceList>`, rational `<EditRate>`,
+/// `<MainImageSequence>`, `<MainAudioSequence>`, and valid `<SourceEncoding>` →
+/// `<EssenceDescriptor><Id>` UUID references.
+pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
+    let issue_date = current_utc_iso8601();
+    let kind_clean = if params.content_kind.trim().is_empty() {
+        "feature"
+    } else {
+        params.content_kind.trim()
+    };
+    let issuer_clean = if params.issuer.trim().is_empty() {
+        "Aagedal Media Converter"
+    } else {
+        params.issuer.trim()
+    };
+    let ann_clean = params
+        .annotation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&params.title);
+
+    let (er_num, er_den) = (params.edit_rate.0.max(1), params.edit_rate.1.max(1));
+    let video_ed_uuid = Uuid::new_v4();
+    let audio_ed_uuid = params.audio_track_uuid.map(|_| Uuid::new_v4());
+    let segment_uuid = Uuid::new_v4();
+    let video_seq_uuid = Uuid::new_v4();
+    let video_track_id = Uuid::new_v4();
+    let video_res_uuid = Uuid::new_v4();
+
+    let (app_id, codec_label) = match params.video_profile {
+        ImfProfile::App2eJ2k => (
+            "http://www.smpte-ra.org/ns/2067-21/2020",
+            "urn:smpte:ul:060e2b34.04010107.04010202.03010104",
+        ),
+        ImfProfile::Rdd45ProResHq | ImfProfile::Rdd45ProRes4444 => (
+            "http://www.smpte-ra.org/ns/2067-21/2020#RDD45",
+            "urn:smpte:ul:060e2b34.0401010d.04010202.03060300",
+        ),
+    };
+
+    let audio_ed_xml = if let Some(ed_id) = audio_ed_uuid {
+        let ch = params.audio_channels.max(1);
+        let sr = params.audio_sample_rate.max(48_000);
+        let bits = params.audio_bit_depth.max(16);
+        format!(
+            r#"    <EssenceDescriptor>
+      <Id>urn:uuid:{ed_id}</Id>
+      <r0:WAVEPCMDescriptor xmlns:r0="http://www.smpte-ra.org/reg/395/2014/13/1/aaf" xmlns:r1="http://www.smpte-ra.org/reg/335/2012">
+        <r1:SampleRate>{er_num}/{er_den}</r1:SampleRate>
+        <r1:EssenceLength>{dur}</r1:EssenceLength>
+        <r1:AudioSampleRate>{sr}/1</r1:AudioSampleRate>
+        <r1:Locked>True</r1:Locked>
+        <r1:ChannelCount>{ch}</r1:ChannelCount>
+        <r1:QuantizationBits>{bits}</r1:QuantizationBits>
+        <r1:SoundCompression>urn:smpte:ul:060e2b34.04010101.04020201.01000000</r1:SoundCompression>
+      </r0:WAVEPCMDescriptor>
+    </EssenceDescriptor>
+"#,
+            dur = params.duration_frames
+        )
+    } else {
+        String::new()
+    };
+
+    let audio_seq_xml = if let (Some(track_file_id), Some(ed_id)) =
+        (params.audio_track_uuid, audio_ed_uuid)
+    {
+        let seq_uuid = Uuid::new_v4();
+        let track_id = Uuid::new_v4();
+        let res_uuid = Uuid::new_v4();
+        let sr = params.audio_sample_rate.max(48_000);
+        let audio_samples = ((params.duration_frames as f64) * (er_den as f64) / (er_num as f64)
+            * (sr as f64))
+            .round()
+            .max(1.0) as u64;
+        format!(
+            r#"        <cc:MainAudioSequence>
+          <Id>urn:uuid:{seq_uuid}</Id>
+          <TrackId>urn:uuid:{track_id}</TrackId>
+          <ResourceList>
+            <Resource xsi:type="TrackFileResourceType">
+              <Id>urn:uuid:{res_uuid}</Id>
+              <EditRate>{sr} 1</EditRate>
+              <IntrinsicDuration>{audio_samples}</IntrinsicDuration>
+              <EntryPoint>0</EntryPoint>
+              <SourceDuration>{audio_samples}</SourceDuration>
+              <SourceEncoding>urn:uuid:{ed_id}</SourceEncoding>
+              <TrackFileId>urn:uuid:{track_file_id}</TrackFileId>
+            </Resource>
+          </ResourceList>
+        </cc:MainAudioSequence>
+"#
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<CompositionPlaylist xmlns="http://www.smpte-ra.org/schemas/2067-3/2016" xmlns:cc="http://www.smpte-ra.org/schemas/2067-2/2016" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Id>urn:uuid:{cpl_uuid}</Id>
+  <Annotation>{ann}</Annotation>
+  <IssueDate>{issue_date}</IssueDate>
+  <Issuer>{issuer}</Issuer>
+  <Creator>Aagedal Media Converter 5.0</Creator>
+  <ContentTitle>{title}</ContentTitle>
+  <ContentKind>{kind}</ContentKind>
+  <EditRate>{er_num} {er_den}</EditRate>
+  <ExtensionProperties>
+    <cc:ApplicationIdentification>{app_id}</cc:ApplicationIdentification>
+  </ExtensionProperties>
+  <EssenceDescriptorList>
+    <EssenceDescriptor>
+      <Id>urn:uuid:{video_ed_uuid}</Id>
+      <r0:CDCIEssenceDescriptor xmlns:r0="http://www.smpte-ra.org/reg/395/2014/13/1/aaf" xmlns:r1="http://www.smpte-ra.org/reg/335/2012">
+        <r1:SampleRate>{er_num}/{er_den}</r1:SampleRate>
+        <r1:EssenceLength>{dur}</r1:EssenceLength>
+        <r1:StoredWidth>{w}</r1:StoredWidth>
+        <r1:StoredHeight>{h}</r1:StoredHeight>
+        <r1:ComponentDepth>{bits}</r1:ComponentDepth>
+        <r1:PictureCompression>{codec_label}</r1:PictureCompression>
+      </r0:CDCIEssenceDescriptor>
+    </EssenceDescriptor>
+{audio_ed_xml}  </EssenceDescriptorList>
+  <SegmentList>
+    <Segment>
+      <Id>urn:uuid:{segment_uuid}</Id>
+      <SequenceList>
+        <cc:MainImageSequence>
+          <Id>urn:uuid:{video_seq_uuid}</Id>
+          <TrackId>urn:uuid:{video_track_id}</TrackId>
+          <ResourceList>
+            <Resource xsi:type="TrackFileResourceType">
+              <Id>urn:uuid:{video_res_uuid}</Id>
+              <EditRate>{er_num} {er_den}</EditRate>
+              <IntrinsicDuration>{dur}</IntrinsicDuration>
+              <EntryPoint>0</EntryPoint>
+              <SourceDuration>{dur}</SourceDuration>
+              <SourceEncoding>urn:uuid:{video_ed_uuid}</SourceEncoding>
+              <TrackFileId>urn:uuid:{v_track_file}</TrackFileId>
+            </Resource>
+          </ResourceList>
+        </cc:MainImageSequence>
+{audio_seq_xml}      </SequenceList>
+    </Segment>
+  </SegmentList>
+</CompositionPlaylist>
+"#,
+        cpl_uuid = params.cpl_uuid,
+        ann = xml_escape(ann_clean),
+        issuer = xml_escape(issuer_clean),
+        title = xml_escape(&params.title),
+        kind = xml_escape(kind_clean),
+        dur = params.duration_frames,
+        w = params.video_width.max(16),
+        h = params.video_height.max(16),
+        bits = params.video_bit_depth.max(8),
+        v_track_file = params.video_track_uuid,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

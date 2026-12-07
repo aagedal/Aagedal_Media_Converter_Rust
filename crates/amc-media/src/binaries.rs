@@ -149,7 +149,11 @@ impl MediaBinaries {
 }
 
 pub fn probe_tool_version(binary: &Path, flag: &str) -> Option<String> {
-    let out = Command::new(binary).arg(flag).output().ok()?;
+    let out = Command::new(binary)
+        .arg(flag)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if let Some(line) = stdout
         .lines()
@@ -347,6 +351,7 @@ pub struct FfmpegCapabilities {
     pub h264_videotoolbox: bool,
     pub hevc_videotoolbox: bool,
     pub libvmaf: bool,
+    pub xpsnr_filter: bool,
     pub whisper_filter: bool,
     pub loudnorm_filter: bool,
 }
@@ -397,6 +402,7 @@ pub fn probe_ffmpeg_capabilities(ffmpeg_path: &Path) -> FfmpegCapabilities {
             })
         };
         caps.libvmaf = has_flt("libvmaf");
+        caps.xpsnr_filter = has_flt("xpsnr");
         caps.whisper_filter = has_flt("whisper");
         caps.loudnorm_filter = has_flt("loudnorm");
     }

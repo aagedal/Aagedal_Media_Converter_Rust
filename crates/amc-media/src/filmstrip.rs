@@ -50,6 +50,7 @@ pub fn extract_filmstrip_png(
             "png",
             "pipe:1",
         ])
+        .stdin(std::process::Stdio::null())
         .output()?;
 
     if output.status.success() && output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -71,6 +72,7 @@ pub fn extract_filmstrip_png(
             "png",
             "pipe:1",
         ])
+        .stdin(std::process::Stdio::null())
         .output()?;
 
     if !fallback.status.success() || !fallback.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {

@@ -58,6 +58,7 @@ pub struct DownloadJob {
 pub enum DownloadEvent {
     Completed {
         path: PathBuf,
+        url: String,
         auto_enqueue: bool,
     },
     EnqueueFile(PathBuf),
@@ -632,6 +633,7 @@ impl DownloadView {
                     let _ = view.history.save_default();
                     cx.emit(DownloadEvent::Completed {
                         path,
+                        url,
                         auto_enqueue: auto,
                     });
                 }

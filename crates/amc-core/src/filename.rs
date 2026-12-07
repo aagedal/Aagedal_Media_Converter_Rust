@@ -188,17 +188,21 @@ pub fn render_filename_stem_full(
     let comment_clean = comment.map(str::trim).unwrap_or("");
     let counter_str = processing.format_counter(counter.unwrap_or(processing.next_counter.max(1)));
 
-    let expanded = tpl
-        .replace("{name}", &clean_stem)
-        .replace("{sourceName}", &clean_stem)
-        .replace("{suffix}", effective_suffix)
-        .replace("{presetSuffix}", effective_suffix)
-        .replace("{preset}", preset_tag)
-        .replace("{resolution}", res)
-        .replace("{framerate}", fps)
-        .replace("{counter}", &counter_str)
-        .replace("{date}", &date)
-        .replace("{comment}", comment_clean);
+    let expanded = expand_template_single_pass(
+        tpl,
+        &[
+            ("{name}", clean_stem.as_str()),
+            ("{sourceName}", clean_stem.as_str()),
+            ("{suffix}", effective_suffix),
+            ("{presetSuffix}", effective_suffix),
+            ("{preset}", preset_tag),
+            ("{resolution}", res),
+            ("{framerate}", fps),
+            ("{counter}", counter_str.as_str()),
+            ("{date}", date.as_str()),
+            ("{comment}", comment_clean),
+        ],
+    );
 
     if let Some(clean) = sanitize_output_stem(&expanded) {
         clean
@@ -208,13 +212,43 @@ pub fn render_filename_stem_full(
     }
 }
 
+/// Performs single-pass token substitution so substituted values (e.g. a filename containing
+/// `{date}` or `{comment}`) are never re-expanded by subsequent tokens.
+fn expand_template_single_pass(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while !rest.is_empty() {
+        if rest.starts_with('{')
+            && let Some((_, val)) = replacements.iter().find(|(tok, _)| rest.starts_with(tok))
+        {
+            let tok = replacements
+                .iter()
+                .find(|(t, _)| rest.starts_with(t))
+                .map(|(t, _)| *t)
+                .unwrap_or("");
+            out.push_str(val);
+            rest = &rest[tok.len()..];
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Sanitizes a single output filename stem so it can never contain path separators,
-/// NUL bytes, colons, or traversal-only names like `"."` / `".."`.
+/// NUL bytes, control characters, cross-platform reserved characters (`*?"<>|:`), or
+/// traversal-only names like `"."` / `".."`.
 pub fn sanitize_output_stem(raw: &str) -> Option<String> {
     let sanitized: String = raw
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
-            '/' | '\\' | '\0' | ':' => '_',
+            '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             other => other,
         })
         .collect();

@@ -558,8 +558,29 @@ fn sanitize_subfolder_name(raw: &str) -> String {
     }
 }
 
+pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
+
+fn default_settings_schema_version() -> u32 {
+    CURRENT_SETTINGS_SCHEMA_VERSION
+}
+
+fn default_whisper_max_line_length() -> usize {
+    42
+}
+
+fn default_vad_min_speech_ms() -> u32 {
+    100
+}
+
+fn default_vad_min_silence_ms() -> u32 {
+    500
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
+    #[serde(default = "default_settings_schema_version")]
+    pub schema_version: u32,
     pub output_dir: PathBuf,
     #[serde(default)]
     pub output_destination: OutputDestinationSettings,
@@ -658,6 +679,14 @@ pub struct AppSettings {
     pub silero_vad_model_override: Option<PathBuf>,
     #[serde(default = "default_vad_threshold")]
     pub whisper_vad_threshold: f32,
+    #[serde(default = "default_vad_min_speech_ms")]
+    pub whisper_vad_min_speech_ms: u32,
+    #[serde(default = "default_vad_min_silence_ms")]
+    pub whisper_vad_min_silence_ms: u32,
+    #[serde(default)]
+    pub whisper_speaker_style: crate::transcription::SubtitleSpeakerStyle,
+    #[serde(default = "default_whisper_max_line_length")]
+    pub whisper_max_line_length: usize,
     #[serde(default)]
     pub wav2vec2_enabled: bool,
     #[serde(default)]
@@ -723,6 +752,7 @@ fn default_filename_template() -> String {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_SETTINGS_SCHEMA_VERSION,
             output_dir: default_output_dir(),
             output_destination: OutputDestinationSettings::default(),
             download_dir: default_download_dir(),
@@ -769,6 +799,10 @@ impl Default for AppSettings {
             whisper_vad_enabled: true,
             silero_vad_model_override: None,
             whisper_vad_threshold: 0.5,
+            whisper_vad_min_speech_ms: default_vad_min_speech_ms(),
+            whisper_vad_min_silence_ms: default_vad_min_silence_ms(),
+            whisper_speaker_style: crate::transcription::SubtitleSpeakerStyle::default(),
+            whisper_max_line_length: default_whisper_max_line_length(),
             wav2vec2_enabled: false,
             wav2vec2_model_dir: None,
             rclone_path_override: None,
@@ -802,9 +836,37 @@ impl AppSettings {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut settings: Self = toml::from_str(&raw).unwrap_or_default();
-        settings.preset_options.ensure_custom_slots();
+        let mut settings: Self = match toml::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                // Back up unparseable settings before falling back so user configuration is never silently lost.
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut bak_os = path.as_os_str().to_os_string();
+                bak_os.push(format!(".corrupt-{ts}.bak"));
+                let _ = fs::write(PathBuf::from(bak_os), &raw);
+                Self::default()
+            }
+        };
+        settings.migrate_in_place();
         settings
+    }
+
+    /// Runs idempotent schema migrations and normalizes platform-local invariants.
+    pub fn migrate_in_place(&mut self) {
+        self.preset_options.ensure_custom_slots();
+        self.preset_options.hardware_accel = self
+            .preset_options
+            .hardware_accel
+            .effective_for_current_platform();
+        if self.whisper_max_line_length < 16 {
+            self.whisper_max_line_length = default_whisper_max_line_length();
+        }
+        if self.schema_version < CURRENT_SETTINGS_SCHEMA_VERSION {
+            self.schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -863,7 +925,7 @@ impl AppSettings {
         } else {
             toml::from_str(trimmed).map_err(|e| format!("Invalid TOML settings snapshot: {e}"))?
         };
-        settings.preset_options.ensure_custom_slots();
+        settings.migrate_in_place();
         Ok(settings)
     }
 
@@ -919,10 +981,15 @@ impl AppSettings {
         }
     }
 
-    /// Copies all machine-local binary and AI model path overrides from `local` onto `self`.
-    /// Prevents cross-machine settings sync from overwriting local filesystem paths or redirecting
-    /// executed binaries.
+    /// Copies all machine-local binary, AI model, local folder, and hardware-accelerator
+    /// overrides from `local` onto `self`. Prevents cross-machine settings sync or backup
+    /// imports from overwriting local filesystem paths or redirecting executed binaries.
     pub fn preserve_machine_local_overrides_from(&mut self, local: &Self) {
+        self.output_dir = local.output_dir.clone();
+        self.download_dir = local.download_dir.clone();
+        self.watch_folder_path = local.watch_folder_path.clone();
+        self.screenshot.output_dir = local.screenshot.output_dir.clone();
+        self.preset_options.hardware_accel = local.preset_options.hardware_accel;
         self.ffmpeg_path_override = local.ffmpeg_path_override.clone();
         self.ffprobe_path_override = local.ffprobe_path_override.clone();
         self.mpv_path_override = local.mpv_path_override.clone();

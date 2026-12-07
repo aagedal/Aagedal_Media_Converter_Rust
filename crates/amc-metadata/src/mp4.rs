@@ -56,6 +56,8 @@ pub struct NativeVideoTrack {
 pub struct NativeAudioTrack {
     pub codec: String,
     pub channels: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_layout: Option<String>,
     pub sample_rate: Option<u32>,
     pub bit_depth: Option<u32>,
     pub language: Option<String>,
@@ -196,6 +198,32 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
         .filter(|b| b.uuid == Some(BMFF_XMP_UUID))
         .map(|b| b.file_offset);
 
+    // If we are appending after a box whose on-disk 32-bit size header is `0` (meaning
+    // "extends to EOF"), patch that box's size header so our appended `uuid` box isn't
+    // absorbed into it.
+    let eof_box_to_patch: Option<(u64, u32)> = if trailing_xmp_offset.is_none() {
+        if let Some(last) = top_boxes.last() {
+            file.seek(SeekFrom::Start(last.file_offset))?;
+            let mut sz_bytes = [0u8; 4];
+            file.read_exact(&mut sz_bytes)?;
+            if u32::from_be_bytes(sz_bytes) == 0 {
+                let actual_box_size = file_len.saturating_sub(last.file_offset);
+                let sz_u32 = u32::try_from(actual_box_size).map_err(|_| {
+                    MetadataError::InvalidContainer(
+                        "Cannot append XMP after a >4 GiB open-ended (size=0) MP4 box".into(),
+                    )
+                })?;
+                Some((last.file_offset, sz_u32))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let copy_end = trailing_xmp_offset.unwrap_or(file_len);
 
     // Copy `[0..copy_end)` in 256 KiB chunks, neutering any older XMP `uuid` box into `free`
@@ -216,6 +244,12 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
         remaining -= to_read as u64;
     }
 
+    // Patch open-ended trailing box size header before appending our XMP `uuid` box.
+    if let Some((box_off, box_size)) = eof_box_to_patch {
+        out.seek(SeekFrom::Start(box_off))?;
+        out.write_all(&box_size.to_be_bytes())?;
+    }
+
     // Neuter any earlier XMP uuid box type (`uuid` -> `free`) without changing byte offsets.
     for hdr_off in old_xmp_headers {
         out.seek(SeekFrom::Start(hdr_off + 4))?;
@@ -225,6 +259,9 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
     out.seek(SeekFrom::End(0))?;
     out.write_all(new_uuid_box.as_slice())?;
     out.flush()?;
+    if let Ok(src_meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp_path, src_meta.permissions());
+    }
     drop(out);
     drop(file);
 
@@ -845,26 +882,321 @@ fn parse_audio_stsd(stsd: &[u8], track: &mut NativeAudioTrack) {
     let Some(entry) = entries.first() else { return };
     track.codec = entry.type_str().trim().to_string();
 
-    // AudioSampleEntry: 6 reserved + 2 data_ref_idx + 8 reserved + 2 channels + 2 sample_size + 4 reserved + 4 sample_rate (16.16)
-    if entry.data.len() >= 28 {
-        let ch = u16::from_be_bytes([entry.data[16], entry.data[17]]) as u32;
-        let bits = u16::from_be_bytes([entry.data[18], entry.data[19]]) as u32;
-        let sr = u32::from_be_bytes([
-            entry.data[24],
-            entry.data[25],
-            entry.data[26],
-            entry.data[27],
-        ]) >> 16;
-        if ch > 0 {
-            track.channels = Some(ch);
+    if entry.data.len() < 28 {
+        return;
+    }
+
+    let version = u16::from_be_bytes([entry.data[8], entry.data[9]]);
+    let child_offset = match version {
+        2 if entry.data.len() >= 72 => {
+            // QuickTime Sound Sample Description v2:
+            // [36..44] f64 sample rate, [44..48] u32 channels, [52..56] u32 const_bits_per_channel
+            let sr = f64::from_be_bytes(entry.data[36..44].try_into().unwrap());
+            let ch = u32::from_be_bytes(entry.data[44..48].try_into().unwrap());
+            let bits = u32::from_be_bytes(entry.data[52..56].try_into().unwrap());
+            if sr.is_finite() && sr > 0.0 {
+                track.sample_rate = Some(sr.round() as u32);
+            }
+            if ch > 0 {
+                track.channels = Some(ch);
+            }
+            if bits > 0 {
+                track.bit_depth = Some(bits);
+            }
+            72usize
         }
-        if bits > 0 {
-            track.bit_depth = Some(bits);
+        1 if entry.data.len() >= 44 => {
+            let ch = u16::from_be_bytes([entry.data[16], entry.data[17]]) as u32;
+            let bits = u16::from_be_bytes([entry.data[18], entry.data[19]]) as u32;
+            let sr = u32::from_be_bytes([
+                entry.data[24],
+                entry.data[25],
+                entry.data[26],
+                entry.data[27],
+            ]) >> 16;
+            if ch > 0 {
+                track.channels = Some(ch);
+            }
+            if bits > 0 {
+                track.bit_depth = Some(bits);
+            }
+            if sr > 0 {
+                track.sample_rate = Some(sr);
+            }
+            44usize
         }
-        if sr > 0 {
-            track.sample_rate = Some(sr);
+        _ => {
+            // AudioSampleEntry v0: 6 reserved + 2 data_ref_idx + 8 reserved + 2 channels + 2 sample_size + 4 reserved + 4 sample_rate (16.16)
+            let ch = u16::from_be_bytes([entry.data[16], entry.data[17]]) as u32;
+            let bits = u16::from_be_bytes([entry.data[18], entry.data[19]]) as u32;
+            let sr = u32::from_be_bytes([
+                entry.data[24],
+                entry.data[25],
+                entry.data[26],
+                entry.data[27],
+            ]) >> 16;
+            if ch > 0 {
+                track.channels = Some(ch);
+            }
+            if bits > 0 {
+                track.bit_depth = Some(bits);
+            }
+            if sr > 0 {
+                track.sample_rate = Some(sr);
+            }
+            28usize
+        }
+    };
+
+    if child_offset < entry.data.len()
+        && let Ok(children) = parse_iso_boxes(&entry.data[child_offset..])
+    {
+        for child in children {
+            match &child.box_type {
+                b"chan" if child.data.len() >= 12 => {
+                    // QuickTime/CoreAudio `chan` FullBox: 4 bytes version/flags + 4 bytes mChannelLayoutTag + 4 bytes mChannelBitmap
+                    let layout_tag = u32::from_be_bytes([
+                        child.data[4],
+                        child.data[5],
+                        child.data[6],
+                        child.data[7],
+                    ]);
+                    let bitmap = u32::from_be_bytes([
+                        child.data[8],
+                        child.data[9],
+                        child.data[10],
+                        child.data[11],
+                    ]);
+                    if let Some(layout) = decode_coreaudio_channel_layout(layout_tag, bitmap) {
+                        track.channel_layout = Some(layout.to_string());
+                    }
+                }
+                b"dOps" if child.data.len() >= 11 => {
+                    // ISO-BMFF OpusSpecificBox (`dOps`): version(1), OutputChannelCount(1), PreSkip(2),
+                    // InputSampleRate(4), OutputGain(2), ChannelMappingFamily(1)
+                    let out_ch = child.data[1] as u32;
+                    let mapping_family = child.data[10];
+                    if out_ch > 0 {
+                        track.channels = Some(out_ch);
+                    }
+                    if let Some(layout) = decode_opus_channel_layout(out_ch, mapping_family) {
+                        track.channel_layout = Some(layout.to_string());
+                    }
+                }
+                b"esds" if child.data.len() >= 16 => {
+                    if let Some((ch, layout)) = parse_esds_aac_layout(child.data) {
+                        if ch > 0 {
+                            track.channels = Some(ch);
+                        }
+                        if track.channel_layout.is_none()
+                            && let Some(l) = layout
+                        {
+                            track.channel_layout = Some(l.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
+}
+
+/// Decodes CoreAudio `AudioChannelLayoutTag` / `mChannelBitmap` from a QuickTime `chan` atom.
+fn decode_coreaudio_channel_layout(tag: u32, bitmap: u32) -> Option<&'static str> {
+    if tag == 0x0001_0000 {
+        // kAudioChannelLayoutTag_UseChannelBitmap
+        return crate::riff::wav_channel_mask_layout(bitmap);
+    }
+    match tag {
+        0x0064_0001 => Some("mono"),
+        0x0065_0002 | 0x0066_0002 | 0x0067_0002 | 0x0068_0002 => Some("stereo"),
+        0x006A_0002 => Some("stereo"), // Binaural
+        0x006C_0004 => Some("quad"),
+        0x006E_0005 => Some("5.0"),
+        0x0071_0003 | 0x0072_0003 | 0x0073_0003 => Some("3.0"),
+        0x0075_0004 | 0x0076_0004 => Some("4.0"),
+        0x0077_0005 | 0x0078_0005 | 0x0079_0005 | 0x007A_0005 => Some("5.0"),
+        0x007B_0006 | 0x007C_0006 | 0x007D_0006 | 0x007E_0006 => Some("5.1"),
+        0x007F_0007 | 0x0080_0007 => Some("6.1"),
+        0x0081_0008 | 0x0082_0008 | 0x0083_0008 | 0x0084_0008 | 0x0085_0008 => Some("7.1"),
+        0x0086_0008 | 0x0087_0008 => Some("7.1"),
+        _ => None,
+    }
+}
+
+/// Maps Opus `OutputChannelCount` and RFC 7845 `ChannelMappingFamily` to a standard layout label.
+pub(crate) fn decode_opus_channel_layout(channels: u32, mapping_family: u8) -> Option<&'static str> {
+    match mapping_family {
+        0 => match channels {
+            1 => Some("mono"),
+            2 => Some("stereo"),
+            _ => None,
+        },
+        1 => match channels {
+            1 => Some("mono"),
+            2 => Some("stereo"),
+            3 => Some("3.0"),
+            4 => Some("quad"),
+            5 => Some("5.0"),
+            6 => Some("5.1"),
+            7 => Some("6.1"),
+            8 => Some("7.1"),
+            _ => None,
+        },
+        2 | 3 => Some("ambisonic"),
+        _ => None,
+    }
+}
+
+/// Decodes MPEG-4 ISO 14496-3 `AudioSpecificConfig` channel count and layout (including PCE).
+pub(crate) fn decode_aac_audio_specific_config(asc: &[u8]) -> Option<(u32, Option<&'static str>)> {
+    if asc.len() < 2 {
+        return None;
+    }
+    let mut bit_pos = 0usize;
+    let read_bits = |pos: &mut usize, n: usize| -> Option<u32> {
+        if *pos + n > asc.len() * 8 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            let byte = asc[*pos / 8];
+            let bit = (byte >> (7 - (*pos % 8))) & 1;
+            val = (val << 1) | bit as u32;
+            *pos += 1;
+        }
+        Some(val)
+    };
+
+    let mut aot = read_bits(&mut bit_pos, 5)?;
+    if aot == 31 {
+        aot = 32 + read_bits(&mut bit_pos, 6)?;
+    }
+    let sr_idx = read_bits(&mut bit_pos, 4)?;
+    if sr_idx == 15 {
+        let _ = read_bits(&mut bit_pos, 24)?;
+    }
+    let ch_cfg = read_bits(&mut bit_pos, 4)?;
+    // Skip SBR/PS extension header check for common AAC-LC/Main/SSR/LTP
+    let _ = aot;
+    match ch_cfg {
+        1 => Some((1, Some("mono"))),
+        2 => Some((2, Some("stereo"))),
+        3 => Some((3, Some("3.0"))),
+        4 => Some((4, Some("4.0"))),
+        5 => Some((5, Some("5.0"))),
+        6 => Some((6, Some("5.1"))),
+        7 => Some((8, Some("7.1"))),
+        0 => {
+            // GASpecificConfig: frameLengthFlag(1), dependsOnCoreCoder(1) [+ coreCoderDelay(14)], extensionFlag(1)
+            let _frame_len = read_bits(&mut bit_pos, 1)?;
+            let depends = read_bits(&mut bit_pos, 1)?;
+            if depends != 0 {
+                let _ = read_bits(&mut bit_pos, 14)?;
+            }
+            let _ext = read_bits(&mut bit_pos, 1)?;
+            // ProgramConfigElement (ISO 14496-3 Table 4.2):
+            let _element_instance_tag = read_bits(&mut bit_pos, 4)?;
+            let _object_type = read_bits(&mut bit_pos, 2)?;
+            let _sr_idx = read_bits(&mut bit_pos, 4)?;
+            let num_front = read_bits(&mut bit_pos, 4)?;
+            let num_side = read_bits(&mut bit_pos, 4)?;
+            let num_back = read_bits(&mut bit_pos, 4)?;
+            let num_lfe = read_bits(&mut bit_pos, 2)?;
+            let _num_assoc_data = read_bits(&mut bit_pos, 3)?;
+            let _num_valid_cc = read_bits(&mut bit_pos, 4)?;
+            if read_bits(&mut bit_pos, 1)? != 0 {
+                let _ = read_bits(&mut bit_pos, 4)?;
+            }
+            if read_bits(&mut bit_pos, 1)? != 0 {
+                let _ = read_bits(&mut bit_pos, 4)?;
+            }
+            if read_bits(&mut bit_pos, 1)? != 0 {
+                let _ = read_bits(&mut bit_pos, 3)?;
+            }
+            let mut total = 0u32;
+            for count in [num_front, num_side, num_back] {
+                for _ in 0..count {
+                    let is_cpe = read_bits(&mut bit_pos, 1)?;
+                    let _tag = read_bits(&mut bit_pos, 4)?;
+                    total += if is_cpe != 0 { 2 } else { 1 };
+                }
+            }
+            total += num_lfe;
+            let layout = match (total, num_lfe) {
+                (1, 0) => Some("mono"),
+                (2, 0) => Some("stereo"),
+                (3, 0) => Some("3.0"),
+                (4, 0) => Some("quad"),
+                (5, 0) => Some("5.0"),
+                (6, 1) => Some("5.1"),
+                (7, 1) => Some("6.1"),
+                (8, 1) => Some("7.1"),
+                _ => None,
+            };
+            (total > 0).then_some((total, layout))
+        }
+        _ => None,
+    }
+}
+
+fn parse_esds_aac_layout(esds: &[u8]) -> Option<(u32, Option<&'static str>)> {
+    // FullBox: 4 bytes version+flags, then ISO 14496-1 descriptors; locate DecoderSpecificInfo tag 0x05.
+    if esds.len() < 8 {
+        return None;
+    }
+    let data = &esds[4..];
+    let mut i = 0usize;
+    while i + 2 < data.len() {
+        let tag = data[i];
+        i += 1;
+        let mut size = 0usize;
+        let mut len_bytes = 0usize;
+        while i < data.len() && len_bytes < 4 {
+            let b = data[i];
+            i += 1;
+            len_bytes += 1;
+            size = (size << 7) | (b & 0x7F) as usize;
+            if (b & 0x80) == 0 {
+                break;
+            }
+        }
+        match tag {
+            0x03 => {
+                // ES_Descriptor: skip 2-byte ES_ID + 1-byte flags (+ optional fields)
+                if i + 3 > data.len() {
+                    break;
+                }
+                let flags = data[i + 2];
+                i += 3;
+                if (flags & 0x80) != 0 {
+                    i += 2;
+                }
+                if (flags & 0x40) != 0 && i < data.len() {
+                    let url_len = data[i] as usize;
+                    i += 1 + url_len;
+                }
+                if (flags & 0x20) != 0 {
+                    i += 2;
+                }
+            }
+            0x04 => {
+                // DecoderConfigDescriptor: 13-byte header before DecoderSpecificInfo
+                if i + 13 > data.len() {
+                    break;
+                }
+                i += 13;
+            }
+            0x05 => {
+                let end = i.saturating_add(size).min(data.len());
+                return decode_aac_audio_specific_config(&data[i..end]);
+            }
+            _ => {
+                i = i.saturating_add(size);
+            }
+        }
+    }
+    None
 }
 
 fn parse_stts_totals(stts: &[u8]) -> Option<(u64, u64)> {

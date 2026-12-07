@@ -1,0 +1,270 @@
+//! Shared conversion planning and post-processing pipeline helpers used by both `amc-ui`
+//! and `amc-mcp` so queue UI jobs and headless agent/MCP jobs stay strictly in parity.
+
+use crate::bmx::rewrap_mxf_in_place_with_mca;
+use crate::converter::CancelFlag;
+use crate::probe::{probe_file, probe_file_native};
+use amc_core::{
+    AudioRoutingConfig, ExportPreset, MediaMetadata, McaInputStream, PresetOptions,
+    build_mca_labels_file, compute_mxf_temporal_offsets, parse_framecrc_packets,
+    renumber_mxf_mpeg2_first_gop, validate_timecode, write_mxf_index_temporal_offsets,
+};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Returns `true` when `preset` produces a directory package (`DCP`, `IMF`, or `ImageSequence`)
+/// rather than a single media file.
+pub fn preset_is_directory_output(preset: ExportPreset) -> bool {
+    matches!(
+        preset,
+        ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
+    )
+}
+
+/// Converts a resolved output path from `resolve_output_path*` into the actual filesystem path
+/// written on disk (directory without dummy extension for `Dcp`/`Imf`/`ImageSequence`, file path
+/// otherwise).
+pub fn effective_output_target(preset: ExportPreset, resolved_path: &Path) -> PathBuf {
+    if preset_is_directory_output(preset) {
+        resolved_path.with_extension("")
+    } else {
+        resolved_path.to_path_buf()
+    }
+}
+
+/// Returns `true` when 2-pass EBU R128 loudness Pass-1 analysis should run for `preset`.
+/// Centralizes the exact guard list so UI and MCP never run pointless Pass-1 analysis on
+/// stream-copy, silent-video, or package presets.
+pub fn preset_supports_two_pass_loudness(preset: ExportPreset, mute_all: bool) -> bool {
+    !mute_all
+        && !matches!(
+            preset,
+            ExportPreset::StreamCopy
+                | ExportPreset::VideoLoop
+                | ExportPreset::AnimatedStill
+                | ExportPreset::WaveformVideo
+                | ExportPreset::Av2
+                | ExportPreset::ImageSequence
+                | ExportPreset::Dcp
+                | ExportPreset::Imf
+        )
+}
+
+/// Probes `input` using `ffprobe` when available and automatically falls back to the pure-Rust
+/// `amc-metadata` prober (`probe_file_native`) if `ffprobe` is absent or fails.
+pub fn probe_with_native_fallback(
+    ffprobe_path: Option<&Path>,
+    input: &Path,
+) -> Option<MediaMetadata> {
+    if let Some(fp) = ffprobe_path
+        && let Ok(meta) = probe_file(fp, input)
+    {
+        return Some(meta);
+    }
+    probe_file_native(input).ok()
+}
+
+/// Builds a temporary BBC `bmxtranswrap --track-mca-labels` text payload for any MXF output
+/// based on source audio streams and optional `AudioRoutingConfig`.
+pub fn build_mxf_mca_labels_for_output(
+    output_path: &Path,
+    source_meta: Option<&MediaMetadata>,
+    audio_routing: Option<&AudioRoutingConfig>,
+) -> Option<String> {
+    let is_mxf = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
+    if !is_mxf {
+        return None;
+    }
+
+    let meta = source_meta?;
+    let mut streams: Vec<McaInputStream> = Vec::new();
+    if let Some(routing) = audio_routing.filter(|r| r.is_custom()) {
+        if routing.mute_all {
+            return None;
+        }
+        if routing.mixdown_to_stereo {
+            streams.push(McaInputStream {
+                channels: 2,
+                channel_layout: Some("stereo".into()),
+                explicit_soundfield: None,
+            });
+        } else {
+            for route in routing.enabled_tracks() {
+                if let Some(src) = meta.audio_streams.get(route.source_audio_index) {
+                    let ch = route
+                        .downmix
+                        .channel_count()
+                        .or(src.channels)
+                        .unwrap_or(0) as usize;
+                    if ch > 0 {
+                        let layout = match route.downmix.channel_count() {
+                            Some(1) => Some("mono".to_string()),
+                            Some(2) => Some("stereo".to_string()),
+                            _ => src.channel_layout.clone(),
+                        };
+                        streams.push(McaInputStream {
+                            channels: ch,
+                            channel_layout: layout,
+                            explicit_soundfield: None,
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        for src in &meta.audio_streams {
+            let ch = src.channels.unwrap_or(0) as usize;
+            if ch > 0 {
+                streams.push(McaInputStream {
+                    channels: ch,
+                    channel_layout: src.channel_layout.clone(),
+                    explicit_soundfield: None,
+                });
+            }
+        }
+    }
+
+    let total_tracks: usize = streams.iter().map(|s| s.channels).sum();
+    build_mca_labels_file(&streams, total_tracks)
+}
+
+/// Runs post-encode broadcast MXF fixups (XDCAM MPEG-2 open-GOP first-GOP renumbering, MXF index
+/// table temporal-offset patching, and optional BBC `bmxtranswrap` OP1a/RDD9/AS-11/Avid rewrap
+/// with MCA audio labels). Returns any non-fatal warning message.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_post_encode_mxf_processing<F>(
+    ffmpeg_path: Option<&Path>,
+    bmxtranswrap_path: Option<&Path>,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    output_path: &Path,
+    source_meta: Option<&MediaMetadata>,
+    audio_routing: Option<&AudioRoutingConfig>,
+    timecode_override: Option<&str>,
+    clip_title: Option<&str>,
+    cancel: CancelFlag,
+    on_progress: F,
+) -> Result<Option<String>, crate::bmx::BmxError>
+where
+    F: FnMut(f64),
+{
+    let is_mxf = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
+    if !is_mxf || !output_path.is_file() {
+        return Ok(None);
+    }
+
+    // 1. XDCAM HD422 MPEG-2 open-GOP temporal reference renumbering + MXF IndexTable offsets
+    if preset == ExportPreset::XdcamHd422 {
+        let _ = renumber_mxf_mpeg2_first_gop(output_path);
+        if let Some(ffmpeg) = ffmpeg_path
+            && let Ok(out) = Command::new(ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-i",
+                ])
+                .arg(output_path)
+                .args(["-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"])
+                .stdin(Stdio::null())
+                .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some((_, packets)) = parse_framecrc_packets(&text) {
+                let pts: Vec<i64> = packets.iter().map(|p| p.pts).collect();
+                if let Some(offsets) = compute_mxf_temporal_offsets(&pts) {
+                    let _ = write_mxf_index_temporal_offsets(output_path, &offsets);
+                }
+            }
+        }
+    }
+
+    // 2. BBC `bmxtranswrap` broadcast rewrap (OP1a / RDD9 / AS-11 / Avid) with optional MCA labels
+    let Some(bmx_type) = options.mxf_wrapper.bmx_type_for_preset(preset) else {
+        return Ok(None);
+    };
+    let Some(bmx_bin) = bmxtranswrap_path else {
+        return Ok(None);
+    };
+
+    let validated_tc = timecode_override
+        .map(str::trim)
+        .filter(|tc| validate_timecode(tc));
+    let fallback_stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+    let effective_clip_name = clip_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(fallback_stem.as_deref());
+
+    let mca_labels = build_mxf_mca_labels_for_output(output_path, source_meta, audio_routing);
+
+    // Try with MCA labels first; if bmxtranswrap rejects MCA labels on this track layout,
+    // gracefully fall back to rewrapping without MCA labels while surfacing a warning.
+    let mut on_progress = on_progress;
+    match rewrap_mxf_in_place_with_mca(
+        bmx_bin,
+        output_path,
+        bmx_type,
+        validated_tc,
+        effective_clip_name,
+        mca_labels.as_deref(),
+        cancel.clone(),
+        &mut on_progress,
+    ) {
+        Ok(_) => Ok(None),
+        Err(crate::bmx::BmxError::Cancelled) => Err(crate::bmx::BmxError::Cancelled),
+        Err(first_err) if mca_labels.is_some() => {
+            rewrap_mxf_in_place_with_mca(
+                bmx_bin,
+                output_path,
+                bmx_type,
+                validated_tc,
+                effective_clip_name,
+                None,
+                cancel,
+                &mut on_progress,
+            )?;
+            Ok(Some(format!(
+                "BMX rewrap succeeded without MCA labels ({first_err})"
+            )))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loudness_and_output_target_parity_rules() {
+        assert!(!preset_supports_two_pass_loudness(ExportPreset::StreamCopy, false));
+        assert!(!preset_supports_two_pass_loudness(ExportPreset::VideoLoop, false));
+        assert!(!preset_supports_two_pass_loudness(ExportPreset::AnimatedStill, false));
+        assert!(!preset_supports_two_pass_loudness(ExportPreset::Dcp, false));
+        assert!(!preset_supports_two_pass_loudness(ExportPreset::Imf, false));
+        assert!(!preset_supports_two_pass_loudness(ExportPreset::H264, true));
+        assert!(preset_supports_two_pass_loudness(ExportPreset::H264, false));
+        assert!(preset_supports_two_pass_loudness(ExportPreset::AudioOnly, false));
+
+        assert_eq!(
+            effective_output_target(ExportPreset::Dcp, Path::new("/out/film_dcp.dcp")),
+            PathBuf::from("/out/film_dcp")
+        );
+        assert_eq!(
+            effective_output_target(ExportPreset::H264, Path::new("/out/film.mp4")),
+            PathBuf::from("/out/film.mp4")
+        );
+    }
+}

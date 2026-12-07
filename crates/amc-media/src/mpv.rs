@@ -420,6 +420,13 @@ impl MpvPlayer {
         let _ = self.set_ab_loop(None, None);
         let _ = self.set_speed(1.0);
         let _ = self.set_reverse(false);
+        let _ = self.set_property_str("aid", "auto");
+        let _ = self.set_property_str("sid", "no");
+        let _ = self.set_property_str("vf", "");
+        let _ = self.set_property_str("af", "");
+        let _ = self.set_property_str("audio-delay", "0");
+        let _ = self.set_property_str("video-rotate", "0");
+        let _ = self.set_property_str("deinterlace", "no");
         match start_secs.filter(|t| t.is_finite() && *t > 0.0005) {
             Some(t) => {
                 let _ = self.set_property_str("start", &format!("{t:.3}"));
@@ -571,20 +578,23 @@ impl MpvPlayer {
         }
     }
 
-    /// Switches the active subtitle track (`None` = disable subtitles, `Some(n)` = 1-based track `n`).
+    /// Switches the active subtitle track (`None` or `Some(0)` = disable subtitles, `Some(n)` = 1-based track `n`).
     pub fn set_subtitle_track(&self, track_id: Option<usize>) -> Result<(), MpvError> {
         match track_id {
-            None => self.set_property_str("sid", "no"),
+            None | Some(0) => self.set_property_str("sid", "no"),
             Some(n) => self.set_property_str("sid", &n.to_string()),
         }
     }
 
-    /// Pushes live `MediaAdjustments` (rotation, flips, deinterlace, audio offset, audio gain)
+    /// Pushes live `MediaAdjustments` (rotation, flips, deinterlace, speed, audio offset, audio gain)
     /// into libmpv so users can preview edits in real time.
     pub fn apply_media_adjustments(&self, adj: &amc_core::MediaAdjustments) {
         let rot = adj.rotation.degrees().to_string();
         let _ = self.set_property_str("video-rotate", &rot);
         let _ = self.set_property_str("deinterlace", if adj.deinterlace { "yes" } else { "no" });
+        if adj.speed.is_finite() && adj.speed >= 0.1 && adj.speed <= 8.0 {
+            let _ = self.set_speed(adj.speed);
+        }
 
         let mut vf_parts: Vec<&str> = Vec::new();
         if adj.flip_horizontal {
@@ -627,6 +637,8 @@ impl MpvPlayer {
 
     /// Stops playback and unloads the active media file handle inside libmpv.
     pub fn stop(&self) -> Result<(), MpvError> {
+        self.file_loaded
+            .store(false, std::sync::atomic::Ordering::Release);
         self.command(&["stop"])
     }
 

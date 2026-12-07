@@ -153,7 +153,16 @@ where
                 .iter()
                 .find(|t| t.subtitle_index == idx)
                 .cloned()
-                .unwrap_or_else(|| tracks[0].clone())
+                .ok_or_else(|| {
+                    SubtitleOcrError::ExtractFailed(format!(
+                        "Requested bitmap subtitle track index {idx} not found (available: {})",
+                        tracks
+                            .iter()
+                            .map(|t| t.subtitle_index.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?
         } else {
             tracks[0].clone()
         };
@@ -294,15 +303,28 @@ where
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(out_dir)?;
     let srt = format_srt(&segments);
-    let mut ledger = amc_core::SubtitleSrtOwnershipLedger::load_default();
-    let final_srt_path = ledger.publish_srt(
-        out_dir,
-        input,
-        amc_core::SubtitleSrtMethod::Ocr,
-        &srt,
-    )?;
-    let _ = ledger.save_default();
+    let default_stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let default_srt = out_dir.join(format!("{default_stem}.srt"));
+    let final_srt_path = if output_srt_path != default_srt {
+        // Explicit custom filename requested (e.g. `.ocr.srt` or MCP `output_srt`) — honor it atomically.
+        amc_core::atomic_write_string(output_srt_path, &srt)?;
+        output_srt_path.to_path_buf()
+    } else {
+        let mut ledger = amc_core::SubtitleSrtOwnershipLedger::load_default();
+        let published = ledger.publish_srt(
+            out_dir,
+            input,
+            amc_core::SubtitleSrtMethod::Ocr,
+            &srt,
+        )?;
+        let _ = ledger.save_default();
+        published
+    };
 
     on_progress(SubtitleOcrProgress {
         fraction: 1.0,
@@ -362,7 +384,11 @@ fn run_cancellable_command(
 
 /// Lists installed Tesseract language packs (`tesseract --list-langs`).
 pub fn list_tesseract_languages(tesseract_path: &Path) -> Vec<String> {
-    let Ok(out) = Command::new(tesseract_path).arg("--list-langs").output() else {
+    let Ok(out) = Command::new(tesseract_path)
+        .arg("--list-langs")
+        .stdin(Stdio::null())
+        .output()
+    else {
         return Vec::new();
     };
     let text = format!(
