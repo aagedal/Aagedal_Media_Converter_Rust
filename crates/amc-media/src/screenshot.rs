@@ -88,9 +88,19 @@ pub fn capture_frame_screenshot(
 
     match run_with_format(preferred_format) {
         Ok(path) => Ok(path),
-        Err(_) if preferred_format != ScreenshotFormat::Png => {
-            // Gracefully fall back to PNG if an optional encoder (e.g. libjxl / libaom-av1) is missing.
-            run_with_format(ScreenshotFormat::Png)
+        Err(ScreenshotError::CaptureFailed(msg)) if preferred_format != ScreenshotFormat::Png => {
+            let lower = msg.to_ascii_lowercase();
+            let encoder_missing = lower.contains("unknown encoder")
+                || lower.contains("encoder")
+                || lower.contains("not found")
+                || lower.contains("unsupported")
+                || lower.contains("invalid argument");
+            if encoder_missing {
+                // Gracefully fall back to PNG if an optional encoder (e.g. libjxl / libaom-av1) is missing.
+                run_with_format(ScreenshotFormat::Png)
+            } else {
+                Err(ScreenshotError::CaptureFailed(msg))
+            }
         }
         Err(e) => Err(e),
     }

@@ -143,6 +143,19 @@ pub fn check_conversion_preflight(
                 ));
             }
         }
+        ExportPreset::DnxHr
+            if options.dnxhr_container == amc_core::DnxHrContainer::Mxf
+                && !matches!(
+                    options.mxf_wrapper,
+                    MxfWrapperMode::AutoBmx | MxfWrapperMode::FfmpegOnly
+                )
+                && binaries.bmxtranswrap.is_none() =>
+        {
+            return Err(format!(
+                "DNxHR MXF requires `bmxtranswrap` for {} wrapping (install bmxtools or switch MXF wrapper mode to Auto/FFmpeg in Settings).",
+                options.mxf_wrapper.label()
+            ));
+        }
         _ => {}
     }
 
@@ -153,17 +166,29 @@ pub fn check_conversion_preflight(
 // Cross-platform Desktop Completion Notification
 // ============================================================================
 
+fn spawn_and_reap(mut cmd: Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = std::thread::Builder::new()
+            .name("amc-child-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
 /// Sends a non-blocking OS desktop notification when a batch conversion finishes.
 pub fn send_desktop_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(notify) = which::which("notify-send") {
-            let _ = Command::new(notify)
-                .args(["-a", "Aagedal Media Converter", title, body])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            let mut cmd = Command::new(notify);
+            cmd.args(["-a", "Aagedal Media Converter", title, body]);
+            spawn_and_reap(cmd);
         }
     }
     #[cfg(target_os = "macos")]
@@ -174,12 +199,9 @@ pub fn send_desktop_notification(title: &str, body: &str) {
             esc(body),
             esc(title)
         );
-        let _ = Command::new("osascript")
-            .args(["-e", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("osascript");
+        cmd.args(["-e", &script]);
+        spawn_and_reap(cmd);
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -264,24 +286,17 @@ pub fn play_completion_sound(is_error: bool) {
                 if bin == "aplay" {
                     cmd.arg("-q");
                 }
-                let _ = cmd
-                    .arg(&wav_path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                cmd.arg(&wav_path);
+                spawn_and_reap(cmd);
                 return;
             }
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("afplay")
-            .arg(&wav_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("afplay");
+        cmd.arg(&wav_path);
+        spawn_and_reap(cmd);
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -436,15 +451,9 @@ impl CompletedOutputLedger {
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        amc_core::atomic_write_string(path, &json)
     }
 
     /// Records `(size, mtime)` of a completed regular non-symlink output file so future
@@ -527,12 +536,9 @@ impl GrowingRecordingRegistry {
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        std::fs::write(path, json)
+        amc_core::atomic_write_string(path, &json)
     }
 
     pub fn register(&mut self, recording_path: std::path::PathBuf) {

@@ -1,8 +1,12 @@
 use crate::adjustments::MediaAdjustments;
 use crate::audio_routing::AudioRoutingConfig;
 use crate::cinema::ImageSequenceImport;
-use crate::command::{TrimPlan, resolve_output_path, resolve_output_path_with_comment};
+use crate::command::{
+    TrimPlan, resolve_output_path, resolve_output_path_with_comment,
+    resolve_output_path_with_processing,
+};
 use crate::crop::CropRect;
+use crate::filename::FileNameProcessingSettings;
 use crate::group::EncodingGroup;
 use crate::loudness::LoudnessConfig;
 use crate::metadata::MediaMetadata;
@@ -192,6 +196,47 @@ impl QueueItem {
             filename_template,
             self.custom_output_stem.as_deref(),
             self.comment.as_deref(),
+            overwrite || self.output_name_index.is_some_and(|n| n >= 2),
+        );
+        apply_output_name_index(base, &self.source_path, preset, self.output_name_index, overwrite)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn expected_output_path_with_processing(
+        &self,
+        output_dir: &Path,
+        global_preset: ExportPreset,
+        options: &PresetOptions,
+        filename_template: &str,
+        processing: &FileNameProcessingSettings,
+        counter: Option<u64>,
+        overwrite: bool,
+    ) -> PathBuf {
+        let preset = self.effective_preset(global_preset);
+        let framerate = self
+            .metadata
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.frame_rate.as_ref())
+            .map(|fr| {
+                let fps = fr.as_f64();
+                if (fps - fps.round()).abs() < 0.005 {
+                    format!("{}p", fps.round() as i64)
+                } else {
+                    format!("{fps:.2}p")
+                }
+            });
+        let base = resolve_output_path_with_processing(
+            &self.source_path,
+            output_dir,
+            preset,
+            options,
+            filename_template,
+            self.custom_output_stem.as_deref(),
+            self.comment.as_deref(),
+            framerate.as_deref(),
+            counter,
+            processing,
             overwrite || self.output_name_index.is_some_and(|n| n >= 2),
         );
         apply_output_name_index(base, &self.source_path, preset, self.output_name_index, overwrite)

@@ -5,7 +5,7 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
-    inspect_ytdlp_url_routed, run_download_routed_with_options,
+    inspect_ytdlp_url_routed_with_policy, run_download_routed_with_policy,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -64,6 +64,7 @@ pub enum DownloadEvent {
         quality: YtDlpQuality,
         cookie_source: YtDlpCookieSource,
         auto_enqueue: bool,
+        prefer_ytdlp_rs: bool,
         download_dir: PathBuf,
     },
     Close,
@@ -76,6 +77,8 @@ pub struct DownloadView {
     cookie_source: YtDlpCookieSource,
     auto_enqueue: bool,
     prefer_ytdlp_rs: bool,
+    allow_private_network: bool,
+    pending_playlist_queue: Vec<(String, YtDlpQuality)>,
     url_input: Entity<InputState>,
     clip_enabled: bool,
     clip_start_input: Entity<InputState>,
@@ -145,6 +148,8 @@ impl DownloadView {
             cookie_source,
             auto_enqueue,
             prefer_ytdlp_rs: true,
+            allow_private_network: false,
+            pending_playlist_queue: Vec::new(),
             url_input,
             clip_enabled: false,
             clip_start_input,
@@ -192,13 +197,34 @@ impl DownloadView {
         cx.notify();
     }
 
+    pub fn set_allow_private_network(&mut self, allow: bool, cx: &mut Context<Self>) {
+        self.allow_private_network = allow;
+        cx.notify();
+    }
+
     fn emit_settings(&self, cx: &mut Context<Self>) {
         cx.emit(DownloadEvent::SettingsChanged {
             quality: self.quality,
             cookie_source: self.cookie_source,
             auto_enqueue: self.auto_enqueue,
+            prefer_ytdlp_rs: self.prefer_ytdlp_rs,
             download_dir: self.download_dir.clone(),
         });
+    }
+
+    fn pump_playlist_queue(&mut self, cx: &mut Context<Self>) {
+        const MAX_CONCURRENT_PLAYLIST_DOWNLOADS: usize = 2;
+        while self.active_count() < MAX_CONCURRENT_PLAYLIST_DOWNLOADS
+            && !self.pending_playlist_queue.is_empty()
+        {
+            let (url, quality) = self.pending_playlist_queue.remove(0);
+            self.start_download_url_with_options(
+                url,
+                quality,
+                DownloadRequestOptions::default(),
+                cx,
+            );
+        }
     }
 
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -252,6 +278,7 @@ impl DownloadView {
         let ytdlp = self.binaries.yt_dlp.clone();
         let ytdlp_rs = self.binaries.yt_dlp_rs.clone();
         let prefer_rs = self.prefer_ytdlp_rs;
+        let allow_private = self.allow_private_network;
         let cookie_source = self.cookie_source;
         self.is_inspecting = true;
         self.inspect_result = None;
@@ -262,12 +289,13 @@ impl DownloadView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    inspect_ytdlp_url_routed(
+                    inspect_ytdlp_url_routed_with_policy(
                         ytdlp.as_deref(),
                         ytdlp_rs.as_deref(),
                         prefer_rs,
                         &url,
                         cookie_source,
+                        allow_private,
                     )
                 })
                 .await;
@@ -477,6 +505,7 @@ impl DownloadView {
         let ytdlp_path = self.binaries.yt_dlp.clone();
         let ytdlp_rs_path = self.binaries.yt_dlp_rs.clone();
         let prefer_rs = self.prefer_ytdlp_rs;
+        let allow_private = self.allow_private_network;
 
         self.notice = None;
 
@@ -511,7 +540,7 @@ impl DownloadView {
             let worker_url = url.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_download_routed_with_options(
+                run_download_routed_with_policy(
                     ytdlp_path.as_deref(),
                     ytdlp_rs_path.as_deref(),
                     prefer_rs,
@@ -522,6 +551,7 @@ impl DownloadView {
                     ffmpeg_path.as_deref(),
                     ffprobe_path.as_deref(),
                     &options,
+                    allow_private,
                     worker_cancel,
                     |prog| {
                         let _ = tx.send(prog);
@@ -603,6 +633,7 @@ impl DownloadView {
                         auto_enqueue: auto,
                     });
                 }
+                view.pump_playlist_queue(cx);
                 cx.notify();
             });
         })
@@ -760,6 +791,24 @@ impl Render for DownloadView {
                                                 .label("Send to Queue")
                                                 .on_click(cx.listener(move |_, _, _, cx| {
                                                     cx.emit(DownloadEvent::EnqueueFile(path.clone()));
+                                                })),
+                                        )
+                                    })
+                                    .when(job.status == DownloadStatus::Failed, |el| {
+                                        let retry_url = job.url.clone();
+                                        let retry_q = job.quality;
+                                        el.child(
+                                            Button::new(SharedString::from(format!("dl-retry-{id}")))
+                                                .outline()
+                                                .xsmall()
+                                                .label("Retry")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_job(id, cx);
+                                                    this.start_download_url(
+                                                        retry_url.clone(),
+                                                        retry_q,
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                     })
@@ -947,6 +996,7 @@ impl Render for DownloadView {
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.prefer_ytdlp_rs = !this.prefer_ytdlp_rs;
+                                            this.emit_settings(cx);
                                             cx.notify();
                                         })),
                                 )
@@ -1245,29 +1295,56 @@ impl Render for DownloadView {
                                                             ))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    let opts = match this.current_download_options(cx) {
-                                                                        Ok(o) => o,
-                                                                        Err(msg) => {
-                                                                            this.notice = Some(msg);
-                                                                            cx.notify();
-                                                                            return;
-                                                                        }
-                                                                    };
                                                                     let q = this.quality;
                                                                     for u in &all_urls {
-                                                                        this.start_download_url_with_options(
-                                                                            u.clone(),
-                                                                            q,
-                                                                            opts.clone(),
-                                                                            cx,
-                                                                        );
+                                                                        this.pending_playlist_queue
+                                                                            .push((u.clone(), q));
                                                                     }
                                                                     this.inspect_result = None;
+                                                                    this.notice = Some(format!(
+                                                                        "Queued {} playlist items (max 2 concurrent).",
+                                                                        all_urls.len()
+                                                                    ));
+                                                                    this.pump_playlist_queue(cx);
                                                                     cx.notify();
                                                                 },
                                                             )),
                                                     )
                                                 })
+                                                .when_some(
+                                                    info.release_timestamp_utc
+                                                        .filter(|&rel| rel > now_utc_secs() + 10),
+                                                    |b, rel| {
+                                                        let sched_url = info_url.clone();
+                                                        b.child(
+                                                            Button::new("dl-sched-release")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label("Schedule at Release")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let delay = rel.saturating_sub(now_utc_secs());
+                                                                        let item = ScheduledDownloadItem::with_options(
+                                                                            sched_url.clone(),
+                                                                            this.quality,
+                                                                            delay,
+                                                                            DownloadRequestOptions {
+                                                                                section: None,
+                                                                                live_from_start: true,
+                                                                            },
+                                                                        );
+                                                                        this.scheduled.schedule(item);
+                                                                        this.notice = Some(format!(
+                                                                            "Scheduled for premiere at {} (--live-from-start).",
+                                                                            format_utc_timestamp(rel)
+                                                                        ));
+                                                                        this.ensure_schedule_timer(cx);
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    },
+                                                )
                                                 .when(!is_playlist, |b| {
                                                     b.child(
                                                         Button::new("dl-inspected-single")

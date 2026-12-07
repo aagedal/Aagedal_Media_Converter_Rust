@@ -488,11 +488,13 @@ fn extract_x509_subject_cn(der: &[u8]) -> Option<String> {
 /// Extracts and parses C2PA Content Credentials from any supported file (MP4/MOV/HEIF/AVIF,
 /// JPEG APP11, PNG `caBX`, WebP/RIFF, `.c2pa` sidecar, or adjacent `<file>.c2pa` sidecar).
 pub fn read_c2pa_from_path(path: &Path) -> Option<C2paData> {
+    const MAX_C2PA_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
     // 1. Check direct `.c2pa` sidecar file
     if path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("c2pa"))
+        && std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_C2PA_SIDECAR_BYTES)
         && let Ok(bytes) = std::fs::read(path)
         && let Ok(parsed) = parse_c2pa_manifest_store(&bytes, "Sidecar .c2pa")
         && !parsed.manifests.is_empty()
@@ -562,11 +564,14 @@ pub fn read_c2pa_from_path(path: &Path) -> Option<C2paData> {
     }
 
     // 6. External sidecar `<filename>.c2pa` or `<stem>.c2pa`
-    let sidecar_append = Path::new(&format!("{}.c2pa", path.display())).to_path_buf();
+    let mut append_os = path.as_os_str().to_os_string();
+    append_os.push(".c2pa");
+    let sidecar_append = std::path::PathBuf::from(append_os);
     let sidecar_replace = path.with_extension("c2pa");
     for candidate in [sidecar_append, sidecar_replace] {
         if candidate != path
             && candidate.is_file()
+            && std::fs::metadata(&candidate).is_ok_and(|m| m.len() <= MAX_C2PA_SIDECAR_BYTES)
             && let Ok(bytes) = std::fs::read(&candidate)
             && let Ok(parsed) = parse_c2pa_manifest_store(&bytes, "Sidecar .c2pa")
             && !parsed.manifests.is_empty()

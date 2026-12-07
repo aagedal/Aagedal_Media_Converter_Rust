@@ -577,11 +577,11 @@ impl FullscreenPlayerView {
             return;
         }
         match event.keystroke.key.as_str() {
-            "f" => window.remove_window(),
-            "j" => self.shuttle_jkl(-1, cx),
-            "k" => self.shuttle_jkl(0, cx),
-            "l" => self.shuttle_jkl(1, cx),
-            "x" => self.clear_trim(cx),
+            "f" if !shift => window.remove_window(),
+            "j" if !shift => self.shuttle_jkl(-1, cx),
+            "k" if !shift => self.shuttle_jkl(0, cx),
+            "l" if !shift => self.shuttle_jkl(1, cx),
+            "x" if shift => self.clear_trim(cx),
             "left" => self.step_frame(false, cx),
             "right" => self.step_frame(true, cx),
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
@@ -592,7 +592,7 @@ impl FullscreenPlayerView {
                     .unwrap_or_else(|| (self.state.duration - 0.1).max(0.0));
                 self.seek_absolute(target, cx);
             }
-            "h" => {
+            "h" if !shift => {
                 self.show_hud = !self.show_hud;
                 cx.notify();
             }

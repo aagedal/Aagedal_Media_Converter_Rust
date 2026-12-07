@@ -194,6 +194,50 @@ pub fn measure_video_quality(
     measure_video_quality_extended(ffmpeg_path, None, reference, distorted, include_vmaf, false, 30, cancel)
 }
 
+/// Explicit per-metric selection for quality measurement (mirrors Swift `AnalyticsSettingsSnapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityMetricsSelection {
+    pub psnr: bool,
+    pub xpsnr: bool,
+    pub ssim: bool,
+    pub vmaf: bool,
+    pub ssimulacra2: bool,
+    pub ssimulacra2_max_frames: usize,
+}
+
+impl Default for QualityMetricsSelection {
+    fn default() -> Self {
+        Self {
+            psnr: true,
+            xpsnr: true,
+            ssim: true,
+            vmaf: false,
+            ssimulacra2: false,
+            ssimulacra2_max_frames: 30,
+        }
+    }
+}
+
+impl QualityMetricsSelection {
+    /// Builds a selection from `PostConversionSettings::auto_analytics_metrics` keys.
+    pub fn from_metric_keys(keys: &[String], ssimulacra2_max_frames: usize) -> Self {
+        let has = |k: &str| keys.iter().any(|m| m.eq_ignore_ascii_case(k));
+        let sel = Self {
+            psnr: has("psnr"),
+            xpsnr: has("xpsnr"),
+            ssim: has("ssim"),
+            vmaf: has("vmaf"),
+            ssimulacra2: has("ssimulacra2"),
+            ssimulacra2_max_frames: ssimulacra2_max_frames.clamp(1, 120),
+        };
+        if !sel.psnr && !sel.xpsnr && !sel.ssim && !sel.vmaf && !sel.ssimulacra2 {
+            Self::default()
+        } else {
+            sel
+        }
+    }
+}
+
 /// Extended quality measurement supporting PSNR, SSIM, XPSNR, VMAF, and optional sampled
 /// SSIMULACRA2 scoring via `ssimulacra2_rs` (ported from Swift `AnalyticsService.swift`).
 #[allow(clippy::too_many_arguments)]
@@ -207,62 +251,55 @@ pub fn measure_video_quality_extended(
     ssimulacra2_max_frames: usize,
     cancel: CancelFlag,
 ) -> Result<VideoQualityMetrics, AnalyticsError> {
-    let use_vmaf = include_vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf");
-    let use_xpsnr = ffmpeg_supports_filter(ffmpeg_path, "xpsnr");
+    measure_video_quality_with_selection(
+        ffmpeg_path,
+        ssimulacra2_path,
+        reference,
+        distorted,
+        QualityMetricsSelection {
+            psnr: true,
+            xpsnr: true,
+            ssim: true,
+            vmaf: include_vmaf,
+            ssimulacra2: include_ssimulacra2,
+            ssimulacra2_max_frames,
+        },
+        cancel,
+    )
+}
 
-    let mut branches: Vec<&str> = vec!["ssim", "psnr"];
+/// Measures only the metrics enabled in `selection`, respecting user toggles for PSNR, XPSNR,
+/// SSIM, VMAF, and SSIMULACRA2.
+pub fn measure_video_quality_with_selection(
+    ffmpeg_path: &Path,
+    ssimulacra2_path: Option<&Path>,
+    reference: &Path,
+    distorted: &Path,
+    selection: QualityMetricsSelection,
+    cancel: CancelFlag,
+) -> Result<VideoQualityMetrics, AnalyticsError> {
+    let use_vmaf = selection.vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf");
+    let use_xpsnr = selection.xpsnr && ffmpeg_supports_filter(ffmpeg_path, "xpsnr");
+
+    let mut branches: Vec<&str> = Vec::new();
+    if selection.ssim {
+        branches.push("ssim");
+    }
+    if selection.psnr {
+        branches.push("psnr");
+    }
     if use_xpsnr {
         branches.push("xpsnr");
     }
     if use_vmaf {
         branches.push("libvmaf");
     }
-    let count = branches.len();
-    let d_outs: String = (1..=count).map(|i| format!("[d{i}]")).collect();
-    let r_outs: String = (1..=count).map(|i| format!("[r{i}]")).collect();
-    let filters: String = branches
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| format!("[d{}][r{}]{f}", idx + 1, idx + 1))
-        .collect::<Vec<_>>()
-        .join(";");
-    let graph = format!(
-        "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
-         [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-         [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
-         [dist_s]split={count}{d_outs};\
-         [ref_s]split={count}{r_outs};\
-         {filters}"
-    );
 
-    let args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-i".into(),
-        distorted.to_string_lossy().into_owned(),
-        "-i".into(),
-        reference.to_string_lossy().into_owned(),
-        "-lavfi".into(),
-        graph,
-        "-f".into(),
-        "null".into(),
-        "-".into(),
-    ];
-
-    let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
     let mut metrics = VideoQualityMetrics {
-        psnr_avg: parse_psnr_stderr(&stderr),
-        ssim_all: parse_ssim_stderr(&stderr),
-        vmaf: if use_vmaf {
-            parse_vmaf_stderr(&stderr)
-        } else {
-            None
-        },
-        xpsnr: if use_xpsnr {
-            parse_xpsnr_stderr(&stderr)
-        } else {
-            None
-        },
+        psnr_avg: None,
+        ssim_all: None,
+        vmaf: None,
+        xpsnr: None,
         ssimulacra2: None,
         ssimulacra2_min: None,
         ssimulacra2_p5: None,
@@ -270,13 +307,79 @@ pub fn measure_video_quality_extended(
         ssimulacra2_frames: None,
     };
 
-    if include_ssimulacra2 && let Some(s2_bin) = ssimulacra2_path {
+    if !branches.is_empty() {
+        let count = branches.len();
+        let graph = if count == 1 {
+            let f = branches[0];
+            format!(
+                "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
+                 [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
+                 [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
+                 [dist_s][ref_s]{f}"
+            )
+        } else {
+            let d_outs: String = (1..=count).map(|i| format!("[d{i}]")).collect();
+            let r_outs: String = (1..=count).map(|i| format!("[r{i}]")).collect();
+            let filters: String = branches
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| format!("[d{}][r{}]{f}", idx + 1, idx + 1))
+                .collect::<Vec<_>>()
+                .join(";");
+            format!(
+                "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
+                 [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
+                 [dist_raw][ref_raw]scale2ref=flags=bicubic[dist_s][ref_s];\
+                 [dist_s]split={count}{d_outs};\
+                 [ref_s]split={count}{r_outs};\
+                 {filters}"
+            )
+        };
+
+        let args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-nostdin".into(),
+            "-i".into(),
+            distorted.to_string_lossy().into_owned(),
+            "-i".into(),
+            reference.to_string_lossy().into_owned(),
+            "-lavfi".into(),
+            graph,
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ];
+
+        let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
+        metrics.psnr_avg = if selection.psnr {
+            parse_psnr_stderr(&stderr)
+        } else {
+            None
+        };
+        metrics.ssim_all = if selection.ssim {
+            parse_ssim_stderr(&stderr)
+        } else {
+            None
+        };
+        metrics.vmaf = if use_vmaf {
+            parse_vmaf_stderr(&stderr)
+        } else {
+            None
+        };
+        metrics.xpsnr = if use_xpsnr {
+            parse_xpsnr_stderr(&stderr)
+        } else {
+            None
+        };
+    }
+
+    if selection.ssimulacra2 && let Some(s2_bin) = ssimulacra2_path {
         match measure_ssimulacra2_frames(
             ffmpeg_path,
             s2_bin,
             reference,
             distorted,
-            ssimulacra2_max_frames.clamp(1, 120),
+            selection.ssimulacra2_max_frames.clamp(1, 120),
             cancel,
         ) {
             Ok(scores) => {
@@ -363,26 +466,36 @@ pub fn measure_ssimulacra2_frames(
             r_path.to_string_lossy().into_owned(),
             d_path.to_string_lossy().into_owned(),
         ];
-        if let Ok((stdout, stderr)) =
-            run_command_stdout_and_stderr_capture(ssimulacra2_path, &pair_args, cancel.clone())
-        {
-            if let Some(score) = parse_ssimulacra2_score(&stdout)
-                .or_else(|| parse_ssimulacra2_score(&stderr))
-            {
-                scores.push(score);
-            }
-        } else {
-            // Some builds accept positional `ssimulacra2_rs <ref> <dist>` without `image` subcommand
-            let fallback_args = vec![
-                r_path.to_string_lossy().into_owned(),
-                d_path.to_string_lossy().into_owned(),
-            ];
-            if let Ok((stdout, stderr)) =
-                run_command_stdout_and_stderr_capture(ssimulacra2_path, &fallback_args, cancel.clone())
-                && let Some(score) = parse_ssimulacra2_score(&stdout)
+        match run_command_stdout_and_stderr_capture(ssimulacra2_path, &pair_args, cancel.clone()) {
+            Ok((stdout, stderr)) => {
+                if let Some(score) = parse_ssimulacra2_score(&stdout)
                     .or_else(|| parse_ssimulacra2_score(&stderr))
-            {
-                scores.push(score);
+                {
+                    scores.push(score);
+                }
+            }
+            Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
+            Err(_) => {
+                // Some builds accept positional `ssimulacra2_rs <ref> <dist>` without `image` subcommand
+                let fallback_args = vec![
+                    r_path.to_string_lossy().into_owned(),
+                    d_path.to_string_lossy().into_owned(),
+                ];
+                match run_command_stdout_and_stderr_capture(
+                    ssimulacra2_path,
+                    &fallback_args,
+                    cancel.clone(),
+                ) {
+                    Ok((stdout, stderr)) => {
+                        if let Some(score) = parse_ssimulacra2_score(&stdout)
+                            .or_else(|| parse_ssimulacra2_score(&stderr))
+                        {
+                            scores.push(score);
+                        }
+                    }
+                    Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
+                    Err(_) => {}
+                }
             }
         }
     }

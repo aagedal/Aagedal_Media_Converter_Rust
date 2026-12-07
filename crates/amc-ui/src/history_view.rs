@@ -56,6 +56,8 @@ pub struct HistoryView {
     dcp_report: Option<DcpValidationReport>,
     dcp_verify_hashes: bool,
     imf_summary: Option<ImfPackageSummary>,
+    cinema_busy: bool,
+    confirm_clear_history: bool,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -87,6 +89,8 @@ impl HistoryView {
             dcp_report: None,
             dcp_verify_hashes: true,
             imf_summary: None,
+            cinema_busy: false,
+            confirm_clear_history: false,
             notice: None,
             _subscriptions: vec![sub],
         }
@@ -144,6 +148,9 @@ impl HistoryView {
     }
 
     fn pick_and_validate_dcp(&mut self, cx: &mut Context<Self>) {
+        if self.cinema_busy {
+            return;
+        }
         let verify_hashes = self.dcp_verify_hashes;
         cx.spawn(async move |this, cx| {
             let picked = cx
@@ -155,11 +162,17 @@ impl HistoryView {
                 })
                 .await;
             let Some(dir) = picked else { return };
+            let _ = this.update(cx, |view, cx| {
+                view.cinema_busy = true;
+                view.notice = Some("Validating DCP package…".into());
+                cx.notify();
+            });
             let report = cx
                 .background_executor()
                 .spawn(async move { validate_dcp_directory(&dir, verify_hashes) })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                view.cinema_busy = false;
                 view.notice = Some(report.summary_line());
                 view.dcp_report = Some(report);
                 cx.notify();
@@ -169,6 +182,9 @@ impl HistoryView {
     }
 
     fn pick_and_inspect_imf(&mut self, cx: &mut Context<Self>) {
+        if self.cinema_busy {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -179,11 +195,17 @@ impl HistoryView {
                 })
                 .await;
             let Some(dir) = picked else { return };
+            let _ = this.update(cx, |view, cx| {
+                view.cinema_busy = true;
+                view.notice = Some("Inspecting IMF package…".into());
+                cx.notify();
+            });
             let parsed = cx
                 .background_executor()
                 .spawn(async move { parse_imf_package(&dir) })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                view.cinema_busy = false;
                 match parsed {
                     Ok(summary) => {
                         view.notice = Some(format!(
@@ -258,16 +280,56 @@ impl HistoryView {
                                 this.export_history_file("csv", csv, cx);
                             })),
                     )
-                    .child(
+                    .child(if self.confirm_clear_history {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("hist-clear-confirm")
+                                    .label("Confirm Clear All")
+                                    .xsmall()
+                                    .danger()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_clear_history = false;
+                                        cx.emit(HistoryEvent::ClearHistory);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("hist-clear-cancel")
+                                    .label("Cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_clear_history = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
                         Button::new("hist-clear")
                             .label("Clear All")
                             .xsmall()
                             .danger()
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(HistoryEvent::ClearHistory);
-                            })),
-                    ),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_clear_history = true;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }),
             )
+            .when(entries.len() > 150, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!(
+                            "Showing most recent 150 of {} matching encodes (export JSON/CSV for full log).",
+                            entries.len()
+                        )),
+                )
+            })
             .when(entries.is_empty(), |el| {
                 el.child(
                     div()
@@ -475,7 +537,7 @@ impl HistoryView {
                             )
                             .child(
                                 Button::new("stats-export-html")
-                                    .label("HTML / PDF Report")
+                                    .label("HTML Report")
                                     .xsmall()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {

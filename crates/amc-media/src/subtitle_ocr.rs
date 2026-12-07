@@ -161,26 +161,26 @@ where
         match chosen.format {
             BitmapSubtitleFormat::Pgs => {
                 let sup_out = tmp_dir.path().join("track.sup");
-                let out = Command::new(ffmpeg)
-                    .args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-nostdin",
-                        "-y",
-                        "-i",
-                    ])
-                    .arg(input)
-                    .args([
-                        "-map",
-                        &format!("0:s:{}", chosen.subtitle_index),
-                        "-c:s",
-                        "copy",
-                        "-f",
-                        "sup",
-                    ])
-                    .arg(&sup_out)
-                    .output()?;
+                let mut cmd = Command::new(ffmpeg);
+                cmd.args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-i",
+                ])
+                .arg(input)
+                .args([
+                    "-map",
+                    &format!("0:s:{}", chosen.subtitle_index),
+                    "-c:s",
+                    "copy",
+                    "-f",
+                    "sup",
+                ])
+                .arg(&sup_out);
+                let out = run_cancellable_command(cmd, &cancel_flag)?;
                 if !out.status.success() || !sup_out.is_file() {
                     return Err(SubtitleOcrError::ExtractFailed(
                         String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -194,11 +194,11 @@ where
                 let mkvextract = which::which("mkvextract").ok();
                 if let Some(mkv_bin) = mkvextract {
                     let base = tmp_dir.path().join("track");
-                    let out = Command::new(mkv_bin)
-                        .arg(input)
+                    let mut cmd = Command::new(mkv_bin);
+                    cmd.arg(input)
                         .arg("tracks")
-                        .arg(format!("{}:{}", chosen.stream_index, base.display()))
-                        .output()?;
+                        .arg(format!("{}:{}", chosen.stream_index, base.display()));
+                    let out = run_cancellable_command(cmd, &cancel_flag)?;
                     let idx_path = base.with_extension("idx");
                     let sub_path = base.with_extension("sub");
                     if out.status.success() && idx_path.is_file() && sub_path.is_file() {
@@ -254,12 +254,11 @@ where
         let png_bytes = encode_frame_for_ocr_png(frame)?;
         fs::write(&png_path, &png_bytes)?;
 
-        let out = Command::new(tesseract_path)
-            .arg(&png_path)
+        let mut cmd = Command::new(tesseract_path);
+        cmd.arg(&png_path)
             .arg("stdout")
-            .args(["-l", lang, "--psm", "6"])
-            .stdin(Stdio::null())
-            .output()?;
+            .args(["-l", lang, "--psm", "6"]);
+        let out = run_cancellable_command(cmd, &cancel_flag)?;
 
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -291,11 +290,19 @@ where
         });
     }
 
-    if let Some(parent) = output_srt_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let out_dir = output_srt_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let srt = format_srt(&segments);
-    fs::write(output_srt_path, srt)?;
+    let mut ledger = amc_core::SubtitleSrtOwnershipLedger::load_default();
+    let final_srt_path = ledger.publish_srt(
+        out_dir,
+        output_srt_path,
+        amc_core::SubtitleSrtMethod::Ocr,
+        &srt,
+    )?;
+    let _ = ledger.save_default();
 
     on_progress(SubtitleOcrProgress {
         fraction: 1.0,
@@ -305,10 +312,51 @@ where
     });
 
     Ok(SubtitleOcrResult {
-        srt_path: output_srt_path.to_path_buf(),
+        srt_path: final_srt_path,
         segments,
         total_bitmap_frames: total,
         format,
+    })
+}
+
+fn run_cancellable_command(
+    mut cmd: Command,
+    cancel: &CancelFlag,
+) -> Result<std::process::Output, SubtitleOcrError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SubtitleOcrError::Cancelled);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+    let status = crate::converter::wait_child_cancellable(&mut child, cancel)?;
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SubtitleOcrError::Cancelled);
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
     })
 }
 

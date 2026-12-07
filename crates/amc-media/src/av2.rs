@@ -22,7 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::Ordering,
 };
 use std::thread;
@@ -534,6 +534,49 @@ fn acquire_lease(directory: &Path) -> Option<File> {
 // AV2 Audio Staging & Timing Extraction (Opus / AAC -> MatroskaAudioTrack)
 // ---------------------------------------------------------------------------
 
+fn run_cancellable_ffmpeg(
+    ffmpeg_path: &Path,
+    args: &[String],
+    cancel: &CancelFlag,
+) -> Result<std::process::Output, Av2RunError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Av2RunError::Cancelled);
+    }
+    let mut child = Command::new(ffmpeg_path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = crate::converter::wait_child_cancellable(&mut child, cancel)?;
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Av2RunError::Cancelled);
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
 /// Stages source audio through FFmpeg into Opus or AAC-LC, extracts Matroska `DiscardPadding`
 /// and `framecrc` packet timestamps, and returns Matroska-ready audio track(s) for muxing.
 /// Returns `Ok(Vec::new())` when `audio_codec == Av2AudioCodec::None` or the source has no audio.
@@ -586,16 +629,8 @@ pub fn extract_av2_audio_tracks(
     }
     stage_args.push(routed_mkv.to_string_lossy().into_owned());
 
-    let stage_out = Command::new(ffmpeg_path)
-        .args(&stage_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
+    let stage_out = run_cancellable_ffmpeg(ffmpeg_path, &stage_args, cancel)?;
 
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Av2RunError::Cancelled);
-    }
     // If source has no audio streams, FFmpeg exits non-zero saying output file does not contain any stream.
     if !stage_out.status.success() {
         let stderr = String::from_utf8_lossy(&stage_out.stderr);
@@ -620,25 +655,21 @@ pub fn extract_av2_audio_tracks(
     let track_padding = discard_paddings.as_ref().and_then(|v| v.first()).map(Vec::as_slice);
 
     // Step 3: Capture packet-level framecrc timing manifest from routed_audio.mkv.
-    let crc_out = Command::new(ffmpeg_path)
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-i",
-            &routed_mkv.to_string_lossy(),
-            "-map",
-            "0:a:0",
-            "-c:a",
-            "copy",
-            "-f",
-            "framecrc",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let crc_args = vec![
+        "-nostdin".into(),
+        "-v".into(),
+        "error".into(),
+        "-i".into(),
+        routed_mkv.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-c:a".into(),
+        "copy".into(),
+        "-f".into(),
+        "framecrc".into(),
+        "-".into(),
+    ];
+    let crc_out = run_cancellable_ffmpeg(ffmpeg_path, &crc_args, cancel)?;
     if !crc_out.status.success() {
         let stderr = String::from_utf8_lossy(&crc_out.stderr);
         return Err(Av2RunError::ProcessFailed(extract_ffmpeg_error_reason(
@@ -654,26 +685,22 @@ pub fn extract_av2_audio_tracks(
         Av2AudioCodec::Aac => (scratch_dir.join("audio.aac"), "adts"),
         Av2AudioCodec::None => return Ok(Vec::new()),
     };
-    let elem_out = Command::new(ffmpeg_path)
-        .args([
-            "-y",
-            "-nostdin",
-            "-v",
-            "error",
-            "-i",
-            &routed_mkv.to_string_lossy(),
-            "-map",
-            "0:a:0",
-            "-c:a",
-            "copy",
-            "-f",
-            elem_fmt,
-            &elem_path.to_string_lossy(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
+    let elem_args = vec![
+        "-y".into(),
+        "-nostdin".into(),
+        "-v".into(),
+        "error".into(),
+        "-i".into(),
+        routed_mkv.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-c:a".into(),
+        "copy".into(),
+        "-f".into(),
+        elem_fmt.into(),
+        elem_path.to_string_lossy().into_owned(),
+    ];
+    let elem_out = run_cancellable_ffmpeg(ffmpeg_path, &elem_args, cancel)?;
     if !elem_out.status.success() {
         let stderr = String::from_utf8_lossy(&elem_out.stderr);
         return Err(Av2RunError::ProcessFailed(extract_ffmpeg_error_reason(
@@ -851,16 +878,32 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(Av2RunError::Cancelled);
             }
+            let wave_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let wave_results: Vec<Result<(usize, PathBuf), Av2RunError>> = thread::scope(|scope| {
+                // Propagate outer `cancel` into `wave_cancel` while this wave is active.
+                let wave_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let outer_cancel = Arc::clone(&cancel);
+                let inner_cancel = Arc::clone(&wave_cancel);
+                let done_flag = Arc::clone(&wave_done);
+                let forwarder = scope.spawn(move || {
+                    while !done_flag.load(Ordering::Acquire) {
+                        if outer_cancel.load(Ordering::Relaxed) {
+                            inner_cancel.store(true, Ordering::Release);
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                });
+
                 let handles: Vec<_> = wave
                     .iter()
                     .map(|seg| {
-                        let cancel_ref = &cancel;
+                        let cancel_ref = &wave_cancel;
                         let rec_ref = &recovery_mutex;
                         scope.spawn(move || {
                             // Try restoring already-checkpointed chunk first.
                             let restored = {
-                                let mut guard = rec_ref.lock().unwrap();
+                                let mut guard = rec_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(store) = guard.as_mut() {
                                     store.restore(seg)?
                                 } else {
@@ -868,14 +911,18 @@ where
                                 }
                             };
                             if !restored {
-                                run_ffmpeg_to_avmenc_pipe(
+                                if let Err(err) = run_ffmpeg_to_avmenc_pipe(
                                     ffmpeg_path,
                                     avmenc_path,
                                     &seg.ffmpeg_args,
                                     &seg.avmenc_args,
                                     cancel_ref,
-                                )?;
-                                let mut guard = rec_ref.lock().unwrap();
+                                ) {
+                                    // Cancel sibling workers in the same wave promptly on failure.
+                                    cancel_ref.store(true, Ordering::Release);
+                                    return Err(err);
+                                }
+                                let mut guard = rec_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(store) = guard.as_mut() {
                                     let _ = store.store(seg);
                                 }
@@ -885,14 +932,18 @@ where
                     })
                     .collect();
 
-                handles
+                let results = handles
                     .into_iter()
                     .map(|h| {
                         h.join().unwrap_or_else(|_| {
+                            wave_cancel.store(true, Ordering::Release);
                             Err(Av2RunError::ProcessFailed("AV2 worker panicked".into()))
                         })
                     })
-                    .collect()
+                    .collect();
+                wave_done.store(true, Ordering::Release);
+                let _ = forwarder.join();
+                results
             });
 
             for res in wave_results {

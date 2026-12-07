@@ -202,12 +202,9 @@ impl EncodeHistoryStore {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = serde_json::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        fs::write(path, encoded)
+        crate::settings::atomic_write_string(path, &encoded)
     }
 
     pub fn record(&mut self, entry: EncodeHistoryEntry) {
@@ -561,12 +558,9 @@ impl LastSessionSnapshot {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = serde_json::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        fs::write(path, encoded)
+        crate::settings::atomic_write_string(path, &encoded)
     }
 
     /// Returns only items whose source file still exists on disk.

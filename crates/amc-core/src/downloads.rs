@@ -233,14 +233,9 @@ impl DownloadHistoryStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, path)
+        crate::settings::atomic_write_string(path, &json)
     }
 
     /// Inserts an entry at the front, removing any prior entry for the same URL.

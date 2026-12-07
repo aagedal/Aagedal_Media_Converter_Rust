@@ -609,6 +609,11 @@ impl MpvPlayer {
         Ok(())
     }
 
+    /// Stops playback and unloads the active media file handle inside libmpv.
+    pub fn stop(&self) -> Result<(), MpvError> {
+        self.command(&["stop"])
+    }
+
     pub fn is_paused(&self) -> bool {
         let c_name = CString::new("pause").unwrap();
         let mut flag: c_int = 1;

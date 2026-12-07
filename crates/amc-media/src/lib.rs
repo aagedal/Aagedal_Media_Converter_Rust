@@ -24,9 +24,10 @@ pub mod waveform;
 pub mod ytdlp;
 
 pub use analytics::{
-    AnalyticsError, analyze_audio_peaks, analyze_audio_phase, analyze_bitrate, analyze_loudness,
-    detect_silence, detect_video_events, ffmpeg_supports_filter, measure_ssimulacra2_frames,
-    measure_video_quality, measure_video_quality_extended,
+    AnalyticsError, QualityMetricsSelection, analyze_audio_peaks, analyze_audio_phase,
+    analyze_bitrate, analyze_loudness, detect_silence, detect_video_events, ffmpeg_supports_filter,
+    measure_ssimulacra2_frames, measure_video_quality, measure_video_quality_extended,
+    measure_video_quality_with_selection,
 };
 pub use av2::{
     Av2RecoveryStore, Av2RunError, extract_av2_audio_tracks, read_system_memory_snapshot,
@@ -95,7 +96,7 @@ pub use upload::{
 };
 pub use watch_folder::{
     LedgerEntry, OutputCleanupReport, PendingWatchFile, WatchFolderScanner, WatchPollOptions,
-    cleanup_old_outputs, is_supported_media_file,
+    cleanup_old_outputs, cleanup_old_outputs_with_ledger, is_supported_media_file,
 };
 pub use wav2vec2::{
     Wav2Vec2Error, Wav2Vec2ForCtc, Wav2Vec2ModelConfig, align_segments_with_wav2vec2,
@@ -109,8 +110,8 @@ pub use waveform::{
 pub use ytdlp::{
     YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,
     build_ytdlp_args_with_cookies, build_ytdlp_args_with_options, cleanup_failed_ytdlp_leftovers,
-    inspect_ytdlp_url, inspect_ytdlp_url_routed, parse_ytdlp_inspect_json,
-    parse_ytdlp_progress_line, run_download, run_download_routed,
-    run_download_routed_with_options, run_download_with_cookies, run_download_with_options,
-    snapshot_download_dir, ytdlp_rs_failure_memory,
+    inspect_ytdlp_url, inspect_ytdlp_url_routed, inspect_ytdlp_url_routed_with_policy,
+    parse_ytdlp_inspect_json, parse_ytdlp_progress_line, run_download, run_download_routed,
+    run_download_routed_with_options, run_download_routed_with_policy, run_download_with_cookies,
+    run_download_with_options, snapshot_download_dir, ytdlp_rs_failure_memory,
 };

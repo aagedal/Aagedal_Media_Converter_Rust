@@ -83,7 +83,8 @@ pub use cinema_validate::{
 };
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
-    resolve_output_path_with_comment, resolve_output_path_with_template, shell_quote_arg,
+    resolve_output_path_with_comment, resolve_output_path_with_processing,
+    resolve_output_path_with_template, shell_quote_arg,
 };
 pub use crop::{CropAspectPreset, CropRect};
 pub use dcp_color::{
@@ -104,7 +105,8 @@ pub use error_reasons::{
     extract_ffmpeg_error_reason, extract_wrapper_error_reason, truncate_for_display,
 };
 pub use filename::{
-    DEFAULT_FILENAME_TEMPLATE, render_filename_stem, render_filename_stem_with_comment,
+    DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings, render_filename_stem,
+    render_filename_stem_full, render_filename_stem_with_comment,
 };
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
@@ -177,8 +179,8 @@ pub use screenshot::{
 };
 pub use settings::{
     AppSettings, CommentSettings, McpClientKind, OutputDestinationSettings, OutputSubfolderMode,
-    PackageMetadataSettings, PostConversionSettings, PreviewCacheCleanupPolicy, YtDlpCookieSource,
-    YtDlpQuality, default_capture_dir,
+    PackageMetadataSettings, PostConversionSettings, PreviewCacheCleanupPolicy,
+    SettingsSyncOutcome, YtDlpCookieSource, YtDlpQuality, atomic_write_string, default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,
@@ -199,6 +201,6 @@ pub use ytdlp_router::{
     YTDLP_RS_DAILYMOTION_MIN_VERSION, YTDLP_RS_IGNORE_NO_FORMATS_MIN_VERSION,
     YTDLP_RS_LIVE_RECORDING_MIN_VERSION, YTDLP_RS_SESSION_FAILURE_LIMIT, YtDlpDownloadOptions,
     YtDlpEngine, YtDlpEngineDecision, YtDlpEngineFailureMemory, YtDlpOperation,
-    YtDlpPreviewStream, YtDlpSite, decide_ytdlp_engine, site_for_url, version_is_at_least,
-    ytdlp_leftover_stem,
+    YtDlpPreviewStream, YtDlpSite, decide_ytdlp_engine, is_private_or_local_url, site_for_url,
+    version_is_at_least, ytdlp_leftover_stem,
 };

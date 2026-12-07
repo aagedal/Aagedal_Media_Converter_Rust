@@ -675,7 +675,10 @@ pub fn embed_subtitle_into_video(
         });
     }
 
-    std::fs::rename(&staged, video_path)?;
+    if let Err(err) = std::fs::rename(&staged, video_path) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err.into());
+    }
     Ok(sub_codec)
 }
 

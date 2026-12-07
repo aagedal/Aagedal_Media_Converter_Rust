@@ -2,7 +2,9 @@ use crate::adjustments::MediaAdjustments;
 use crate::audio_routing::AudioRoutingConfig;
 use crate::cinema::ImageSequenceImport;
 use crate::crop::CropRect;
-use crate::filename::{DEFAULT_FILENAME_TEMPLATE, render_filename_stem_with_comment};
+use crate::filename::{
+    DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings, render_filename_stem_full,
+};
 use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
 use crate::metadata_edit::MetadataEdits;
 use crate::mxf_broadcast::StreamCopyEndCut;
@@ -1555,6 +1557,37 @@ pub fn resolve_output_path_with_comment(
     comment: Option<&str>,
     overwrite: bool,
 ) -> PathBuf {
+    resolve_output_path_with_processing(
+        source,
+        output_dir,
+        preset,
+        options,
+        filename_template,
+        custom_stem,
+        comment,
+        None,
+        None,
+        &FileNameProcessingSettings::default(),
+        overwrite,
+    )
+}
+
+/// Computes the target output path applying full Swift 4.8 filename processing rules
+/// (space/Scandinavian/special-char sanitization, preset suffix toggle, `{counter}`, `{framerate}`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_output_path_with_processing(
+    source: &Path,
+    output_dir: &Path,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    filename_template: &str,
+    custom_stem: Option<&str>,
+    comment: Option<&str>,
+    framerate: Option<&str>,
+    counter: Option<u64>,
+    processing: &FileNameProcessingSettings,
+    overwrite: bool,
+) -> PathBuf {
     let stem = custom_stem
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1570,13 +1603,16 @@ pub fn resolve_output_path_with_comment(
                 .resolution_limit
                 .max_short_edge()
                 .map(|h| format!("{h}p"));
-            render_filename_stem_with_comment(
+            render_filename_stem_full(
                 filename_template,
                 base,
                 &suffix,
                 preset_tag,
                 res_label.as_deref(),
+                framerate,
                 comment,
+                counter,
+                processing,
             )
         });
 

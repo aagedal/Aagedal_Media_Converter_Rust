@@ -89,14 +89,26 @@ impl Drop for AnalyticsView {
 impl EventEmitter<AnalyticsEvent> for AnalyticsView {}
 
 impl AnalyticsView {
-    pub fn new(binaries: MediaBinaries, _cx: &mut Context<Self>) -> Self {
-        let vmaf_available = binaries
-            .ffmpeg
-            .as_deref()
-            .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
+    pub fn new(binaries: MediaBinaries, cx: &mut Context<Self>) -> Self {
+        let ff_probe = binaries.ffmpeg.clone();
+        cx.spawn(async move |this, cx| {
+            let vmaf = cx
+                .background_executor()
+                .spawn(async move {
+                    ff_probe
+                        .as_deref()
+                        .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.vmaf_available = vmaf;
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
             binaries,
-            vmaf_available,
+            vmaf_available: false,
             items: Vec::new(),
             selected_item_id: None,
             custom_file_path: None,
@@ -132,11 +144,22 @@ impl AnalyticsView {
         let ff_changed = self.binaries.ffmpeg != binaries.ffmpeg;
         self.binaries = binaries;
         if ff_changed {
-            self.vmaf_available = self
-                .binaries
-                .ffmpeg
-                .as_deref()
-                .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"));
+            let ff_probe = self.binaries.ffmpeg.clone();
+            cx.spawn(async move |this, cx| {
+                let vmaf = cx
+                    .background_executor()
+                    .spawn(async move {
+                        ff_probe
+                            .as_deref()
+                            .is_some_and(|ff| ffmpeg_supports_filter(ff, "libvmaf"))
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.vmaf_available = vmaf;
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         self.items = items;
 
@@ -144,6 +167,7 @@ impl AnalyticsView {
             && self.items.iter().any(|i| i.id == target_id)
         {
             if self.selected_item_id != Some(target_id) {
+                self.cancel_active_job();
                 self.selected_item_id = Some(target_id);
                 self.custom_file_path = None;
                 self.quality_ref_override = None;
@@ -158,6 +182,7 @@ impl AnalyticsView {
         {
             let next_id = self.items.first().map(|i| i.id);
             if self.selected_item_id != next_id {
+                self.cancel_active_job();
                 self.selected_item_id = next_id;
                 self.quality_ref_override = None;
                 self.quality_dist_override = None;
@@ -166,6 +191,14 @@ impl AnalyticsView {
             }
         }
         cx.notify();
+    }
+
+    fn cancel_active_job(&mut self) {
+        if let Some(flag) = self.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.is_running = false;
+        self.running_label.clear();
     }
 
     fn clear_results(&mut self) {
@@ -406,6 +439,7 @@ impl AnalyticsView {
                 .await;
             if let Some(path) = picked {
                 let _ = this.update(cx, |view, cx| {
+                    view.cancel_active_job();
                     view.custom_file_path = Some(path);
                     view.selected_item_id = None;
                     view.generation = view.generation.wrapping_add(1);

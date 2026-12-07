@@ -759,7 +759,17 @@ impl MergeView {
                 .to_string(),
             MergeMode::Reencode => self.preset.output_extension(&self.preset_options, None),
         };
-        self.output_dir.join(format!("{stem}.{ext}"))
+        let base = self.output_dir.join(format!("{stem}.{ext}"));
+        if !base.exists() {
+            return base;
+        }
+        for n in 2..10_000u32 {
+            let cand = self.output_dir.join(format!("{stem}_{n}.{ext}"));
+            if !cand.exists() {
+                return cand;
+            }
+        }
+        base
     }
 
     fn total_duration(&self) -> f64 {
@@ -1001,7 +1011,10 @@ impl MergeView {
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.output_stem_input.focus_handle(cx).is_focused(window) {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         if (mods.control || mods.platform) && key.eq_ignore_ascii_case("z") {
@@ -1252,6 +1265,7 @@ impl Render for MergeView {
                                             this.pause_playback(cx);
                                             this.history.push_snapshot(&this.clips);
                                             this.clips.clear();
+                                            this.editing_group_id = None;
                                             this.selected_clip_id = None;
                                             this.markers.clear();
                                             this.current_frame = None;

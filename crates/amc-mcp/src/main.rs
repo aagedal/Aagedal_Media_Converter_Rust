@@ -1,29 +1,34 @@
 #![recursion_limit = "256"]
 
 use amc_core::{
-    AppSettings, Av2SourceGeometry, Av2TrimPlan, CommandExtras, CropAspectPreset, CropRect,
-    DcpConfig, DownloadRequestOptions, DownloadSection, ExportPreset, FfmpegCommandBuilder,
-    ImfConfig, LoudnessConfig, LoudnessTarget, MatroskaMetadata, MediaAdjustments, MergeClip,
-    MergeMode, MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode,
-    NativeWaveformRenderConfig, OutputDestinationSettings, OutputSubfolderMode, PresetOptions,
-    RcloneConfig, Rgb, ScreenshotAlphaHandling, ScreenshotFormat, ScreenshotSettings,
-    SubtitleAttachment, SubtitleMode, SubtitleOcrConfig, TranscriptFormat, TrimPlan,
-    UploadSidecarFilter, VideoRotation, WaveformColor, WaveformStyle, WhisperConfig, WhisperModel,
-    YtDlpQuality, assign_speaker_segments_to_words, now_utc_secs, parse_diarization_auto,
-    parse_imf_package, parse_ivf_header_file, resolve_output_path_with_template,
-    scan_ivf_frame_records, suggest_non_silent_trim, validate_dcp_directory,
+    AppSettings, Av2SourceGeometry, Av2TrimPlan, CardGroupingMode, CommandExtras, CropAspectPreset,
+    CropRect, DcpConfig, DownloadRequestOptions, DownloadSection, EncodeHistoryStore,
+    ExportPreset, FfmpegCommandBuilder, ImfConfig, LoudnessConfig, LoudnessTarget,
+    MarkerExportFormat, MatroskaMetadata, MediaAdjustments, MergeClip, MergeMode, MergePlan,
+    MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig,
+    OutputDestinationSettings, OutputSubfolderMode, PresetOptions, RcloneConfig, Rgb,
+    ScreenshotAlphaHandling, ScreenshotFormat, ScreenshotSettings, SubtitleAttachment,
+    SubtitleMode, SubtitleOcrConfig, TimelineMarker, TranscriptFormat, TrimPlan, VideoRotation,
+    WaveformColor, WaveformStyle, WhisperConfig, WhisperModel, YtDlpQuality,
+    assign_speaker_segments_to_words, export_timeline_markers, now_utc_secs,
+    parse_diarization_auto, parse_imf_package, parse_ivf_header_file, propose_card_groups,
+    resolve_output_path_with_template, scan_ivf_frame_records, suggest_non_silent_trim,
+    validate_dcp_directory,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, align_segments_with_wav2vec2, analyze_audio_peaks,
-    analyze_audio_phase, analyze_bitrate, analyze_loudness, capture_frame_screenshot,
-    check_conversion_preflight, detect_silence, detect_video_events, embed_subtitle_into_video,
-    ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf,
-    inspect_ytdlp_url, list_bitmap_subtitle_tracks, list_rclone_remotes, list_tesseract_languages,
-    measure_video_quality_extended, probe_ffmpeg_capabilities, probe_file, probe_file_native,
-    probe_file_with_bmx, probe_keyframes, probe_stream_copy_clean_end_cut,
+    CancelFlag, CompletedOutputLedger, MediaBinaries, QualityMetricsSelection,
+    align_segments_with_wav2vec2, analyze_audio_peaks, analyze_audio_phase, analyze_bitrate,
+    analyze_loudness, capture_frame_screenshot, check_conversion_preflight,
+    cleanup_old_outputs_with_ledger, detect_silence, detect_video_events,
+    embed_subtitle_into_video, ffmpeg_supports_filter, ffmpeg_supports_whisper,
+    find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url_routed_with_policy,
+    list_bitmap_subtitle_tracks, list_rclone_remotes, list_tesseract_languages,
+    measure_video_quality_with_selection, probe_card_entries, probe_ffmpeg_capabilities,
+    probe_file, probe_file_native, probe_file_with_bmx, probe_keyframes, probe_stream_copy_clean_end_cut,
     render_native_waveform_video, rewrap_mxf_in_place, run_av2_conversion, run_bitmap_subtitle_ocr,
-    run_conversion, run_dcp_package, run_download_routed_with_options, run_image_sequence_export,
-    run_imf_package, run_merge, run_rclone_upload_with_sidecars, run_transcription, transwrap_mxf,
+    run_conformance_merge, run_conversion, run_dcp_package, run_download_routed_with_policy,
+    run_image_sequence_export, run_imf_package, run_merge_with_bmx,
+    run_rclone_upload_with_sidecars, run_transcription, scan_camera_card, transwrap_mxf,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -94,9 +99,27 @@ impl McpJobRecord {
 }
 
 static MCP_JOBS: OnceLock<Mutex<HashMap<Uuid, McpJobRecord>>> = OnceLock::new();
+const MAX_CONCURRENT_MCP_JOBS: usize = 4;
+const MAX_RETAINED_MCP_JOBS: usize = 200;
 
 fn mcp_jobs() -> &'static Mutex<HashMap<Uuid, McpJobRecord>> {
     MCP_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_finished_mcp_jobs(jobs: &mut HashMap<Uuid, McpJobRecord>) {
+    if jobs.len() <= MAX_RETAINED_MCP_JOBS {
+        return;
+    }
+    let mut finished: Vec<(Uuid, u64)> = jobs
+        .iter()
+        .filter(|(_, r)| matches!(r.state, McpJobState::Done | McpJobState::Failed | McpJobState::Cancelled))
+        .map(|(id, r)| (*id, r.finished_at_utc.unwrap_or(r.created_at_utc)))
+        .collect();
+    finished.sort_by_key(|(_, ts)| *ts);
+    let excess = jobs.len().saturating_sub(MAX_RETAINED_MCP_JOBS);
+    for (id, _) in finished.into_iter().take(excess) {
+        jobs.remove(&id);
+    }
 }
 
 fn main() {
@@ -362,24 +385,32 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "measure_video_quality",
-            "description": "Compute PSNR, SSIM, and optional VMAF between a reference video and an encoded video.",
+            "description": "Compute PSNR, XPSNR, SSIM, optional VMAF, and optional sampled SSIMULACRA2 between a reference video and an encoded video.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "reference_path": { "type": "string" },
                     "distorted_path": { "type": "string" },
-                    "include_vmaf": { "type": "boolean" }
+                    "include_psnr": { "type": "boolean", "description": "Measure PSNR (default true)." },
+                    "include_xpsnr": { "type": "boolean", "description": "Measure XPSNR when supported by FFmpeg (default true)." },
+                    "include_ssim": { "type": "boolean", "description": "Measure SSIM (default true)." },
+                    "include_vmaf": { "type": "boolean", "description": "Measure VMAF when libvmaf is available (default false)." },
+                    "include_ssimulacra2": { "type": "boolean", "description": "Sample per-frame SSIMULACRA2 via ssimulacra2_rs (default false)." },
+                    "ssimulacra2_max_frames": { "type": "integer", "description": "Maximum frames to sample for SSIMULACRA2 (default 30, range 1..=120)." }
                 },
                 "required": ["reference_path", "distorted_path"]
             }
         },
         {
             "name": "merge_clips",
-            "description": "Concatenate or stitch 2+ clips using fast stream copy or normalized re-encoding with optional crossfades.",
+            "description": "Concatenate or stitch 2+ clips using fast stream copy (with optional BMX MXF rewrap) or normalized re-encoding with optional crossfades and per-clip trims.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "inputs": { "type": "array", "items": { "type": "string" } },
+                    "inputs": {
+                        "type": "array",
+                        "description": "Array of file path strings OR objects { path, trim_start?, trim_end? }."
+                    },
                     "output_path": { "type": "string" },
                     "mode": { "type": "string", "description": "reencode or stream_copy" },
                     "transition": { "type": "string", "description": "cut, crossfade_05s, crossfade_10s, or crossfade_15s" },
@@ -796,7 +827,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "UUID returned by submit_conversion" },
-                    "timeout_secs": { "type": "number", "description": "Maximum seconds to wait before returning current progress (default 30, range 1..=300)." }
+                    "timeout_secs": { "type": "number", "description": "Maximum seconds to wait before returning current progress (default 30, range 0.1..=300)." }
                 },
                 "required": ["job_id"]
             }
@@ -812,6 +843,90 @@ fn tool_definitions() -> Value {
                     "language": { "type": "string", "description": "Optional ISO 639-2 language code (e.g. 'eng', 'nor')." }
                 },
                 "required": ["video_path", "srt_path"]
+            }
+        },
+        {
+            "name": "conformance_merge_clips",
+            "description": "Selectively re-encodes only clips that mismatch the reference clip's codec/resolution/fps/audio, then merges all clips losslessly via stream copy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "inputs": { "type": "array", "items": { "type": "string" }, "description": "Ordered list of 2+ clip paths." },
+                    "output_path": { "type": "string", "description": "Target merged output file path." },
+                    "reference_index": { "type": "integer", "description": "0-based index of the reference clip whose specs mismatched clips conform to (default 0)." },
+                    "preset": { "type": "string", "description": "Optional fallback preset when conforming mismatched clips." }
+                },
+                "required": ["inputs", "output_path"]
+            }
+        },
+        {
+            "name": "scan_camera_card",
+            "description": "Scans a camera memory card directory (Sony XAVC, Panasonic P2, Canon XF/CRM, RED R3D, Blackmagic BRAW, ARRI, DCIM) and proposes grouped shots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "directory": { "type": "string", "description": "Root path of the camera card or clip folder." },
+                    "grouping_mode": { "type": "string", "description": "Optional grouping mode: single, by_day, or by_day_and_gaps (default by_day)." }
+                },
+                "required": ["directory"]
+            }
+        },
+        {
+            "name": "compare_media_metadata",
+            "description": "Probes two media files and returns structured field-by-field metadata differences (codec, resolution, HDR, timecode, audio, bitrate, C2PA).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path_a": { "type": "string", "description": "First media file path (e.g. source)." },
+                    "path_b": { "type": "string", "description": "Second media file path (e.g. encoded output)." },
+                    "diffs_only": { "type": "boolean", "description": "Return only differing rows (default false)." }
+                },
+                "required": ["path_a", "path_b"]
+            }
+        },
+        {
+            "name": "export_markers",
+            "description": "Formats timeline markers into DaVinci Resolve EDL, CSV, FCPXML, or FFmpeg FFMETADATA chapters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Sequence or clip title." },
+                    "fps": { "type": "number", "description": "Timeline frame rate (default 25.0)." },
+                    "format": { "type": "string", "description": "edl, csv, fcpxml, or ffmetadata (default edl)." },
+                    "markers": {
+                        "type": "array",
+                        "description": "Array of { time_secs, label, note?, color? } objects."
+                    },
+                    "output_path": { "type": "string", "description": "Optional file path to write the formatted export." }
+                },
+                "required": ["title", "markers"]
+            }
+        },
+        {
+            "name": "get_settings",
+            "description": "Returns the active Aagedal Media Converter AppSettings snapshot (output folder, presets, filename template, watch folder, post-conversion flags).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "get_encode_history",
+            "description": "Returns persisted encode history statistics and recent conversion entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Maximum number of recent entries to return (default 25, max 500)." }
+                }
+            }
+        },
+        {
+            "name": "cleanup_old_outputs",
+            "description": "Safely cleans up old AMC-owned completed outputs in an output folder using CompletedOutputLedger ownership checks. Defaults to dry_run=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output_dir": { "type": "string", "description": "Folder to scan (defaults to configured output_dir)." },
+                    "max_age_days": { "type": "integer", "description": "Delete AMC-owned outputs older than N days (defaults to settings.output_cleanup_days)." },
+                    "dry_run": { "type": "boolean", "description": "If true (default), reports what would be removed without deleting any files." }
+                }
             }
         }
     ])
@@ -933,6 +1048,7 @@ fn dispatch_tool(
                 "mxf2raw": binaries.mxf2raw.as_ref().map(|p| p.display().to_string()),
                 "mpv": binaries.mpv.as_ref().map(|p| p.display().to_string()),
                 "yt_dlp": binaries.yt_dlp.as_ref().map(|p| p.display().to_string()),
+                "yt_dlp_rs": binaries.yt_dlp_rs.as_ref().map(|p| p.display().to_string()),
                 "whisper": binaries.whisper.as_ref().map(|p| p.display().to_string()),
                 "rclone": binaries.rclone.as_ref().map(|p| p.display().to_string()),
                 "tesseract": binaries.tesseract.as_ref().map(|p| p.display().to_string()),
@@ -1566,30 +1682,42 @@ fn dispatch_tool(
                 .get("distorted_path")
                 .and_then(Value::as_str)
                 .ok_or("Missing `distorted_path`")?;
-            let include_vmaf = args
-                .get("include_vmaf")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let include_ssim2 = args
-                .get("include_ssimulacra2")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let max_frames = args
-                .get("ssimulacra2_max_frames")
-                .and_then(Value::as_u64)
-                .unwrap_or(30) as usize;
+            let selection = QualityMetricsSelection {
+                psnr: args
+                    .get("include_psnr")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                xpsnr: args
+                    .get("include_xpsnr")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                ssim: args
+                    .get("include_ssim")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                vmaf: args
+                    .get("include_vmaf")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ssimulacra2: args
+                    .get("include_ssimulacra2")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ssimulacra2_max_frames: args
+                    .get("ssimulacra2_max_frames")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30) as usize,
+            };
             let ffmpeg = binaries
                 .ffmpeg
                 .as_deref()
                 .ok_or("ffmpeg binary not found")?;
-            let metrics = measure_video_quality_extended(
+            let metrics = measure_video_quality_with_selection(
                 ffmpeg,
                 binaries.ssimulacra2.as_deref(),
                 Path::new(ref_p),
                 Path::new(dist_p),
-                include_vmaf,
-                include_ssim2,
-                max_frames,
+                selection,
                 cancel,
             )
             .map_err(|e| e.to_string())?;
@@ -1614,7 +1742,22 @@ fn dispatch_tool(
 
             let mut clips = Vec::new();
             for item in inputs {
-                let p = PathBuf::from(item.as_str().ok_or("Each input must be a string path")?);
+                let (p, trim) = if let Some(s) = item.as_str() {
+                    (PathBuf::from(s), TrimPlan::default())
+                } else if let Some(obj) = item.as_object() {
+                    let s = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or("Each input object must contain string `path`")?;
+                    let trim = TrimPlan::normalized(
+                        obj.get("trim_start").and_then(Value::as_f64),
+                        obj.get("trim_end").and_then(Value::as_f64),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (PathBuf::from(s), trim)
+                } else {
+                    return Err("Each input must be a string path or { path, trim_start?, trim_end? } object".into());
+                };
                 let meta = binaries
                     .ffprobe
                     .as_deref()
@@ -1622,7 +1765,7 @@ fn dispatch_tool(
                 clips.push(MergeClip::from_metadata(
                     Uuid::new_v4(),
                     p,
-                    TrimPlan::default(),
+                    trim,
                     meta.as_ref(),
                 ));
             }
@@ -1677,8 +1820,15 @@ fn dispatch_tool(
                 output_path: PathBuf::from(out_str),
                 preset,
             };
-            run_merge(ffmpeg, &plan, &settings.preset_options, cancel, |_| {})
-                .map_err(|e| e.to_string())?;
+            run_merge_with_bmx(
+                ffmpeg,
+                binaries.bmxtranswrap.as_deref(),
+                &plan,
+                &settings.preset_options,
+                cancel,
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
             Ok(json!({
                 "status": "done",
                 "output_path": out_str,
@@ -1725,7 +1875,7 @@ fn dispatch_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             };
-            let (saved, engine) = run_download_routed_with_options(
+            let (saved, engine) = run_download_routed_with_policy(
                 binaries.yt_dlp.as_deref(),
                 binaries.yt_dlp_rs.as_deref(),
                 settings.prefer_ytdlp_rs,
@@ -1736,6 +1886,7 @@ fn dispatch_tool(
                 binaries.ffmpeg.as_deref(),
                 binaries.ffprobe.as_deref(),
                 &dl_opts,
+                settings.ytdlp_allow_private_network,
                 cancel,
                 |_| {},
             )
@@ -1923,22 +2074,23 @@ fn dispatch_tool(
                 remote_path: args
                     .get("remote_path")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
+                    .unwrap_or(&settings.rclone.remote_path)
                     .to_string(),
                 bandwidth_limit: args
                     .get("bandwidth_limit")
                     .and_then(Value::as_str)
-                    .map(str::to_string),
+                    .map(str::to_string)
+                    .or_else(|| settings.rclone.bandwidth_limit.clone()),
                 auto_upload_converted: false,
                 verify_checksum: args
                     .get("verify_checksum")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                    .unwrap_or(settings.rclone.verify_checksum),
                 upload_sidecars: args
                     .get("upload_sidecars")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                sidecar_filter: UploadSidecarFilter::default(),
+                    .unwrap_or(settings.rclone.upload_sidecars),
+                sidecar_filter: settings.rclone.sidecar_filter.clone(),
             };
             let (remote, sidecars) =
                 run_rclone_upload_with_sidecars(rclone, Path::new(local_str), &cfg, cancel, |_| {})
@@ -2072,7 +2224,7 @@ fn dispatch_tool(
             let language = args
                 .get("language")
                 .and_then(Value::as_str)
-                .unwrap_or("eng")
+                .unwrap_or(&settings.ocr_language)
                 .to_string();
             let track_index = args
                 .get("track_index")
@@ -2125,23 +2277,39 @@ fn dispatch_tool(
                 .get("output_dir")
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
-                .unwrap_or_else(|| settings.output_dir.clone());
+                .unwrap_or_else(|| settings.screenshot.resolve_output_dir(&settings.output_dir));
             let mut shot_settings = settings.screenshot.clone();
             if let Some(fmt_raw) = args.get("format").and_then(Value::as_str) {
-                let fmt = match fmt_raw.to_ascii_lowercase().as_str() {
+                let fmt = match fmt_raw.trim().to_ascii_lowercase().as_str() {
+                    "png" => ScreenshotFormat::Png,
                     "jpg" | "jpeg" => ScreenshotFormat::Jpeg,
                     "jxl" | "jpegxl" => ScreenshotFormat::JpegXl,
                     "avif" => ScreenshotFormat::Avif,
                     "tiff" | "tif" => ScreenshotFormat::Tiff,
-                    _ => ScreenshotFormat::Png,
+                    other => {
+                        return Err(format!(
+                            "Unknown screenshot format `{other}` (expected png, jpeg, jxl, avif, or tiff)"
+                        ));
+                    }
                 };
                 shot_settings = ScreenshotSettings {
+                    output_dir: shot_settings.output_dir.clone(),
                     eight_bit_format: fmt,
                     ten_bit_format: fmt,
                     high_bit_format: fmt,
                     alpha_handling: ScreenshotAlphaHandling::UseSelectedFormat,
                 };
             }
+            let probed = binaries
+                .ffprobe
+                .as_deref()
+                .and_then(|pr| probe_file(pr, &input).ok())
+                .or_else(|| probe_file_native(&input).ok());
+            let (bit_depth, has_alpha) = probed
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .map(|v| (v.bit_depth.unwrap_or(8).min(255) as u8, v.has_alpha))
+                .unwrap_or((8, false));
             let saved = capture_frame_screenshot(
                 ffmpeg,
                 &input,
@@ -2149,8 +2317,8 @@ fn dispatch_tool(
                 None,
                 None,
                 None,
-                8,
-                false,
+                bit_depth,
+                has_alpha,
                 &shot_settings,
                 &output_dir,
             )
@@ -2193,17 +2361,27 @@ fn dispatch_tool(
             }))
         }
         "inspect_url" => {
-            let ytdlp = binaries
-                .yt_dlp
-                .as_deref()
-                .ok_or("yt-dlp binary not found")?;
+            if binaries.yt_dlp.is_none() && binaries.yt_dlp_rs.is_none() {
+                return Err("Neither yt-dlp nor yt-dlp-rs binary was found".into());
+            }
             let url = args
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or("Missing required argument `url`")?;
-            let res = inspect_ytdlp_url(ytdlp, url, settings.ytdlp_cookie_source)
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(res).map_err(|e| e.to_string())
+            let (res, engine) = inspect_ytdlp_url_routed_with_policy(
+                binaries.yt_dlp.as_deref(),
+                binaries.yt_dlp_rs.as_deref(),
+                settings.prefer_ytdlp_rs,
+                url,
+                settings.ytdlp_cookie_source,
+                settings.ytdlp_allow_private_network,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut v = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("engine".into(), json!(engine.label()));
+            }
+            Ok(v)
         }
         "inspect_mxf_essence" => {
             let input = args
@@ -2279,11 +2457,16 @@ fn dispatch_tool(
                 .unwrap_or("measure");
             let dir = amc_media::preview_cache_dir();
             let policy = match mode {
+                "measure" => None,
                 "purge" => Some(amc_core::PreviewCacheCleanupPolicy::PurgeOnLaunch),
                 "keep_1_day" => Some(amc_core::PreviewCacheCleanupPolicy::Keep1Day),
                 "keep_3_days" => Some(amc_core::PreviewCacheCleanupPolicy::Keep3Days),
                 "keep_7_days" => Some(amc_core::PreviewCacheCleanupPolicy::Keep7Days),
-                _ => None,
+                other => {
+                    return Err(format!(
+                        "Unknown cleanup mode `{other}` (expected measure, purge, keep_1_day, keep_3_days, or keep_7_days)"
+                    ));
+                }
             };
             if let Some(pol) = policy {
                 let rep = amc_media::apply_preview_cache_policy(pol);
@@ -2342,31 +2525,43 @@ fn dispatch_tool(
                 .get("style")
                 .and_then(Value::as_str)
                 .unwrap_or("capsules")
+                .trim()
                 .to_ascii_lowercase()
                 .as_str()
             {
+                "capsules" => WaveformStyle::Capsules,
                 "bars" => WaveformStyle::Bars,
                 "wire" => WaveformStyle::Wire,
                 "halo" => WaveformStyle::Halo,
                 "orb" => WaveformStyle::Orb,
                 "ridgeline" => WaveformStyle::Ridgeline,
                 "led_meter" | "led" => WaveformStyle::LedMeter,
-                _ => WaveformStyle::Capsules,
+                other => {
+                    return Err(format!(
+                        "Unknown waveform style `{other}` (expected capsules, bars, wire, halo, orb, ridgeline, or led_meter)"
+                    ));
+                }
             };
-            let parse_col = |s: &str| match s.to_ascii_lowercase().as_str() {
-                "amber" => WaveformColor::Amber,
-                "emerald" => WaveformColor::Emerald,
-                "magenta" => WaveformColor::Magenta,
-                "violet" => WaveformColor::Violet,
-                "coral" => WaveformColor::Coral,
-                "white" => WaveformColor::White,
-                _ => WaveformColor::Cyan,
+            let parse_col = |s: &str| -> Result<WaveformColor, String> {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "cyan" => Ok(WaveformColor::Cyan),
+                    "amber" => Ok(WaveformColor::Amber),
+                    "emerald" => Ok(WaveformColor::Emerald),
+                    "magenta" => Ok(WaveformColor::Magenta),
+                    "violet" => Ok(WaveformColor::Violet),
+                    "coral" => Ok(WaveformColor::Coral),
+                    "white" => Ok(WaveformColor::White),
+                    other => Err(format!(
+                        "Unknown waveform color `{other}` (expected cyan, amber, emerald, magenta, violet, coral, or white)"
+                    )),
+                }
             };
-            let fg = parse_col(args.get("color").and_then(Value::as_str).unwrap_or("cyan"));
+            let fg = parse_col(args.get("color").and_then(Value::as_str).unwrap_or("cyan"))?;
             let grad = args
                 .get("gradient_color")
                 .and_then(Value::as_str)
-                .map(|s| Rgb::from_waveform_color(parse_col(s)));
+                .map(|s| parse_col(s).map(Rgb::from_waveform_color))
+                .transpose()?;
             let cfg = NativeWaveformRenderConfig {
                 style,
                 width: args.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32,
@@ -2636,6 +2831,38 @@ fn dispatch_tool(
                 overwrite,
             );
             let preflight_error = check_conversion_preflight(preset, &options, binaries).err();
+            let pipeline = match preset {
+                ExportPreset::Av2 => "av2_avmenc",
+                ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
+                    "native_waveform"
+                }
+                ExportPreset::Dcp => "dcp_package",
+                ExportPreset::Imf => "imf_package",
+                ExportPreset::ImageSequence => "image_sequence",
+                _ => "ffmpeg",
+            };
+            let meta_edits_val = MetadataEdits {
+                title: args.get("title").and_then(Value::as_str).map(str::to_string),
+                artist: args.get("artist").and_then(Value::as_str).map(str::to_string),
+                comment: args.get("comment").and_then(Value::as_str).map(str::to_string),
+                timecode_override: args
+                    .get("timecode")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                ..Default::default()
+            };
+            let meta_edits_opt = (!meta_edits_val.is_empty()).then_some(meta_edits_val);
+            let subtitle_opt = args.get("subtitle_path").and_then(Value::as_str).map(|p| {
+                let mut sub = SubtitleAttachment::new(PathBuf::from(p));
+                if let Some(m) = args.get("subtitle_mode").and_then(Value::as_str) {
+                    sub.mode = if m.eq_ignore_ascii_case("burn") {
+                        SubtitleMode::BurnIn
+                    } else {
+                        SubtitleMode::SoftMux
+                    };
+                }
+                sub
+            });
             let cmd = FfmpegCommandBuilder::build_with_extras(
                 &input_path,
                 &output_path,
@@ -2646,6 +2873,9 @@ fn dispatch_tool(
                     crop: crop.as_ref(),
                     adjustments: adjustments_opt.as_ref(),
                     loudness: Some(&loudness),
+                    metadata_edits: meta_edits_opt.as_ref(),
+                    comment: args.get("comment").and_then(Value::as_str),
+                    subtitle: subtitle_opt.as_ref(),
                     keep_subtitles: args
                         .get("keep_subtitles")
                         .and_then(Value::as_bool)
@@ -2676,6 +2906,7 @@ fn dispatch_tool(
                 "output_path": output_path.display().to_string(),
                 "preset": format!("{preset:?}"),
                 "preset_display_name": preset.resolved_display_name(&options),
+                "pipeline": pipeline,
                 "effective_duration_secs": cmd.effective_duration,
                 "preflight_ok": preflight_error.is_none(),
                 "preflight_error": preflight_error,
@@ -2832,8 +3063,21 @@ fn dispatch_tool(
                 cancel_flag: job_cancel.clone(),
             };
             let initial_json = record.to_json();
-            if let Ok(mut guard) = mcp_jobs().lock() {
+            {
+                let mut guard = mcp_jobs()
+                    .lock()
+                    .map_err(|_| "Job registry lock poisoned".to_string())?;
+                let active_count = guard
+                    .values()
+                    .filter(|r| matches!(r.state, McpJobState::Queued | McpJobState::Running))
+                    .count();
+                if active_count >= MAX_CONCURRENT_MCP_JOBS {
+                    return Err(format!(
+                        "Too many concurrent jobs ({active_count}/{MAX_CONCURRENT_MCP_JOBS}). Wait for or cancel an active job before submitting another."
+                    ));
+                }
                 guard.insert(job_id, record);
+                prune_finished_mcp_jobs(&mut guard);
             }
 
             let bmx_bin = binaries.bmxtranswrap.clone();
@@ -3172,21 +3416,24 @@ fn dispatch_tool(
                 {
                     rec.warnings = warnings;
                     rec.finished_at_utc = Some(now_utc_secs());
-                    match run_res {
-                        Ok(final_path) => {
-                            rec.output_path = final_path;
-                            rec.progress = 1.0;
-                            rec.eta = None;
-                            rec.state = McpJobState::Done;
-                        }
-                        Err(msg) if msg == "__CANCELLED__" => {
-                            rec.state = McpJobState::Cancelled;
-                            rec.eta = None;
-                        }
-                        Err(err) => {
-                            rec.state = McpJobState::Failed;
-                            rec.error = Some(err);
-                            rec.eta = None;
+                    // Never clobber an explicit `Cancelled` state set by `cancel_job`.
+                    if rec.state != McpJobState::Cancelled {
+                        match run_res {
+                            Ok(final_path) => {
+                                rec.output_path = final_path;
+                                rec.progress = 1.0;
+                                rec.eta = None;
+                                rec.state = McpJobState::Done;
+                            }
+                            Err(msg) if msg == "__CANCELLED__" => {
+                                rec.state = McpJobState::Cancelled;
+                                rec.eta = None;
+                            }
+                            Err(err) => {
+                                rec.state = McpJobState::Failed;
+                                rec.error = Some(err);
+                                rec.eta = None;
+                            }
                         }
                     }
                 }
@@ -3303,6 +3550,293 @@ fn dispatch_tool(
                 "subtitle_codec": codec,
             }))
         }
+        "conformance_merge_clips" => {
+            let inputs = args
+                .get("inputs")
+                .and_then(Value::as_array)
+                .ok_or("Missing array `inputs`")?;
+            if inputs.len() < 2 {
+                return Err("`conformance_merge_clips` requires at least 2 input paths".into());
+            }
+            let out_str = args
+                .get("output_path")
+                .and_then(Value::as_str)
+                .ok_or("Missing `output_path`")?;
+            let ffmpeg = binaries
+                .ffmpeg
+                .as_deref()
+                .ok_or("ffmpeg binary not found")?;
+            let ref_idx = args
+                .get("reference_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let preset = args
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(|s| {
+                    parse_preset(s, &settings.preset_options)
+                        .ok_or_else(|| format!("Unknown preset: {s}"))
+                })
+                .transpose()?
+                .unwrap_or(ExportPreset::H264);
+
+            let mut clips = Vec::new();
+            for item in inputs {
+                let p = PathBuf::from(item.as_str().ok_or("Each input must be a string path")?);
+                let meta = binaries
+                    .ffprobe
+                    .as_deref()
+                    .and_then(|pr| probe_file(pr, &p).ok());
+                clips.push(MergeClip::from_metadata(
+                    Uuid::new_v4(),
+                    p,
+                    TrimPlan::default(),
+                    meta.as_ref(),
+                ));
+            }
+            let plan = MergePlan {
+                clips,
+                mode: MergeMode::StreamCopy,
+                resolution: MergeResolution::MatchFirst,
+                transition: MergeTransition::Cut,
+                fps: 30,
+                output_path: PathBuf::from(out_str),
+                preset,
+            };
+            let conformed_count = run_conformance_merge(
+                ffmpeg,
+                binaries.bmxtranswrap.as_deref(),
+                &plan,
+                ref_idx,
+                &settings.preset_options,
+                cancel,
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "status": "done",
+                "output_path": out_str,
+                "clip_count": plan.clips.len(),
+                "conformed_count": conformed_count,
+            }))
+        }
+        "scan_camera_card" => {
+            let dir = args
+                .get("directory")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `directory`")?;
+            let mode = match args
+                .get("grouping_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("by_day")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "single" | "single_timeline" => CardGroupingMode::SingleTimeline,
+                "by_day" | "recording_day" => CardGroupingMode::RecordingDay,
+                "by_day_and_gaps" | "gaps" => CardGroupingMode::RecordingDayAndGaps,
+                other => {
+                    return Err(format!(
+                        "Unknown grouping_mode `{other}` (expected single, by_day, or by_day_and_gaps)"
+                    ));
+                }
+            };
+            let dir_path = Path::new(dir);
+            if !dir_path.is_dir() {
+                return Err(format!("Camera card directory not found: {dir}"));
+            }
+            let scan = scan_camera_card(dir_path);
+            let entries = probe_card_entries(&scan, binaries);
+            let groups = propose_card_groups(&entries, mode, &scan.folder_name);
+            let entries_json: Vec<Value> = entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "display_name": e.display_name,
+                        "path": e.source_path.display().to_string(),
+                        "is_p2": e.p2_shot.is_some(),
+                        "duration_secs": e.duration(),
+                        "recording_day": e.recording_day,
+                    })
+                })
+                .collect();
+            let groups_json: Vec<Value> = groups
+                .iter()
+                .map(|g| {
+                    json!({
+                        "label": g.label,
+                        "clip_count": g.clips.len(),
+                        "total_duration_secs": g.total_duration(),
+                        "stream_copy_compatible": g.compatibility.is_compatible(),
+                        "clips": g.clips.iter().map(|c| c.source_path.display().to_string()).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "card_kind": scan.kind.label(),
+                "folder_name": scan.folder_name,
+                "removable": scan.removable,
+                "clip_count": entries.len(),
+                "p2_shot_count": scan.p2_shots.len(),
+                "entries": entries_json,
+                "proposed_groups": groups_json,
+            }))
+        }
+        "compare_media_metadata" => {
+            let path_a = Path::new(
+                args.get("path_a")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument `path_a`")?,
+            );
+            let path_b = Path::new(
+                args.get("path_b")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument `path_b`")?,
+            );
+            let diffs_only = args
+                .get("diffs_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let probe_one = |p: &Path| -> Result<amc_core::MediaMetadata, String> {
+                if let Some(ffprobe) = binaries.ffprobe.as_deref() {
+                    probe_file_with_bmx(ffprobe, binaries.mxf2raw.as_deref(), p)
+                        .map_err(|e| e.to_string())
+                } else {
+                    probe_file_native(p).map_err(|e| e.to_string())
+                }
+            };
+            let meta_a = probe_one(path_a).map_err(|e| format!("path_a: {e}"))?;
+            let meta_b = probe_one(path_b).map_err(|e| format!("path_b: {e}"))?;
+            let rows = meta_a.comparison_rows(&meta_b);
+            let total_rows = rows.len();
+            let diff_count = rows.iter().filter(|r| r.differs).count();
+            let filtered: Vec<_> = rows
+                .into_iter()
+                .filter(|r| !diffs_only || r.differs)
+                .collect();
+            Ok(json!({
+                "path_a": path_a.display().to_string(),
+                "path_b": path_b.display().to_string(),
+                "total_fields": total_rows,
+                "diff_count": diff_count,
+                "rows": filtered,
+            }))
+        }
+        "export_markers" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .ok_or("Missing required argument `title`")?;
+            let fps = args.get("fps").and_then(Value::as_f64).unwrap_or(25.0);
+            let fmt = match args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("edl")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "edl" | "cmx3600" => MarkerExportFormat::Cmx3600Edl,
+                "csv" | "resolve_csv" => MarkerExportFormat::ResolveCsv,
+                "fcpxml" => MarkerExportFormat::Fcpxml,
+                "ffmetadata" | "chapters" => MarkerExportFormat::FfmpegChapters,
+                other => {
+                    return Err(format!(
+                        "Unknown marker format `{other}` (expected edl, csv, fcpxml, or ffmetadata)"
+                    ));
+                }
+            };
+            let raw_markers = args
+                .get("markers")
+                .and_then(Value::as_array)
+                .ok_or("Missing required array `markers`")?;
+            let mut timeline_markers = Vec::with_capacity(raw_markers.len());
+            for m in raw_markers {
+                let time_secs = m
+                    .get("time_secs")
+                    .and_then(Value::as_f64)
+                    .ok_or("Each marker requires numeric `time_secs`")?;
+                let label = m
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Marker")
+                    .to_string();
+                let color = m
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Blue")
+                    .to_string();
+                let mut tm = TimelineMarker::new(time_secs, label);
+                tm.color = color;
+                timeline_markers.push(tm);
+            }
+            let content = export_timeline_markers(
+                &[],
+                &timeline_markers,
+                MergeTransition::Cut,
+                title,
+                fps,
+                fmt,
+            );
+            if let Some(out_path) = args.get("output_path").and_then(Value::as_str) {
+                amc_core::atomic_write_string(Path::new(out_path), &content)
+                    .map_err(|e| format!("Failed to write marker export: {e}"))?;
+            }
+            Ok(json!({
+                "format": fmt.label(),
+                "extension": fmt.extension(),
+                "marker_count": timeline_markers.len(),
+                "output_path": args.get("output_path").and_then(Value::as_str),
+                "content": content,
+            }))
+        }
+        "get_settings" => serde_json::to_value(settings).map_err(|e| e.to_string()),
+        "get_encode_history" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(25)
+                .clamp(1, 500) as usize;
+            let store = EncodeHistoryStore::load();
+            let stats = store.statistics();
+            let recent: Vec<_> = store.entries.iter().take(limit).collect();
+            Ok(json!({
+                "total_entries": store.entries.len(),
+                "statistics": stats,
+                "entries": recent,
+            }))
+        }
+        "cleanup_old_outputs" => {
+            let dir = args
+                .get("output_dir")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| settings.output_dir.clone());
+            let max_age_days = args
+                .get("max_age_days")
+                .and_then(Value::as_u64)
+                .map(|d| d as u32)
+                .unwrap_or(settings.output_cleanup_days);
+            let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            let ledger = CompletedOutputLedger::load_from(&CompletedOutputLedger::default_path());
+            let report = cleanup_old_outputs_with_ledger(
+                &dir,
+                max_age_days,
+                &std::collections::HashSet::new(),
+                Some(&ledger),
+                dry_run,
+            );
+            Ok(json!({
+                "output_dir": dir.display().to_string(),
+                "max_age_days": max_age_days,
+                "dry_run": dry_run,
+                "removed_files": report.removed_files,
+                "reclaimed_bytes": report.reclaimed_bytes,
+                "skipped_protected": report.skipped_protected,
+                "skipped_unowned": report.skipped_unowned,
+            }))
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -3335,7 +3869,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 42);
+        assert_eq!(tools.len(), 49);
 
         // 2b. diagnose_tools + route_download_url + format_subtitle_cues
         let diag_resp = handle_request(
@@ -3696,5 +4230,84 @@ mod tests {
             serde_json::from_str(embed_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(embed_json["subtitle_codec"], "mov_text");
+
+        // 11. compare_media_metadata, export_markers, get_settings, get_encode_history, cleanup_old_outputs
+        let cmp_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {
+                    "name": "compare_media_metadata",
+                    "arguments": {
+                        "path_a": src.to_string_lossy(),
+                        "path_b": final_out,
+                        "diffs_only": true
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(cmp_resp["result"]["isError"], false);
+
+        let markers_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_markers",
+                    "arguments": {
+                        "title": "MCP_SEQ",
+                        "fps": 25.0,
+                        "format": "edl",
+                        "markers": [
+                            { "time_secs": 1.0, "label": "Scene 1" },
+                            { "time_secs": 2.5, "label": "Scene 2" }
+                        ]
+                    }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(markers_resp["result"]["isError"], false);
+        let mk_json: Value =
+            serde_json::from_str(markers_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(mk_json["marker_count"], 2);
+        assert!(mk_json["content"].as_str().unwrap().contains("TITLE: MCP_SEQ"));
+
+        let settings_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "tools/call",
+                "params": { "name": "get_settings", "arguments": {} }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(settings_resp["result"]["isError"], false);
+
+        let cleanup_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "cleanup_old_outputs",
+                    "arguments": { "output_dir": dir.path().to_string_lossy(), "dry_run": true }
+                }
+            }),
+            &settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(cleanup_resp["result"]["isError"], false);
     }
 }

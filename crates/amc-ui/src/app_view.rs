@@ -34,14 +34,15 @@ use amc_core::{
     validate_timecode,
 };
 use amc_media::{
-    CancelFlag, ConversionError, MediaBinaries, PowerAssertionGuard, WatchFolderScanner,
-    WatchPollOptions, analyze_loudness, apply_preview_cache_policy, capture_frame_screenshot,
-    check_conversion_preflight, cleanup_old_outputs, embed_subtitle_into_video,
-    extract_thumbnail_png, is_supported_media_file, measure_video_quality_extended,
-    play_completion_sound, probe_file, probe_file_with_bmx, probe_stream_copy_clean_end_cut,
-    render_native_waveform_video, rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca,
-    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export,
-    run_imf_package, run_merge_with_bmx, run_transcription, send_desktop_notification,
+    CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, PowerAssertionGuard,
+    QualityMetricsSelection, WatchFolderScanner, WatchPollOptions, analyze_loudness,
+    apply_preview_cache_policy, capture_frame_screenshot, check_conversion_preflight,
+    cleanup_old_outputs, embed_subtitle_into_video, extract_thumbnail_png, is_supported_media_file,
+    measure_video_quality_with_selection, play_completion_sound, probe_file, probe_file_native,
+    probe_file_with_bmx, probe_stream_copy_clean_end_cut, render_native_waveform_video,
+    rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca, run_av2_conversion, run_conversion,
+    run_dcp_package, run_image_sequence_export, run_imf_package, run_merge_with_bmx,
+    run_transcription, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -118,6 +119,8 @@ pub struct ConverterAppView {
     focus_handle: FocusHandle,
     binaries: MediaBinaries,
     settings: AppSettings,
+    persisted_output_dir_before_cli: Option<PathBuf>,
+    quit_on_complete: bool,
     selected_preset: ExportPreset,
     items: Vec<QueueItem>,
     groups: Vec<EncodingGroup>,
@@ -168,7 +171,37 @@ pub struct ConverterAppView {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Drop for ConverterAppView {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl ConverterAppView {
+    fn save_settings_safely(&self) {
+        if let Some(orig_dir) = &self.persisted_output_dir_before_cli {
+            let mut copy = self.settings.clone();
+            copy.output_dir = orig_dir.clone();
+            let _ = copy.save();
+        } else {
+            let _ = self.settings.save();
+        }
+    }
+
+    fn any_inspector_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.output_name_input.focus_handle(cx).is_focused(window)
+            || self.group_name_input.focus_handle(cx).is_focused(window)
+            || self.meta_title_input.focus_handle(cx).is_focused(window)
+            || self.meta_artist_input.focus_handle(cx).is_focused(window)
+            || self.meta_album_input.focus_handle(cx).is_focused(window)
+            || self.meta_copyright_input.focus_handle(cx).is_focused(window)
+            || self.meta_comment_input.focus_handle(cx).is_focused(window)
+            || self.meta_timecode_input.focus_handle(cx).is_focused(window)
+            || self.metadata_search_input.focus_handle(cx).is_focused(window)
+    }
+
     pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_with_options(
             CliLaunchOptions {
@@ -186,9 +219,20 @@ impl ConverterAppView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut settings = AppSettings::load();
-        if let Some(dir) = launch_opts.output_dir_override {
-            settings.output_dir = dir;
+        if settings.settings_sync_enabled
+            && let Some(sync_folder) = settings.settings_sync_folder.clone()
+            && let Err(err) = settings.sync_with_folder(&sync_folder)
+        {
+            tracing::warn!("Settings folder sync on launch failed: {err}");
         }
+        let persisted_output_dir_before_cli = if let Some(dir) = launch_opts.output_dir_override {
+            let orig = settings.output_dir.clone();
+            settings.output_dir = dir;
+            Some(orig)
+        } else {
+            None
+        };
+        let quit_on_complete = launch_opts.quit_on_complete;
         let binaries = MediaBinaries::discover_from_settings(&settings);
         let selected_preset = launch_opts
             .preset_override
@@ -228,18 +272,20 @@ impl ConverterAppView {
             ..Default::default()
         };
         let transcription_view = cx.new(|cx| {
-            TranscriptionView::new(
+            let mut tv = TranscriptionView::new(
                 binaries.clone(),
                 settings.output_dir.clone(),
                 whisper_cfg,
                 cx,
-            )
+            );
+            tv.set_ocr_language(settings.ocr_language.clone(), cx);
+            tv
         });
         let upload_view = cx.new(|cx| {
             UploadView::new(binaries.clone(), settings.rclone.clone(), window, cx)
         });
         let download_view = cx.new(|cx| {
-            DownloadView::new(
+            let mut dv = DownloadView::new(
                 binaries.clone(),
                 settings.download_dir.clone(),
                 settings.ytdlp_quality,
@@ -247,7 +293,10 @@ impl ConverterAppView {
                 settings.ytdlp_auto_enqueue,
                 window,
                 cx,
-            )
+            );
+            dv.set_prefer_ytdlp_rs(settings.prefer_ytdlp_rs, cx);
+            dv.set_allow_private_network(settings.ytdlp_allow_private_network, cx);
+            dv
         });
         let encode_history = EncodeHistoryStore::load();
         let last_session = LastSessionSnapshot::load();
@@ -434,7 +483,7 @@ impl ConverterAppView {
                     let new_ids: Vec<QueueItemId> = group
                         .items
                         .iter()
-                        .filter(|i| !i.metadata_loaded)
+                        .filter(|i| !i.metadata_loaded || !this.thumbnails.contains_key(&i.id))
                         .map(|i| i.id)
                         .collect();
                     this.status_notice = Some(format!(
@@ -655,11 +704,15 @@ impl ConverterAppView {
                     this.settings.whisper_vad_threshold = cfg.vad_threshold;
                     this.settings.wav2vec2_enabled = cfg.wav2vec2_enabled;
                     this.settings.wav2vec2_model_dir = cfg.wav2vec2_model_dir.clone();
-                    let _ = this.settings.save();
+                    this.save_settings_safely();
+                }
+                TranscriptionEvent::OcrLanguageChanged(lang) => {
+                    this.settings.ocr_language = lang.clone();
+                    this.save_settings_safely();
                 }
                 TranscriptionEvent::ModelPathChanged(path) => {
                     this.settings.whisper_model_path = path.clone();
-                    let _ = this.settings.save();
+                    this.save_settings_safely();
                 }
                 TranscriptionEvent::Close => {
                     this.active_page = ActivePage::Queue;
@@ -674,13 +727,23 @@ impl ConverterAppView {
                 let _ = this.settings.save();
             }
             UploadEvent::RequestUploadCompletedQueue => {
-                let completed: Vec<PathBuf> = this
+                let mut completed: Vec<PathBuf> = this
                     .items
                     .iter()
+                    .chain(this.groups.iter().flat_map(|g| g.items.iter()))
                     .filter(|i| i.status == ConversionStatus::Done)
                     .filter_map(|i| i.output_path.clone())
                     .filter(|p| p.is_file())
                     .collect();
+                for g in &this.groups {
+                    if g.effective_status() == ConversionStatus::Done
+                        && let Some(p) = &g.output_path
+                        && p.is_file()
+                        && !completed.contains(p)
+                    {
+                        completed.push(p.clone());
+                    }
+                }
                 if completed.is_empty() {
                     this.status_notice = Some("No completed converted files in the queue yet.".into());
                 } else {
@@ -721,13 +784,15 @@ impl ConverterAppView {
                     quality,
                     cookie_source,
                     auto_enqueue,
+                    prefer_ytdlp_rs,
                     download_dir,
                 } => {
                     this.settings.ytdlp_quality = *quality;
                     this.settings.ytdlp_cookie_source = *cookie_source;
                     this.settings.ytdlp_auto_enqueue = *auto_enqueue;
+                    this.settings.prefer_ytdlp_rs = *prefer_ytdlp_rs;
                     this.settings.download_dir = download_dir.clone();
-                    let _ = this.settings.save();
+                    this.save_settings_safely();
                     cx.notify();
                 }
                 DownloadEvent::Close => {
@@ -887,6 +952,8 @@ impl ConverterAppView {
             focus_handle: cx.focus_handle(),
             binaries,
             settings,
+            persisted_output_dir_before_cli,
+            quit_on_complete,
             selected_preset,
             items: Vec::new(),
             groups: Vec::new(),
@@ -968,10 +1035,48 @@ impl ConverterAppView {
             })
             .detach();
 
+        // Check for crash-orphaned growing screen recordings from an interrupted session.
+        {
+            let reg_path = GrowingRecordingRegistry::default_path();
+            let mut reg = GrowingRecordingRegistry::load_from(&reg_path);
+            let stale: Vec<PathBuf> = reg
+                .drain_stale()
+                .into_iter()
+                .filter(|p| p.is_file())
+                .collect();
+            if !stale.is_empty() {
+                let _ = reg.save_to(&reg_path);
+                let count = stale.len();
+                view.enqueue_paths(stale, cx);
+                view.status_notice = Some(format!(
+                    "Recovered {count} interrupted screen recording(s) into the queue."
+                ));
+            }
+        }
+
         if !launch_opts.initial_files.is_empty() {
             view.enqueue_paths(launch_opts.initial_files, cx);
             if launch_opts.auto_start && !view.items.is_empty() {
-                view.start_conversion(cx);
+                // Allow initial async ffprobe tasks a brief head-start before launching conversion.
+                cx.spawn(async move |this, cx| {
+                    for _ in 0..25 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        let ready = this
+                            .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    let _ = this.update(cx, |v, cx| {
+                        if !v.is_converting && !v.items.is_empty() {
+                            v.start_conversion(cx);
+                        }
+                    });
+                })
+                .detach();
             }
         }
 
@@ -1168,9 +1273,33 @@ impl ConverterAppView {
         };
         let cookie_src = self.settings.ytdlp_cookie_source;
         let prefer_rs = self.settings.prefer_ytdlp_rs;
+        let allow_priv = self.settings.ytdlp_allow_private_network;
+        let ocr_lang = self.settings.ocr_language.clone();
         self.download_view.update(cx, |dv, cx| {
             dv.sync_config(bins.clone(), dl_dir, q, cookie_src, auto, cx);
             dv.set_prefer_ytdlp_rs(prefer_rs, cx);
+            dv.set_allow_private_network(allow_priv, cx);
+        });
+        let analytics_items: Vec<AnalyticsItemOption> = self
+            .items
+            .iter()
+            .chain(self.groups.iter().flat_map(|g| g.items.iter()))
+            .map(|i| AnalyticsItemOption {
+                id: i.id,
+                label: i.file_name(),
+                source_path: i.source_path.clone(),
+                output_path: i.output_path.clone(),
+                duration: i.metadata.as_ref().and_then(|m| m.duration),
+                fps: i
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.primary_video())
+                    .and_then(|v| v.frame_rate.as_ref())
+                    .map(|f| f.as_f64()),
+            })
+            .collect();
+        self.analytics_view.update(cx, |av, cx| {
+            av.sync_from_app(bins.clone(), analytics_items, None, cx);
         });
         self.merge_view.update(cx, |mv, cx| {
             mv.sync_config(bins.clone(), out_dir.clone(), preset_opts, cx);
@@ -1187,6 +1316,7 @@ impl ConverterAppView {
         });
         self.transcription_view.update(cx, |tv, cx| {
             tv.sync_settings(bins, out_dir, whisper_cfg, cx);
+            tv.set_ocr_language(ocr_lang, cx);
         });
         let shortcuts = self.settings.shortcuts.clone();
         self.mpv_preview.update(cx, |pv, _| {
@@ -1205,6 +1335,11 @@ impl ConverterAppView {
         {
             protected.insert(item.source_path.clone());
             if let Some(out) = &item.output_path {
+                protected.insert(out.clone());
+            }
+        }
+        for grp in &self.groups {
+            if let Some(out) = &grp.output_path {
                 protected.insert(out.clone());
             }
         }
@@ -1306,8 +1441,7 @@ impl ConverterAppView {
         };
         let ssim2_bin = self.binaries.ssimulacra2.clone();
         let post = self.settings.post_conversion.clone();
-        let include_vmaf = post.metric_enabled("vmaf");
-        let include_ssim2 = post.metric_enabled("ssimulacra2");
+        let selection = QualityMetricsSelection::from_metric_keys(&post.auto_analytics_metrics, 24);
         let export_html = post.auto_analytics_export_report;
 
         if let Some(item) = self.find_item_mut(item_id) {
@@ -1318,14 +1452,12 @@ impl ConverterAppView {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            let res = measure_video_quality_extended(
+            let res = measure_video_quality_with_selection(
                 &ffmpeg,
                 ssim2_bin.as_deref(),
                 &source_path,
                 &output_path,
-                include_vmaf,
-                include_ssim2,
-                24,
+                selection,
                 cancel,
             );
             let outcome = match res {
@@ -1381,17 +1513,30 @@ impl ConverterAppView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(80))
                     .await;
-                if let Ok(outcome) = rx.try_recv() {
-                    let _ = this.update(cx, |view, cx| {
-                        if let Some(item) = view.find_item_mut(item_id) {
-                            item.analytics_status = match outcome {
-                                Ok(summary) => FollowUpStatus::Done(summary),
-                                Err(err) => FollowUpStatus::Failed(err),
-                            };
-                            cx.notify();
-                        }
-                    });
-                    break;
+                match rx.try_recv() {
+                    Ok(outcome) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(item) = view.find_item_mut(item_id) {
+                                item.analytics_status = match outcome {
+                                    Ok(summary) => FollowUpStatus::Done(summary),
+                                    Err(err) => FollowUpStatus::Failed(err),
+                                };
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(item) = view.find_item_mut(item_id) {
+                                item.analytics_status =
+                                    FollowUpStatus::Failed("Analytics worker ended unexpectedly".into());
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
         })
@@ -1480,17 +1625,31 @@ impl ConverterAppView {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(80))
                     .await;
-                if let Ok(outcome) = rx.try_recv() {
-                    let _ = this.update(cx, |view, cx| {
-                        if let Some(item) = view.find_item_mut(item_id) {
-                            item.subtitle_status = match outcome {
-                                Ok(summary) => FollowUpStatus::Done(summary),
-                                Err(err) => FollowUpStatus::Failed(err),
-                            };
-                            cx.notify();
-                        }
-                    });
-                    break;
+                match rx.try_recv() {
+                    Ok(outcome) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(item) = view.find_item_mut(item_id) {
+                                item.subtitle_status = match outcome {
+                                    Ok(summary) => FollowUpStatus::Done(summary),
+                                    Err(err) => FollowUpStatus::Failed(err),
+                                };
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(item) = view.find_item_mut(item_id) {
+                                item.subtitle_status = FollowUpStatus::Failed(
+                                    "Transcription worker ended unexpectedly".into(),
+                                );
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
         })
@@ -2004,7 +2163,10 @@ impl ConverterAppView {
             self.items = remaining;
             let idx = self.groups.len() + 1;
             let name = format!("Group {idx}");
-            let grp = EncodingGroup::new(name.clone(), moved);
+            let mut grp = EncodingGroup::new(name.clone(), moved);
+            grp.concat_enabled = self.settings.default_group_merge;
+            grp.sequential_naming_enabled =
+                self.settings.default_group_sequential_naming && !grp.concat_enabled;
             let gid = grp.id;
             self.groups.push(grp);
             self.select_group(gid, window, cx);
@@ -2032,7 +2194,10 @@ impl ConverterAppView {
                     let items: Vec<QueueItem> = paths.into_iter().map(QueueItem::new).collect();
                     let ids: Vec<QueueItemId> = items.iter().map(|i| i.id).collect();
                     let idx = view.groups.len() + 1;
-                    let grp = EncodingGroup::new(format!("Group {idx}"), items);
+                    let mut grp = EncodingGroup::new(format!("Group {idx}"), items);
+                    grp.concat_enabled = view.settings.default_group_merge;
+                    grp.sequential_naming_enabled =
+                        view.settings.default_group_sequential_naming && !grp.concat_enabled;
                     let gid = grp.id;
                     view.groups.push(grp);
                     for id in ids {
@@ -2170,7 +2335,8 @@ impl ConverterAppView {
                 .spawn(async move {
                     let meta = ffprobe
                         .as_deref()
-                        .and_then(|bin| probe_file_with_bmx(bin, mxf2raw.as_deref(), &path).ok());
+                        .and_then(|bin| probe_file_with_bmx(bin, mxf2raw.as_deref(), &path).ok())
+                        .or_else(|| probe_file_native(&path).ok());
                     let dur = meta.as_ref().and_then(|m| m.duration);
                     let thumb = ffmpeg
                         .as_deref()
@@ -2463,7 +2629,12 @@ impl ConverterAppView {
             ..Default::default()
         };
 
-        let out_dir_fs = self.settings.output_dir.clone();
+        let item_preset_fs = self
+            .find_item(item_id)
+            .map(|i| i.effective_preset(self.selected_preset))
+            .unwrap_or(self.selected_preset);
+        let fallback_dir_fs = self.settings.resolved_output_dir_for(&path, item_preset_fs);
+        let out_dir_fs = self.settings.screenshot.resolve_output_dir(&fallback_dir_fs);
         let shot_settings_fs = self.settings.screenshot.clone();
         let shortcuts_fs = self.settings.shortcuts.clone();
         let _ = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -2525,7 +2696,11 @@ impl ConverterAppView {
             .and_then(|m| m.primary_video())
             .and_then(|v| v.pixel_format.as_deref())
             .is_some_and(|pf| pf.contains('a') || pf.contains("rgba") || pf.contains("bgra"));
-        let out_dir = self.settings.output_dir.clone();
+        let item_preset = item.effective_preset(self.selected_preset);
+        let fallback_dir = self
+            .settings
+            .resolved_output_dir_for(&item.source_path, item_preset);
+        let out_dir = self.settings.screenshot.resolve_output_dir(&fallback_dir);
         let shot_settings = self.settings.screenshot.clone();
         self.status_notice = Some("Capturing still frame…".into());
         cx.notify();
@@ -2865,14 +3040,24 @@ impl ConverterAppView {
                         };
 
                         let comment_settings = view.settings.comment_settings.clone();
+                        let counter = if tmpl.contains("{counter}") {
+                            let c = view.settings.filename_processing.reserve_counter();
+                            view.save_settings_safely();
+                            Some(c)
+                        } else {
+                            None
+                        };
+                        let filename_processing = view.settings.filename_processing.clone();
                         let item = view.find_item_mut(next_id)?;
                         let preset = item.effective_preset(base_preset);
                         let out_dir = settings_snapshot.resolved_output_dir_for(&item.source_path, preset);
-                        let output_path = item.expected_output_path_with_template(
+                        let output_path = item.expected_output_path_with_processing(
                             &out_dir,
                             base_preset,
                             &opts,
                             &tmpl,
+                            &filename_processing,
+                            counter,
                             overwrite,
                         );
                         let source_path = item.source_path.clone();
@@ -2882,14 +3067,17 @@ impl ConverterAppView {
                         let audio_routing = item.audio_routing.clone();
                         let loudness = item.effective_loudness(&opts.loudness).clone();
                         let mut metadata_edits = item.metadata_edits.clone();
-                        let comment = item.comment.clone();
+                        let raw_comment = item.comment.clone();
                         let date_ymd = amc_core::format_utc_timestamp(now_utc_secs())
                             .chars()
                             .take(10)
                             .collect::<String>();
-                        if let Some(formatted_comment) = comment_settings
-                            .format_comment(comment.as_deref(), item.include_date_tag, &date_ymd)
-                        {
+                        let comment = comment_settings.format_comment(
+                            raw_comment.as_deref(),
+                            item.include_date_tag,
+                            &date_ymd,
+                        );
+                        if let Some(formatted_comment) = comment.clone() {
                             metadata_edits
                                 .get_or_insert_with(MetadataEdits::default)
                                 .comment = Some(formatted_comment);
@@ -3644,15 +3832,43 @@ impl ConverterAppView {
                     && !was_cancelled
                     && view.settings.post_conversion.auto_clear_completed
                 {
+                    let removed_item_ids: Vec<QueueItemId> = view
+                        .items
+                        .iter()
+                        .filter(|i| i.status == ConversionStatus::Done)
+                        .map(|i| i.id)
+                        .chain(
+                            view.groups
+                                .iter()
+                                .filter(|g| g.effective_status() == ConversionStatus::Done)
+                                .flat_map(|g| g.items.iter().map(|i| i.id)),
+                        )
+                        .collect();
+                    for id in &removed_item_ids {
+                        view.thumbnails.remove(id);
+                    }
                     view.items.retain(|i| i.status != ConversionStatus::Done);
                     view.groups
                         .retain(|g| g.effective_status() != ConversionStatus::Done);
                     if view
+                        .selected_group_id
+                        .is_some_and(|gid| !view.groups.iter().any(|g| g.id == gid))
+                    {
+                        view.selected_group_id = None;
+                    }
+                    if view
                         .selected_item_id
-                        .is_some_and(|id| !view.items.iter().any(|i| i.id == id))
+                        .is_some_and(|id| view.find_item(id).is_none())
                     {
                         view.selected_item_id = view.items.first().map(|i| i.id);
+                        if view.selected_item_id.is_none() {
+                            view.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                        }
                     }
+                }
+                if view.quit_on_complete && !was_cancelled {
+                    cx.quit();
+                    return;
                 }
                 cx.notify();
             });
@@ -3678,15 +3894,30 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    fn reset_item_with_policy(item: &mut QueueItem, clear_edits: bool) {
+        item.reset();
+        if clear_edits {
+            item.trim = TrimPlan::default();
+            item.crop = None;
+            item.audio_routing = None;
+        }
+    }
+
     fn reset_all_items(&mut self, cx: &mut Context<Self>) {
+        let clear_edits = self.settings.reset_clears_edits;
         for item in &mut self.items {
             if item.status != ConversionStatus::Converting {
-                item.reset();
+                Self::reset_item_with_policy(item, clear_edits);
             }
         }
         for grp in &mut self.groups {
             if grp.effective_status() != ConversionStatus::Converting {
                 grp.reset();
+                if clear_edits {
+                    for item in &mut grp.items {
+                        Self::reset_item_with_policy(item, true);
+                    }
+                }
             }
         }
         cx.notify();
@@ -3701,7 +3932,9 @@ impl ConverterAppView {
         self.thumbnails.clear();
         self.selected_item_id = None;
         self.selected_group_id = None;
+        self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
         self.clear_inspector_inputs(window, cx);
+        self.persist_last_session();
         cx.notify();
     }
 
@@ -5399,13 +5632,30 @@ impl ConverterAppView {
             let out_dir = self
                 .settings
                 .resolved_output_dir_for(&item.source_path, item_preset);
-            let out = item.expected_output_path_with_template(
+            let out = item.expected_output_path_with_processing(
                 &out_dir,
                 self.selected_preset,
                 &self.settings.preset_options,
                 &self.settings.filename_template,
+                &self.settings.filename_processing,
+                None,
                 self.settings.overwrite_existing,
             );
+            let date_ymd = amc_core::format_utc_timestamp(now_utc_secs())
+                .chars()
+                .take(10)
+                .collect::<String>();
+            let formatted_comment = self.settings.comment_settings.format_comment(
+                item.comment.as_deref(),
+                item.include_date_tag,
+                &date_ymd,
+            );
+            let mut preview_meta = item.metadata_edits.clone();
+            if let Some(ref c) = formatted_comment {
+                preview_meta
+                    .get_or_insert_with(MetadataEdits::default)
+                    .comment = Some(c.clone());
+            }
             let dims = item
                 .metadata
                 .as_ref()
@@ -5423,8 +5673,8 @@ impl ConverterAppView {
                     audio_routing: item.audio_routing.as_ref(),
                     loudness: Some(item.effective_loudness(&self.settings.preset_options.loudness)),
                     loudness_measurement: None,
-                    metadata_edits: item.metadata_edits.as_ref(),
-                    comment: item.comment.as_deref(),
+                    metadata_edits: preview_meta.as_ref(),
+                    comment: formatted_comment.as_deref(),
                     subtitle: item.subtitle.as_ref(),
                     image_sequence: item.image_sequence.as_ref(),
                     keep_subtitles: self.settings.keep_subtitles,
@@ -5783,10 +6033,7 @@ impl ConverterAppView {
                                                 if tp { btn.primary() } else { btn.ghost() };
                                             el.child(btn.on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if let Some(it) = this
-                                                        .items
-                                                        .iter_mut()
-                                                        .find(|i| i.id == item_id)
+                                                    if let Some(it) = this.find_item_mut(item_id)
                                                         && let Some(c) =
                                                             it.loudness_override.as_mut()
                                                     {
@@ -5844,11 +6091,7 @@ impl ConverterAppView {
                                                         .label("×")
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
-                                                                if let Some(it) = this
-                                                                    .items
-                                                                    .iter_mut()
-                                                                    .find(|i| i.id == item_id)
-                                                                {
+                                                                if let Some(it) = this.find_item_mut(item_id) {
                                                                     it.subtitle = None;
                                                                     cx.notify();
                                                                 }
@@ -5891,10 +6134,7 @@ impl ConverterAppView {
                                                     };
                                                     btn.on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            if let Some(it) = this
-                                                                .items
-                                                                .iter_mut()
-                                                                .find(|i| i.id == item_id)
+                                                            if let Some(it) = this.find_item_mut(item_id)
                                                                 && let Some(s) =
                                                                     it.subtitle.as_mut()
                                                             {
@@ -5931,10 +6171,7 @@ impl ConverterAppView {
                                                     };
                                                     btn.on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            if let Some(it) = this
-                                                                .items
-                                                                .iter_mut()
-                                                                .find(|i| i.id == item_id)
+                                                            if let Some(it) = this.find_item_mut(item_id)
                                                                 && let Some(s) =
                                                                     it.subtitle.as_mut()
                                                             {
@@ -5971,10 +6208,7 @@ impl ConverterAppView {
                                                     btn.ghost()
                                                 };
                                                 btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(it) = this
-                                                        .items
-                                                        .iter_mut()
-                                                        .find(|i| i.id == item_id)
+                                                    if let Some(it) = this.find_item_mut(item_id)
                                                         && let Some(s) = it.subtitle.as_mut()
                                                     {
                                                         s.burn_style.font_size = sz;
@@ -6376,12 +6610,27 @@ impl ConverterAppView {
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap_1()
                                     .child(
                                         div()
                                             .flex_1()
                                             .child(Input::new(&self.meta_comment_input).xsmall()),
                                     )
+                                    .when(self.settings.show_date_tag_button, |el| {
+                                        let date_on = item.include_date_tag;
+                                        let dt_item_id = item.id;
+                                        let btn = Button::new("inspector-date-tag-btn")
+                                            .xsmall()
+                                            .label(if date_on { "Date ✓" } else { "Date" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(it) = this.find_item_mut(dt_item_id) {
+                                                    it.include_date_tag = !it.include_date_tag;
+                                                    cx.notify();
+                                                }
+                                            }));
+                                        el.child(if date_on { btn.primary() } else { btn.outline() })
+                                    })
                                     .child(
                                         div()
                                             .w(px(116.0))
@@ -6769,6 +7018,9 @@ impl ConverterAppView {
                 });
                 cx.notify();
             } else if self.active_page != ActivePage::Queue {
+                if self.active_page == ActivePage::Merge {
+                    self.merge_view.update(cx, |mv, cx| mv.pause_playback(cx));
+                }
                 self.active_page = ActivePage::Queue;
                 cx.notify();
             }
@@ -6887,6 +7139,10 @@ impl ConverterAppView {
                         self.history_view.update(cx, |hv, cx| {
                             hv.focus_search(window, cx);
                         });
+                    } else if self.active_page == ActivePage::Settings {
+                        self.settings_view.update(cx, |sv, cx| {
+                            sv.focus_search(window, cx);
+                        });
                     }
                 }
                 ShortcutCommand::ToggleDateTag => {
@@ -6913,27 +7169,48 @@ impl ConverterAppView {
         }
 
         // Queue navigation shortcuts when on the Queue page without modifiers
-        if self.active_page == ActivePage::Queue && !cmd_mod && !alt_mod && !shift_mod {
+        if self.active_page == ActivePage::Queue
+            && !cmd_mod
+            && !alt_mod
+            && !shift_mod
+            && !self.any_inspector_input_focused(window, cx)
+        {
             match event.keystroke.key.as_str() {
                 "down" if !self.items.is_empty() => {
-                    let next_idx = self
-                        .selected_item_id
-                        .and_then(|id| self.items.iter().position(|i| i.id == id))
-                        .map(|idx| (idx + 1).min(self.items.len() - 1))
-                        .unwrap_or(0);
-                    let next_id = self.items[next_idx].id;
-                    self.select_item(next_id, window, cx);
-                    cx.stop_propagation();
+                    let visible: Vec<QueueItemId> = self
+                        .items
+                        .iter()
+                        .filter(|i| self.queue_filter.matches(i.status))
+                        .map(|i| i.id)
+                        .collect();
+                    if !visible.is_empty() {
+                        let next_idx = self
+                            .selected_item_id
+                            .and_then(|id| visible.iter().position(|&v| v == id))
+                            .map(|idx| (idx + 1).min(visible.len() - 1))
+                            .unwrap_or(0);
+                        let next_id = visible[next_idx];
+                        self.select_item(next_id, window, cx);
+                        cx.stop_propagation();
+                    }
                 }
                 "up" if !self.items.is_empty() => {
-                    let prev_idx = self
-                        .selected_item_id
-                        .and_then(|id| self.items.iter().position(|i| i.id == id))
-                        .map(|idx| idx.saturating_sub(1))
-                        .unwrap_or(0);
-                    let prev_id = self.items[prev_idx].id;
-                    self.select_item(prev_id, window, cx);
-                    cx.stop_propagation();
+                    let visible: Vec<QueueItemId> = self
+                        .items
+                        .iter()
+                        .filter(|i| self.queue_filter.matches(i.status))
+                        .map(|i| i.id)
+                        .collect();
+                    if !visible.is_empty() {
+                        let prev_idx = self
+                            .selected_item_id
+                            .and_then(|id| visible.iter().position(|&v| v == id))
+                            .map(|idx| idx.saturating_sub(1))
+                            .unwrap_or(0);
+                        let prev_id = visible[prev_idx];
+                        self.select_item(prev_id, window, cx);
+                        cx.stop_propagation();
+                    }
                 }
                 "delete" | "backspace" => {
                     if let Some(sel_id) = self.selected_item_id
@@ -6941,11 +7218,20 @@ impl ConverterAppView {
                         && self.items[pos].status != ConversionStatus::Converting
                     {
                         self.items.remove(pos);
-                        self.selected_item_id = self
+                        self.thumbnails.remove(&sel_id);
+                        self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                        let next_id = self
                             .items
                             .get(pos)
                             .or_else(|| self.items.last())
                             .map(|i| i.id);
+                        if let Some(nid) = next_id {
+                            self.select_item(nid, window, cx);
+                        } else {
+                            self.selected_item_id = None;
+                            self.clear_inspector_inputs(window, cx);
+                        }
+                        self.persist_last_session();
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -7305,6 +7591,7 @@ impl Render for ConverterAppView {
         let group_cards: Vec<AnyElement> = self
             .groups
             .iter()
+            .filter(|g| self.queue_filter.matches(g.effective_status()))
             .map(|group| {
                 let e_sel = entity.clone();
                 let e_exp = entity.clone();
@@ -7386,13 +7673,17 @@ impl Render for ConverterAppView {
                         e_ung.update(cx, |this, cx| {
                             if let Some(pos) = this.groups.iter().position(|g| g.id == gid) {
                                 let grp = this.groups.remove(pos);
+                                let was_seq = grp.sequential_naming_enabled;
                                 if this.selected_group_id == Some(gid) {
                                     this.selected_group_id = None;
                                 }
                                 for mut item in grp.items {
-                                    item.custom_output_stem = None;
+                                    if was_seq {
+                                        item.custom_output_stem = None;
+                                    }
                                     this.items.push(item);
                                 }
+                                this.persist_last_session();
                                 cx.notify();
                             }
                         });
@@ -7434,23 +7725,46 @@ impl Render for ConverterAppView {
                             }
                         });
                     }),
-                    on_remove: Box::new(move |gid, _, cx| {
+                    on_remove: Box::new(move |gid, window, cx| {
                         e_rm.update(cx, |this, cx| {
                             if let Some(pos) = this.groups.iter().position(|g| g.id == gid) {
+                                if this.groups[pos].effective_status()
+                                    == ConversionStatus::Converting
+                                {
+                                    this.status_notice = Some(
+                                        "Cannot remove a group while it is actively encoding."
+                                            .into(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
                                 let grp = this.groups.remove(pos);
+                                let mut removed_selected_child = false;
                                 for it in grp.items {
+                                    if this.selected_item_id == Some(it.id) {
+                                        removed_selected_child = true;
+                                    }
                                     this.thumbnails.remove(&it.id);
                                 }
                                 if this.selected_group_id == Some(gid) {
                                     this.selected_group_id = None;
                                 }
+                                if removed_selected_child {
+                                    this.selected_item_id = None;
+                                    this.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                                    this.clear_inspector_inputs(window, cx);
+                                }
+                                this.persist_last_session();
                                 cx.notify();
                             }
                         });
                     }),
-                    on_drop_queue_card: Box::new(move |gid, item_id, _, cx| {
+                    on_drop_queue_card: Box::new(move |gid, item_id, window, cx| {
                         e_drop_card.update(cx, |this, cx| {
                             if let Some(pos) = this.items.iter().position(|i| i.id == item_id) {
+                                if this.items[pos].status == ConversionStatus::Converting {
+                                    return;
+                                }
                                 let moved = this.items.remove(pos);
                                 if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
                                     g.items.push(moved);
@@ -7459,7 +7773,9 @@ impl Render for ConverterAppView {
                                     }
                                     if this.selected_item_id == Some(item_id) {
                                         this.selected_item_id = None;
+                                        this.clear_inspector_inputs(window, cx);
                                     }
+                                    this.persist_last_session();
                                     cx.notify();
                                 }
                             }
@@ -7491,24 +7807,54 @@ impl Render for ConverterAppView {
                             if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid)
                                 && let Some(pos) = g.items.iter().position(|i| i.id == cid)
                             {
+                                let was_seq = g.sequential_naming_enabled;
                                 let mut item = g.items.remove(pos);
-                                item.custom_output_stem = None;
+                                if was_seq {
+                                    item.custom_output_stem = None;
+                                }
                                 if g.sequential_naming_enabled {
                                     g.normalize_sequential_naming();
                                 }
+                                let is_empty = g.items.is_empty();
                                 this.items.push(item);
+                                if is_empty {
+                                    this.groups.retain(|grp| grp.id != gid);
+                                    if this.selected_group_id == Some(gid) {
+                                        this.selected_group_id = None;
+                                    }
+                                }
+                                this.persist_last_session();
                                 cx.notify();
                             }
                         });
                     }),
-                    on_child_remove: Rc::new(move |gid, cid, _, cx| {
+                    on_child_remove: Rc::new(move |gid, cid, window, cx| {
                         e_crm.update(cx, |this, cx| {
                             if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                if g.items
+                                    .iter()
+                                    .any(|i| i.id == cid && i.status == ConversionStatus::Converting)
+                                {
+                                    return;
+                                }
                                 g.items.retain(|i| i.id != cid);
                                 if g.sequential_naming_enabled {
                                     g.normalize_sequential_naming();
                                 }
+                                let is_empty = g.items.is_empty();
                                 this.thumbnails.remove(&cid);
+                                if this.selected_item_id == Some(cid) {
+                                    this.selected_item_id = None;
+                                    this.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                                    this.clear_inspector_inputs(window, cx);
+                                }
+                                if is_empty {
+                                    this.groups.retain(|grp| grp.id != gid);
+                                    if this.selected_group_id == Some(gid) {
+                                        this.selected_group_id = None;
+                                    }
+                                }
+                                this.persist_last_session();
                                 cx.notify();
                             }
                         });
@@ -7630,10 +7976,11 @@ impl Render for ConverterAppView {
                     }),
                     on_reset: Box::new(move |id, _, cx| {
                         e_reset.update(cx, |this, cx| {
+                            let clear_edits = this.settings.reset_clears_edits;
                             if let Some(it) = this.find_item_mut(id)
                                 && it.status.is_terminal()
                             {
-                                it.reset();
+                                Self::reset_item_with_policy(it, clear_edits);
                                 cx.notify();
                             }
                         });
@@ -7655,6 +8002,7 @@ impl Render for ConverterAppView {
                             this.items.retain(|i| i.id != id);
                             this.thumbnails.remove(&id);
                             if this.selected_item_id == Some(id) {
+                                this.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
                                 if let Some(next_id) = this.items.first().map(|i| i.id) {
                                     this.select_item(next_id, window, cx);
                                 } else {
@@ -7662,6 +8010,7 @@ impl Render for ConverterAppView {
                                     this.clear_inspector_inputs(window, cx);
                                 }
                             }
+                            this.persist_last_session();
                             cx.notify();
                         });
                     }),
@@ -7679,7 +8028,9 @@ impl Render for ConverterAppView {
                     self.selected_preset,
                     &self.settings.preset_options,
                     &self.settings.filename_template,
+                    &self.settings.filename_processing,
                     self.settings.overwrite_existing,
+                    self.settings.compact_queue_view,
                     callbacks,
                     cx,
                 )
@@ -8301,7 +8652,7 @@ impl Render for ConverterAppView {
                         el.child(self.settings_view.clone())
                     })
                     .when(active_page == ActivePage::Queue, |el| {
-                        let total_items = self.items.len();
+                        let total_items = self.items.len() + self.groups.len();
                         let waiting_cnt = self
                             .items
                             .iter()
@@ -8311,12 +8662,27 @@ impl Render for ConverterAppView {
                                     ConversionStatus::Waiting | ConversionStatus::Converting
                                 )
                             })
-                            .count();
+                            .count()
+                            + self
+                                .groups
+                                .iter()
+                                .filter(|g| {
+                                    matches!(
+                                        g.effective_status(),
+                                        ConversionStatus::Waiting | ConversionStatus::Converting
+                                    )
+                                })
+                                .count();
                         let done_cnt = self
                             .items
                             .iter()
                             .filter(|i| i.status == ConversionStatus::Done)
-                            .count();
+                            .count()
+                            + self
+                                .groups
+                                .iter()
+                                .filter(|g| g.effective_status() == ConversionStatus::Done)
+                                .count();
                         let failed_cnt = self
                             .items
                             .iter()
@@ -8326,7 +8692,17 @@ impl Render for ConverterAppView {
                                     ConversionStatus::Failed | ConversionStatus::Cancelled
                                 )
                             })
-                            .count();
+                            .count()
+                            + self
+                                .groups
+                                .iter()
+                                .filter(|g| {
+                                    matches!(
+                                        g.effective_status(),
+                                        ConversionStatus::Failed | ConversionStatus::Cancelled
+                                    )
+                                })
+                                .count();
                         let queue_is_truly_empty = self.items.is_empty() && self.groups.is_empty();
                         el.child(
                             div()
@@ -8339,7 +8715,7 @@ impl Render for ConverterAppView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .when(!self.items.is_empty(), |el| {
+                                .when(!queue_is_truly_empty, |el| {
                                     el.child(
                                         div()
                                             .w_full()
@@ -8393,6 +8769,27 @@ impl Render for ConverterAppView {
                                                     .flex()
                                                     .items_center()
                                                     .gap_1()
+                                                    .child({
+                                                        let compact = self.settings.compact_queue_view;
+                                                        let btn = Button::new("queue-compact-toggle")
+                                                            .xsmall()
+                                                            .label(if compact {
+                                                                "Compact: On"
+                                                            } else {
+                                                                "Compact"
+                                                            });
+                                                        let btn = if compact {
+                                                            btn.primary()
+                                                        } else {
+                                                            btn.ghost()
+                                                        };
+                                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                                            this.settings.compact_queue_view =
+                                                                !this.settings.compact_queue_view;
+                                                            this.save_settings_safely();
+                                                            cx.notify();
+                                                        }))
+                                                    })
                                                     .when(failed_cnt > 0 && !self.is_converting, |el| {
                                                         el.child(
                                                             Button::new("queue-retry-failed")
@@ -8407,6 +8804,15 @@ impl Render for ConverterAppView {
                                                                                 | ConversionStatus::Cancelled
                                                                         ) {
                                                                             item.reset();
+                                                                        }
+                                                                    }
+                                                                    for grp in &mut this.groups {
+                                                                        if matches!(
+                                                                            grp.effective_status(),
+                                                                            ConversionStatus::Failed
+                                                                                | ConversionStatus::Cancelled
+                                                                        ) {
+                                                                            grp.reset();
                                                                         }
                                                                     }
                                                                     this.queue_filter = QueueFilter::All;
@@ -8426,14 +8832,27 @@ impl Render for ConverterAppView {
                                                                         .iter()
                                                                         .filter(|i| i.status == ConversionStatus::Done)
                                                                         .map(|i| i.id)
+                                                                        .chain(
+                                                                            this.groups
+                                                                                .iter()
+                                                                                .filter(|g| g.effective_status() == ConversionStatus::Done)
+                                                                                .flat_map(|g| g.items.iter().map(|i| i.id)),
+                                                                        )
                                                                         .collect();
                                                                     this.items.retain(|i| i.status != ConversionStatus::Done);
+                                                                    this.groups.retain(|g| g.effective_status() != ConversionStatus::Done);
                                                                     for id in removed_ids {
                                                                         this.thumbnails.remove(&id);
                                                                     }
-                                                                    if this.selected_item_id.is_some_and(|sel| {
-                                                                        !this.items.iter().any(|i| i.id == sel)
+                                                                    if this.selected_group_id.is_some_and(|gid| {
+                                                                        !this.groups.iter().any(|g| g.id == gid)
                                                                     }) {
+                                                                        this.selected_group_id = None;
+                                                                    }
+                                                                    if this.selected_item_id.is_some_and(|sel| {
+                                                                        this.find_item(sel).is_none()
+                                                                    }) {
+                                                                        this.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
                                                                         if let Some(next_id) = this.items.first().map(|i| i.id) {
                                                                             this.select_item(next_id, window, cx);
                                                                         } else {
@@ -8441,6 +8860,7 @@ impl Render for ConverterAppView {
                                                                             this.clear_inspector_inputs(window, cx);
                                                                         }
                                                                     }
+                                                                    this.persist_last_session();
                                                                     cx.notify();
                                                                 })),
                                                         )

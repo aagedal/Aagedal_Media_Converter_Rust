@@ -28,6 +28,7 @@ pub struct CliLaunchOptions {
     pub preset_override: Option<ExportPreset>,
     pub output_dir_override: Option<PathBuf>,
     pub auto_start: bool,
+    pub quit_on_complete: bool,
 }
 
 pub fn launch_app(initial_files: Vec<PathBuf>) {

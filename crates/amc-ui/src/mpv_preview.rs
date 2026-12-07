@@ -500,6 +500,31 @@ impl MpvPreviewView {
         cx.notify();
     }
 
+    /// Stops playback and unloads the currently loaded clip (e.g. when deleted or queue cleared).
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_paused(true);
+            let _ = guard.stop();
+        }
+        self.active_item_id = None;
+        self.current_frame = None;
+        self.filmstrip = None;
+        self.waveform = None;
+        self.keyframes = KeyframeIndex::default();
+        self.audio_meter = None;
+        self.audio_spectrum = None;
+        self.trim = TrimPlan::default();
+        self.crop = None;
+        self.state = MpvState::default();
+        self.audio_track_count = 0;
+        self.subtitle_track_count = 0;
+        self.selected_audio_track = None;
+        self.selected_subtitle_track = None;
+        cx.notify();
+    }
+
     pub fn pause_playback(&mut self, cx: &mut Context<Self>) {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
@@ -1507,6 +1532,17 @@ impl Render for MpvPreviewView {
                                     })),
                             )
                             .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(if self.muted {
+                                        "0%".to_string()
+                                    } else {
+                                        format!("{:.0}%", self.volume_pct)
+                                    }),
+                            )
+                            .child(
                                 Button::new("mpv-vol-up")
                                     .ghost()
                                     .xsmall()
@@ -1556,13 +1592,13 @@ impl Render for MpvPreviewView {
                                     })),
                             )
                             .when_some(self.active_item_id, |el, id| {
-                                let ts = self.state.position.max(0.0);
                                 el.child(
                                     Button::new("mpv-snapshot")
                                         .outline()
                                         .xsmall()
                                         .label("Snap")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let ts = this.state.position.max(0.0);
                                             cx.emit(MpvPreviewEvent::TakeScreenshot {
                                                 item_id: id,
                                                 timestamp_secs: ts,

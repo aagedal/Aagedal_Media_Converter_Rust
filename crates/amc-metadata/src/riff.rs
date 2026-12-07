@@ -407,13 +407,13 @@ fn parse_avi_strl(data: &[u8], meta: &mut AviMetadata) {
                 && sf.len() >= 20
             {
                 let w = i32::from_le_bytes(sf[4..8].try_into().unwrap());
-                let h = i32::from_le_bytes(sf[8..12].try_into().unwrap()).abs();
+                let h = i32::from_le_bytes(sf[8..12].try_into().unwrap()).unsigned_abs();
                 let bpp = u16::from_le_bytes(sf[14..16].try_into().unwrap()) as u32;
                 if w > 0 {
                     width = Some(w as u32);
                 }
                 if h > 0 {
-                    height = Some(h as u32);
+                    height = Some(h);
                 }
                 if bpp > 0 {
                     bit_depth = Some(bpp);

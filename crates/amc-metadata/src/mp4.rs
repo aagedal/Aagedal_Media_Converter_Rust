@@ -170,12 +170,25 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
     new_uuid_box.write_uuid_box(&BMFF_XMP_UUID, xmp_xml.as_bytes());
 
     // Check if the final box is already an XMP `uuid` box we can cleanly replace at EOF,
-    // OR if an earlier XMP `uuid` exists before `mdat` (we avoid shifting `mdat`; instead we
-    // convert any pre-mdat XMP box to `free` and append the fresh XMP box at EOF).
-    let tmp_path = path.with_extension(format!(
-        "{}.amc_tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
-    ));
+    // OR if an earlier XMP `uuid` exists anywhere in the file (we avoid shifting `mdat`;
+    // instead we convert any earlier XMP box to `free` in-place and append the fresh XMP box at EOF).
+    let unique_tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".amc_tmp.{}.{unique_tag}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    struct TempCleanup(std::path::PathBuf, bool);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut cleanup = TempCleanup(tmp_path.clone(), true);
     let mut out = File::create(&tmp_path)?;
 
     let trailing_xmp_offset = top_boxes
@@ -184,21 +197,12 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
         .map(|b| b.file_offset);
 
     let copy_end = trailing_xmp_offset.unwrap_or(file_len);
-    let mdat_first_offset = top_boxes
-        .iter()
-        .find(|b| &b.box_type == b"mdat")
-        .map(|b| b.file_offset)
-        .unwrap_or(u64::MAX);
 
     // Copy `[0..copy_end)` in 256 KiB chunks, neutering any older XMP `uuid` box into `free`
     // in-place (same byte length, zero offset shift).
     let old_xmp_headers: Vec<u64> = top_boxes
         .iter()
-        .filter(|b| {
-            b.uuid == Some(BMFF_XMP_UUID)
-                && Some(b.file_offset) != trailing_xmp_offset
-                && b.file_offset < mdat_first_offset
-        })
+        .filter(|b| b.uuid == Some(BMFF_XMP_UUID) && Some(b.file_offset) != trailing_xmp_offset)
         .map(|b| b.file_offset)
         .collect();
 
@@ -225,6 +229,7 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
     drop(file);
 
     std::fs::rename(&tmp_path, path)?;
+    cleanup.1 = false;
     Ok(())
 }
 

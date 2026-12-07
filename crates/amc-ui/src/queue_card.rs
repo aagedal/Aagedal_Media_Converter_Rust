@@ -1,6 +1,6 @@
 use amc_core::{
-    ConversionStatus, ExportPreset, FollowUpStatus, PresetOptions, QueueItem, QueueItemId,
-    format_bytes, format_duration,
+    ConversionStatus, ExportPreset, FileNameProcessingSettings, FollowUpStatus, PresetOptions,
+    QueueItem, QueueItemId, format_bytes, format_duration,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
@@ -158,7 +158,9 @@ pub fn render_queue_card(
     global_preset: ExportPreset,
     options: &PresetOptions,
     filename_template: &str,
+    filename_processing: &FileNameProcessingSettings,
     overwrite: bool,
+    compact: bool,
     callbacks: QueueCardCallbacks,
     cx: &App,
 ) -> impl IntoElement {
@@ -166,11 +168,13 @@ pub fn render_queue_card(
     let id = item.id;
     let source_name = item.file_name();
     let expected_out = item.output_path.clone().unwrap_or_else(|| {
-        item.expected_output_path_with_template(
+        item.expected_output_path_with_processing(
             output_dir,
             global_preset,
             options,
             filename_template,
+            filename_processing,
+            None,
             overwrite,
         )
     });
@@ -352,6 +356,216 @@ pub fn render_queue_card(
     };
     let chip_thumb = thumbnail.clone();
     let chip_out_name = out_name.clone();
+
+    if compact {
+        let status_dot = match item.status {
+            ConversionStatus::Waiting => rgb(0xa1a1aa),
+            ConversionStatus::Converting => rgb(0x60a5fa),
+            ConversionStatus::Done => rgb(0x4ade80),
+            ConversionStatus::Failed => rgb(0xf87171),
+            ConversionStatus::Cancelled => rgb(0xfacc15),
+        };
+        let compact_status = if item.status == ConversionStatus::Converting {
+            format!("{:.0}%", item.progress * 100.0)
+        } else if item.status == ConversionStatus::Failed {
+            "Failed".to_string()
+        } else {
+            item.status.label().to_string()
+        };
+        let duration_chip = item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.duration)
+            .map(format_duration);
+
+        return div()
+            .id(SharedString::from(format!("queue-card-{id}")))
+            .w_full()
+            .px_3()
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                on_select(id, window, cx);
+            })
+            .on_drag(card_drag_payload, |drag, _, _, cx| {
+                let label = drag.label.clone();
+                let subtitle = if drag.output_path.is_some() {
+                    "Reorder queue or drag out to share file"
+                } else {
+                    "Drop on another card to reorder"
+                };
+                let thumb = drag.thumbnail.clone();
+                cx.new(|_| DraggedFileGhost {
+                    label,
+                    subtitle,
+                    thumbnail: thumb,
+                })
+            })
+            .external_drag_payload(|drag: &DraggedQueueCard, _, _| {
+                let path = drag.output_path.as_ref()?;
+                path.exists().then(|| {
+                    ExternalDragPayload::Files(FileDragPaths::new([(
+                        path.clone(),
+                        path.is_dir(),
+                    )]))
+                })
+            })
+            .drag_over::<DraggedQueueCard>(|style, _, _, _| {
+                style
+                    .border_color(rgb(0x60a5fa))
+                    .bg(rgb(0x282d3a))
+            })
+            .on_drop(move |drag: &DraggedQueueCard, window, cx| {
+                if drag.id != id {
+                    on_reorder(drag.id, id, window, cx);
+                }
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .flex_shrink_0()
+                            .rounded(px(999.0))
+                            .bg(status_dot),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(source_name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("→"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .truncate()
+                            .child(out_name),
+                    )
+                    .when_some(duration_chip, |el, dur| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .flex_shrink_0()
+                                .child(dur),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .when(item.status == ConversionStatus::Converting, |el| {
+                        el.child(
+                            div()
+                                .w(px(72.0))
+                                .child(
+                                    Progress::new(SharedString::from(format!("prog-{id}")))
+                                        .value(progress_pct),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .bg(badge_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(badge_fg)
+                            .child(compact_status),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("preview-{id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Preview")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_preview(id, window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("info-{id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Info")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_metadata(id, window, cx);
+                            }),
+                    )
+                    .when_some(done_output, |el, out_path| {
+                        el.child(render_draggable_file_chip(
+                            SharedString::from(format!("drag-out-{id}")),
+                            out_path,
+                            chip_out_name.clone(),
+                            chip_thumb.clone(),
+                        ))
+                        .child(
+                            Button::new(SharedString::from(format!("reveal-{id}")))
+                                .outline()
+                                .xsmall()
+                                .label("Open")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_reveal(id, window, cx);
+                                }),
+                        )
+                    })
+                    .when(item.status.is_terminal(), |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("reset-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Reset")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_reset(id, window, cx);
+                                }),
+                        )
+                    })
+                    .when(item.status != ConversionStatus::Converting, |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("remove-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_remove(id, window, cx);
+                                }),
+                        )
+                    }),
+            );
+    }
 
     div()
         .id(SharedString::from(format!("queue-card-{id}")))

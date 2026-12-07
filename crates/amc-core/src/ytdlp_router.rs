@@ -195,6 +195,52 @@ fn extract_http_host_and_path(raw: &str) -> Option<(String, String)> {
     Some((host_lower, path))
 }
 
+/// Returns `true` when `url` targets a loopback, private LAN, link-local, or `.local` host.
+/// Used to guard against accidental SSRF/LAN downloads unless `allow_private_network` is enabled
+/// (ported from Swift 4.8 `Allow private network downloads`).
+pub fn is_private_or_local_url(url: &str) -> bool {
+    let Some((host, _)) = extract_http_host_and_path(url) else {
+        return false;
+    };
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let [a, b, _, _] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                    || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        let [a, b, _, _] = v4.octets();
+                        v4.is_loopback()
+                            || v4.is_private()
+                            || v4.is_link_local()
+                            || v4.is_unspecified()
+                            || (a == 100 && (64..=127).contains(&b))
+                    })
+            }
+        };
+    }
+    false
+}
+
 /// Returns the supported `yt-dlp-rs` site matching `url` on exact host or subdomain label boundaries.
 pub fn site_for_url(url: &str) -> Option<&'static YtDlpSite> {
     let (host, _) = extract_http_host_and_path(url)?;
@@ -890,5 +936,19 @@ mod tests {
         assert_eq!(cands[0].height, Some(720));
         // Second candidate picks a distinct codec family (VP9) for HTTP 403 resilience
         assert_eq!(cands[1].video_url, "https://cdn.example/720_vp9.webm");
+    }
+
+    #[test]
+    fn detects_private_and_local_network_urls() {
+        assert!(is_private_or_local_url("http://localhost:8096/video.mp4"));
+        assert!(is_private_or_local_url("http://127.0.0.1/stream"));
+        assert!(is_private_or_local_url("http://192.168.1.50:32400/media"));
+        assert!(is_private_or_local_url("http://10.0.0.5/clip"));
+        assert!(is_private_or_local_url("http://172.16.4.2/clip"));
+        assert!(is_private_or_local_url("http://169.254.169.254/latest/meta-data"));
+        assert!(is_private_or_local_url("http://[::1]:8080/live"));
+        assert!(is_private_or_local_url("http://nas.local/movies/test.mkv"));
+        assert!(!is_private_or_local_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(!is_private_or_local_url("https://vimeo.com/123456"));
     }
 }
