@@ -1,3 +1,4 @@
+use crate::design;
 use amc_core::{RcloneConfig, UploadSidecarKind, parse_filezilla_sitemanager_xml};
 use amc_media::{
     CancelFlag, MediaBinaries, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
@@ -486,7 +487,6 @@ impl Render for UploadView {
         }
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
-        let theme_border = cx.theme().border;
 
         let rclone_ok = self.binaries.rclone.is_some();
         let dest_preview = self
@@ -498,7 +498,7 @@ impl Render for UploadView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x111216))
+            .bg(design::surface::CANVAS)
             .text_color(theme_fg)
             // Top bar
             .child(
@@ -506,9 +506,10 @@ impl Render for UploadView {
                     .w_full()
                     .px_5()
                     .py_3()
-                    .bg(rgb(0x181a20))
-                    .border_b_1()
-                    .border_color(theme_border)
+                    .bg(design::surface::CHROME)
+                    .border_b(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::bar_bottom())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -565,11 +566,11 @@ impl Render for UploadView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgba(0xca8a0428))
-                        .border_b_1()
-                        .border_color(rgba(0xca8a0455))
+                        .bg(design::banner::WARNING.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::WARNING.border)
                         .text_xs()
-                        .text_color(rgb(0xfde047))
+                        .text_color(design::banner::WARNING.fg)
                         .child(msg),
                 )
             })
@@ -589,10 +590,11 @@ impl Render for UploadView {
                         div()
                             .w_full()
                             .p_4()
-                            .rounded(px(12.0))
-                            .bg(rgb(0x1a1c23))
-                            .border_1()
-                            .border_color(rgba(0xffffff16))
+                            .rounded(design::radius::XL)
+                            .bg(design::surface::CARD)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::DEFAULT)
+                            .shadow(design::shadow::card())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -817,8 +819,8 @@ impl Render for UploadView {
                                     .flex_wrap()
                                     .gap_2()
                                     .pt_2()
-                                    .border_t_1()
-                                    .border_color(rgba(0xffffff12))
+                                    .border_t(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
                                     .child(
                                         Button::new("rc-upload-queue")
                                             .primary()
@@ -905,8 +907,10 @@ impl Render for UploadView {
                                 el.child(
                                     div()
                                         .p_4()
-                                        .rounded(px(10.0))
-                                        .bg(rgb(0x16181e))
+                                        .rounded(design::radius::LG)
+                                        .bg(design::surface::SUBSURFACE)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::SUBTLE)
                                         .text_xs()
                                         .text_color(theme_muted)
                                         .child("No uploads started yet. Configure a remote above and upload files or enable Auto-Upload Converted."),
@@ -941,10 +945,11 @@ impl Render for UploadView {
                                 div()
                                     .w_full()
                                     .p_3()
-                                    .rounded(px(10.0))
-                                    .bg(rgb(0x1a1c23))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff14))
+                                    .rounded(design::radius::LG)
+                                    .bg(design::surface::CARD)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::DEFAULT)
+                                    .shadow(design::shadow::card())
                                     .flex()
                                     .flex_col()
                                     .gap_2()

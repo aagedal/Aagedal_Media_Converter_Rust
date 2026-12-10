@@ -1,3 +1,4 @@
+use crate::design;
 use crate::queue_card::{DraggedQueueCard, render_draggable_file_chip};
 use amc_core::{
     ConversionStatus, EncodingGroup, EncodingGroupId, ExportPreset, MergeCompatibility,
@@ -61,13 +62,8 @@ pub fn render_group_card(
     let progress_pct = (group.effective_progress() * 100.0).clamp(0.0, 100.0) as f32;
     let clip_count = group.items.len();
 
-    let (badge_bg, badge_fg) = match status {
-        ConversionStatus::Waiting => (rgba(0x3f3f46aa), rgb(0xd4d4d8)),
-        ConversionStatus::Converting => (rgba(0x2563eb44), rgb(0x93c5fd)),
-        ConversionStatus::Done => (rgba(0x16a34a44), rgb(0x86efac)),
-        ConversionStatus::Failed => (rgba(0xdc262644), rgb(0xfca5a5)),
-        ConversionStatus::Cancelled => (rgba(0xca8a0444), rgb(0xfde047)),
-    };
+    let status_badge = design::status::badge(status);
+    let (badge_bg, badge_border, badge_fg) = (status_badge.bg, status_badge.border, status_badge.fg);
 
     let expected_out = group.output_path.clone().unwrap_or_else(|| {
         group.resolved_concat_output_path(output_dir, global_preset, options, overwrite)
@@ -151,14 +147,19 @@ pub fn render_group_card(
         .to_string();
 
     let card_bg = if is_selected {
-        rgb(0x23293a)
+        design::surface::GROUP_CARD_SELECTED
     } else {
-        rgb(0x1b1f29)
+        design::surface::GROUP_CARD
     };
     let card_border: Hsla = if is_selected {
-        theme.primary
+        design::ring::SELECTED.into()
     } else {
-        rgba(0x60a5fa44).into()
+        design::ring::ACCENT_SUBTLE.into()
+    };
+    let card_shadow = if is_selected {
+        design::shadow::card_selected()
+    } else {
+        design::shadow::card()
     };
 
     let on_select = callbacks.on_select;
@@ -195,18 +196,25 @@ pub fn render_group_card(
                 .id(SharedString::from(format!("group-card-{gid}")))
                 .w_full()
                 .p_3()
-                .rounded(px(10.0))
+                .rounded(design::radius::LG)
                 .bg(card_bg)
-                .border_1()
+                .border(design::HAIRLINE)
                 .border_color(card_border)
+                .shadow(card_shadow)
+                .when(!is_selected, |el| {
+                    el.hover(|s| {
+                        s.bg(design::surface::CARD_HOVER)
+                            .border_color(design::ring::STRONG)
+                    })
+                })
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     on_select(gid, window, cx);
                 })
                 .drag_over::<DraggedQueueCard>(|style, _, _, _| {
                     style
-                        .border_color(rgb(0x38bdf8))
-                        .bg(rgb(0x1e2e44))
+                        .border_color(design::ring::DRAG_OVER)
+                        .bg(design::surface::GROUP_DRAG_OVER)
                 })
                 .on_drop(move |drag: &DraggedQueueCard, window, cx| {
                     on_drop_queue_card(gid, drag.id, window, cx);
@@ -238,9 +246,9 @@ pub fn render_group_card(
                                     .h(px(58.0))
                                     .rounded(px(5.0))
                                     .overflow_hidden()
-                                    .bg(rgb(0x181b22))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff22))
+                                    .bg(design::surface::CHROME)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::DEFAULT)
                                     .child(
                                         img(stacked_thumbs[2].clone())
                                             .size_full()
@@ -259,9 +267,9 @@ pub fn render_group_card(
                                     .h(px(60.0))
                                     .rounded(px(5.0))
                                     .overflow_hidden()
-                                    .bg(rgb(0x14171e))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff28))
+                                    .bg(design::surface::PANEL)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::STRONG)
                                     .child(
                                         img(stacked_thumbs[1].clone())
                                             .size_full()
@@ -277,11 +285,12 @@ pub fn render_group_card(
                                 .left(px(0.0))
                                 .w(px(112.0))
                                 .h(px(60.0))
-                                .rounded(px(6.0))
+                                .rounded(design::radius::SM)
                                 .overflow_hidden()
-                                .bg(rgb(0x111216))
-                                .border_1()
-                                .border_color(rgba(0x60a5fa55))
+                                .bg(design::surface::WELL)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::ACCENT_SUBTLE)
+                                .shadow(design::shadow::well_inset())
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -305,8 +314,10 @@ pub fn render_group_card(
                                 .right(px(10.0))
                                 .px(px(5.0))
                                 .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x000000cc))
+                                .rounded(design::radius::XS)
+                                .bg(design::surface::MEDIA_OVERLAY)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xffffff))
@@ -375,33 +386,31 @@ pub fn render_group_card(
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .child(
+                                        .child({
+                                            let tint = if group.concat_enabled {
+                                                design::chip::BLUE
+                                            } else {
+                                                design::chip::NEUTRAL
+                                            };
                                             div()
                                                 .px_2()
                                                 .py(px(2.0))
-                                                .rounded(px(999.0))
-                                                .bg(if group.concat_enabled {
-                                                    rgba(0x3b82f633)
-                                                } else {
-                                                    rgba(0x71717a33)
-                                                })
+                                                .rounded(design::radius::PILL)
+                                                .bg(tint.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(tint.border)
                                                 .text_xs()
-                                                .text_color(if group.concat_enabled {
-                                                    rgb(0x93c5fd)
-                                                } else {
-                                                    rgb(0xd4d4d8)
-                                                })
+                                                .text_color(tint.fg)
                                                 .child(if group.concat_enabled {
                                                     "⇄ Merge"
                                                 } else {
                                                     "☰ Per-Clip"
-                                                }),
-                                        )
+                                                })
+                                        })
                                         .when_some(compat, |el, c| {
-                                            let (bg, fg, lbl) = match c {
+                                            let (tint, lbl) = match c {
                                                 MergeCompatibility::Compatible => (
-                                                    rgba(0x16a34a33),
-                                                    rgb(0x86efac),
+                                                    design::chip::GREEN,
                                                     "Stream Copy OK".to_string(),
                                                 ),
                                                 MergeCompatibility::Incompatible { reasons } => {
@@ -410,11 +419,10 @@ pub fn render_group_card(
                                                     } else {
                                                         format!("Re-encode ({})", reasons.join(", "))
                                                     };
-                                                    (rgba(0xd9770633), rgb(0xfcd34d), summary)
+                                                    (design::chip::AMBER, summary)
                                                 }
                                                 MergeCompatibility::Unknown => (
-                                                    rgba(0x3f3f4655),
-                                                    rgb(0xd4d4d8),
+                                                    design::chip::NEUTRAL,
                                                     "Checking…".to_string(),
                                                 ),
                                             };
@@ -422,10 +430,12 @@ pub fn render_group_card(
                                                 div()
                                                     .px_2()
                                                     .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(bg)
+                                                    .rounded(design::radius::PILL)
+                                                    .bg(tint.bg)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(tint.border)
                                                     .text_xs()
-                                                    .text_color(fg)
+                                                    .text_color(tint.fg)
                                                     .max_w(px(260.0))
                                                     .truncate()
                                                     .child(lbl),
@@ -439,10 +449,12 @@ pub fn render_group_card(
                                                     div()
                                                         .px_2()
                                                         .py(px(2.0))
-                                                        .rounded(px(999.0))
-                                                        .bg(rgba(0x8b5cf633))
+                                                        .rounded(design::radius::PILL)
+                                                        .bg(design::chip::PURPLE.bg)
+                                                        .border(design::HAIRLINE)
+                                                        .border_color(design::chip::PURPLE.border)
                                                         .text_xs()
-                                                        .text_color(rgb(0xc4b5fd))
+                                                        .text_color(design::chip::PURPLE.fg)
                                                         .child("#001"),
                                                 )
                                             },
@@ -452,10 +464,12 @@ pub fn render_group_card(
                                                 div()
                                                     .px_2()
                                                     .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgba(0x06b6d433))
+                                                    .rounded(design::radius::PILL)
+                                                    .bg(design::chip::CYAN.bg)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::chip::CYAN.border)
                                                     .text_xs()
-                                                    .text_color(rgb(0x67e8f9))
+                                                    .text_color(design::chip::CYAN.fg)
                                                     .child("☁ Upload"),
                                             )
                                         })
@@ -463,8 +477,10 @@ pub fn render_group_card(
                                             div()
                                                 .px_2()
                                                 .py(px(2.0))
-                                                .rounded(px(999.0))
+                                                .rounded(design::radius::PILL)
                                                 .bg(badge_bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(badge_border)
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(badge_fg)
@@ -775,10 +791,10 @@ pub fn render_group_card(
                             .w_full()
                             .px_3()
                             .py_2()
-                            .rounded(px(8.0))
-                            .bg(rgb(0x16181f))
-                            .border_1()
-                            .border_color(rgba(0xffffff12))
+                            .rounded(design::radius::MD)
+                            .bg(design::surface::SUBSURFACE)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -795,9 +811,11 @@ pub fn render_group_card(
                                             .w(px(56.0))
                                             .h(px(32.0))
                                             .flex_shrink_0()
-                                            .rounded(px(4.0))
+                                            .rounded(design::radius::XS)
                                             .overflow_hidden()
-                                            .bg(rgb(0x0f1116))
+                                            .bg(design::surface::WELL)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
                                             .when_some(thumb.clone(), |el, t| {
                                                 el.child(
                                                     img(t)

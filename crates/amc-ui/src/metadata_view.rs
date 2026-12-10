@@ -1,3 +1,4 @@
+use crate::design;
 use amc_core::{
     C2paStatus, MediaMetadata, QueueItem, QueueItemId, format_bitrate, format_bytes,
     format_duration, render_metadata_plain_text, render_metadata_report_html,
@@ -190,16 +191,17 @@ pub fn render_metadata_viewer(
         .size_full()
         .flex()
         .flex_col()
-        .bg(rgb(0x111216))
+        .bg(design::surface::CANVAS)
         // Header bar
         .child(
             div()
                 .w_full()
                 .px_4()
                 .py_3()
-                .bg(rgb(0x16181e))
-                .border_b_1()
-                .border_color(border)
+                .bg(design::surface::CHROME)
+                .border_b(design::HAIRLINE)
+                .border_color(design::ring::DEFAULT)
+                .shadow(design::shadow::bar_bottom())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -323,9 +325,9 @@ pub fn render_metadata_viewer(
                 .w_full()
                 .px_4()
                 .py_2()
-                .bg(rgb(0x14161b))
-                .border_b_1()
-                .border_color(border)
+                .bg(design::surface::PANEL)
+                .border_b(design::HAIRLINE)
+                .border_color(design::ring::SUBTLE)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -456,14 +458,15 @@ pub fn render_metadata_viewer(
         )
 }
 
-fn section_card(title: &str, border: Hsla, muted: Hsla, content: AnyElement) -> AnyElement {
+fn section_card(title: &str, _border: Hsla, muted: Hsla, content: AnyElement) -> AnyElement {
     div()
         .w_full()
         .p_3()
-        .rounded(px(8.0))
-        .bg(rgb(0x181a20))
-        .border_1()
-        .border_color(border)
+        .rounded(design::radius::LG)
+        .bg(design::surface::CARD)
+        .border(design::HAIRLINE)
+        .border_color(design::ring::DEFAULT)
+        .shadow(design::shadow::card())
         .flex()
         .flex_col()
         .gap_2()
@@ -1088,7 +1091,7 @@ fn render_compare_metadata(
     query: &str,
     fg: Hsla,
     muted: Hsla,
-    border: Hsla,
+    _border: Hsla,
     mono: SharedString,
 ) -> AnyElement {
     let rows = left.comparison_rows(right);
@@ -1121,10 +1124,11 @@ fn render_compare_metadata(
 
     div()
         .w_full()
-        .rounded(px(8.0))
-        .bg(rgb(0x181a20))
-        .border_1()
-        .border_color(border)
+        .rounded(design::radius::LG)
+        .bg(design::surface::CARD)
+        .border(design::HAIRLINE)
+        .border_color(design::ring::DEFAULT)
+        .shadow(design::shadow::card())
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1133,9 +1137,9 @@ fn render_compare_metadata(
             div()
                 .px_3()
                 .py_2()
-                .bg(rgb(0x14161b))
-                .border_b_1()
-                .border_color(border)
+                .bg(design::surface::SUBSURFACE)
+                .border_b(design::HAIRLINE)
+                .border_color(design::ring::SUBTLE)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1160,8 +1164,8 @@ fn render_compare_metadata(
             div()
                 .px_3()
                 .py_2()
-                .border_b_1()
-                .border_color(border)
+                .border_b(design::HAIRLINE)
+                .border_color(design::ring::DEFAULT)
                 .flex()
                 .items_center()
                 .gap_3()
@@ -1185,19 +1189,23 @@ fn render_compare_metadata(
                         .child(format!("B: {right_name}")),
                 ),
         )
-        // Diff rows
+        // Diff rows (SwiftUI SCR-20261210-qduo subtle blue-tinted difference pills)
         .children(visible.into_iter().map(|row| {
-            let row_bg = if row.differs {
-                rgba(0xf59e0b16)
+            let cell_bg = if row.differs {
+                design::c_rgba(0x3b82f61a)
+            } else {
+                rgba(0x00000000)
+            };
+            let cell_border = if row.differs {
+                design::c_rgba(0x60a5fa2e)
             } else {
                 rgba(0x00000000)
             };
             div()
                 .px_3()
-                .py(px(6.0))
-                .bg(row_bg)
-                .border_b_1()
-                .border_color(rgba(0xffffff0a))
+                .py(px(5.0))
+                .border_b(design::HAIRLINE)
+                .border_color(design::ring::SUBTLE)
                 .flex()
                 .items_center()
                 .gap_3()
@@ -1209,17 +1217,22 @@ fn render_compare_metadata(
                         .items_center()
                         .gap_1()
                         .text_color(if row.differs {
-                            Hsla::from(rgb(0xfcd34d))
+                            fg
                         } else {
                             muted
                         })
-                        .child(if row.differs { "Δ" } else { " " })
                         .child(format!("{} · {}", row.section, row.label)),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded(design::radius::XS)
+                        .bg(cell_bg)
+                        .border(design::HAIRLINE)
+                        .border_color(cell_border)
                         .font_family(mono.clone())
                         .text_color(fg)
                         .truncate()
@@ -1229,9 +1242,15 @@ fn render_compare_metadata(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded(design::radius::XS)
+                        .bg(cell_bg)
+                        .border(design::HAIRLINE)
+                        .border_color(cell_border)
                         .font_family(mono.clone())
                         .text_color(if row.differs {
-                            Hsla::from(rgb(0xfef08a))
+                            Hsla::from(rgb(0xbfdbfe))
                         } else {
                             fg
                         })

@@ -1,3 +1,4 @@
+use crate::design;
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, CropAspectPreset, CropRect,
     KeyframeIndex, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot, QueueItemId,
@@ -71,7 +72,7 @@ pub(crate) fn render_stereo_audio_meter(
     peak_hold_l_db: f32,
     peak_hold_r_db: f32,
     mono_font: SharedString,
-    border: Hsla,
+    _border: Hsla,
     muted: Hsla,
 ) -> AnyElement {
     let meter_bar = |label: &'static str, rms_db: f32, peak_db: f32, hold_db: f32| {
@@ -109,9 +110,9 @@ pub(crate) fn render_stereo_audio_meter(
                     .h(px(6.0))
                     .rounded(px(3.0))
                     .overflow_hidden()
-                    .bg(rgb(0x111318))
-                    .border_1()
-                    .border_color(border)
+                    .bg(design::surface::CANVAS)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
                     .when(peak_frac > 0.005, |el| {
                         el.child(
                             div()
@@ -170,10 +171,11 @@ pub(crate) fn render_stereo_audio_meter(
         .w_full()
         .px_2()
         .py_1()
-        .rounded(px(6.0))
-        .bg(rgb(0x0d0e11))
-        .border_1()
-        .border_color(border)
+        .rounded(design::radius::SM)
+        .bg(design::surface::WELL)
+        .border(design::HAIRLINE)
+        .border_color(design::ring::SUBTLE)
+        .shadow(design::shadow::well_inset())
         .flex()
         .flex_col()
         .gap(px(3.0))
@@ -1105,8 +1107,8 @@ impl Render for MpvPreviewView {
             Some(c) => c.preset,
         };
 
-        let viewport_w = 376.0_f32;
-        let viewport_h = 212.0_f32;
+        let viewport_w = 760.0_f32;
+        let viewport_h = 428.0_f32;
         let crop_overlay = self.render_crop_overlay(viewport_w, viewport_h);
 
         let timeline_bounds_paint = self.timeline_bounds.clone();
@@ -1141,10 +1143,11 @@ impl Render for MpvPreviewView {
                     .w_full()
                     .px_2()
                     .py_1()
-                    .rounded(px(6.0))
-                    .bg(rgb(0x0d0e11))
-                    .border_1()
-                    .border_color(theme.border)
+                    .rounded(design::radius::SM)
+                    .bg(design::surface::WELL)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .shadow(design::shadow::well_inset())
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1263,10 +1266,10 @@ impl Render for MpvPreviewView {
                                 div()
                                     .px_2()
                                     .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(0x0d0e11))
-                                    .border_1()
-                                    .border_color(theme.border)
+                                    .rounded(design::radius::XS)
+                                    .bg(design::surface::WELL)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
                                     .text_xs()
                                     .font_family(theme.mono_font_family.clone())
                                     .text_color(rgb(0x38bdf8))
@@ -1293,72 +1296,85 @@ impl Render for MpvPreviewView {
             .flex_col()
             .gap_2()
             .child(
-                // Video viewport container with crop overlay, speed indicator, and timecode HUD
+                // Centered 16:9 video viewport container with crop overlay, speed indicator, and timecode HUD
                 div()
-                    .relative()
-                    .w(px(viewport_w))
-                    .h(px(viewport_h))
-                    .rounded(px(8.0))
-                    .overflow_hidden()
-                    .bg(rgb(0x0d0e11))
-                    .border_1()
-                    .border_color(if is_focused {
-                        theme.primary
-                    } else {
-                        theme.border
-                    })
+                    .w_full()
                     .flex()
-                    .items_center()
                     .justify_center()
-                    .when_some(self.current_frame.clone(), |el, frame| {
-                        el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
-                    })
-                    .when(self.current_frame.is_none(), |el| {
-                        let msg = if let Some(err) = &self.init_error {
-                            format!("libmpv unavailable: {err}")
-                        } else if self.loaded_file.is_some() {
-                            "Decoding preview frame...".to_string()
-                        } else {
-                            "Click Preview on any queued clip to load libmpv".to_string()
-                        };
-                        el.child(
-                            div()
-                                .px_4()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(msg),
-                        )
-                    })
-                    .when_some(crop_overlay, |el, overlay| el.child(overlay))
-                    .when_some(speed_badge, |el, badge| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_2()
-                                .left_2()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0xf59e0bcc))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x111216))
-                                .child(badge),
-                        )
-                    })
                     .child(
                         div()
-                            .absolute()
-                            .bottom_2()
-                            .right_2()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgba(0x000000aa))
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(rgb(0xf5f5f5))
-                            .child(tc),
+                            .relative()
+                            .w(px(viewport_w))
+                            .max_w_full()
+                            .h(px(viewport_h))
+                            .rounded(design::radius::LG)
+                            .overflow_hidden()
+                            .bg(design::surface::WELL)
+                            .border(design::HAIRLINE)
+                            .border_color(if is_focused {
+                                Hsla::from(design::ring::SELECTED)
+                            } else {
+                                Hsla::from(design::ring::DEFAULT)
+                            })
+                            .shadow(design::shadow::well_inset())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when_some(self.current_frame.clone(), |el, frame| {
+                                el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                            })
+                            .when(self.current_frame.is_none(), |el| {
+                                let msg = if let Some(err) = &self.init_error {
+                                    format!("libmpv unavailable: {err}")
+                                } else if self.loaded_file.is_some() {
+                                    "Decoding preview frame...".to_string()
+                                } else {
+                                    "Click Preview on any queued clip to load libmpv".to_string()
+                                };
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(620.0))
+                                        .px_6()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(msg),
+                                )
+                            })
+                            .when_some(crop_overlay, |el, overlay| el.child(overlay))
+                            .when_some(speed_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_2()
+                                        .left_2()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(0xf59e0bcc))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x111216))
+                                        .child(badge),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_2()
+                                    .right_2()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(design::radius::XS)
+                                    .bg(design::surface::MEDIA_OVERLAY)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::DEFAULT)
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(rgb(0xf5f5f5))
+                                    .child(tc),
+                            ),
                     ),
             )
             // Interactive Filmstrip Trim Timeline (click anywhere to seek)
@@ -1366,12 +1382,13 @@ impl Render for MpvPreviewView {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(40.0))
-                    .rounded(px(6.0))
+                    .h(px(52.0))
+                    .rounded(design::radius::SM)
                     .overflow_hidden()
-                    .bg(rgb(0x0d0e11))
-                    .border_1()
-                    .border_color(theme.border)
+                    .bg(design::surface::WELL)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::SUBTLE)
+                    .shadow(design::shadow::well_inset())
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1536,14 +1553,17 @@ impl Render for MpvPreviewView {
             // Transport controls row (JKL + frame stepping + duration)
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_1()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_1()
                             .child(
                                 Button::new("mpv-j")

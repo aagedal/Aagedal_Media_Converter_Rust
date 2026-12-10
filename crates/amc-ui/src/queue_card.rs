@@ -1,3 +1,5 @@
+use crate::design;
+use crate::icons::{AmcIcon, icon};
 use amc_core::{
     ConversionStatus, ExportPreset, FileNameProcessingSettings, FollowUpStatus, PresetOptions,
     QueueItem, QueueItemId, format_bytes, format_duration,
@@ -43,11 +45,11 @@ impl Render for DraggedFileGhost {
         div()
             .px_3()
             .py_2()
-            .rounded(px(8.0))
-            .bg(rgb(0x1f2430))
-            .border_1()
-            .border_color(rgb(0x60a5fa))
-            .shadow_lg()
+            .rounded(design::radius::MD)
+            .bg(design::surface::POPOVER)
+            .border(design::HAIRLINE)
+            .border_color(design::ring::SELECTED)
+            .shadow(design::shadow::popover())
             .flex()
             .items_center()
             .gap_2()
@@ -56,9 +58,11 @@ impl Render for DraggedFileGhost {
                     div()
                         .w(px(44.0))
                         .h(px(26.0))
-                        .rounded(px(4.0))
+                        .rounded(design::radius::XS)
                         .overflow_hidden()
-                        .bg(rgb(0x0f1116))
+                        .bg(design::surface::WELL)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::SUBTLE)
                         .child(img(thumb).size_full().object_fit(ObjectFit::Cover)),
                 )
             })
@@ -103,11 +107,14 @@ pub fn render_draggable_file_chip(
         .id(id.into())
         .px_2()
         .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(rgba(0x2563eb33))
-        .border_1()
-        .border_color(rgba(0x60a5fa66))
-        .hover(|s| s.bg(rgba(0x2563eb55)).border_color(rgb(0x60a5fa)))
+        .rounded(design::radius::SM)
+        .bg(design::chip::BLUE.bg)
+        .border(design::HAIRLINE)
+        .border_color(design::chip::BLUE.border)
+        .hover(|s| {
+            s.bg(design::c_rgba(0x3b82f636))
+                .border_color(design::ring::SELECTED)
+        })
         .cursor_grab()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -141,6 +148,12 @@ pub fn render_draggable_file_chip(
 pub struct QueueCardCallbacks {
     pub on_select: QueueCardAction,
     pub on_preview: QueueCardAction,
+    pub on_audio_routing: QueueCardAction,
+    pub on_inspector: QueueCardAction,
+    pub on_toggle_mute: QueueCardAction,
+    pub on_transcribe: QueueCardAction,
+    pub on_analytics: QueueCardAction,
+    pub on_upload: QueueCardAction,
     pub on_metadata: QueueCardAction,
     pub on_reveal: QueueCardAction,
     pub on_copy_path: QueueCardAction,
@@ -188,13 +201,8 @@ pub fn render_queue_card(
         .unwrap_or("output")
         .to_string();
 
-    let (badge_bg, badge_fg) = match item.status {
-        ConversionStatus::Waiting => (rgba(0x3f3f46aa), rgb(0xd4d4d8)),
-        ConversionStatus::Converting => (rgba(0x2563eb44), rgb(0x93c5fd)),
-        ConversionStatus::Done => (rgba(0x16a34a44), rgb(0x86efac)),
-        ConversionStatus::Failed => (rgba(0xdc262644), rgb(0xfca5a5)),
-        ConversionStatus::Cancelled => (rgba(0xca8a0444), rgb(0xfde047)),
-    };
+    let status_badge = design::status::badge(item.status);
+    let (badge_bg, badge_border, badge_fg) = (status_badge.bg, status_badge.border, status_badge.fg);
 
     let mut info_parts = Vec::new();
     if let Some(meta) = &item.metadata {
@@ -240,14 +248,19 @@ pub fn render_queue_card(
     };
 
     let card_bg = if is_selected {
-        rgb(0x262933)
+        design::surface::CARD_SELECTED
     } else {
-        rgb(0x1e2026)
+        design::surface::CARD
     };
     let card_border: Hsla = if is_selected {
-        theme.primary
+        design::ring::SELECTED.into()
     } else {
-        rgba(0xffffff1a).into()
+        design::ring::DEFAULT.into()
+    };
+    let card_shadow = if is_selected {
+        design::shadow::card_selected()
+    } else {
+        design::shadow::card()
     };
 
     let trim_badge = if item.trim.start.is_some() || item.trim.end.is_some() {
@@ -292,38 +305,38 @@ pub fn render_queue_card(
     let meta_badge = item.metadata_edits.as_ref().and_then(|m| m.short_badge());
     let seq_badge = item.image_sequence.as_ref().map(|s| s.short_badge());
 
-    let analytics_followup_badge: Option<(Rgba, Rgba, String)> = match &item.analytics_status {
-        FollowUpStatus::Pending => Some((rgba(0x0ea5e933), rgb(0x7dd3fc), "Analytics queued".into())),
-        FollowUpStatus::Running(s) => Some((rgba(0x2563eb44), rgb(0x93c5fd), s.clone())),
-        FollowUpStatus::Done(s) => Some((rgba(0x16a34a44), rgb(0x86efac), format!("✓ {s}"))),
-        FollowUpStatus::Failed(s) => Some((rgba(0xdc262644), rgb(0xfca5a5), format!("Analytics: {s}"))),
+    let analytics_followup_badge: Option<(design::TintStyle, String)> = match &item.analytics_status {
+        FollowUpStatus::Pending => Some((design::chip::SKY, "Analytics queued".into())),
+        FollowUpStatus::Running(s) => Some((design::chip::BLUE, s.clone())),
+        FollowUpStatus::Done(s) => Some((design::chip::GREEN, format!("✓ {s}"))),
+        FollowUpStatus::Failed(s) => Some((design::chip::RED, format!("Analytics: {s}"))),
         FollowUpStatus::Idle if item.auto_analytics => {
-            Some((rgba(0x0ea5e928), rgb(0x7dd3fc), "Auto Analytics".into()))
+            Some((design::chip::SKY, "Auto Analytics".into()))
         }
         FollowUpStatus::Idle => None,
     };
-    let subtitle_followup_badge: Option<(Rgba, Rgba, String)> = match &item.subtitle_status {
-        FollowUpStatus::Pending => Some((rgba(0xa855f733), rgb(0xd8b4fe), "SRT queued".into())),
-        FollowUpStatus::Running(s) => Some((rgba(0x9333ea44), rgb(0xe9d5ff), s.clone())),
-        FollowUpStatus::Done(s) => Some((rgba(0x16a34a44), rgb(0x86efac), format!("✓ {s}"))),
-        FollowUpStatus::Failed(s) => Some((rgba(0xdc262644), rgb(0xfca5a5), format!("SRT: {s}"))),
+    let subtitle_followup_badge: Option<(design::TintStyle, String)> = match &item.subtitle_status {
+        FollowUpStatus::Pending => Some((design::chip::PURPLE, "SRT queued".into())),
+        FollowUpStatus::Running(s) => Some((design::chip::PURPLE, s.clone())),
+        FollowUpStatus::Done(s) => Some((design::chip::GREEN, format!("✓ {s}"))),
+        FollowUpStatus::Failed(s) => Some((design::chip::RED, format!("SRT: {s}"))),
         FollowUpStatus::Idle if item.auto_transcribe => {
             let lbl = if item.embed_subtitles {
                 "Auto SRT+Embed"
             } else {
                 "Auto SRT"
             };
-            Some((rgba(0xa855f728), rgb(0xd8b4fe), lbl.into()))
+            Some((design::chip::PURPLE, lbl.into()))
         }
         FollowUpStatus::Idle => None,
     };
-    let upload_followup_badge: Option<(Rgba, Rgba, String)> = match &item.upload_status {
-        FollowUpStatus::Pending => Some((rgba(0x06b6d433), rgb(0x67e8f9), "Upload queued".into())),
-        FollowUpStatus::Running(s) => Some((rgba(0x0891b244), rgb(0x67e8f9), s.clone())),
-        FollowUpStatus::Done(s) => Some((rgba(0x16a34a44), rgb(0x86efac), format!("✓ {s}"))),
-        FollowUpStatus::Failed(s) => Some((rgba(0xdc262644), rgb(0xfca5a5), format!("Upload: {s}"))),
+    let upload_followup_badge: Option<(design::TintStyle, String)> = match &item.upload_status {
+        FollowUpStatus::Pending => Some((design::chip::CYAN, "Upload queued".into())),
+        FollowUpStatus::Running(s) => Some((design::chip::CYAN, s.clone())),
+        FollowUpStatus::Done(s) => Some((design::chip::GREEN, format!("✓ {s}"))),
+        FollowUpStatus::Failed(s) => Some((design::chip::RED, format!("Upload: {s}"))),
         FollowUpStatus::Idle if item.auto_upload => {
-            Some((rgba(0x06b6d428), rgb(0x67e8f9), "Auto Upload".into()))
+            Some((design::chip::CYAN, "Auto Upload".into()))
         }
         FollowUpStatus::Idle => None,
     };
@@ -335,7 +348,13 @@ pub fn render_queue_card(
     };
 
     let on_select = callbacks.on_select;
-    let on_preview = callbacks.on_preview;
+    let on_preview = std::rc::Rc::new(callbacks.on_preview);
+    let on_audio_routing = callbacks.on_audio_routing;
+    let on_inspector = callbacks.on_inspector;
+    let on_toggle_mute = callbacks.on_toggle_mute;
+    let on_transcribe = callbacks.on_transcribe;
+    let on_analytics = callbacks.on_analytics;
+    let on_upload = callbacks.on_upload;
     let on_metadata = callbacks.on_metadata;
     let on_reveal = callbacks.on_reveal;
     let on_copy_path = callbacks.on_copy_path;
@@ -345,6 +364,15 @@ pub fn render_queue_card(
     let on_reencode_output = callbacks.on_reencode_output;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
+
+    let is_muted = item.audio_routing.as_ref().is_some_and(|r| r.mute_all);
+    let has_audio_override = audio_badge.is_some();
+    let has_sub_badge = sub_badge.is_some();
+    let has_trim_or_crop = trim_badge.is_some() || crop_badge.is_some();
+    let has_comment_or_overrides = comment_badge.is_some()
+        || preset_override_badge.is_some()
+        || meta_badge.is_some()
+        || item.custom_output_stem.is_some();
 
     let done_output = if item.status == ConversionStatus::Done {
         item.output_path.clone()
@@ -365,13 +393,7 @@ pub fn render_queue_card(
     let chip_out_name = out_name.clone();
 
     if compact {
-        let status_dot = match item.status {
-            ConversionStatus::Waiting => rgb(0xa1a1aa),
-            ConversionStatus::Converting => rgb(0x60a5fa),
-            ConversionStatus::Done => rgb(0x4ade80),
-            ConversionStatus::Failed => rgb(0xf87171),
-            ConversionStatus::Cancelled => rgb(0xfacc15),
-        };
+        let status_dot = design::status::dot(item.status);
         let compact_status = if item.status == ConversionStatus::Converting {
             format!("{:.0}%", item.progress * 100.0)
         } else if item.status == ConversionStatus::Failed {
@@ -390,10 +412,17 @@ pub fn render_queue_card(
             .w_full()
             .px_3()
             .py(px(7.0))
-            .rounded(px(8.0))
+            .rounded(design::radius::MD)
             .bg(card_bg)
-            .border_1()
+            .border(design::HAIRLINE)
             .border_color(card_border)
+            .shadow(card_shadow)
+            .when(!is_selected, |el| {
+                el.hover(|s| {
+                    s.bg(design::surface::CARD_HOVER)
+                        .border_color(design::ring::STRONG)
+                })
+            })
             .cursor_pointer()
             .on_click(move |_, window, cx| {
                 on_select(id, window, cx);
@@ -423,8 +452,8 @@ pub fn render_queue_card(
             })
             .drag_over::<DraggedQueueCard>(|style, _, _, _| {
                 style
-                    .border_color(rgb(0x60a5fa))
-                    .bg(rgb(0x282d3a))
+                    .border_color(design::ring::DRAG_OVER)
+                    .bg(design::surface::CARD_DRAG_OVER)
             })
             .on_drop(move |drag: &DraggedQueueCard, window, cx| {
                 if drag.id != id {
@@ -502,8 +531,10 @@ pub fn render_queue_card(
                         div()
                             .px_2()
                             .py(px(1.0))
-                            .rounded(px(999.0))
+                            .rounded(design::radius::PILL)
                             .bg(badge_bg)
+                            .border(design::HAIRLINE)
+                            .border_color(badge_border)
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(badge_fg)
@@ -586,14 +617,59 @@ pub fn render_queue_card(
             );
     }
 
+    let chip_pill = |tint: design::TintStyle, label: String| {
+        div()
+            .px_2()
+            .py(px(2.0))
+            .rounded(design::radius::PILL)
+            .bg(tint.bg)
+            .border(design::HAIRLINE)
+            .border_color(tint.border)
+            .text_xs()
+            .text_color(tint.fg)
+            .child(label)
+    };
+
+    let status_pill_text = match item.status {
+        ConversionStatus::Waiting => "WAITING".to_string(),
+        ConversionStatus::Converting => format!("CONVERTING {:.0}%", progress_pct),
+        ConversionStatus::Done => "DONE".to_string(),
+        ConversionStatus::Failed => "FAILED".to_string(),
+        ConversionStatus::Cancelled => "CANCELLED".to_string(),
+    };
+    let status_pill_icon = match item.status {
+        ConversionStatus::Done => AmcIcon::Check,
+        _ => AmcIcon::Clock,
+    };
+
+    let v_sep = || {
+        div()
+            .w(design::HAIRLINE)
+            .h(px(16.0))
+            .mx(px(4.0))
+            .bg(design::ring::DEFAULT)
+    };
+
+    let on_preview_thumb = on_preview.clone();
+    let on_preview_bar = on_preview.clone();
+    let show_progress_row =
+        item.status == ConversionStatus::Converting || item.error_message.is_some();
+
     div()
         .id(SharedString::from(format!("queue-card-{id}")))
         .w_full()
         .p_3()
-        .rounded(px(10.0))
+        .rounded(design::radius::XL)
         .bg(card_bg)
-        .border_1()
+        .border(design::HAIRLINE)
         .border_color(card_border)
+        .shadow(card_shadow)
+        .when(!is_selected, |el| {
+            el.hover(|s| {
+                s.bg(design::surface::CARD_HOVER)
+                    .border_color(design::ring::STRONG)
+            })
+        })
         .cursor_pointer()
         .on_click(move |_, window, cx| {
             on_select(id, window, cx);
@@ -623,8 +699,8 @@ pub fn render_queue_card(
         })
         .drag_over::<DraggedQueueCard>(|style, _, _, _| {
             style
-                .border_color(rgb(0x60a5fa))
-                .bg(rgb(0x282d3a))
+                .border_color(design::ring::DRAG_OVER)
+                .bg(design::surface::CARD_DRAG_OVER)
         })
         .on_drop(move |drag: &DraggedQueueCard, window, cx| {
             if drag.id != id {
@@ -633,18 +709,20 @@ pub fn render_queue_card(
         })
         .flex()
         .items_center()
-        .gap_3()
+        .gap_4()
         .child(
-            // Thumbnail box (16:9 studio proportion)
+            // Thumbnail box (SwiftUI 16:9 proportion with 4 corner circular icon overlays)
             div()
-                .w(px(120.0))
-                .h(px(68.0))
+                .relative()
+                .w(px(210.0))
+                .h(px(118.0))
                 .flex_shrink_0()
-                .rounded(px(6.0))
+                .rounded(design::radius::LG)
                 .overflow_hidden()
-                .bg(rgb(0x111216))
-                .border_1()
-                .border_color(rgba(0xffffff14))
+                .bg(design::surface::WELL)
+                .border(design::HAIRLINE)
+                .border_color(design::ring::SUBTLE)
+                .shadow(design::shadow::well_inset())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -652,337 +730,601 @@ pub fn render_queue_card(
                     el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
                 })
                 .when(!item.metadata_loaded, |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("..."),
-                    )
-                }),
+                    el.child(icon(AmcIcon::FilmStack, 26.0, design::c_rgb(0x52525b)))
+                })
+                // Top-left: Mute audio toggle circle
+                .child(
+                    div()
+                        .id(SharedString::from(format!("q-mute-{id}")))
+                        .absolute()
+                        .top(px(6.0))
+                        .left(px(6.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(design::radius::PILL)
+                        .bg(if is_muted {
+                            design::c_rgba(0x7f1d1dd9)
+                        } else {
+                            design::surface::MEDIA_OVERLAY
+                        })
+                        .border(design::HAIRLINE)
+                        .border_color(if is_muted {
+                            design::ring::DANGER
+                        } else {
+                            design::ring::DEFAULT
+                        })
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle_mute(id, window, cx);
+                        })
+                        .child(icon(
+                            if is_muted {
+                                AmcIcon::VolumeOff
+                            } else {
+                                AmcIcon::VolumeOn
+                            },
+                            13.0,
+                            if is_muted {
+                                rgb(0xfca5a5)
+                            } else {
+                                rgb(0xd4d4d8)
+                            },
+                        )),
+                )
+                // Top-right: Reset / status icon circle
+                .child(
+                    div()
+                        .id(SharedString::from(format!("q-reset-corner-{id}")))
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(design::radius::PILL)
+                        .bg(design::surface::MEDIA_OVERLAY)
+                        .border(design::HAIRLINE)
+                        .border_color(if item.status.is_terminal() {
+                            design::ring::SELECTED
+                        } else {
+                            design::ring::DEFAULT
+                        })
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_reset(id, window, cx);
+                        })
+                        .child(icon(
+                            AmcIcon::ResetCircle,
+                            13.0,
+                            if item.status.is_terminal() {
+                                rgb(0x60a5fa)
+                            } else {
+                                rgb(0xd4d4d8)
+                            },
+                        )),
+                )
+                // Bottom-left: Trim / Preview scissors circle
+                .child(
+                    div()
+                        .id(SharedString::from(format!("q-trim-corner-{id}")))
+                        .absolute()
+                        .bottom(px(6.0))
+                        .left(px(6.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(design::radius::PILL)
+                        .bg(design::surface::MEDIA_OVERLAY)
+                        .border(design::HAIRLINE)
+                        .border_color(if has_trim_or_crop {
+                            design::chip::AMBER.border
+                        } else {
+                            design::ring::DEFAULT
+                        })
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_preview_thumb(id, window, cx);
+                        })
+                        .child(icon(
+                            AmcIcon::Scissors,
+                            13.0,
+                            if has_trim_or_crop {
+                                rgb(0xfbbf24)
+                            } else {
+                                rgb(0xe4e4e7)
+                            },
+                        )),
+                )
+                // Bottom-right: Metadata Info circle
+                .child(
+                    div()
+                        .id(SharedString::from(format!("q-info-corner-{id}")))
+                        .absolute()
+                        .bottom(px(6.0))
+                        .right(px(6.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(design::radius::PILL)
+                        .bg(design::surface::MEDIA_OVERLAY)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::DEFAULT)
+                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_metadata(id, window, cx);
+                        })
+                        .child(icon(AmcIcon::Info, 13.0, rgb(0xe4e4e7))),
+                ),
         )
         .child(
-            // Right content stack (matches Swift VideoFileCellView 3-row layout)
+            // Right content stack (matches SwiftUI VideoFileCellView 4-row layout)
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .child(
-                    // Row 1: source -> output + status pill
+                    // Row 1: Bold Source → Output filename
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_1p5()
+                        .min_w_0()
+                        .overflow_hidden()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .truncate()
-                                        .child(source_name),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("→"),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(0x93c5fd))
-                                        .truncate()
-                                        .child(out_name),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_1()
-                                .when_some(preset_override_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x06b6d433))
-                                            .text_xs()
-                                            .text_color(rgb(0x67e8f9))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(trim_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0xf59e0b33))
-                                            .text_xs()
-                                            .text_color(rgb(0xfcd34d))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(crop_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0xa855f733))
-                                            .text_xs()
-                                            .text_color(rgb(0xd8b4fe))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(adj_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x10b98133))
-                                            .text_xs()
-                                            .text_color(rgb(0x6ee7b7))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(comment_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x64748b33))
-                                            .text_xs()
-                                            .text_color(rgb(0xcbd5e1))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(date_tag_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x0284c733))
-                                            .text_xs()
-                                            .text_color(rgb(0x7dd3fc))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(audio_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x10b98133))
-                                            .text_xs()
-                                            .text_color(rgb(0x6ee7b7))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(loudness_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0xec489933))
-                                            .text_xs()
-                                            .text_color(rgb(0xf9a8d4))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(sub_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x3b82f633))
-                                            .text_xs()
-                                            .text_color(rgb(0x93c5fd))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(meta_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x14b8a633))
-                                            .text_xs()
-                                            .text_color(rgb(0x5eead4))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(seq_badge, |el, label| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(0x6366f133))
-                                            .text_xs()
-                                            .text_color(rgb(0xa5b4fc))
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(analytics_followup_badge, |el, (bg, fg, label)| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(bg)
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(subtitle_followup_badge, |el, (bg, fg, label)| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(bg)
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .child(label),
-                                    )
-                                })
-                                .when_some(upload_followup_badge, |el, (bg, fg, label)| {
-                                    el.child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(bg)
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .child(label),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded(px(999.0))
-                                        .bg(badge_bg)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(badge_fg)
-                                        .child(item.status.label()),
-                                ),
-                        ),
-                )
-                .child(
-                    // Row 2: progress bar + speed/ETA caption
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(
-                                    Progress::new(SharedString::from(format!("prog-{id}")))
-                                        .value(progress_pct),
-                                ),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(source_name),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(if item.status == ConversionStatus::Failed {
-                                    Hsla::from(rgb(0xfca5a5))
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .max_w(px(240.0))
+                                .text_color(theme.muted_foreground)
+                                .flex_shrink_0()
+                                .child("→"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
                                 .truncate()
-                                .child(progress_caption),
+                                .child(out_name),
                         ),
                 )
                 .child(
-                    // Row 3: media info + row actions
+                    // Row 2: Outlined Status Pill + Active Override Chips
                     div()
+                        .w_full()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .flex_wrap()
+                        .gap_1p5()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(design::radius::PILL)
+                                .bg(badge_bg)
+                                .border(design::HAIRLINE)
+                                .border_color(badge_border)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(icon(status_pill_icon, 11.0, badge_fg))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(badge_fg)
+                                        .child(status_pill_text),
+                                ),
+                        )
+                        .when_some(preset_override_badge, |el, label| {
+                            el.child(chip_pill(design::chip::CYAN, label))
+                        })
+                        .when_some(trim_badge, |el, label| {
+                            el.child(chip_pill(design::chip::AMBER, label))
+                        })
+                        .when_some(crop_badge, |el, label| {
+                            el.child(chip_pill(design::chip::PURPLE, label))
+                        })
+                        .when_some(adj_badge, |el, label| {
+                            el.child(chip_pill(design::chip::EMERALD, label))
+                        })
+                        .when_some(comment_badge, |el, label| {
+                            el.child(chip_pill(design::chip::NEUTRAL, label))
+                        })
+                        .when_some(date_tag_badge, |el, label| {
+                            el.child(chip_pill(design::chip::SKY, label))
+                        })
+                        .when_some(audio_badge, |el, label| {
+                            el.child(chip_pill(design::chip::EMERALD, label))
+                        })
+                        .when_some(loudness_badge, |el, label| {
+                            el.child(chip_pill(design::chip::PINK, label))
+                        })
+                        .when_some(sub_badge, |el, label| {
+                            el.child(chip_pill(design::chip::BLUE, label))
+                        })
+                        .when_some(meta_badge, |el, label| {
+                            el.child(chip_pill(design::chip::TEAL, label))
+                        })
+                        .when_some(seq_badge, |el, label| {
+                            el.child(chip_pill(design::chip::INDIGO, label))
+                        })
+                        .when_some(analytics_followup_badge, |el, (tint, label)| {
+                            el.child(chip_pill(tint, label))
+                        })
+                        .when_some(subtitle_followup_badge, |el, (tint, label)| {
+                            el.child(chip_pill(tint, label))
+                        })
+                        .when_some(upload_followup_badge, |el, (tint, label)| {
+                            el.child(chip_pill(tint, label))
+                        }),
+                )
+                .child(
+                    // Row 3: Compact media info line (+ progress bar when actively encoding or errored)
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
                                 .child(info_line),
                         )
+                        .when(show_progress_row, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(item.status == ConversionStatus::Converting, |row| {
+                                        row.child(
+                                            div().flex_1().child(
+                                                Progress::new(SharedString::from(format!(
+                                                    "prog-{id}"
+                                                )))
+                                                .value(progress_pct),
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if item.status == ConversionStatus::Failed {
+                                                Hsla::from(rgb(0xfca5a5))
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .truncate()
+                                            .child(progress_caption),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    // Row 4: SwiftUI Icon Action Bar
+                    div()
+                        .w_full()
+                        .pt(px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new(SharedString::from(format!("preview-{id}")))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Preview")
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                // Green Play / Preview (or Stop while converting)
+                                .child(if item.status == ConversionStatus::Converting {
+                                    div()
+                                        .id(SharedString::from(format!("cancel-item-{id}")))
+                                        .px_2()
+                                        .py(px(4.0))
+                                        .rounded(design::radius::SM)
+                                        .bg(design::chip::RED.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::chip::RED.border)
+                                        .hover(|s| s.bg(design::c_rgba(0xef444438)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
-                                            on_preview(id, window, cx);
-                                        }),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("info-{id}")))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Info")
+                                            on_cancel_item(id, window, cx);
+                                        })
+                                        .child(icon(AmcIcon::StopCircle, 14.0, rgb(0xf87171)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0xfca5a5))
+                                                .child("Stop"),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .id(SharedString::from(format!("preview-{id}")))
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(design::radius::SM)
+                                        .hover(|s| s.bg(design::surface::CAPSULE))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
-                                            on_metadata(id, window, cx);
-                                        }),
+                                            on_preview_bar(id, window, cx);
+                                        })
+                                        .child(icon(AmcIcon::PlaySolid, 15.0, rgb(0x4ade80)))
+                                        .into_any_element()
+                                })
+                                // Audio Track Routing sliders
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("audio-route-{id}")))
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(design::radius::SM)
+                                        .hover(|s| s.bg(design::surface::CAPSULE))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_audio_routing(id, window, cx);
+                                        })
+                                        .child(icon(
+                                            AmcIcon::Sliders,
+                                            15.0,
+                                            if has_audio_override {
+                                                rgb(0x60a5fa)
+                                            } else {
+                                                rgb(0xa1a1aa)
+                                            },
+                                        )),
                                 )
+                                .child(v_sep())
+                                // Subtitles / Transcribe
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("transcribe-btn-{id}")))
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(design::radius::SM)
+                                        .hover(|s| s.bg(design::surface::CAPSULE))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_transcribe(id, window, cx);
+                                        })
+                                        .child(icon(
+                                            AmcIcon::Subtitles,
+                                            15.0,
+                                            if has_sub_badge || item.auto_transcribe {
+                                                rgb(0xc084fc)
+                                            } else {
+                                                rgb(0xa1a1aa)
+                                            },
+                                        )),
+                                )
+                                // Analytics
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("analytics-btn-{id}")))
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(design::radius::SM)
+                                        .hover(|s| s.bg(design::surface::CAPSULE))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_analytics(id, window, cx);
+                                        })
+                                        .child(icon(
+                                            AmcIcon::BarChart,
+                                            15.0,
+                                            if item.auto_analytics {
+                                                rgb(0x38bdf8)
+                                            } else {
+                                                rgb(0xa1a1aa)
+                                            },
+                                        )),
+                                )
+                                // Cloud Upload
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("upload-btn-{id}")))
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(design::radius::SM)
+                                        .hover(|s| s.bg(design::surface::CAPSULE))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_upload(id, window, cx);
+                                        })
+                                        .child(icon(
+                                            AmcIcon::CloudUpload,
+                                            15.0,
+                                            if item.auto_upload {
+                                                rgb(0x22d3ee)
+                                            } else {
+                                                rgb(0xa1a1aa)
+                                            },
+                                        )),
+                                )
+                                .child(v_sep())
+                                // Date Tag toggle
                                 .when(show_date_tag_button, |el| {
-                                    let date_on = item.include_date_tag;
                                     el.child(
-                                        Button::new(SharedString::from(format!("date-tag-{id}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label(if date_on { "Date ✓" } else { "Date" })
+                                        div()
+                                            .id(SharedString::from(format!("date-tag-{id}")))
+                                            .w(px(28.0))
+                                            .h(px(26.0))
+                                            .rounded(design::radius::SM)
+                                            .bg(if item.include_date_tag {
+                                                design::chip::SKY.bg
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .hover(|s| s.bg(design::surface::CAPSULE))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 on_toggle_date_tag(id, window, cx);
-                                            }),
+                                            })
+                                            .child(icon(
+                                                AmcIcon::CalendarTag,
+                                                15.0,
+                                                if item.include_date_tag {
+                                                    rgb(0x7dd3fc)
+                                                } else {
+                                                    rgb(0xa1a1aa)
+                                                },
+                                            )),
                                     )
                                 })
+                                // Comment / Clip Inspector Sheet
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("clip-inspector-{id}")))
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(design::radius::SM)
+                                        .bg(if has_comment_or_overrides {
+                                            design::chip::BLUE.bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(design::surface::CAPSULE))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_inspector(id, window, cx);
+                                        })
+                                        .child(icon(
+                                            AmcIcon::Comment,
+                                            15.0,
+                                            if has_comment_or_overrides {
+                                                rgb(0x93c5fd)
+                                            } else {
+                                                rgb(0xa1a1aa)
+                                            },
+                                        )),
+                                )
+                                // Completed output utilities (Drag File, Reveal, Copy, Re-encode)
                                 .when_some(done_output, |el, out_path| {
-                                    el.child(render_draggable_file_chip(
-                                        SharedString::from(format!("drag-out-{id}")),
-                                        out_path,
-                                        chip_out_name.clone(),
-                                        chip_thumb.clone(),
-                                    ))
-                                    .child(
-                                        Button::new(SharedString::from(format!("reencode-{id}")))
+                                    el.child(v_sep())
+                                        .child(render_draggable_file_chip(
+                                            SharedString::from(format!("drag-out-{id}")),
+                                            out_path,
+                                            chip_out_name.clone(),
+                                            chip_thumb.clone(),
+                                        ))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "reveal-{id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reveal")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_reveal(id, window, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "copy-path-{id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Copy")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_copy_path(id, window, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "reencode-{id}"
+                                            )))
                                             .ghost()
                                             .xsmall()
                                             .label("Re-encode")
@@ -990,65 +1332,39 @@ pub fn render_queue_card(
                                                 cx.stop_propagation();
                                                 on_reencode_output(id, window, cx);
                                             }),
-                                    )
+                                        )
+                                }),
+                        )
+                        // Far-right vertical divider + red circular Remove button
+                        .when(item.status != ConversionStatus::Converting, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(v_sep())
                                     .child(
-                                        Button::new(SharedString::from(format!("copy-path-{id}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Copy Path")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_copy_path(id, window, cx);
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("reveal-{id}")))
-                                            .outline()
-                                            .xsmall()
-                                            .label("Open Folder")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_reveal(id, window, cx);
-                                            }),
-                                    )
-                                })
-                                .when(item.status == ConversionStatus::Converting, |el| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!("cancel-item-{id}")))
-                                            .outline()
-                                            .xsmall()
-                                            .label("Cancel Item")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_cancel_item(id, window, cx);
-                                            }),
-                                    )
-                                })
-                                .when(item.status.is_terminal(), |el| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!("reset-{id}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Reset")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_reset(id, window, cx);
-                                            }),
-                                    )
-                                })
-                                .when(item.status != ConversionStatus::Converting, |el| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!("remove-{id}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Remove")
+                                        div()
+                                            .id(SharedString::from(format!("remove-{id}")))
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(design::radius::PILL)
+                                            .hover(|s| s.bg(design::chip::RED.bg))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 on_remove(id, window, cx);
-                                            }),
-                                    )
-                                }),
-                        ),
+                                            })
+                                            .child(icon(AmcIcon::RemoveCircle, 16.0, rgb(0xef4444))),
+                                    ),
+                            )
+                        }),
                 ),
         )
 }
