@@ -1,3 +1,4 @@
+use crate::design;
 use crate::mpv_preview::mpv_frame_to_render_image;
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
@@ -59,11 +60,11 @@ impl Render for TimelineClipGhost {
         div()
             .px_3()
             .py_1()
-            .rounded(px(6.0))
-            .bg(rgb(0x2563eb))
-            .border_1()
-            .border_color(rgb(0x93c5fd))
-            .shadow_md()
+            .rounded(design::radius::SM)
+            .bg(design::surface::POPOVER)
+            .border(design::HAIRLINE)
+            .border_color(design::ring::SELECTED)
+            .shadow(design::shadow::popover())
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(0xffffff))
@@ -1162,7 +1163,6 @@ impl Render for MergeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
-        let theme_border = cx.theme().border;
 
         let total_dur = self.total_duration();
         let raw_sum: f64 = StitchingTimeline::total_duration(&self.clips).max(0.01);
@@ -1207,7 +1207,7 @@ impl Render for MergeView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
             .flex_col()
-            .bg(rgb(0x111216))
+            .bg(design::surface::CANVAS)
             .text_color(theme_fg)
             // ── TOP BAR ───────────────────────────────────────────────────────
             .child(
@@ -1215,9 +1215,10 @@ impl Render for MergeView {
                     .w_full()
                     .px_5()
                     .py_3()
-                    .bg(rgb(0x181a20))
-                    .border_b_1()
-                    .border_color(theme_border)
+                    .bg(design::surface::CHROME)
+                    .border_b(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::bar_bottom())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1387,9 +1388,9 @@ impl Render for MergeView {
                             .w_full()
                             .px_5()
                             .py_2()
-                            .bg(rgba(0xd9770626))
-                            .border_b_1()
-                            .border_color(rgba(0xd9770655))
+                            .bg(design::banner::WARNING.bg)
+                            .border_b(design::HAIRLINE)
+                            .border_color(design::banner::WARNING.border)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1423,9 +1424,9 @@ impl Render for MergeView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgba(0xca8a0428))
-                        .border_b_1()
-                        .border_color(rgba(0xca8a0455))
+                        .bg(design::banner::WARNING.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::WARNING.border)
                         .text_xs()
                         .text_color(rgb(0xfde047))
                         .child(msg),
@@ -1447,9 +1448,9 @@ impl Render for MergeView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgba(0x16a34a28))
-                        .border_b_1()
-                        .border_color(rgba(0x16a34a55))
+                        .bg(design::banner::SUCCESS.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::SUCCESS.border)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1522,9 +1523,10 @@ impl Render for MergeView {
                             .w_full()
                             .p_4()
                             .rounded(px(12.0))
-                            .bg(rgb(0x1a1c23))
-                            .border_1()
-                            .border_color(rgba(0xffffff16))
+                            .bg(design::surface::CARD)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::DEFAULT)
+                            .shadow(design::shadow::card())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -1534,9 +1536,10 @@ impl Render for MergeView {
                                     .w_full()
                                     .h(px(260.0))
                                     .rounded(px(8.0))
-                                    .bg(rgb(0x0b0c10))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff14))
+                                    .bg(design::surface::WELL)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
+                                    .shadow(design::shadow::well_inset())
                                     .overflow_hidden()
                                     .flex()
                                     .items_center()
@@ -1867,9 +1870,10 @@ impl Render for MergeView {
                                             .w_full()
                                             .overflow_x_scroll()
                                             .rounded(px(8.0))
-                                            .bg(rgb(0x111216))
-                                            .border_1()
-                                            .border_color(rgba(0xffffff18))
+                                            .bg(design::surface::WELL)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                            .shadow(design::shadow::well_inset())
                                             .child(
                                                 div()
                                                     .id("tl-track-surface")
@@ -2015,9 +2019,10 @@ impl Render for MergeView {
                             .w_full()
                             .p_4()
                             .rounded(px(12.0))
-                            .bg(rgb(0x1a1c23))
-                            .border_1()
-                            .border_color(rgba(0xffffff16))
+                            .bg(design::surface::CARD)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::DEFAULT)
+                            .shadow(design::shadow::card())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -2087,9 +2092,9 @@ impl Render for MergeView {
                                         div()
                                             .p_2()
                                             .rounded(px(6.0))
-                                            .bg(rgba(0xd9770618))
-                                            .border_1()
-                                            .border_color(rgba(0xd9770655))
+                                            .bg(design::banner::WARNING.bg)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::banner::WARNING.border)
                                             .flex()
                                             .flex_col()
                                             .gap_1()
@@ -2253,8 +2258,8 @@ impl Render for MergeView {
                                     .items_center()
                                     .gap_3()
                                     .pt_2()
-                                    .border_t_1()
-                                    .border_color(rgba(0xffffff12))
+                                    .border_t(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
                                     .child(
                                         div()
                                             .w(px(90.0))
@@ -2374,13 +2379,22 @@ impl Render for MergeView {
                                     .w_full()
                                     .px_3()
                                     .py_2()
-                                    .rounded(px(8.0))
-                                    .bg(if is_sel { rgb(0x252a38) } else { rgb(0x1a1c23) })
-                                    .border_1()
-                                    .border_color(if is_sel {
-                                        rgb(0x60a5fa)
+                                    .rounded(design::radius::MD)
+                                    .bg(if is_sel {
+                                        design::surface::CARD_SELECTED
                                     } else {
-                                        rgb(0x262934)
+                                        design::surface::CARD
+                                    })
+                                    .border(design::HAIRLINE)
+                                    .border_color(if is_sel {
+                                        design::ring::SELECTED
+                                    } else {
+                                        design::ring::DEFAULT
+                                    })
+                                    .shadow(if is_sel {
+                                        design::shadow::card_selected()
+                                    } else {
+                                        design::shadow::card()
                                     })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {

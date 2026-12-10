@@ -1,3 +1,4 @@
+use crate::design;
 use amc_core::{
     CameraCardKind, CardClipEntry, CardGroupingMode, ExportPreset, MergeClip, MergeCompatibility,
     MergeMode, TrimPlan, format_duration, propose_card_groups,
@@ -509,7 +510,6 @@ impl Render for CameraCardImportView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
-        let theme_border = cx.theme().border;
 
         let master_name = self.resolved_master_name(cx);
         let groups = propose_card_groups(&self.entries, self.grouping_mode, &master_name);
@@ -528,7 +528,7 @@ impl Render for CameraCardImportView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x111216))
+            .bg(design::surface::CANVAS)
             .text_color(theme_fg)
             // ── TOP BAR ───────────────────────────────────────────────────────
             .child(
@@ -536,9 +536,10 @@ impl Render for CameraCardImportView {
                     .w_full()
                     .px_5()
                     .py_3()
-                    .bg(rgb(0x181a20))
-                    .border_b_1()
-                    .border_color(theme_border)
+                    .bg(design::surface::CHROME)
+                    .border_b(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::bar_bottom())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -564,10 +565,12 @@ impl Render for CameraCardImportView {
                                             div()
                                                 .px_2()
                                                 .py(px(2.0))
-                                                .rounded(px(999.0))
-                                                .bg(rgba(0x3b82f633))
+                                                .rounded(design::radius::PILL)
+                                                .bg(design::chip::BLUE.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::chip::BLUE.border)
                                                 .text_xs()
-                                                .text_color(rgb(0x93c5fd))
+                                                .text_color(design::chip::BLUE.fg)
                                                 .child(self.card_kind.label()),
                                         )
                                     }),
@@ -621,9 +624,9 @@ impl Render for CameraCardImportView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgba(0x2563eb22))
-                        .border_b_1()
-                        .border_color(rgba(0x60a5fa44))
+                        .bg(design::banner::INFO.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::INFO.border)
                         .text_xs()
                         .text_color(rgb(0xbfdbfe))
                         .child("ⓘ Removable media detected: editing directly from an SD/CFexpress/P2 card can be slower for long recordings. Copying the card to local storage first is recommended, or continue directly from the card."),
@@ -636,11 +639,11 @@ impl Render for CameraCardImportView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgba(0xca8a0428))
-                        .border_b_1()
-                        .border_color(rgba(0xca8a0455))
+                        .bg(design::banner::WARNING.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::WARNING.border)
                         .text_xs()
-                        .text_color(rgb(0xfde047))
+                        .text_color(design::banner::WARNING.fg)
                         .child(msg),
                 )
             })
@@ -651,9 +654,9 @@ impl Render for CameraCardImportView {
                         .w_full()
                         .px_5()
                         .py_3()
-                        .bg(rgba(0x3b82f622))
-                        .border_b_1()
-                        .border_color(rgba(0x60a5fa44))
+                        .bg(design::banner::INFO.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::INFO.border)
                         .flex()
                         .items_center()
                         .gap_3()
@@ -699,9 +702,10 @@ impl Render for CameraCardImportView {
                                 .w_full()
                                 .py_12()
                                 .rounded(px(14.0))
-                                .bg(rgb(0x1a1c23))
-                                .border_1()
-                                .border_color(rgba(0xffffff18))
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -742,9 +746,10 @@ impl Render for CameraCardImportView {
                                 .w_full()
                                 .p_6()
                                 .rounded(px(12.0))
-                                .bg(rgb(0x1a1c23))
-                                .border_1()
-                                .border_color(rgba(0xffffff16))
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
                                 .text_sm()
                                 .text_color(rgb(0x93c5fd))
                                 .child(format!(
@@ -761,9 +766,10 @@ impl Render for CameraCardImportView {
                                 .w_full()
                                 .p_4()
                                 .rounded(px(12.0))
-                                .bg(rgb(0x1a1c23))
-                                .border_1()
-                                .border_color(rgba(0xffffff16))
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
                                 .flex()
                                 .flex_col()
                                 .gap_3()
@@ -866,8 +872,8 @@ impl Render for CameraCardImportView {
                                         .items_center()
                                         .justify_between()
                                         .pt_2()
-                                        .border_t_1()
-                                        .border_color(rgba(0xffffff14))
+                                        .border_t(design::HAIRLINE)
+                                        .border_color(design::ring::SUBTLE)
                                         .child(
                                             div()
                                                 .text_xs()
@@ -953,9 +959,10 @@ impl Render for CameraCardImportView {
                                 .w_full()
                                 .p_4()
                                 .rounded(px(12.0))
-                                .bg(rgb(0x1a1c23))
-                                .border_1()
-                                .border_color(rgba(0xffffff16))
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -1038,9 +1045,9 @@ impl Render for CameraCardImportView {
                                         .px_3()
                                         .py_2()
                                         .rounded(px(7.0))
-                                        .bg(rgb(0x14161c))
-                                        .border_1()
-                                        .border_color(rgba(0xffffff10))
+                                        .bg(design::surface::SUBSURFACE)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::SUBTLE)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.toggle_entry(eid, cx);
@@ -1092,9 +1099,9 @@ impl Render for CameraCardImportView {
                                     .w_full()
                                     .p_4()
                                     .rounded(px(12.0))
-                                    .bg(rgb(0x16181f))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff10))
+                                    .bg(design::surface::SUBSURFACE)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
                                     .flex()
                                     .flex_col()
                                     .gap_2()
@@ -1113,7 +1120,7 @@ impl Render for CameraCardImportView {
                                             .px_3()
                                             .py_2()
                                             .rounded(px(7.0))
-                                            .bg(rgb(0x121318))
+                                            .bg(design::surface::PANEL)
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_entry(eid, cx);

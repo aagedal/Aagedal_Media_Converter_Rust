@@ -1,4 +1,5 @@
 use crate::mpv_preview::png_bytes_to_render_image;
+use crate::design;
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
     CaptureAudioDevice, CaptureBackend, CaptureDisplay, CaptureFrameRate, CapturePreset,
@@ -667,7 +668,6 @@ impl Render for CaptureView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
-        let theme_border = cx.theme().border;
 
         let backends = self.caps.available_backends();
         let output_dir_str = self.resolved_output_dir().display().to_string();
@@ -685,7 +685,7 @@ impl Render for CaptureView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x111216))
+            .bg(design::surface::CANVAS)
             .text_color(theme_fg)
             // ── TOP BAR ───────────────────────────────────────────────────────
             .child(
@@ -693,9 +693,10 @@ impl Render for CaptureView {
                     .w_full()
                     .px_5()
                     .py_3()
-                    .bg(rgb(0x181a20))
-                    .border_b_1()
-                    .border_color(theme_border)
+                    .bg(design::surface::CHROME)
+                    .border_b(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::bar_bottom())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -717,25 +718,22 @@ impl Render for CaptureView {
                                             .child("Screen Capture"),
                                     )
                                     .child({
-                                        let (bg, fg, label) = match self.selected_backend {
-                                            Some(b) => (
-                                                rgba(0x16a34a33),
-                                                rgb(0x86efac),
-                                                b.label().to_string(),
-                                            ),
+                                        let (tint, label) = match self.selected_backend {
+                                            Some(b) => (design::chip::GREEN, b.label().to_string()),
                                             None => (
-                                                rgba(0xdc262633),
-                                                rgb(0xfca5a5),
+                                                design::chip::RED,
                                                 "No capture backend found".to_string(),
                                             ),
                                         };
                                         div()
                                             .px_2()
                                             .py(px(2.0))
-                                            .rounded(px(999.0))
-                                            .bg(bg)
+                                            .rounded(design::radius::PILL)
+                                            .bg(tint.bg)
+                                            .border(design::HAIRLINE)
+                                            .border_color(tint.border)
                                             .text_xs()
-                                            .text_color(fg)
+                                            .text_color(tint.fg)
                                             .child(label)
                                     }),
                             )
@@ -789,11 +787,11 @@ impl Render for CaptureView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgba(0xca8a0428))
-                        .border_b_1()
-                        .border_color(rgba(0xca8a0455))
+                        .bg(design::banner::WARNING.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::WARNING.border)
                         .text_xs()
-                        .text_color(rgb(0xfde047))
+                        .text_color(design::banner::WARNING.fg)
                         .child(msg),
                 )
             })
@@ -813,14 +811,15 @@ impl Render for CaptureView {
                         div()
                             .w_full()
                             .p_4()
-                            .rounded(px(12.0))
-                            .bg(rgb(0x1a1c23))
-                            .border_1()
+                            .rounded(design::radius::XL)
+                            .bg(design::surface::CARD)
+                            .border(design::HAIRLINE)
                             .border_color(if self.is_recording {
-                                rgba(0xef4444aa)
+                                design::ring::DANGER
                             } else {
-                                rgba(0xffffff16)
+                                design::ring::DEFAULT
                             })
+                            .shadow(design::shadow::card())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -829,10 +828,11 @@ impl Render for CaptureView {
                                 div()
                                     .w_full()
                                     .h(px(230.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgb(0x0b0c10))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff14))
+                                    .rounded(design::radius::MD)
+                                    .bg(design::surface::WELL)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
+                                    .shadow(design::shadow::well_inset())
                                     .overflow_hidden()
                                     .relative()
                                     .flex()
@@ -1019,10 +1019,11 @@ impl Render for CaptureView {
                         div()
                             .w_full()
                             .p_4()
-                            .rounded(px(12.0))
-                            .bg(rgb(0x1a1c23))
-                            .border_1()
-                            .border_color(rgba(0xffffff16))
+                            .rounded(design::radius::XL)
+                            .bg(design::surface::CARD)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::DEFAULT)
+                            .shadow(design::shadow::card())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -1446,8 +1447,8 @@ impl Render for CaptureView {
                                     .justify_between()
                                     .gap_3()
                                     .pt_2()
-                                    .border_t_1()
-                                    .border_color(rgba(0xffffff12))
+                                    .border_t(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
                                     .child(
                                         div()
                                             .flex_1()
@@ -1505,10 +1506,11 @@ impl Render for CaptureView {
                         div()
                             .w_full()
                             .p_4()
-                            .rounded(px(12.0))
-                            .bg(rgb(0x1a1c23))
-                            .border_1()
-                            .border_color(rgba(0xffffff16))
+                            .rounded(design::radius::XL)
+                            .bg(design::surface::CARD)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::DEFAULT)
+                            .shadow(design::shadow::card())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -1608,9 +1610,9 @@ impl Render for CaptureView {
                                     .px_3()
                                     .py_2()
                                     .rounded(px(7.0))
-                                    .bg(rgb(0x14161c))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff10))
+                                    .bg(design::surface::SUBSURFACE)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -1643,10 +1645,11 @@ impl Render for CaptureView {
                             div()
                                 .w_full()
                                 .p_4()
-                                .rounded(px(12.0))
-                                .bg(rgb(0x1a1c23))
-                                .border_1()
-                                .border_color(rgba(0xffffff16))
+                                .rounded(design::radius::XL)
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -1688,10 +1691,10 @@ impl Render for CaptureView {
                                         .w_full()
                                         .px_3()
                                         .py_2()
-                                        .rounded(px(8.0))
-                                        .bg(rgb(0x14161c))
-                                        .border_1()
-                                        .border_color(rgba(0xffffff12))
+                                        .rounded(design::radius::MD)
+                                        .bg(design::surface::SUBSURFACE)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::SUBTLE)
                                         .flex()
                                         .items_center()
                                         .justify_between()

@@ -2,10 +2,12 @@ pub mod analytics_view;
 pub mod app_view;
 pub mod camera_card_view;
 pub mod capture_view;
+pub mod design;
 pub mod download_view;
 pub mod fullscreen_player;
 pub mod group_card;
 pub mod history_view;
+pub mod icons;
 pub mod merge_view;
 pub mod metadata_view;
 pub mod mpv_preview;
@@ -20,6 +22,8 @@ use amc_core::ExportPreset;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
+
+gpui_kit::actions!(amc, [Quit]);
 
 /// Reveals a file or directory in the native OS file manager (Finder / Explorer / xdg-open).
 pub(crate) fn reveal_path_on_disk(path: &Path) {
@@ -73,24 +77,40 @@ pub fn launch_app(initial_files: Vec<PathBuf>) {
 
 pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(icons::AmcAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            design::apply_quiet_theme(cx);
 
-            let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
+            cx.on_action(|_: &Quit, cx| {
+                cx.quit();
+            });
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            #[cfg(not(target_os = "macos"))]
+            cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+            cx.set_menus(vec![Menu {
+                name: "Aagedal Media Converter".into(),
+                items: vec![MenuItem::action("Quit Aagedal Media Converter", Quit)],
+                disabled: false,
+            }]);
+
+            let bounds = Bounds::centered(None, size(px(1080.0), px(740.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Aagedal Media Converter 5.0".into()),
-                    ..Default::default()
+                    title: Some("Aagedal Media Converter".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(18.0))),
                 }),
-                window_min_size: Some(size(px(860.0), px(560.0))),
+                window_min_size: Some(size(px(820.0), px(540.0))),
                 ..Default::default()
             };
 
             let cli_opts = launch_opts.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
+                design::apply_quiet_theme(cx);
                 cx.new(|cx| ConverterAppView::new_with_options(cli_opts, window, cx))
             })
             .expect("Failed to open Aagedal Media Converter window");

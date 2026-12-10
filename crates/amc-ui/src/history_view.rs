@@ -1,3 +1,4 @@
+use crate::design;
 use amc_core::{
     DcpValidationReport, DcpValidationSeverity, EncodeHistoryEntry, EncodeHistoryStore,
     EncodeOutcome, ImfPackageSummary, LastSessionSnapshot, format_bytes, format_duration,
@@ -246,9 +247,8 @@ impl HistoryView {
 
     fn render_history_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let entries = self.filtered_entries();
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let card_bg = rgb(0x161922);
+        let card_bg = design::surface::CARD;
 
         div()
             .flex()
@@ -336,8 +336,9 @@ impl HistoryView {
                         .p_6()
                         .rounded(px(8.0))
                         .bg(card_bg)
-                        .border_1()
-                        .border_color(border)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::DEFAULT)
+                        .shadow(design::shadow::card())
                         .text_sm()
                         .text_color(muted)
                         .child("No encode history entries match yet. Completed conversions are recorded automatically."),
@@ -367,8 +368,9 @@ impl HistoryView {
                     .py_2()
                     .rounded(px(8.0))
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::card())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -480,7 +482,7 @@ impl HistoryView {
         let stats = self.store.statistics();
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let card_bg = rgb(0x161922);
+        let card_bg = design::surface::CARD;
 
         let saved = stats.net_bytes_saved();
         let saved_label = if saved >= 0 {
@@ -600,8 +602,9 @@ impl HistoryView {
                     .p_4()
                     .rounded(px(8.0))
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::card())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -661,17 +664,17 @@ impl HistoryView {
     }
 
     fn render_last_session_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let card_bg = rgb(0x161922);
+        let card_bg = design::surface::CARD;
 
         let Some(snap) = self.last_session.clone() else {
             return div()
                 .p_6()
                 .rounded(px(8.0))
                 .bg(card_bg)
-                .border_1()
-                .border_color(border)
+                .border(design::HAIRLINE)
+                .border_color(design::ring::DEFAULT)
+                .shadow(design::shadow::card())
                 .text_sm()
                 .text_color(muted)
                 .child("No saved queue session yet. Adding clips automatically saves your session for one-click restore.")
@@ -690,8 +693,9 @@ impl HistoryView {
                     .p_4()
                     .rounded(px(8.0))
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::card())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -761,8 +765,9 @@ impl HistoryView {
                     .py_2()
                     .rounded(px(6.0))
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::card())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -794,9 +799,8 @@ impl HistoryView {
     }
 
     fn render_package_tools_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let card_bg = rgb(0x161922);
+        let card_bg = design::surface::CARD;
 
         div()
             .flex()
@@ -808,8 +812,9 @@ impl HistoryView {
                     .p_4()
                     .rounded(px(8.0))
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::card())
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -873,9 +878,10 @@ impl HistoryView {
                             div()
                                 .p_3()
                                 .rounded(px(6.0))
-                                .bg(rgb(0x0f1116))
-                                .border_1()
+                                .bg(design::surface::WELL)
+                                .border(design::HAIRLINE)
                                 .border_color(if valid { rgb(0x22c55e) } else { rgb(0xef4444) })
+                                .shadow(design::shadow::well_inset())
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -950,8 +956,9 @@ impl HistoryView {
                     .p_4()
                     .rounded(px(8.0))
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(border)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::card())
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -994,9 +1001,10 @@ impl HistoryView {
                             div()
                                 .p_3()
                                 .rounded(px(6.0))
-                                .bg(rgb(0x0f1116))
-                                .border_1()
-                                .border_color(border)
+                                .bg(design::surface::WELL)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::SUBTLE)
+                                .shadow(design::shadow::well_inset())
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -1049,17 +1057,18 @@ fn stat_card(
     title: &'static str,
     value: String,
     subtitle: String,
-    border: Hsla,
+    _border: Hsla,
     muted: Hsla,
 ) -> impl IntoElement {
     div()
         .flex_1()
         .min_w(px(210.0))
         .p_4()
-        .rounded(px(8.0))
-        .bg(rgb(0x161922))
-        .border_1()
-        .border_color(border)
+        .rounded(design::radius::LG)
+        .bg(design::surface::CARD)
+        .border(design::HAIRLINE)
+        .border_color(design::ring::DEFAULT)
+        .shadow(design::shadow::card())
         .flex()
         .flex_col()
         .gap_1()
@@ -1076,19 +1085,21 @@ fn stat_card(
 
 impl Render for HistoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
 
         div()
             .size_full()
+            .bg(design::surface::CANVAS)
             .flex()
             .flex_col()
             .child(
                 div()
                     .px_4()
                     .py_3()
-                    .border_b_1()
-                    .border_color(border)
+                    .bg(design::surface::CHROME)
+                    .border_b(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::bar_bottom())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1126,11 +1137,11 @@ impl Render for HistoryView {
                     div()
                         .px_4()
                         .py_2()
-                        .bg(rgba(0x3b82f618))
-                        .border_b_1()
-                        .border_color(border)
+                        .bg(design::banner::INFO.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::INFO.border)
                         .text_xs()
-                        .text_color(rgb(0x93c5fd))
+                        .text_color(design::banner::INFO.fg)
                         .child(msg),
                 )
             })

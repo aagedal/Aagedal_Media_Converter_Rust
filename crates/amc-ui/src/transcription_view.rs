@@ -1,3 +1,4 @@
+use crate::design;
 use amc_core::{
     BitmapSubtitleTrack, QueueItemId, SpeakerSegment, SubtitleCueBuilder, SubtitleOcrConfig,
     SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript, TranscriptSegment, TrimPlan,
@@ -998,7 +999,6 @@ impl Render for TranscriptionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
-        let theme_border = cx.theme().border;
 
         let active_path = self.active_file();
         let active_name = active_path
@@ -1042,7 +1042,7 @@ impl Render for TranscriptionView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x111216))
+            .bg(design::surface::CANVAS)
             .text_color(theme_fg)
             // Top bar
             .child(
@@ -1050,9 +1050,10 @@ impl Render for TranscriptionView {
                     .w_full()
                     .px_5()
                     .py_3()
-                    .bg(rgb(0x181a20))
-                    .border_b_1()
-                    .border_color(theme_border)
+                    .bg(design::surface::CHROME)
+                    .border_b(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .shadow(design::shadow::bar_bottom())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1158,9 +1159,9 @@ impl Render for TranscriptionView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgb(0x15171d))
-                        .border_b_1()
-                        .border_color(theme_border)
+                        .bg(design::surface::PANEL)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::ring::SUBTLE)
                         .flex()
                         .items_center()
                         .flex_wrap()
@@ -1200,11 +1201,11 @@ impl Render for TranscriptionView {
                         .w_full()
                         .px_5()
                         .py_2()
-                        .bg(rgba(0xca8a0428))
-                        .border_b_1()
-                        .border_color(rgba(0xca8a0455))
+                        .bg(design::banner::WARNING.bg)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::banner::WARNING.border)
                         .text_xs()
-                        .text_color(rgb(0xfde047))
+                        .text_color(design::banner::WARNING.fg)
                         .child(msg),
                 )
             })
@@ -1233,10 +1234,11 @@ impl Render for TranscriptionView {
                             div()
                                 .w_full()
                                 .p_4()
-                                .rounded(px(12.0))
-                                .bg(rgb(0x1a1c23))
-                                .border_1()
-                                .border_color(rgba(0xffffff16))
+                                .rounded(design::radius::XL)
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
                                 .flex()
                                 .flex_col()
                                 .gap_3()
@@ -1399,10 +1401,11 @@ impl Render for TranscriptionView {
                         div()
                             .w_full()
                             .p_4()
-                            .rounded(px(12.0))
-                            .bg(rgb(0x1a1c23))
-                            .border_1()
-                            .border_color(rgba(0xffffff16))
+                            .rounded(design::radius::XL)
+                            .bg(design::surface::CARD)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::DEFAULT)
+                            .shadow(design::shadow::card())
                             .flex()
                             .flex_col()
                             .gap_3()
@@ -1693,8 +1696,8 @@ impl Render for TranscriptionView {
                                     .justify_between()
                                     .gap_3()
                                     .pt_2()
-                                    .border_t_1()
-                                    .border_color(rgba(0xffffff12))
+                                    .border_t(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
                                     .child(
                                         div()
                                             .flex()
@@ -1865,10 +1868,11 @@ impl Render for TranscriptionView {
                             div()
                                 .w_full()
                                 .p_4()
-                                .rounded(px(12.0))
-                                .bg(rgb(0x1a1c23))
-                                .border_1()
-                                .border_color(rgba(0xffffff16))
+                                .rounded(design::radius::XL)
+                                .bg(design::surface::CARD)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .shadow(design::shadow::card())
                                 .flex()
                                 .flex_col()
                                 .gap_3()
@@ -2055,7 +2059,7 @@ impl Render for TranscriptionView {
                                                 .px_3()
                                                 .py(px(5.0))
                                                 .rounded(px(6.0))
-                                                .bg(rgb(0x14161b))
+                                                .bg(design::surface::SUBSURFACE)
                                                 .flex()
                                                 .items_start()
                                                 .gap_3()
