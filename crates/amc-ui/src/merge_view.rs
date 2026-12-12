@@ -1,5 +1,7 @@
 use crate::design;
-use crate::mpv_preview::mpv_frame_to_render_image;
+use crate::mpv_preview::{
+    TimecodeDisplayMode, mpv_frame_to_render_image, png_bytes_to_render_image,
+};
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
     EncodingGroupId, ExportPreset, MergeClip, MergeCompatibility, MergeMode, MergePlan,
@@ -8,8 +10,8 @@ use amc_core::{
     check_stream_copy_compatibility, format_duration, format_timecode,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, MergeError, MpvPlayer, probe_file, run_conformance_merge,
-    run_merge_with_bmx,
+    CancelFlag, MediaBinaries, MergeError, MpvPlayer, extract_filmstrip_png, extract_waveform_png,
+    probe_file, run_conformance_merge, run_merge_with_bmx,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -18,6 +20,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +94,52 @@ const SEGMENT_COLORS: &[u32] = &[
     0x3b82f6cc, 0x8b5cf6cc, 0x10b981cc, 0xf59e0bcc, 0xec4899cc, 0x06b6d4cc,
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackVisualStyle {
+    StripAndWave,
+    Strip,
+    Wave,
+    Color,
+}
+
+impl TrackVisualStyle {
+    fn next(self) -> Self {
+        match self {
+            Self::StripAndWave => Self::Strip,
+            Self::Strip => Self::Wave,
+            Self::Wave => Self::Color,
+            Self::Color => Self::StripAndWave,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::StripAndWave => "Strip+Wave",
+            Self::Strip => "Strip",
+            Self::Wave => "Wave",
+            Self::Color => "Color",
+        }
+    }
+}
+
+fn normalized_range(range_in: Option<f64>, range_out: Option<f64>, total: f64) -> Option<(f64, f64)> {
+    let total = total.max(0.0);
+    if total <= 0.05 {
+        return None;
+    }
+    let (a, b) = match (range_in, range_out) {
+        (Some(i), Some(o)) => (i, o),
+        _ => return None,
+    };
+    let start = a.min(b).clamp(0.0, total);
+    let end = a.max(b).clamp(0.0, total);
+    if end - start >= 0.05 {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
 pub struct MergeView {
     focus_handle: FocusHandle,
     binaries: MediaBinaries,
@@ -102,6 +151,12 @@ pub struct MergeView {
     selected_clip_id: Option<QueueItemId>,
     history: TimelineEditHistory,
     markers: Vec<TimelineMarker>,
+    range_in: Option<f64>,
+    range_out: Option<f64>,
+    track_visuals: TrackVisualStyle,
+    clip_filmstrips: HashMap<PathBuf, Arc<RenderImage>>,
+    clip_waveforms: HashMap<PathBuf, Arc<RenderImage>>,
+    visuals_requested: HashSet<PathBuf>,
 
     // Live mpv sequence preview state
     player: Option<Arc<Mutex<MpvPlayer>>>,
@@ -111,6 +166,8 @@ pub struct MergeView {
     loaded_clip_path: Option<PathBuf>,
     playhead: f64,
     is_playing: bool,
+    loop_enabled: bool,
+    timecode_mode: TimecodeDisplayMode,
     shuttle_speed: f64,
     pending_seek_source_time: Option<f64>,
     timeline_zoom: f32,
@@ -185,6 +242,12 @@ impl MergeView {
             selected_clip_id: None,
             history: TimelineEditHistory::new(40),
             markers: Vec::new(),
+            range_in: None,
+            range_out: None,
+            track_visuals: TrackVisualStyle::StripAndWave,
+            clip_filmstrips: HashMap::new(),
+            clip_waveforms: HashMap::new(),
+            visuals_requested: HashSet::new(),
             player,
             player_error,
             current_frame: None,
@@ -192,6 +255,8 @@ impl MergeView {
             loaded_clip_path: None,
             playhead: 0.0,
             is_playing: false,
+            loop_enabled: false,
+            timecode_mode: TimecodeDisplayMode::Smpte,
             shuttle_speed: 1.0,
             pending_seek_source_time: None,
             timeline_zoom: 1.0,
@@ -250,6 +315,8 @@ impl MergeView {
         self.editing_group_id = None;
         self.history.clear();
         self.markers.clear();
+        self.range_in = None;
+        self.range_out = None;
         self.clips = clips;
         self.selected_clip_id = self.clips.first().map(|c| c.id);
         self.playhead = 0.0;
@@ -267,10 +334,73 @@ impl MergeView {
         } else {
             self.mode = MergeMode::Reencode;
         }
+        self.schedule_clip_visuals(cx);
         if !self.clips.is_empty() {
             self.seek_sequence(0.0, false, cx);
         }
         cx.notify();
+    }
+
+    fn schedule_clip_visuals(&mut self, cx: &mut Context<Self>) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            return;
+        };
+        let to_load: Vec<(PathBuf, Option<f64>, bool)> = self
+            .clips
+            .iter()
+            .filter_map(|c| {
+                if self.visuals_requested.insert(c.path.clone()) {
+                    Some((c.path.clone(), c.source_duration.filter(|&d| d > 0.0), c.has_audio))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (path, duration, has_audio) in to_load {
+            let ff_strip = ffmpeg.clone();
+            let path_strip_bg = path.clone();
+            let path_strip_key = path.clone();
+            cx.spawn(async move |this, cx| {
+                let strip = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_filmstrip_png(&ff_strip, &path_strip_bg, duration, 6, 80, 45)
+                            .ok()
+                            .and_then(|png| png_bytes_to_render_image(&png))
+                    })
+                    .await;
+                if let Some(img) = strip {
+                    let _ = this.update(cx, |view, cx| {
+                        view.clip_filmstrips.insert(path_strip_key, img);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+
+            if has_audio {
+                let ff_wave = ffmpeg.clone();
+                let path_wave_bg = path.clone();
+                let path_wave_key = path;
+                cx.spawn(async move |this, cx| {
+                    let wave = cx
+                        .background_executor()
+                        .spawn(async move {
+                            extract_waveform_png(&ff_wave, &path_wave_bg, 360, 44)
+                                .ok()
+                                .and_then(|png| png_bytes_to_render_image(&png))
+                        })
+                        .await;
+                    if let Some(img) = wave {
+                        let _ = this.update(cx, |view, cx| {
+                            view.clip_waveforms.insert(path_wave_key, img);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
     }
 
     /// Updates probed metadata in place for any clip matching `path` without resetting timeline edits,
@@ -440,19 +570,33 @@ impl MergeView {
                             changed = true;
                         }
 
-                        // Advance seamlessly across cut boundary at clip trim_end or end of source file
-                        let reached_end = state.position >= clip_end - 0.04
-                            || (state.duration > 0.05 && state.position >= state.duration - 0.04);
-                        if reached_end {
-                            if idx + 1 < view.clips.len() {
-                                let next_offset =
-                                    StitchingTimeline::clip_offset(&view.clips, idx + 1);
-                                view.seek_sequence(next_offset + 0.001, true, cx);
-                                changed = true;
-                            } else {
-                                view.pause_playback(cx);
-                                view.playhead = StitchingTimeline::total_duration(&view.clips);
-                                changed = true;
+                        // Loop within selected range if active and loop_enabled
+                        let total_seq = StitchingTimeline::total_duration(&view.clips);
+                        if view.loop_enabled
+                            && let Some((r_start, r_end)) =
+                                normalized_range(view.range_in, view.range_out, total_seq)
+                            && new_playhead >= r_end - 0.04
+                        {
+                            view.seek_sequence(r_start, true, cx);
+                            changed = true;
+                        } else {
+                            // Advance seamlessly across cut boundary at clip trim_end or end of source file
+                            let reached_end = state.position >= clip_end - 0.04
+                                || (state.duration > 0.05 && state.position >= state.duration - 0.04);
+                            if reached_end {
+                                if idx + 1 < view.clips.len() {
+                                    let next_offset =
+                                        StitchingTimeline::clip_offset(&view.clips, idx + 1);
+                                    view.seek_sequence(next_offset + 0.001, true, cx);
+                                    changed = true;
+                                } else if view.loop_enabled {
+                                    view.seek_sequence(0.0, true, cx);
+                                    changed = true;
+                                } else {
+                                    view.pause_playback(cx);
+                                    view.playhead = total_seq;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -693,6 +837,81 @@ impl MergeView {
         }
     }
 
+    fn set_range_in(&mut self, cx: &mut Context<Self>) {
+        if self.clips.is_empty() {
+            return;
+        }
+        self.range_in = Some(self.playhead);
+        if let Some(out_t) = self.range_out
+            && out_t <= self.playhead + 0.05
+        {
+            self.range_out = None;
+        }
+        self.notice = Some(format!(
+            "Marked Range In at {}",
+            format_timecode(self.playhead, self.sequence_fps())
+        ));
+        cx.notify();
+    }
+
+    fn set_range_out(&mut self, cx: &mut Context<Self>) {
+        if self.clips.is_empty() {
+            return;
+        }
+        self.range_out = Some(self.playhead);
+        if self.range_in.is_none() {
+            self.range_in = Some(0.0);
+        }
+        self.notice = Some(format!(
+            "Marked Range Out at {}",
+            format_timecode(self.playhead, self.sequence_fps())
+        ));
+        cx.notify();
+    }
+
+    fn clear_range(&mut self, cx: &mut Context<Self>) {
+        self.range_in = None;
+        self.range_out = None;
+        cx.notify();
+    }
+
+    fn delete_selected_range(&mut self, cx: &mut Context<Self>) {
+        let total = StitchingTimeline::total_duration(&self.clips);
+        let Some((start, end)) = normalized_range(self.range_in, self.range_out, total) else {
+            self.notice = Some("Mark both Range In ([) and Range Out (]) before deleting a range.".into());
+            cx.notify();
+            return;
+        };
+        let before = self.clips.clone();
+        if StitchingTimeline::delete_sequence_range(&mut self.clips, start, end) {
+            self.history.push_snapshot(&before);
+            self.range_in = None;
+            self.range_out = None;
+            self.loaded_clip_index = None;
+            self.loaded_clip_path = None;
+            let new_total = StitchingTimeline::total_duration(&self.clips);
+            let target = start.min(new_total);
+            self.notice = Some(format!(
+                "Ripple-deleted range {} ({} → {}).",
+                format_duration(end - start),
+                format_timecode(start, self.sequence_fps()),
+                format_timecode(end, self.sequence_fps()),
+            ));
+            if self.clips.is_empty() {
+                self.pause_playback(cx);
+                self.current_frame = None;
+                self.playhead = 0.0;
+                self.selected_clip_id = None;
+                cx.notify();
+            } else {
+                self.seek_sequence(target, false, cx);
+            }
+        } else {
+            self.notice = Some("Selected range could not be deleted.".into());
+            cx.notify();
+        }
+    }
+
     fn add_marker_at_playhead(&mut self, cx: &mut Context<Self>) {
         if self.clips.is_empty() {
             return;
@@ -777,6 +996,7 @@ impl MergeView {
                 let was_empty = view.clips.is_empty();
                 view.history.push_snapshot(&view.clips);
                 view.clips.extend(probed);
+                view.schedule_clip_visuals(cx);
                 if was_empty && !view.clips.is_empty() {
                     view.seek_sequence(0.0, false, cx);
                 }
@@ -1128,10 +1348,28 @@ impl MergeView {
         match key {
             "space" | "k" => self.toggle_play(cx),
             "j" => self.shuttle(-1, cx),
-            "l" => self.shuttle(1, cx),
+            "l" if !mods.shift => self.shuttle(1, cx),
+            "l" if mods.shift => {
+                self.loop_enabled = !self.loop_enabled;
+                cx.notify();
+            }
             "b" | "s" => self.split_at_playhead(cx),
             "i" => self.ripple_trim_at_playhead(true, cx),
             "o" => self.ripple_trim_at_playhead(false, cx),
+            "[" => self.set_range_in(cx),
+            "]" => self.set_range_out(cx),
+            "delete" | "backspace" => {
+                let total = StitchingTimeline::total_duration(&self.clips);
+                if normalized_range(self.range_in, self.range_out, total).is_some() {
+                    self.delete_selected_range(cx);
+                } else {
+                    return;
+                }
+            }
+            "t" => {
+                self.timecode_mode = self.timecode_mode.next();
+                cx.notify();
+            }
             "m" => self.add_marker_at_playhead(cx),
             "left" => self.step_sequence(if mods.shift { -1.0 } else { -frame_step }, cx),
             "right" => self.step_sequence(if mods.shift { 1.0 } else { frame_step }, cx),
@@ -1197,6 +1435,16 @@ impl Render for MergeView {
             .unwrap_or_else(|| "No clip loaded".to_string());
 
         let playhead_frac = (self.playhead / raw_sum).clamp(0.0, 1.0) as f32;
+        let active_range = normalized_range(
+            self.range_in,
+            self.range_out,
+            StitchingTimeline::total_duration(&self.clips),
+        );
+        let has_partial_range = self.range_in.is_some() || self.range_out.is_some();
+        let formatted_playhead = self.timecode_mode.format_position(self.playhead, seq_fps);
+        let formatted_total = self
+            .timecode_mode
+            .format_position(StitchingTimeline::total_duration(&self.clips), seq_fps);
         let bounds_cell = self.timeline_bounds.clone();
         let bounds_for_click = self.timeline_bounds.clone();
         let timeline_min_width = (760.0 * self.timeline_zoom).max(760.0);
@@ -1583,10 +1831,11 @@ impl Render for MergeView {
                                                 .child(active_clip_label.clone()),
                                         )
                                     })
-                                    // Top-right sequence timecode pill
+                                    // Top-right sequence output timecode pill (click or press T to cycle)
                                     .when(!self.clips.is_empty(), |el| {
                                         el.child(
                                             div()
+                                                .id("tl-output-tc")
                                                 .absolute()
                                                 .top_2()
                                                 .right_2()
@@ -1594,16 +1843,22 @@ impl Render for MergeView {
                                                 .py(px(3.0))
                                                 .rounded(px(6.0))
                                                 .bg(rgba(0x000000aa))
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::ring::DEFAULT)
+                                                .hover(|s| s.border_color(design::ring::STRONG))
+                                                .cursor_pointer()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x93c5fd))
+                                                .tooltip(design::tooltip(
+                                                    "Click or press T to cycle Timecode / Elapsed / Frames",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.timecode_mode = this.timecode_mode.next();
+                                                    cx.notify();
+                                                }))
                                                 .child(format!(
-                                                    "{} / {}",
-                                                    format_timecode(self.playhead, seq_fps),
-                                                    format_timecode(
-                                                        StitchingTimeline::total_duration(&self.clips),
-                                                        seq_fps
-                                                    )
+                                                    "{formatted_playhead} / {formatted_total}"
                                                 )),
                                         )
                                     }),
@@ -1677,7 +1932,26 @@ impl Render for MergeView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.jump_cut(true, cx);
                                                     })),
-                                            ),
+                                            )
+                                            .child({
+                                                let btn = Button::new("tl-loop")
+                                                    .xsmall()
+                                                    .disabled(self.clips.is_empty())
+                                                    .label(if self.loop_enabled {
+                                                        "Loop: On"
+                                                    } else {
+                                                        "Loop"
+                                                    });
+                                                let btn = if self.loop_enabled {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.loop_enabled = !this.loop_enabled;
+                                                    cx.notify();
+                                                }))
+                                            }),
                                     )
                                     .child(
                                         // Non-destructive edit tools
@@ -1727,6 +2001,51 @@ impl Render for MergeView {
                                                     })),
                                             )
                                             .child(
+                                                Button::new("tl-range-in")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(self.clips.is_empty())
+                                                    .label("[ Range In")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.set_range_in(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("tl-range-out")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(self.clips.is_empty())
+                                                    .label("Range Out ]")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.set_range_out(cx);
+                                                    })),
+                                            )
+                                            .when_some(active_range, |el, (r_start, r_end)| {
+                                                el.child(
+                                                    Button::new("tl-delete-range")
+                                                        .danger()
+                                                        .xsmall()
+                                                        .label(format!(
+                                                            "✂ Delete Range ({})",
+                                                            format_duration(r_end - r_start)
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.delete_selected_range(cx);
+                                                        })),
+                                                )
+                                            })
+                                            .when(has_partial_range, |el| {
+                                                el.child(
+                                                    Button::new("tl-clear-range")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Clear Range")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clear_range(cx);
+                                                        })),
+                                                )
+                                            })
+                                            .child(
                                                 Button::new("tl-marker")
                                                     .ghost()
                                                     .xsmall()
@@ -1774,13 +2093,24 @@ impl Render for MergeView {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme_muted)
-                                                    .child("TIMELINE  (Click to scrub · Drag clips to reorder · Space/B/I/O/M shortcuts)"),
+                                                    .child("TIMELINE  (Click to scrub · Drag to reorder · Space/B/I/O/[/]/Del/M)"),
                                             )
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
                                                     .gap_1()
+                                                    .child(
+                                                        Button::new("tl-visual-style")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(self.track_visuals.label())
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.track_visuals =
+                                                                    this.track_visuals.next();
+                                                                cx.notify();
+                                                            })),
+                                                    )
                                                     .when(!self.clips.is_empty() || !self.markers.is_empty(), |el| {
                                                         el.child(
                                                             Button::new("tl-exp-edl")
@@ -1919,7 +2249,7 @@ impl Render for MergeView {
                                                                 .child("Import a Camera Card, Sync from Queue, or add clips to build a timeline"),
                                                         )
                                                     })
-                                                    // Clip blocks (draggable to reorder)
+                                                    // Clip blocks (draggable to reorder, with optional filmstrip & waveform layers)
                                                     .children(self.clips.iter().enumerate().map(|(idx, clip)| {
                                                         let frac = (clip.effective_duration() / raw_sum)
                                                             .clamp(0.03, 1.0)
@@ -1929,16 +2259,33 @@ impl Render for MergeView {
                                                         let is_sel = self.selected_clip_id == Some(clip.id);
                                                         let has_trim = clip.trim.start.is_some()
                                                             || clip.trim.end.is_some();
+                                                        let show_strip = matches!(
+                                                            self.track_visuals,
+                                                            TrackVisualStyle::StripAndWave
+                                                                | TrackVisualStyle::Strip
+                                                        );
+                                                        let show_wave = matches!(
+                                                            self.track_visuals,
+                                                            TrackVisualStyle::StripAndWave
+                                                                | TrackVisualStyle::Wave
+                                                        );
+                                                        let strip_img = show_strip
+                                                            .then(|| self.clip_filmstrips.get(&clip.path).cloned())
+                                                            .flatten();
+                                                        let wave_img = show_wave
+                                                            .then(|| self.clip_waveforms.get(&clip.path).cloned())
+                                                            .flatten();
+                                                        let has_visual_bg = strip_img.is_some() || wave_img.is_some();
                                                         let drag_payload = DraggedTimelineClip {
                                                             index: idx,
                                                             label: format!("#{} {}", idx + 1, clip.file_name()),
                                                         };
                                                         div()
                                                             .id(SharedString::from(format!("tl-clip-{}", clip.id)))
+                                                            .relative()
                                                             .h_full()
                                                             .w(relative(frac))
                                                             .min_w(px(36.0))
-                                                            .px_2()
                                                             .rounded(px(5.0))
                                                             .bg(rgba(color))
                                                             .border_2()
@@ -1963,27 +2310,99 @@ impl Render for MergeView {
                                                                     this.move_clip(drag.index, idx, cx);
                                                                 }
                                                             }))
+                                                            .when_some(strip_img, |el, strip| {
+                                                                el.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .inset_0()
+                                                                        .opacity(0.62)
+                                                                        .child(
+                                                                            img(strip)
+                                                                                .size_full()
+                                                                                .object_fit(ObjectFit::Cover),
+                                                                        ),
+                                                                )
+                                                            })
+                                                            .when_some(wave_img, |el, wave| {
+                                                                el.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .inset_0()
+                                                                        .opacity(if show_strip { 0.55 } else { 0.85 })
+                                                                        .child(
+                                                                            img(wave)
+                                                                                .size_full()
+                                                                                .object_fit(ObjectFit::Fill),
+                                                                        ),
+                                                                )
+                                                            })
+                                                            .when(has_visual_bg, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .inset_0()
+                                                                        .bg(rgba(0x09090b66)),
+                                                                )
+                                                            })
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(rgb(0xffffff))
-                                                                    .truncate()
-                                                                    .child(format!(
-                                                                        "#{} {}{}",
-                                                                        idx + 1,
-                                                                        if has_trim { "✂ " } else { "" },
-                                                                        clip.file_name()
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(rgba(0xffffffcc))
-                                                                    .truncate()
-                                                                    .child(format_duration(clip.effective_duration())),
+                                                                    .relative()
+                                                                    .px_2()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .text_color(rgb(0xffffff))
+                                                                            .truncate()
+                                                                            .child(format!(
+                                                                                "#{} {}{}",
+                                                                                idx + 1,
+                                                                                if has_trim { "✂ " } else { "" },
+                                                                                clip.file_name()
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(rgba(0xffffffcc))
+                                                                            .truncate()
+                                                                            .child(format_duration(clip.effective_duration())),
+                                                                    ),
                                                             )
                                                     }))
+                                                    // Selected Range Overlay ([ .. ]) for Range Deletion / Loop
+                                                    .when_some(active_range, |el, (r_start, r_end)| {
+                                                        let rf0 = (r_start / raw_sum).clamp(0.0, 1.0) as f32;
+                                                        let rf1 = (r_end / raw_sum).clamp(rf0 as f64, 1.0) as f32;
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .left(relative(rf0))
+                                                                .w(relative((rf1 - rf0).max(0.006)))
+                                                                .bg(rgba(0xef444444))
+                                                                .border_2()
+                                                                .border_color(rgb(0xf87171)),
+                                                        )
+                                                    })
+                                                    // Single-edge Range In marker before Range Out is set
+                                                    .when(active_range.is_none(), |el| {
+                                                        el.when_some(self.range_in, |el, ri| {
+                                                            let rf = (ri / raw_sum).clamp(0.0, 0.996) as f32;
+                                                            el.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .top_0()
+                                                                    .bottom_0()
+                                                                    .left(relative(rf))
+                                                                    .w(px(2.5))
+                                                                    .bg(rgb(0xf87171)),
+                                                            )
+                                                        })
+                                                    })
                                                     // Marker pins
                                                     .children(self.markers.iter().map(|m| {
                                                         let mf = (m.sequence_time / raw_sum)
@@ -2010,7 +2429,95 @@ impl Render for MergeView {
                                                         )
                                                     }),
                                             ),
-                                    ),
+                                    )
+                                    // Interactive Markers strip (click to jump, × to delete)
+                                    .when(!self.markers.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child("Markers:"),
+                                                )
+                                                .children(self.markers.iter().enumerate().map(
+                                                    |(midx, m)| {
+                                                        let seq_t = m.sequence_time;
+                                                        let label = format!(
+                                                            "⚑ {} ({})",
+                                                            m.label,
+                                                            format_timecode(seq_t, seq_fps)
+                                                        );
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "tl-marker-pill-{midx}"
+                                                            )))
+                                                            .px_2()
+                                                            .py(px(2.0))
+                                                            .rounded(design::radius::PILL)
+                                                            .bg(design::chip::CYAN.bg)
+                                                            .border(design::HAIRLINE)
+                                                            .border_color(design::chip::CYAN.border)
+                                                            .hover(|s| {
+                                                                s.bg(design::c_rgba(0x06b6d438))
+                                                            })
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.seek_sequence(
+                                                                        seq_t,
+                                                                        this.is_playing,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(design::chip::CYAN.fg)
+                                                                    .child(label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(
+                                                                        format!(
+                                                                            "tl-marker-del-{midx}"
+                                                                        ),
+                                                                    ))
+                                                                    .text_xs()
+                                                                    .text_color(theme_muted)
+                                                                    .hover(|s| {
+                                                                        s.text_color(rgb(0xfca5a5))
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation()
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if midx < this.markers.len() {
+                                                                                this.markers.remove(midx);
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                    .child("×"),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
                             ),
                     )
                     // ── MERGE / EXPORT SETTINGS PANEL ─────────────────────────
@@ -2521,5 +3028,21 @@ mod tests {
         assert!(MERGE_PRESETS.contains(&ExportPreset::CineForm));
         assert!(MERGE_PRESETS.contains(&ExportPreset::Proxy));
         assert!(MERGE_PRESETS.contains(&ExportPreset::XdcamHd422));
+    }
+
+    #[::core::prelude::v1::test]
+    fn track_visual_style_cycles_through_all_modes() {
+        assert_eq!(TrackVisualStyle::StripAndWave.next(), TrackVisualStyle::Strip);
+        assert_eq!(TrackVisualStyle::Strip.next(), TrackVisualStyle::Wave);
+        assert_eq!(TrackVisualStyle::Wave.next(), TrackVisualStyle::Color);
+        assert_eq!(TrackVisualStyle::Color.next(), TrackVisualStyle::StripAndWave);
+    }
+
+    #[::core::prelude::v1::test]
+    fn normalized_range_orders_clamps_and_rejects_degenerate_spans() {
+        assert_eq!(normalized_range(Some(10.0), Some(4.0), 30.0), Some((4.0, 10.0)));
+        assert_eq!(normalized_range(Some(-2.0), Some(50.0), 12.0), Some((0.0, 12.0)));
+        assert_eq!(normalized_range(Some(5.0), Some(5.01), 30.0), None);
+        assert_eq!(normalized_range(Some(5.0), None, 30.0), None);
     }
 }

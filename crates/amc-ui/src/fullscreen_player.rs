@@ -1,6 +1,7 @@
 use crate::design;
 use crate::mpv_preview::{
-    mpv_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
+    TimecodeDisplayMode, TimelineDragMode, mpv_frame_to_render_image, png_bytes_to_render_image,
+    render_stereo_audio_meter,
 };
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments,
@@ -42,7 +43,10 @@ pub struct FullscreenPlayerView {
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
     selected_subtitle_track: Option<usize>,
-    is_scrubbing: bool,
+    timeline_drag: TimelineDragMode,
+    loop_enabled: bool,
+    show_audio_meter: bool,
+    timecode_mode: TimecodeDisplayMode,
     player: Option<Arc<Mutex<MpvPlayer>>>,
     init_error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
@@ -128,7 +132,10 @@ impl FullscreenPlayerView {
             selected_audio_track: None,
             subtitle_track_count: 0,
             selected_subtitle_track: None,
-            is_scrubbing: false,
+            timeline_drag: TimelineDragMode::None,
+            loop_enabled: true,
+            show_audio_meter: true,
+            timecode_mode: TimecodeDisplayMode::Smpte,
             player,
             init_error,
             current_frame: None,
@@ -355,12 +362,72 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_ab_loop(next.start, next.end);
+            if self.loop_enabled {
+                let _ = guard.set_ab_loop(next.start, next.end);
+            } else {
+                let _ = guard.set_ab_loop(None, None);
+            }
         }
         if let Some(cb) = &self.on_trim_changed {
             cb(self.item_id, next);
         }
         cx.notify();
+    }
+
+    fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        self.loop_enabled = !self.loop_enabled;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            if self.loop_enabled {
+                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
+            } else {
+                let _ = guard.set_ab_loop(None, None);
+            }
+        }
+        self.notice = Some(if self.loop_enabled {
+            "Trim Loop: On".into()
+        } else {
+            "Trim Loop: Off".into()
+        });
+        cx.notify();
+    }
+
+    fn update_timeline_drag(&mut self, rel_frac: f64, cx: &mut Context<Self>) {
+        let dur = self.state.duration.max(0.0);
+        if dur <= 0.0 {
+            return;
+        }
+        let target = rel_frac.clamp(0.0, 1.0) * dur;
+        match self.timeline_drag {
+            TimelineDragMode::None => {}
+            TimelineDragMode::Scrub => self.seek_absolute(target, cx),
+            TimelineDragMode::TrimIn => {
+                let eff_out = self.trim.end.unwrap_or(dur);
+                let new_in = target.clamp(0.0, (eff_out - 0.1).max(0.0));
+                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
+                self.seek_absolute(new_in, cx);
+            }
+            TimelineDragMode::TrimOut => {
+                let eff_in = self.trim.start.unwrap_or(0.0);
+                let new_out = target.clamp((eff_in + 0.1).min(dur), dur);
+                self.trim.end = if new_out >= dur - 0.02 {
+                    None
+                } else {
+                    Some(new_out)
+                };
+                self.seek_absolute(new_out, cx);
+            }
+        }
+    }
+
+    fn finish_timeline_drag(&mut self, cx: &mut Context<Self>) {
+        let mode = self.timeline_drag;
+        self.timeline_drag = TimelineDragMode::None;
+        if matches!(mode, TimelineDragMode::TrimIn | TimelineDragMode::TrimOut) {
+            let trim = self.trim.clone();
+            self.apply_trim(trim, cx);
+        }
     }
 
     fn set_trim_in(&mut self, cx: &mut Context<Self>) {
@@ -597,6 +664,12 @@ impl FullscreenPlayerView {
             return;
         }
 
+        if primary && !alt && !shift && amc_core::normalize_key(&event.keystroke.key) == "a" {
+            self.show_audio_meter = !self.show_audio_meter;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if primary || alt {
             return;
         }
@@ -606,7 +679,22 @@ impl FullscreenPlayerView {
             "j" if !shift => self.shuttle_jkl(-1, cx),
             "k" if !shift => self.shuttle_jkl(0, cx),
             "l" if !shift => self.shuttle_jkl(1, cx),
+            "l" if shift => self.toggle_loop(cx),
+            "i" if shift => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
+            "o" if shift => {
+                let target = self.trim.end.unwrap_or(self.state.duration);
+                self.seek_absolute(target, cx);
+            }
+            "t" if !shift => {
+                self.timecode_mode = self.timecode_mode.next();
+                cx.notify();
+            }
             "x" if shift => self.clear_trim(cx),
+            "left" if shift => self.seek_absolute((self.state.position - 5.0).max(0.0), cx),
+            "right" if shift => {
+                let dur = self.state.duration.max(0.0);
+                self.seek_absolute((self.state.position + 5.0).min(dur), cx);
+            }
             "left" => self.step_frame(false, cx),
             "right" => self.step_frame(true, cx),
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
@@ -647,7 +735,9 @@ impl Render for FullscreenPlayerView {
             1.0
         };
         let has_trim = self.trim.start.is_some() || self.trim.end.is_some();
-        let tc = format_timecode(self.state.position, self.source_fps);
+        let tc = self
+            .timecode_mode
+            .format_position(self.state.position, self.source_fps);
         let dur_tc = format_timecode(dur, self.source_fps);
         let play_label = if self.state.paused { "Play" } else { "Pause" };
         let speed_badge = if !self.state.paused
@@ -664,21 +754,25 @@ impl Render for FullscreenPlayerView {
 
         let bounds_paint = self.timeline_bounds.clone();
         let bounds_click = self.timeline_bounds.clone();
-        let live_meter = self.audio_meter.as_ref().map(|meter| {
-            let sample = if !self.state.paused {
-                meter.sample_at(self.state.position).unwrap_or_default()
-            } else {
-                AudioMeterSample::default()
-            };
-            render_stereo_audio_meter(
-                sample,
-                self.peak_hold_l_db,
-                self.peak_hold_r_db,
-                theme.mono_font_family.clone(),
-                rgba(0xffffff18).into(),
-                theme.muted_foreground,
-            )
-        });
+        let live_meter = if self.show_audio_meter {
+            self.audio_meter.as_ref().map(|meter| {
+                let sample = if !self.state.paused {
+                    meter.sample_at(self.state.position).unwrap_or_default()
+                } else {
+                    AudioMeterSample::default()
+                };
+                render_stereo_audio_meter(
+                    sample,
+                    self.peak_hold_l_db,
+                    self.peak_hold_r_db,
+                    theme.mono_font_family.clone(),
+                    rgba(0xffffff18).into(),
+                    theme.muted_foreground,
+                )
+            })
+        } else {
+            None
+        };
 
         div()
             .size_full()
@@ -825,6 +919,7 @@ impl Render for FullscreenPlayerView {
                         });
                         el.child(
                             div()
+                                .id("fs-hud-timecode")
                                 .absolute()
                                 .top_4()
                                 .right_4()
@@ -834,10 +929,16 @@ impl Render for FullscreenPlayerView {
                                 .bg(design::surface::MEDIA_OVERLAY)
                                 .border(design::HAIRLINE)
                                 .border_color(design::ring::STRONG)
+                                .hover(|s| s.border_color(design::ring::SELECTED))
+                                .cursor_pointer()
                                 .shadow(design::shadow::popover())
                                 .flex()
                                 .flex_col()
                                 .items_end()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.timecode_mode = this.timecode_mode.next();
+                                    cx.notify();
+                                }))
                                 .child(
                                     div()
                                         .text_2xl()
@@ -918,23 +1019,23 @@ impl Render for FullscreenPlayerView {
                                     let bounds_cell = bounds_click.clone();
                                     move |this, ev: &MouseDownEvent, window, cx| {
                                         this.focus_handle.focus(window, cx);
-                                        this.is_scrubbing = true;
+                                        this.timeline_drag = TimelineDragMode::Scrub;
                                         let bounds = bounds_cell.get();
                                         let w = f32::from(bounds.size.width).max(1.0);
                                         let rel_x = (f32::from(ev.position.x)
                                             - f32::from(bounds.origin.x))
                                         .clamp(0.0, w);
                                         let frac = (rel_x / w) as f64;
-                                        this.seek_absolute(frac * this.state.duration.max(0.0), cx);
+                                        this.update_timeline_drag(frac, cx);
                                     }
                                 }),
                             )
                             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                                if !this.is_scrubbing {
+                                if this.timeline_drag == TimelineDragMode::None {
                                     return;
                                 }
                                 if ev.pressed_button != Some(MouseButton::Left) {
-                                    this.is_scrubbing = false;
+                                    this.finish_timeline_drag(cx);
                                     return;
                                 }
                                 let bounds = bounds_click.get();
@@ -942,18 +1043,18 @@ impl Render for FullscreenPlayerView {
                                 let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
                                     .clamp(0.0, w);
                                 let frac = (rel_x / w) as f64;
-                                this.seek_absolute(frac * this.state.duration.max(0.0), cx);
+                                this.update_timeline_drag(frac, cx);
                             }))
                             .on_mouse_up(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, _| {
-                                    this.is_scrubbing = false;
+                                cx.listener(|this, _, _, cx| {
+                                    this.finish_timeline_drag(cx);
                                 }),
                             )
                             .on_mouse_up_out(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, _| {
-                                    this.is_scrubbing = false;
+                                cx.listener(|this, _, _, cx| {
+                                    this.finish_timeline_drag(cx);
                                 }),
                             )
                             .when_some(self.filmstrip.clone(), |el, strip| {
@@ -1001,25 +1102,97 @@ impl Render for FullscreenPlayerView {
                                         .bg(rgba(0x000000aa)),
                                 )
                             })
-                            // In/Out markers
+                            // Active trim border + draggable In/Out handles
                             .when(has_trim, |el| {
                                 el.child(
                                     div()
                                         .absolute()
+                                        .left(relative(in_frac))
                                         .top_0()
                                         .bottom_0()
-                                        .left(relative(in_frac))
-                                        .w(px(3.0))
-                                        .bg(rgb(0xf59e0b)),
+                                        .w(relative((out_frac - in_frac).max(0.005)))
+                                        .border_t_2()
+                                        .border_b_2()
+                                        .border_color(rgb(0xf59e0b)),
                                 )
-                                .child(
+                            })
+                            .when(dur > 0.0, |el| {
+                                let active_in = self.timeline_drag == TimelineDragMode::TrimIn
+                                    || self.trim.start.is_some();
+                                let active_out = self.timeline_drag == TimelineDragMode::TrimOut
+                                    || self.trim.end.is_some();
+                                let right_offset = (1.0 - out_frac).clamp(0.0, 0.97);
+                                el.child(
                                     div()
+                                        .id("fs-trim-in-handle")
                                         .absolute()
                                         .top_0()
                                         .bottom_0()
-                                        .left(relative(out_frac.min(0.995)))
-                                        .w(px(3.0))
-                                        .bg(rgb(0xf59e0b)),
+                                        .left(relative(in_frac.min(0.97)))
+                                        .w(px(11.0))
+                                        .rounded_l(px(3.0))
+                                        .bg(if active_in {
+                                            rgba(0xf59e0bee)
+                                        } else {
+                                            rgba(0xf59e0b66)
+                                        })
+                                        .hover(|s| s.bg(rgb(0xfbbf24)))
+                                        .cursor_col_resize()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window, cx);
+                                                cx.stop_propagation();
+                                                this.timeline_drag = TimelineDragMode::TrimIn;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(18.0))
+                                                .rounded(px(1.0))
+                                                .bg(rgb(0x111216)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("fs-trim-out-handle")
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .right(relative(right_offset))
+                                        .w(px(11.0))
+                                        .rounded_r(px(3.0))
+                                        .bg(if active_out {
+                                            rgba(0xf59e0bee)
+                                        } else {
+                                            rgba(0xf59e0b66)
+                                        })
+                                        .hover(|s| s.bg(rgb(0xfbbf24)))
+                                        .cursor_col_resize()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window, cx);
+                                                cx.stop_propagation();
+                                                this.timeline_drag = TimelineDragMode::TrimOut;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(2.0))
+                                                .h(px(18.0))
+                                                .rounded(px(1.0))
+                                                .bg(rgb(0x111216)),
+                                        ),
                                 )
                             })
                             // Playhead
@@ -1150,6 +1323,35 @@ impl Render for FullscreenPlayerView {
                                                     this.cycle_subtitle_track(cx);
                                                 })),
                                         )
+                                    })
+                                    .child({
+                                        let btn = Button::new("fs-loop").small().label(
+                                            if self.loop_enabled {
+                                                "Loop: On"
+                                            } else {
+                                                "Loop: Off"
+                                            },
+                                        );
+                                        let btn = if self.loop_enabled {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_loop(cx);
+                                        }))
+                                    })
+                                    .when(self.audio_meter.is_some(), |el| {
+                                        let btn = Button::new("fs-meter").small().label("Meter");
+                                        let btn = if self.show_audio_meter {
+                                            btn.outline()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        el.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_audio_meter = !this.show_audio_meter;
+                                            cx.notify();
+                                        })))
                                     }),
                             )
                             .child(

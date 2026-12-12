@@ -5,6 +5,7 @@ use amc_core::{
     QueueItem, QueueItemId, format_bytes, format_duration,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub type QueueCardAction = Box<dyn Fn(QueueItemId, &mut Window, &mut App)>;
+pub type QueueCardSelectAction = Box<dyn Fn(QueueItemId, Modifiers, &mut Window, &mut App)>;
 pub type QueueReorderAction = Box<dyn Fn(QueueItemId, QueueItemId, &mut Window, &mut App)>;
 
 /// Drag payload for dragging an encoded output file out of the app into Finder,
@@ -146,10 +148,11 @@ pub fn render_draggable_file_chip(
 }
 
 pub struct QueueCardCallbacks {
-    pub on_select: QueueCardAction,
+    pub on_select: QueueCardSelectAction,
     pub on_preview: QueueCardAction,
     pub on_audio_routing: QueueCardAction,
     pub on_inspector: QueueCardAction,
+    pub on_start_inline_comment: QueueCardAction,
     pub on_toggle_mute: QueueCardAction,
     pub on_transcribe: QueueCardAction,
     pub on_analytics: QueueCardAction,
@@ -170,6 +173,8 @@ pub fn render_queue_card(
     item: &QueueItem,
     thumbnail: Option<Arc<RenderImage>>,
     is_selected: bool,
+    is_multi_selected: bool,
+    inline_comment_input: Option<&Entity<InputState>>,
     output_dir: &Path,
     global_preset: ExportPreset,
     options: &PresetOptions,
@@ -247,17 +252,18 @@ pub fn render_queue_card(
             .resolved_display_name(options)
     };
 
-    let card_bg = if is_selected {
+    let is_highlighted = is_selected || is_multi_selected;
+    let card_bg = if is_highlighted {
         design::surface::CARD_SELECTED
     } else {
         design::surface::CARD
     };
-    let card_border: Hsla = if is_selected {
+    let card_border: Hsla = if is_highlighted {
         design::ring::SELECTED.into()
     } else {
         design::ring::DEFAULT.into()
     };
-    let card_shadow = if is_selected {
+    let card_shadow = if is_highlighted {
         design::shadow::card_selected()
     } else {
         design::shadow::card()
@@ -351,6 +357,7 @@ pub fn render_queue_card(
     let on_preview = std::rc::Rc::new(callbacks.on_preview);
     let on_audio_routing = callbacks.on_audio_routing;
     let on_inspector = callbacks.on_inspector;
+    let on_start_inline_comment = callbacks.on_start_inline_comment;
     let on_toggle_mute = callbacks.on_toggle_mute;
     let on_transcribe = callbacks.on_transcribe;
     let on_analytics = callbacks.on_analytics;
@@ -417,15 +424,15 @@ pub fn render_queue_card(
             .border(design::HAIRLINE)
             .border_color(card_border)
             .shadow(card_shadow)
-            .when(!is_selected, |el| {
+            .when(!is_highlighted, |el| {
                 el.hover(|s| {
                     s.bg(design::surface::CARD_HOVER)
                         .border_color(design::ring::STRONG)
                 })
             })
             .cursor_pointer()
-            .on_click(move |_, window, cx| {
-                on_select(id, window, cx);
+            .on_click(move |ev: &ClickEvent, window, cx| {
+                on_select(id, ev.modifiers(), window, cx);
             })
             .on_drag(card_drag_payload, |drag, _, _, cx| {
                 let label = drag.label.clone();
@@ -472,6 +479,20 @@ pub fn render_queue_card(
                     .items_center()
                     .gap_2()
                     .overflow_hidden()
+                    .when(is_multi_selected, |el| {
+                        el.child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .rounded(px(4.0))
+                                .bg(rgb(0x2563eb))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(AmcIcon::Check, 10.0, rgb(0xffffff))),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(8.0))
@@ -664,15 +685,15 @@ pub fn render_queue_card(
         .border(design::HAIRLINE)
         .border_color(card_border)
         .shadow(card_shadow)
-        .when(!is_selected, |el| {
+        .when(!is_highlighted, |el| {
             el.hover(|s| {
                 s.bg(design::surface::CARD_HOVER)
                     .border_color(design::ring::STRONG)
             })
         })
         .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            on_select(id, window, cx);
+        .on_click(move |ev: &ClickEvent, window, cx| {
+            on_select(id, ev.modifiers(), window, cx);
         })
         .on_drag(card_drag_payload, |drag, _, _, cx| {
             let label = drag.label.clone();
@@ -763,6 +784,11 @@ pub fn render_queue_card(
                             cx.stop_propagation();
                             on_toggle_mute(id, window, cx);
                         })
+                        .tooltip(design::tooltip(if is_muted {
+                            "Unmute audio (Ctrl+M)"
+                        } else {
+                            "Mute audio (Ctrl+M)"
+                        }))
                         .child(icon(
                             if is_muted {
                                 AmcIcon::VolumeOff
@@ -804,6 +830,7 @@ pub fn render_queue_card(
                             cx.stop_propagation();
                             on_reset(id, window, cx);
                         })
+                        .tooltip(design::tooltip("Reset conversion status"))
                         .child(icon(
                             AmcIcon::ResetCircle,
                             13.0,
@@ -841,6 +868,7 @@ pub fn render_queue_card(
                             cx.stop_propagation();
                             on_preview_thumb(id, window, cx);
                         })
+                        .tooltip(design::tooltip("Preview, trim & crop"))
                         .child(icon(
                             AmcIcon::Scissors,
                             13.0,
@@ -874,8 +902,27 @@ pub fn render_queue_card(
                             cx.stop_propagation();
                             on_metadata(id, window, cx);
                         })
+                        .tooltip(design::tooltip("Inspect & compare metadata"))
                         .child(icon(AmcIcon::Info, 13.0, rgb(0xe4e4e7))),
-                ),
+                )
+                .when(is_multi_selected, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .left(px(36.0))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(design::radius::PILL)
+                            .bg(rgb(0x2563eb))
+                            .border(design::HAIRLINE)
+                            .border_color(rgb(0x93c5fd))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(AmcIcon::Check, 12.0, rgb(0xffffff))),
+                    )
+                }),
         )
         .child(
             // Right content stack (matches SwiftUI VideoFileCellView 4-row layout)
@@ -1097,6 +1144,7 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_preview_bar(id, window, cx);
                                         })
+                                        .tooltip(design::tooltip("Preview & trim clip"))
                                         .child(icon(AmcIcon::PlaySolid, 15.0, rgb(0x4ade80)))
                                         .into_any_element()
                                 })
@@ -1119,6 +1167,7 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_audio_routing(id, window, cx);
                                         })
+                                        .tooltip(design::tooltip("Audio track routing"))
                                         .child(icon(
                                             AmcIcon::Sliders,
                                             15.0,
@@ -1149,6 +1198,7 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_transcribe(id, window, cx);
                                         })
+                                        .tooltip(design::tooltip("Subtitles & Whisper transcription"))
                                         .child(icon(
                                             AmcIcon::Subtitles,
                                             15.0,
@@ -1178,6 +1228,7 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_analytics(id, window, cx);
                                         })
+                                        .tooltip(design::tooltip("Audio & video quality analytics"))
                                         .child(icon(
                                             AmcIcon::BarChart,
                                             15.0,
@@ -1207,6 +1258,7 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_upload(id, window, cx);
                                         })
+                                        .tooltip(design::tooltip("Cloud upload (rclone)"))
                                         .child(icon(
                                             AmcIcon::CloudUpload,
                                             15.0,
@@ -1243,6 +1295,11 @@ pub fn render_queue_card(
                                                 cx.stop_propagation();
                                                 on_toggle_date_tag(id, window, cx);
                                             })
+                                            .tooltip(design::tooltip(if item.include_date_tag {
+                                                "Date tag enabled (Ctrl/Cmd+D)"
+                                            } else {
+                                                "Include date tag in comment (Ctrl/Cmd+D)"
+                                            }))
                                             .child(icon(
                                                 AmcIcon::CalendarTag,
                                                 15.0,
@@ -1278,6 +1335,7 @@ pub fn render_queue_card(
                                             cx.stop_propagation();
                                             on_inspector(id, window, cx);
                                         })
+                                        .tooltip(design::tooltip("Clip inspector & overrides"))
                                         .child(icon(
                                             AmcIcon::Comment,
                                             15.0,
@@ -1361,10 +1419,91 @@ pub fn render_queue_card(
                                                 cx.stop_propagation();
                                                 on_remove(id, window, cx);
                                             })
+                                            .tooltip(design::tooltip("Remove from queue"))
                                             .child(icon(AmcIcon::RemoveCircle, 16.0, rgb(0xef4444))),
                                     ),
                             )
                         }),
-                ),
+                )
+                .child({
+                    // Row 5: SwiftUI-style inline metadata comment field (Tab cycles between clips)
+                    let existing_comment = item
+                        .comment
+                        .as_deref()
+                        .or_else(|| {
+                            item.metadata_edits
+                                .as_ref()
+                                .and_then(|m| m.comment.as_deref())
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(comment_input) = inline_comment_input {
+                        div()
+                            .id(SharedString::from(format!("inline-comment-edit-{id}")))
+                            .w_full()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(Input::new(comment_input).xsmall())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(SharedString::from(format!("inline-comment-btn-{id}")))
+                            .w_full()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(design::radius::SM)
+                            .bg(design::surface::SUBSURFACE)
+                            .border(design::HAIRLINE)
+                            .border_color(if existing_comment.is_some() {
+                                design::ring::DEFAULT
+                            } else {
+                                design::ring::SUBTLE
+                            })
+                            .hover(|s| {
+                                s.bg(design::surface::CAPSULE)
+                                    .border_color(design::ring::STRONG)
+                            })
+                            .cursor_text()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_start_inline_comment(id, window, cx);
+                            })
+                            .tooltip(design::tooltip(
+                                "Click to edit metadata comment inline (Tab cycles clips)",
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if existing_comment.is_some() {
+                                        theme.foreground
+                                    } else {
+                                        Hsla::from(design::c_rgb(0x6e6e78))
+                                    })
+                                    .truncate()
+                                    .child(
+                                        existing_comment
+                                            .unwrap_or_else(|| "Add comment…".to_string()),
+                                    ),
+                            )
+                            .when(is_selected, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(design::c_rgb(0x6e6e78))
+                                        .flex_shrink_0()
+                                        .child("Tab"),
+                                )
+                            })
+                            .into_any_element()
+                    }
+                }),
         )
 }

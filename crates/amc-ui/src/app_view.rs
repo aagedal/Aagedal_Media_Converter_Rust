@@ -52,7 +52,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -124,6 +124,37 @@ impl QueueFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueSortMode {
+    Manual,
+    NameAsc,
+    NameDesc,
+    DurationDesc,
+    SizeDesc,
+}
+
+impl QueueSortMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Manual => Self::NameAsc,
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::DurationDesc,
+            Self::DurationDesc => Self::SizeDesc,
+            Self::SizeDesc => Self::Manual,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Sort: Manual",
+            Self::NameAsc => "Sort: Name A→Z",
+            Self::NameDesc => "Sort: Name Z→A",
+            Self::DurationDesc => "Sort: Longest",
+            Self::SizeDesc => "Sort: Largest",
+        }
+    }
+}
+
 pub struct ConverterAppView {
     focus_handle: FocusHandle,
     binaries: MediaBinaries,
@@ -134,9 +165,13 @@ pub struct ConverterAppView {
     items: Vec<QueueItem>,
     groups: Vec<EncodingGroup>,
     queue_filter: QueueFilter,
+    queue_sort: QueueSortMode,
+    queue_search_query: String,
     thumbnails: HashMap<QueueItemId, Arc<RenderImage>>,
     selected_item_id: Option<QueueItemId>,
+    selected_item_ids: HashSet<QueueItemId>,
     selected_group_id: Option<EncodingGroupId>,
+    inline_comment_item_id: Option<QueueItemId>,
     is_converting: bool,
     last_window_title: String,
     cancel_flag: Option<CancelFlag>,
@@ -181,6 +216,8 @@ pub struct ConverterAppView {
     meta_comment_input: Entity<InputState>,
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,
+    queue_search_input: Entity<InputState>,
+    inline_comment_input: Entity<InputState>,
     syncing_output_input: bool,
     tip_index: usize,
     _subscriptions: Vec<Subscription>,
@@ -362,6 +399,349 @@ impl ConverterAppView {
             || self.meta_comment_input.focus_handle(cx).is_focused(window)
             || self.meta_timecode_input.focus_handle(cx).is_focused(window)
             || self.metadata_search_input.focus_handle(cx).is_focused(window)
+            || self.queue_search_input.focus_handle(cx).is_focused(window)
+            || self.inline_comment_input.focus_handle(cx).is_focused(window)
+    }
+
+    fn item_matches_queue_search(&self, item: &QueueItem) -> bool {
+        let q = self.queue_search_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if item.file_name().to_ascii_lowercase().contains(&q) {
+            return true;
+        }
+        if item
+            .comment
+            .as_deref()
+            .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
+        {
+            return true;
+        }
+        if item
+            .metadata_edits
+            .as_ref()
+            .and_then(|m| m.comment.as_deref())
+            .is_some_and(|c| c.to_ascii_lowercase().contains(&q))
+        {
+            return true;
+        }
+        if item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.video_format_summary())
+            .is_some_and(|v| v.to_ascii_lowercase().contains(&q))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn group_matches_queue_search(&self, group: &EncodingGroup) -> bool {
+        let q = self.queue_search_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if group.name.to_ascii_lowercase().contains(&q) {
+            return true;
+        }
+        group.items.iter().any(|i| self.item_matches_queue_search(i))
+    }
+
+    fn visible_queue_item_ids(&self) -> Vec<QueueItemId> {
+        self.items
+            .iter()
+            .filter(|i| self.queue_filter.matches(i.status) && self.item_matches_queue_search(i))
+            .map(|i| i.id)
+            .collect()
+    }
+
+    fn apply_queue_sort(&mut self, mode: QueueSortMode, cx: &mut Context<Self>) {
+        self.queue_sort = mode;
+        match mode {
+            QueueSortMode::Manual => {}
+            QueueSortMode::NameAsc => {
+                self.items.sort_by(|a, b| {
+                    a.file_name()
+                        .to_ascii_lowercase()
+                        .cmp(&b.file_name().to_ascii_lowercase())
+                });
+            }
+            QueueSortMode::NameDesc => {
+                self.items.sort_by(|a, b| {
+                    b.file_name()
+                        .to_ascii_lowercase()
+                        .cmp(&a.file_name().to_ascii_lowercase())
+                });
+            }
+            QueueSortMode::DurationDesc => {
+                self.items.sort_by(|a, b| {
+                    let da = a.metadata.as_ref().and_then(|m| m.duration).unwrap_or(0.0);
+                    let db = b.metadata.as_ref().and_then(|m| m.duration).unwrap_or(0.0);
+                    db.total_cmp(&da)
+                });
+            }
+            QueueSortMode::SizeDesc => {
+                self.items.sort_by(|a, b| {
+                    let sa = a.metadata.as_ref().and_then(|m| m.size_bytes).unwrap_or(0);
+                    let sb = b.metadata.as_ref().and_then(|m| m.size_bytes).unwrap_or(0);
+                    sb.cmp(&sa)
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_card_select(
+        &mut self,
+        id: QueueItemId,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let toggle_mod = modifiers.control || modifiers.platform;
+        if modifiers.shift {
+            let visible = self.visible_queue_item_ids();
+            let anchor = self.selected_item_id.unwrap_or(id);
+            if let (Some(a_idx), Some(b_idx)) = (
+                visible.iter().position(|&v| v == anchor),
+                visible.iter().position(|&v| v == id),
+            ) {
+                let (lo, hi) = if a_idx <= b_idx {
+                    (a_idx, b_idx)
+                } else {
+                    (b_idx, a_idx)
+                };
+                self.selected_item_ids.clear();
+                for &vid in &visible[lo..=hi] {
+                    self.selected_item_ids.insert(vid);
+                }
+                self.selected_item_id = Some(id);
+                self.selected_group_id = None;
+                cx.notify();
+                return;
+            }
+        } else if toggle_mod {
+            if self.selected_item_ids.is_empty()
+                && let Some(prev) = self.selected_item_id
+            {
+                self.selected_item_ids.insert(prev);
+            }
+            if !self.selected_item_ids.remove(&id) {
+                self.selected_item_ids.insert(id);
+                self.select_item(id, window, cx);
+            } else {
+                self.selected_item_id = self.selected_item_ids.iter().next().copied();
+                cx.notify();
+            }
+            return;
+        }
+        self.selected_item_ids.clear();
+        self.selected_item_ids.insert(id);
+        self.select_item(id, window, cx);
+    }
+
+    fn start_inline_comment(
+        &mut self,
+        id: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_item(id, window, cx);
+        self.selected_item_ids.clear();
+        self.selected_item_ids.insert(id);
+        let current = self
+            .find_item(id)
+            .and_then(|i| {
+                i.comment.clone().or_else(|| {
+                    i.metadata_edits
+                        .as_ref()
+                        .and_then(|m| m.comment.clone())
+                })
+            })
+            .unwrap_or_default();
+        self.inline_comment_item_id = Some(id);
+        self.syncing_output_input = true;
+        self.inline_comment_input.update(cx, |inp, cx| {
+            inp.set_value(current, window, cx);
+            inp.focus(window, cx);
+        });
+        self.syncing_output_input = false;
+        cx.notify();
+    }
+
+    fn cycle_inline_comment(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.visible_queue_item_ids();
+        if visible.is_empty() {
+            return;
+        }
+        let next_id = if let Some(curr) = self.inline_comment_item_id.or(self.selected_item_id) {
+            if let Some(pos) = visible.iter().position(|&v| v == curr) {
+                let next_pos = if reverse {
+                    (pos + visible.len() - 1) % visible.len()
+                } else {
+                    (pos + 1) % visible.len()
+                };
+                visible[next_pos]
+            } else {
+                visible[0]
+            }
+        } else {
+            visible[0]
+        };
+        self.start_inline_comment(next_id, window, cx);
+    }
+
+    fn group_selected_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_converting || self.selected_item_ids.len() < 2 {
+            return;
+        }
+        let selected = self.selected_item_ids.clone();
+        let mut moved = Vec::new();
+        let mut remaining = Vec::new();
+        for item in std::mem::take(&mut self.items) {
+            if selected.contains(&item.id) && item.status != ConversionStatus::Converting {
+                moved.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.items = remaining;
+        if moved.is_empty() {
+            return;
+        }
+        let count = moved.len();
+        let idx = self.groups.len() + 1;
+        let name = format!("Group {idx}");
+        let mut grp = EncodingGroup::new(name.clone(), moved);
+        grp.concat_enabled = self.settings.default_group_merge;
+        grp.sequential_naming_enabled =
+            self.settings.default_group_sequential_naming && !grp.concat_enabled;
+        let gid = grp.id;
+        self.groups.push(grp);
+        self.selected_item_ids.clear();
+        self.selected_item_id = None;
+        self.inline_comment_item_id = None;
+        self.select_group(gid, window, cx);
+        self.persist_last_session();
+        self.status_notice = Some(format!(
+            "Created encoding group \"{name}\" from {count} selected clip(s)."
+        ));
+        cx.notify();
+    }
+
+    fn batch_toggle_mute_selected(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<QueueItemId> = self.selected_item_ids.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let all_muted = ids.iter().all(|id| {
+            self.find_item(*id)
+                .and_then(|i| i.audio_routing.as_ref())
+                .is_some_and(|r| r.mute_all)
+        });
+        let next_muted = !all_muted;
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                let streams = item
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.audio_streams.clone())
+                    .unwrap_or_default();
+                let routing = item
+                    .audio_routing
+                    .get_or_insert_with(|| AudioRoutingConfig::from_streams(&streams));
+                routing.mute_all = next_muted;
+            }
+        }
+        self.status_notice = Some(format!(
+            "{} {} selected clip(s).",
+            if next_muted { "Muted" } else { "Unmuted" },
+            ids.len()
+        ));
+        cx.notify();
+    }
+
+    fn batch_toggle_date_tag_selected(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<QueueItemId> = self.selected_item_ids.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let all_on = ids
+            .iter()
+            .all(|id| self.find_item(*id).is_some_and(|i| i.include_date_tag));
+        let next_on = !all_on;
+        for id in &ids {
+            if let Some(item) = self.find_item_mut(*id) {
+                item.include_date_tag = next_on;
+            }
+        }
+        self.status_notice = Some(format!(
+            "Date tag {} for {} selected clip(s).",
+            if next_on { "On" } else { "Off" },
+            ids.len()
+        ));
+        cx.notify();
+    }
+
+    fn batch_reset_selected(&mut self, cx: &mut Context<Self>) {
+        let clear_edits = self.settings.reset_clears_edits;
+        let ids: Vec<QueueItemId> = self.selected_item_ids.iter().copied().collect();
+        let mut reset_count = 0usize;
+        for id in ids {
+            if let Some(item) = self.find_item_mut(id)
+                && item.status != ConversionStatus::Converting
+            {
+                Self::reset_item_with_policy(item, clear_edits);
+                reset_count += 1;
+            }
+        }
+        if reset_count > 0 {
+            self.status_notice = Some(format!("Reset {reset_count} selected clip(s)."));
+            cx.notify();
+        }
+    }
+
+    fn batch_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selected_item_ids.clone();
+        if selected.is_empty() {
+            return;
+        }
+        let mut removed = 0usize;
+        self.items.retain(|i| {
+            if selected.contains(&i.id) && i.status != ConversionStatus::Converting {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        for id in &selected {
+            if !self.items.iter().any(|i| i.id == *id) {
+                self.thumbnails.remove(id);
+                self.selected_item_ids.remove(id);
+                if self.inline_comment_item_id == Some(*id) {
+                    self.inline_comment_item_id = None;
+                }
+            }
+        }
+        if self
+            .selected_item_id
+            .is_some_and(|id| !self.items.iter().any(|i| i.id == id))
+        {
+            self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+            if let Some(next_id) = self.items.first().map(|i| i.id) {
+                self.select_item(next_id, window, cx);
+            } else {
+                self.selected_item_id = None;
+                self.clear_inspector_inputs(window, cx);
+            }
+        }
+        if removed > 0 {
+            self.persist_last_session();
+            self.status_notice = Some(format!("Removed {removed} clip(s) from queue."));
+            cx.notify();
+        }
     }
 
     pub fn new(initial_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -482,6 +862,12 @@ impl ConverterAppView {
         let metadata_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search fields & values (Ctrl+F)…")
         });
+        let queue_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter queue (Ctrl+F)…")
+        });
+        let inline_comment_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Metadata comment (Enter to finish · Tab next)…")
+        });
         let meta_search_sub =
             cx.subscribe_in(&metadata_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -489,6 +875,50 @@ impl ConverterAppView {
                     cx.notify();
                 }
             });
+        let queue_search_sub =
+            cx.subscribe_in(&queue_search_input, window, |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.queue_search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            });
+        let inline_comment_sub = cx.subscribe_in(
+            &inline_comment_input,
+            window,
+            |this, state, event, window, cx| {
+                if this.syncing_output_input {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        if let Some(id) = this.inline_comment_item_id {
+                            let val = state.read(cx).value().trim().to_string();
+                            let opt = if val.is_empty() { None } else { Some(val.clone()) };
+                            if let Some(item) = this.find_item_mut(id) {
+                                item.comment = opt.clone();
+                                if let Some(edits) = item.metadata_edits.as_mut() {
+                                    edits.comment = opt;
+                                }
+                            }
+                            if this.selected_item_id == Some(id) {
+                                this.syncing_output_input = true;
+                                this.meta_comment_input.update(cx, |inp, cx| {
+                                    inp.set_value(val, window, cx);
+                                });
+                                this.syncing_output_input = false;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.inline_comment_item_id = None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        );
         mpv_preview.update(cx, |pv, _| {
             pv.set_shortcuts(settings.shortcuts.clone());
         });
@@ -1199,9 +1629,13 @@ impl ConverterAppView {
             items: Vec::new(),
             groups: Vec::new(),
             queue_filter: QueueFilter::All,
+            queue_sort: QueueSortMode::Manual,
+            queue_search_query: String::new(),
             thumbnails: HashMap::new(),
             selected_item_id: None,
+            selected_item_ids: HashSet::new(),
             selected_group_id: None,
+            inline_comment_item_id: None,
             is_converting: false,
             last_window_title: "Aagedal Media Converter".to_string(),
             cancel_flag: None,
@@ -1246,6 +1680,8 @@ impl ConverterAppView {
             meta_comment_input,
             meta_timecode_input,
             metadata_search_input,
+            queue_search_input,
+            inline_comment_input,
             syncing_output_input: false,
             tip_index: (now_utc_secs() as usize) % WORKFLOW_TIPS.len(),
             _subscriptions: vec![
@@ -1268,6 +1704,8 @@ impl ConverterAppView {
                 meta_comment_sub,
                 meta_tc_sub,
                 meta_search_sub,
+                queue_search_sub,
+                inline_comment_sub,
             ],
         };
 
@@ -4391,7 +4829,12 @@ impl ConverterAppView {
         self.groups.clear();
         self.thumbnails.clear();
         self.selected_item_id = None;
+        self.selected_item_ids.clear();
         self.selected_group_id = None;
+        self.inline_comment_item_id = None;
+        self.queue_search_query.clear();
+        self.queue_search_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
         self.clear_inspector_inputs(window, cx);
         self.persist_last_session();
@@ -7759,6 +8202,23 @@ impl ConverterAppView {
             } else if self.show_watch_drawer {
                 self.show_watch_drawer = false;
                 cx.notify();
+            } else if self.inline_comment_item_id.is_some() {
+                self.inline_comment_item_id = None;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            } else if self.active_page == ActivePage::Queue && !self.queue_search_query.is_empty() {
+                self.queue_search_query.clear();
+                self.queue_search_input.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                });
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            } else if self.active_page == ActivePage::Queue && self.selected_item_ids.len() > 1 {
+                self.selected_item_ids.clear();
+                if let Some(sel) = self.selected_item_id {
+                    self.selected_item_ids.insert(sel);
+                }
+                cx.notify();
             } else if self.active_page == ActivePage::Metadata
                 && !self.metadata_view.search_query.is_empty()
             {
@@ -7910,7 +8370,11 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 ShortcutCommand::FocusSearch => {
-                    if self.active_page == ActivePage::Metadata {
+                    if self.active_page == ActivePage::Queue {
+                        self.queue_search_input.update(cx, |inp, cx| {
+                            inp.focus(window, cx);
+                        });
+                    } else if self.active_page == ActivePage::Metadata {
                         self.metadata_search_input.update(cx, |inp, cx| {
                             inp.focus(window, cx);
                         });
@@ -7947,6 +8411,53 @@ impl ConverterAppView {
             return;
         }
 
+        // Tab / Shift+Tab cycles inline comment editing across visible queue items (SwiftUI parity)
+        if self.active_page == ActivePage::Queue
+            && self.active_sheet.is_none()
+            && !cmd_mod
+            && !alt_mod
+            && event.keystroke.key.as_str() == "tab"
+            && !self.settings.compact_queue_view
+            && !self.items.is_empty()
+            && (self.inline_comment_item_id.is_some()
+                || !self.any_inspector_input_focused(window, cx))
+        {
+            self.cycle_inline_comment(shift_mod, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd/Ctrl+A (select all visible) & Cmd/Ctrl+G (group selected) on Queue page
+        if self.active_page == ActivePage::Queue
+            && self.active_sheet.is_none()
+            && cmd_mod
+            && !alt_mod
+            && !shift_mod
+            && !self.any_inspector_input_focused(window, cx)
+        {
+            let norm = amc_core::normalize_key(&event.keystroke.key);
+            if norm == "a" && !self.items.is_empty() {
+                let visible = self.visible_queue_item_ids();
+                if !visible.is_empty() {
+                    self.selected_item_ids = visible.iter().copied().collect();
+                    if self.selected_item_id.is_none() {
+                        self.selected_item_id = visible.first().copied();
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            } else if norm == "g" && !self.is_converting {
+                if self.selected_item_ids.len() >= 2 {
+                    self.group_selected_items(window, cx);
+                } else {
+                    self.create_group_from_queue_or_picker(window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // Queue navigation shortcuts when on the Queue page without modifiers
         if self.active_page == ActivePage::Queue
             && !cmd_mod
@@ -7956,12 +8467,7 @@ impl ConverterAppView {
         {
             match event.keystroke.key.as_str() {
                 "down" if !self.items.is_empty() => {
-                    let visible: Vec<QueueItemId> = self
-                        .items
-                        .iter()
-                        .filter(|i| self.queue_filter.matches(i.status))
-                        .map(|i| i.id)
-                        .collect();
+                    let visible = self.visible_queue_item_ids();
                     if !visible.is_empty() {
                         let next_idx = self
                             .selected_item_id
@@ -7969,17 +8475,14 @@ impl ConverterAppView {
                             .map(|idx| (idx + 1).min(visible.len() - 1))
                             .unwrap_or(0);
                         let next_id = visible[next_idx];
+                        self.selected_item_ids.clear();
+                        self.selected_item_ids.insert(next_id);
                         self.select_item(next_id, window, cx);
                         cx.stop_propagation();
                     }
                 }
                 "up" if !self.items.is_empty() => {
-                    let visible: Vec<QueueItemId> = self
-                        .items
-                        .iter()
-                        .filter(|i| self.queue_filter.matches(i.status))
-                        .map(|i| i.id)
-                        .collect();
+                    let visible = self.visible_queue_item_ids();
                     if !visible.is_empty() {
                         let prev_idx = self
                             .selected_item_id
@@ -7987,17 +8490,26 @@ impl ConverterAppView {
                             .map(|idx| idx.saturating_sub(1))
                             .unwrap_or(0);
                         let prev_id = visible[prev_idx];
+                        self.selected_item_ids.clear();
+                        self.selected_item_ids.insert(prev_id);
                         self.select_item(prev_id, window, cx);
                         cx.stop_propagation();
                     }
                 }
                 "delete" | "backspace" => {
-                    if let Some(sel_id) = self.selected_item_id
+                    if self.selected_item_ids.len() > 1 {
+                        self.batch_remove_selected(window, cx);
+                        cx.stop_propagation();
+                    } else if let Some(sel_id) = self.selected_item_id
                         && let Some(pos) = self.items.iter().position(|i| i.id == sel_id)
                         && self.items[pos].status != ConversionStatus::Converting
                     {
                         self.items.remove(pos);
                         self.thumbnails.remove(&sel_id);
+                        self.selected_item_ids.remove(&sel_id);
+                        if self.inline_comment_item_id == Some(sel_id) {
+                            self.inline_comment_item_id = None;
+                        }
                         self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
                         let next_id = self
                             .items
@@ -8005,6 +8517,7 @@ impl ConverterAppView {
                             .or_else(|| self.items.last())
                             .map(|i| i.id);
                         if let Some(nid) = next_id {
+                            self.selected_item_ids.insert(nid);
                             self.select_item(nid, window, cx);
                         } else {
                             self.selected_item_id = None;
@@ -9580,7 +10093,10 @@ impl Render for ConverterAppView {
         let group_cards: Vec<AnyElement> = self
             .groups
             .iter()
-            .filter(|g| self.queue_filter.matches(g.effective_status()))
+            .filter(|g| {
+                self.queue_filter.matches(g.effective_status())
+                    && self.group_matches_queue_search(g)
+            })
             .map(|group| {
                 let e_sel = entity.clone();
                 let e_exp = entity.clone();
@@ -9934,15 +10450,19 @@ impl Render for ConverterAppView {
             })
             .collect();
 
+        let multi_select_active = self.selected_item_ids.len() >= 2;
         let cards: Vec<AnyElement> = self
             .items
             .iter()
-            .filter(|item| self.queue_filter.matches(item.status))
+            .filter(|item| {
+                self.queue_filter.matches(item.status) && self.item_matches_queue_search(item)
+            })
             .map(|item| {
                 let e_select = entity.clone();
                 let e_preview = entity.clone();
                 let e_audio = entity.clone();
                 let e_inspector = entity.clone();
+                let e_inline_comment = entity.clone();
                 let e_mute = entity.clone();
                 let e_transcribe = entity.clone();
                 let e_analytics = entity.clone();
@@ -9958,9 +10478,9 @@ impl Render for ConverterAppView {
                 let e_remove = entity.clone();
 
                 let callbacks = QueueCardCallbacks {
-                    on_select: Box::new(move |id, window, cx| {
+                    on_select: Box::new(move |id, modifiers, window, cx| {
                         e_select.update(cx, |this, cx| {
-                            this.select_item(id, window, cx);
+                            this.handle_card_select(id, modifiers, window, cx);
                         });
                     }),
                     on_preview: Box::new(move |id, window, cx| {
@@ -9976,6 +10496,11 @@ impl Render for ConverterAppView {
                     on_inspector: Box::new(move |id, window, cx| {
                         e_inspector.update(cx, |this, cx| {
                             this.open_inspector_sheet(id, window, cx);
+                        });
+                    }),
+                    on_start_inline_comment: Box::new(move |id, window, cx| {
+                        e_inline_comment.update(cx, |this, cx| {
+                            this.start_inline_comment(id, window, cx);
                         });
                     }),
                     on_toggle_mute: Box::new(move |id, _, cx| {
@@ -10101,6 +10626,10 @@ impl Render for ConverterAppView {
                             }
                             this.items.retain(|i| i.id != id);
                             this.thumbnails.remove(&id);
+                            this.selected_item_ids.remove(&id);
+                            if this.inline_comment_item_id == Some(id) {
+                                this.inline_comment_item_id = None;
+                            }
                             if this.selected_item_id == Some(id) {
                                 this.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
                                 if let Some(next_id) = this.items.first().map(|i| i.id) {
@@ -10120,10 +10649,15 @@ impl Render for ConverterAppView {
                 let item_out_dir = self
                     .settings
                     .resolved_output_dir_for(&item.source_path, item_preset);
+                let is_multi_sel = multi_select_active && self.selected_item_ids.contains(&item.id);
+                let inline_editor = (self.inline_comment_item_id == Some(item.id))
+                    .then_some(&self.inline_comment_input);
                 render_queue_card(
                     item,
                     self.thumbnails.get(&item.id).cloned(),
                     self.selected_item_id == Some(item.id),
+                    is_multi_sel,
+                    inline_editor,
                     &item_out_dir,
                     self.selected_preset,
                     &self.settings.preset_options,
@@ -10396,12 +10930,14 @@ impl Render for ConverterAppView {
                                     .gap(px(2.0))
                                     .child(if self.is_converting {
                                         capsule_btn("cancel-encode", true)
+                                            .tooltip(design::tooltip("Stop conversion (Ctrl/Cmd+Enter)"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_conversion(cx);
                                             }))
                                             .child(icon(AmcIcon::StopCircle, 16.0, rgb(0xf87171)))
                                     } else {
                                         capsule_btn("start-encode", false)
+                                            .tooltip(design::tooltip("Start batch conversion (Ctrl/Cmd+Enter)"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if can_start {
                                                     this.start_conversion(cx);
@@ -10419,6 +10955,7 @@ impl Render for ConverterAppView {
                                     })
                                     .child(
                                         capsule_btn("output-dir", false)
+                                            .tooltip(design::tooltip("Choose output folder"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.open_output_folder_dialog(cx);
                                             }))
@@ -10447,6 +10984,7 @@ impl Render for ConverterAppView {
                                             "watch-drawer-toggle",
                                             self.show_watch_drawer || watch_active,
                                         )
+                                        .tooltip(design::tooltip("Watch folder monitoring"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_tools_menu = false;
                                             this.show_watch_drawer = !this.show_watch_drawer;
@@ -10459,6 +10997,7 @@ impl Render for ConverterAppView {
                                             "capture-toggle",
                                             active_page == ActivePage::Capture || cap_is_recording,
                                         )
+                                        .tooltip(design::tooltip("Screen & audio capture"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_tools_menu = false;
                                             if this.active_page == ActivePage::Capture {
@@ -10478,6 +11017,7 @@ impl Render for ConverterAppView {
                                     )
                                     .child(
                                         capsule_btn("add-files", false)
+                                            .tooltip(design::tooltip("Import media files (Ctrl/Cmd+O)"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_tools_menu = false;
                                                 this.open_add_files_dialog(cx);
@@ -10490,6 +11030,7 @@ impl Render for ConverterAppView {
                                             active_page == ActivePage::Downloads
                                                 || active_downloads > 0,
                                         )
+                                        .tooltip(design::tooltip("Web video downloader (yt-dlp)"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_tools_menu = false;
                                             this.active_page =
@@ -10522,6 +11063,7 @@ impl Render for ConverterAppView {
                                     .gap(px(2.0))
                                     .child(
                                         capsule_btn("reset-all", false)
+                                            .tooltip(design::tooltip("Reset all completed & failed items"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if has_resettable {
                                                     this.reset_all_items(cx);
@@ -10539,6 +11081,7 @@ impl Render for ConverterAppView {
                                     )
                                     .child(
                                         capsule_btn("tools-menu-toggle", self.show_tools_menu)
+                                            .tooltip(design::tooltip("Groups, Timeline, Analytics & Pro Tools"))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_tools_menu = !this.show_tools_menu;
                                                 cx.notify();
@@ -10627,6 +11170,7 @@ impl Render for ConverterAppView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .tooltip(design::tooltip("Configure active preset options"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let active = this.selected_preset;
                                                 this.open_settings_for_preset(active, window, cx);
@@ -10658,6 +11202,7 @@ impl Render for ConverterAppView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .tooltip(design::tooltip("Settings & Preferences (Ctrl/Cmd+,)"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_tools_menu = false;
                                         if this.active_page == ActivePage::Settings {
@@ -10868,6 +11413,50 @@ impl Render for ConverterAppView {
                                                     .flex()
                                                     .items_center()
                                                     .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .w(px(164.0))
+                                                            .child(
+                                                                Input::new(&self.queue_search_input)
+                                                                    .xsmall(),
+                                                            ),
+                                                    )
+                                                    .when(!self.queue_search_query.is_empty(), |el| {
+                                                        el.child(
+                                                            Button::new("queue-clear-search")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("×")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.queue_search_query.clear();
+                                                                        this.queue_search_input
+                                                                            .update(cx, |inp, cx| {
+                                                                                inp.set_value(
+                                                                                    String::new(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            });
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(self.items.len() >= 2 && !self.is_converting, |el| {
+                                                        el.child(
+                                                            Button::new("queue-sort-cycle")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(self.queue_sort.label())
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        let next = this.queue_sort.next();
+                                                                        this.apply_queue_sort(next, cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
                                                     .child({
                                                         let compact = self.settings.compact_queue_view;
                                                         let btn = Button::new("queue-compact-toggle")
@@ -10964,6 +11553,120 @@ impl Render for ConverterAppView {
                                                                 })),
                                                         )
                                                     }),
+                                            ),
+                                    )
+                                })
+                                // Multi-Select Batch Action Bar (Shift/Cmd-click or Cmd/Ctrl+A)
+                                .when(multi_select_active, |el| {
+                                    let sel_count = self.selected_item_ids.len();
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(design::radius::MD)
+                                            .bg(design::chip::BLUE.bg)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::SELECTED)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xbfdbfe))
+                                                    .child(format!("{sel_count} clips selected")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("batch-group-sel")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .disabled(self.is_converting)
+                                                            .label("Group Selected (Ctrl/Cmd+G)")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.group_selected_items(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("batch-mute-sel")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Toggle Mute")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.batch_toggle_mute_selected(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("batch-date-sel")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Toggle Date Tag")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.batch_toggle_date_tag_selected(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("batch-reset-sel")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Reset")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.batch_reset_selected(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("batch-remove-sel")
+                                                            .danger()
+                                                            .xsmall()
+                                                            .disabled(self.is_converting)
+                                                            .label("Remove")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.batch_remove_selected(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("batch-clear-sel")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Clear")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.selected_item_ids.clear();
+                                                                    if let Some(s) =
+                                                                        this.selected_item_id
+                                                                    {
+                                                                        this.selected_item_ids
+                                                                            .insert(s);
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
                                             ),
                                     )
                                 })
@@ -11088,6 +11791,7 @@ impl Render for ConverterAppView {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .tooltip(design::tooltip("Encode History & Statistics"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_tools_menu = false;
                             this.sync_history_view(cx);

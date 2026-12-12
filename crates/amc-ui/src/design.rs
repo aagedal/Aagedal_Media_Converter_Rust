@@ -381,6 +381,36 @@ pub fn divider_h() -> Div {
     div().h(HAIRLINE).w_full().bg(ring::SUBTLE)
 }
 
+struct QuietTooltip {
+    text: SharedString,
+}
+
+impl Render for QuietTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded(radius::SM)
+            .bg(surface::POPOVER)
+            .border(HAIRLINE)
+            .border_color(ring::STRONG)
+            .shadow(shadow::popover())
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(c_rgb(0xededf0))
+            .child(self.text.clone())
+    }
+}
+
+/// Returns a GPUI tooltip builder closure styled with Quiet's floating popover surface.
+pub fn tooltip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = label.into();
+    move |_window, cx| {
+        let text = text.clone();
+        cx.new(move |_| QuietTooltip { text }).into()
+    }
+}
+
 /// Apply Quiet's neutral dark surface/border/accent tokens to `gpui_kit`'s active `Theme`
 /// so built-in `Button`, `Input`, and `Progress` widgets blend seamlessly.
 pub fn apply_quiet_theme(cx: &mut App) {

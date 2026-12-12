@@ -47,6 +47,179 @@ impl TimelineLayer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimelineDragMode {
+    None,
+    Scrub,
+    TrimIn,
+    TrimOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CropDragMode {
+    Move,
+    ResizeNW,
+    ResizeNE,
+    ResizeSW,
+    ResizeSE,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimecodeDisplayMode {
+    Smpte,
+    Elapsed,
+    Frames,
+}
+
+impl TimecodeDisplayMode {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Smpte => Self::Elapsed,
+            Self::Elapsed => Self::Frames,
+            Self::Frames => Self::Smpte,
+        }
+    }
+
+    pub(crate) fn format_position(self, position_secs: f64, fps: f64) -> String {
+        let pos = position_secs.max(0.0);
+        match self {
+            Self::Smpte => format_timecode(pos, fps),
+            Self::Elapsed => {
+                let total_ms = (pos * 1000.0).round() as u64;
+                let ms = total_ms % 1000;
+                let total_s = total_ms / 1000;
+                let s = total_s % 60;
+                let m = (total_s / 60) % 60;
+                let h = total_s / 3600;
+                if h > 0 {
+                    format!("{h:02}:{m:02}:{s:02}.{:02}", ms / 10)
+                } else {
+                    format!("{m:02}:{s:02}.{:02}", ms / 10)
+                }
+            }
+            Self::Frames => {
+                let frame = (pos * fps.max(1.0)).round() as u64;
+                format!("F {frame}")
+            }
+        }
+    }
+}
+
+/// Computes an updated `CropRect` given a drag mode, starting rect, and normalized picture delta `(dx, dy)`.
+fn apply_crop_drag(
+    mode: CropDragMode,
+    start: &CropRect,
+    dx: f64,
+    dy: f64,
+    src_aspect: f64,
+) -> CropRect {
+    const MIN_DIM: f64 = 0.08;
+    let mut next = start.clone();
+    match mode {
+        CropDragMode::Move => {
+            next.x = (start.x + dx).clamp(0.0, (1.0 - start.width).max(0.0));
+            next.y = (start.y + dy).clamp(0.0, (1.0 - start.height).max(0.0));
+        }
+        CropDragMode::ResizeNW | CropDragMode::ResizeNE | CropDragMode::ResizeSW | CropDragMode::ResizeSE => {
+            let right0 = start.x + start.width;
+            let bottom0 = start.y + start.height;
+
+            let (mut x0, mut y0, mut x1, mut y1) = match mode {
+                CropDragMode::ResizeNW => (
+                    (start.x + dx).clamp(0.0, right0 - MIN_DIM),
+                    (start.y + dy).clamp(0.0, bottom0 - MIN_DIM),
+                    right0,
+                    bottom0,
+                ),
+                CropDragMode::ResizeNE => (
+                    start.x,
+                    (start.y + dy).clamp(0.0, bottom0 - MIN_DIM),
+                    (right0 + dx).clamp(start.x + MIN_DIM, 1.0),
+                    bottom0,
+                ),
+                CropDragMode::ResizeSW => (
+                    (start.x + dx).clamp(0.0, right0 - MIN_DIM),
+                    start.y,
+                    right0,
+                    (bottom0 + dy).clamp(start.y + MIN_DIM, 1.0),
+                ),
+                CropDragMode::ResizeSE => (
+                    start.x,
+                    start.y,
+                    (right0 + dx).clamp(start.x + MIN_DIM, 1.0),
+                    (bottom0 + dy).clamp(start.y + MIN_DIM, 1.0),
+                ),
+                CropDragMode::Move => unreachable!(),
+            };
+
+            let mut w = (x1 - x0).clamp(MIN_DIM, 1.0);
+
+            // Preserve locked aspect ratio when a preset ratio is active
+            if let Some(target_ratio) = start.preset.and_then(|p| p.ratio()) {
+                let norm_ratio = target_ratio / src_aspect.max(0.01);
+                // Derive height from width, then clamp to available anchor room
+                let mut adj_h = w / norm_ratio;
+                let max_h = match mode {
+                    CropDragMode::ResizeNW | CropDragMode::ResizeNE => bottom0,
+                    CropDragMode::ResizeSW | CropDragMode::ResizeSE => 1.0 - start.y,
+                    CropDragMode::Move => 1.0,
+                };
+                if adj_h > max_h {
+                    adj_h = max_h;
+                    w = (adj_h * norm_ratio).clamp(MIN_DIM, 1.0);
+                }
+                if adj_h < MIN_DIM {
+                    adj_h = MIN_DIM;
+                    w = (adj_h * norm_ratio).clamp(MIN_DIM, 1.0);
+                }
+                let max_w = match mode {
+                    CropDragMode::ResizeNW | CropDragMode::ResizeSW => right0,
+                    CropDragMode::ResizeNE | CropDragMode::ResizeSE => 1.0 - start.x,
+                    CropDragMode::Move => 1.0,
+                };
+                if w > max_w {
+                    w = max_w;
+                    adj_h = (w / norm_ratio).clamp(MIN_DIM, max_h);
+                }
+                let h = adj_h;
+                match mode {
+                    CropDragMode::ResizeNW => {
+                        x0 = (right0 - w).max(0.0);
+                        y0 = (bottom0 - h).max(0.0);
+                        x1 = right0;
+                        y1 = bottom0;
+                    }
+                    CropDragMode::ResizeNE => {
+                        x0 = start.x;
+                        y0 = (bottom0 - h).max(0.0);
+                        x1 = (start.x + w).min(1.0);
+                        y1 = bottom0;
+                    }
+                    CropDragMode::ResizeSW => {
+                        x0 = (right0 - w).max(0.0);
+                        y0 = start.y;
+                        x1 = right0;
+                        y1 = (start.y + h).min(1.0);
+                    }
+                    CropDragMode::ResizeSE => {
+                        x0 = start.x;
+                        y0 = start.y;
+                        x1 = (start.x + w).min(1.0);
+                        y1 = (start.y + h).min(1.0);
+                    }
+                    CropDragMode::Move => unreachable!(),
+                }
+            }
+
+            next.x = x0.clamp(0.0, 1.0 - MIN_DIM);
+            next.y = y0.clamp(0.0, 1.0 - MIN_DIM);
+            next.width = (x1 - x0).clamp(MIN_DIM, 1.0 - next.x);
+            next.height = (y1 - y0).clamp(MIN_DIM, 1.0 - next.y);
+        }
+    }
+    next
+}
+
 #[derive(Debug, Clone)]
 pub enum MpvPreviewEvent {
     TrimChanged {
@@ -227,6 +400,9 @@ pub struct MpvPreviewView {
     session_lufs: Option<Vec<PlaybackLoudnessSnapshot>>,
     show_spectrum: bool,
     show_session_lufs: bool,
+    show_audio_meter: bool,
+    loop_enabled: bool,
+    timecode_mode: TimecodeDisplayMode,
     keyframes: KeyframeIndex,
     shortcuts: ShortcutMap,
     muted: bool,
@@ -235,7 +411,8 @@ pub struct MpvPreviewView {
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
     selected_subtitle_track: Option<usize>,
-    is_scrubbing: bool,
+    timeline_drag: TimelineDragMode,
+    crop_drag: Option<(CropDragMode, Point<Pixels>, CropRect)>,
     peak_hold_l_db: f32,
     peak_hold_r_db: f32,
     timeline_layer: TimelineLayer,
@@ -246,8 +423,10 @@ pub struct MpvPreviewView {
     source_dimensions: Option<(u32, u32)>,
     trim: TrimPlan,
     crop: Option<CropRect>,
-    /// Tracks the latest painted bounds of the filmstrip timeline for accurate click-to-seek.
+    /// Tracks the latest painted bounds of the filmstrip timeline for accurate click/drag.
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Tracks the latest painted bounds of the video viewport for interactive crop dragging.
+    viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     _poll_task: Option<Task<()>>,
 }
 
@@ -272,6 +451,9 @@ impl MpvPreviewView {
             session_lufs: None,
             show_spectrum: false,
             show_session_lufs: false,
+            show_audio_meter: true,
+            loop_enabled: true,
+            timecode_mode: TimecodeDisplayMode::Smpte,
             keyframes: KeyframeIndex::default(),
             shortcuts: ShortcutMap::default(),
             muted: false,
@@ -280,7 +462,8 @@ impl MpvPreviewView {
             selected_audio_track: None,
             subtitle_track_count: 0,
             selected_subtitle_track: None,
-            is_scrubbing: false,
+            timeline_drag: TimelineDragMode::None,
+            crop_drag: None,
             peak_hold_l_db: METER_FLOOR_DB,
             peak_hold_r_db: METER_FLOOR_DB,
             timeline_layer: TimelineLayer::Both,
@@ -292,6 +475,7 @@ impl MpvPreviewView {
             trim: TrimPlan::default(),
             crop: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
+            viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             _poll_task: None,
         };
 
@@ -381,7 +565,11 @@ impl MpvPreviewView {
                 self.init_error = Some(err.to_string());
             } else {
                 self.init_error = None;
-                let _ = guard.set_ab_loop(trim.start, trim.end);
+                if self.loop_enabled {
+                    let _ = guard.set_ab_loop(trim.start, trim.end);
+                } else {
+                    let _ = guard.set_ab_loop(None, None);
+                }
             }
         }
 
@@ -531,9 +719,118 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_ab_loop(trim.start, trim.end);
+            if self.loop_enabled {
+                let _ = guard.set_ab_loop(trim.start, trim.end);
+            } else {
+                let _ = guard.set_ab_loop(None, None);
+            }
         }
         cx.notify();
+    }
+
+    fn toggle_loop(&mut self, cx: &mut Context<Self>) {
+        self.loop_enabled = !self.loop_enabled;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            if self.loop_enabled {
+                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
+            } else {
+                let _ = guard.set_ab_loop(None, None);
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_timeline_drag(&mut self, cx: &mut Context<Self>) {
+        let mode = self.timeline_drag;
+        self.timeline_drag = TimelineDragMode::None;
+        if matches!(mode, TimelineDragMode::TrimIn | TimelineDragMode::TrimOut)
+            && let Some(item_id) = self.active_item_id
+        {
+            let trim = self.trim.clone();
+            self.apply_trim(item_id, trim, cx);
+        }
+    }
+
+    fn update_timeline_drag(&mut self, rel_frac: f64, cx: &mut Context<Self>) {
+        let dur = self.state.duration.max(0.0);
+        if dur <= 0.0 {
+            return;
+        }
+        let target = (rel_frac.clamp(0.0, 1.0)) * dur;
+        match self.timeline_drag {
+            TimelineDragMode::None => {}
+            TimelineDragMode::Scrub => {
+                self.seek_absolute(target, cx);
+            }
+            TimelineDragMode::TrimIn => {
+                let eff_out = self.trim.end.unwrap_or(dur);
+                let new_in = target.clamp(0.0, (eff_out - 0.1).max(0.0));
+                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
+                self.seek_absolute(new_in, cx);
+            }
+            TimelineDragMode::TrimOut => {
+                let eff_in = self.trim.start.unwrap_or(0.0);
+                let new_out = target.clamp((eff_in + 0.1).min(dur), dur);
+                self.trim.end = if new_out >= dur - 0.02 {
+                    None
+                } else {
+                    Some(new_out)
+                };
+                self.seek_absolute(new_out, cx);
+            }
+        }
+    }
+
+    fn activate_freeform_crop(&mut self, cx: &mut Context<Self>) {
+        let Some(item_id) = self.active_item_id else {
+            return;
+        };
+        let next = match self.crop.clone() {
+            Some(mut c) if !c.is_full_frame() => {
+                c.preset = None;
+                Some(c)
+            }
+            _ => Some(CropRect {
+                x: 0.1,
+                y: 0.1,
+                width: 0.8,
+                height: 0.8,
+                preset: None,
+            }),
+        };
+        self.crop = next.clone();
+        cx.emit(MpvPreviewEvent::CropChanged {
+            item_id,
+            crop: next,
+        });
+        cx.notify();
+    }
+
+    fn picture_rect_in_viewport(&self, vp_w: f32, vp_h: f32) -> (f32, f32, f32, f32) {
+        let (src_w, src_h) = self.source_dimensions.unwrap_or((1920, 1080));
+        let src_aspect = (src_w.max(1) as f32) / (src_h.max(1) as f32);
+        let vp_aspect = vp_w.max(1.0) / vp_h.max(1.0);
+        let (pic_w, pic_h) = if src_aspect > vp_aspect {
+            (vp_w, vp_w / src_aspect)
+        } else {
+            (vp_h * src_aspect, vp_h)
+        };
+        let pic_x = (vp_w - pic_w) * 0.5;
+        let pic_y = (vp_h - pic_h) * 0.5;
+        (pic_x, pic_y, pic_w.max(1.0), pic_h.max(1.0))
+    }
+
+    fn finish_crop_drag(&mut self, cx: &mut Context<Self>) {
+        if self.crop_drag.take().is_some()
+            && let Some(item_id) = self.active_item_id
+        {
+            let crop = self.crop.clone().filter(|c| !c.is_full_frame());
+            self.crop = crop.clone();
+            cx.emit(MpvPreviewEvent::CropChanged { item_id, crop });
+            cx.notify();
+        }
     }
 
     /// Stops playback and unloads the currently loaded clip (e.g. when deleted or queue cleared).
@@ -662,7 +959,11 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_ab_loop(trim.start, trim.end);
+            if self.loop_enabled {
+                let _ = guard.set_ab_loop(trim.start, trim.end);
+            } else {
+                let _ = guard.set_ab_loop(None, None);
+            }
         }
         cx.emit(MpvPreviewEvent::TrimChanged { item_id, trim });
         cx.notify();
@@ -885,14 +1186,37 @@ impl MpvPreviewView {
             return;
         }
 
+        if primary && !alt && !shift && amc_core::normalize_key(&event.keystroke.key) == "a" {
+            self.show_audio_meter = !self.show_audio_meter;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if primary || alt {
             return;
         }
         let norm_key = amc_core::normalize_key(&event.keystroke.key);
         match norm_key.as_str() {
-            "j" => self.shuttle_jkl(-1, cx),
-            "k" => self.shuttle_jkl(0, cx),
-            "l" => self.shuttle_jkl(1, cx),
+            "j" if !shift => self.shuttle_jkl(-1, cx),
+            "k" if !shift => self.shuttle_jkl(0, cx),
+            "l" if !shift => self.shuttle_jkl(1, cx),
+            "l" if shift => self.toggle_loop(cx),
+            "i" if shift => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
+            "o" if shift => {
+                let target = self.trim.end.unwrap_or(self.state.duration);
+                self.seek_absolute(target, cx);
+            }
+            "t" if !shift => {
+                self.timecode_mode = self.timecode_mode.next();
+                cx.notify();
+            }
+            "left" if shift => {
+                self.seek_absolute((self.state.position - 5.0).max(0.0), cx);
+            }
+            "right" if shift => {
+                let dur = self.state.duration.max(0.0);
+                self.seek_absolute((self.state.position + 5.0).min(dur), cx);
+            }
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
             "end" => {
                 let target = self.trim.end.unwrap_or(self.state.duration);
@@ -979,30 +1303,54 @@ impl MpvPreviewView {
         self._poll_task = Some(task);
     }
 
-    /// Renders the visual crop overlay box positioned accurately inside the letterboxed viewport.
-    fn render_crop_overlay(&self, viewport_w: f32, viewport_h: f32) -> Option<AnyElement> {
+    /// Renders the interactive visual crop overlay box positioned accurately inside the letterboxed viewport.
+    fn render_crop_overlay(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let crop = self.crop.as_ref()?;
         if crop.is_full_frame() {
             return None;
         }
-        let (src_w, src_h) = self.source_dimensions.unwrap_or((1920, 1080));
-        let src_aspect = (src_w.max(1) as f32) / (src_h.max(1) as f32);
-        let vp_aspect = viewport_w / viewport_h;
-
-        let (pic_w, pic_h) = if src_aspect > vp_aspect {
-            (viewport_w, viewport_w / src_aspect)
-        } else {
-            (viewport_h * src_aspect, viewport_h)
-        };
-        let pic_x = (viewport_w - pic_w) * 0.5;
-        let pic_y = (viewport_h - pic_h) * 0.5;
+        let (pic_x, pic_y, pic_w, pic_h) = self.picture_rect_in_viewport(viewport_w, viewport_h);
 
         let cx0 = pic_x + (crop.x as f32) * pic_w;
         let cy0 = pic_y + (crop.y as f32) * pic_h;
         let cw = (crop.width as f32) * pic_w;
         let ch = (crop.height as f32) * pic_h;
 
+        let dim_label = if let Some((sw, sh)) = self.source_dimensions {
+            let pw = (((sw as f64 * crop.width).round() as u32) & !1).max(2);
+            let ph = (((sh as f64 * crop.height).round() as u32) & !1).max(2);
+            format!("{} · {pw}×{ph}", crop.short_label())
+        } else {
+            crop.short_label()
+        };
+
         let dim = rgba(0x00000099);
+        let handle_size = px(11.0);
+        let corner_handle = |mode: CropDragMode, cx: &mut Context<Self>| {
+            div()
+                .w(handle_size)
+                .h(handle_size)
+                .rounded(px(2.5))
+                .bg(rgb(0xf59e0b))
+                .border_1()
+                .border_color(rgb(0xffffff))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                        if let Some(c) = this.crop.clone() {
+                            this.crop_drag = Some((mode, ev.position, c));
+                        }
+                    }),
+                )
+        };
 
         Some(
             div()
@@ -1048,7 +1396,7 @@ impl MpvPreviewView {
                         .h(px(ch))
                         .bg(dim),
                 )
-                // Crisp crop frame border
+                // Interactive draggable crop frame with rule-of-thirds guides & 4 corner handles
                 .child(
                     div()
                         .absolute()
@@ -1057,7 +1405,99 @@ impl MpvPreviewView {
                         .w(px(cw))
                         .h(px(ch))
                         .border_2()
-                        .border_color(rgb(0xf59e0b)),
+                        .border_color(rgb(0xf59e0b))
+                        .cursor_grab()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                this.focus_handle.focus(window, cx);
+                                cx.stop_propagation();
+                                if let Some(c) = this.crop.clone() {
+                                    this.crop_drag = Some((CropDragMode::Move, ev.position, c));
+                                }
+                            }),
+                        )
+                        // Rule-of-thirds guides
+                        .child(
+                            div()
+                                .absolute()
+                                .left(relative(1.0 / 3.0))
+                                .top_0()
+                                .bottom_0()
+                                .w(px(1.0))
+                                .bg(rgba(0xffffff38)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(relative(2.0 / 3.0))
+                                .top_0()
+                                .bottom_0()
+                                .w(px(1.0))
+                                .bg(rgba(0xffffff38)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(relative(1.0 / 3.0))
+                                .left_0()
+                                .right_0()
+                                .h(px(1.0))
+                                .bg(rgba(0xffffff38)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(relative(2.0 / 3.0))
+                                .left_0()
+                                .right_0()
+                                .h(px(1.0))
+                                .bg(rgba(0xffffff38)),
+                        )
+                        // Live crop pixel readout badge
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .left(px(4.0))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(rgba(0x09090bcc))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xfde68a))
+                                .child(dim_label),
+                        )
+                        // 4 corner resize handles
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(-5.0))
+                                .left(px(-5.0))
+                                .child(corner_handle(CropDragMode::ResizeNW, cx)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(-5.0))
+                                .right(px(-5.0))
+                                .child(corner_handle(CropDragMode::ResizeNE, cx)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(-5.0))
+                                .left(px(-5.0))
+                                .child(corner_handle(CropDragMode::ResizeSW, cx)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(-5.0))
+                                .right(px(-5.0))
+                                .child(corner_handle(CropDragMode::ResizeSE, cx)),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1066,7 +1506,9 @@ impl MpvPreviewView {
 
 impl Render for MpvPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme_mono = cx.theme().mono_font_family.clone();
+        let theme_border = cx.theme().border;
+        let theme_muted = cx.theme().muted_foreground;
         let is_focused = self.focus_handle.is_focused(window);
         let dur = self.state.duration.max(0.0);
         let pos_frac = if dur > 0.0 {
@@ -1086,7 +1528,9 @@ impl Render for MpvPreviewView {
         };
         let has_trim = self.trim.start.is_some() || self.trim.end.is_some();
 
-        let tc = format_timecode(self.state.position, self.source_fps);
+        let tc = self
+            .timecode_mode
+            .format_position(self.state.position, self.source_fps);
         let dur_str = format_duration(dur);
         let pos_str = format_duration(self.state.position);
         let play_label = if self.state.paused { "Play" } else { "Pause" };
@@ -1106,11 +1550,25 @@ impl Render for MpvPreviewView {
             Some(c) if c.is_full_frame() => Some(CropAspectPreset::Original),
             Some(c) => c.preset,
         };
+        let is_freeform_crop = self
+            .crop
+            .as_ref()
+            .is_some_and(|c| !c.is_full_frame() && c.preset.is_none());
 
         let viewport_w = 760.0_f32;
         let viewport_h = 428.0_f32;
-        let crop_overlay = self.render_crop_overlay(viewport_w, viewport_h);
+        let recorded_vp = self.viewport_bounds.get();
+        let actual_vp_w = f32::from(recorded_vp.size.width);
+        let actual_vp_h = f32::from(recorded_vp.size.height);
+        let (ov_w, ov_h) = if actual_vp_w > 10.0 && actual_vp_h > 10.0 {
+            (actual_vp_w, actual_vp_h)
+        } else {
+            (viewport_w, viewport_h)
+        };
+        let crop_overlay = self.render_crop_overlay(ov_w, ov_h, cx);
 
+        let viewport_bounds_paint = self.viewport_bounds.clone();
+        let viewport_bounds_drag = self.viewport_bounds.clone();
         let timeline_bounds_paint = self.timeline_bounds.clone();
         let timeline_bounds_click = self.timeline_bounds.clone();
 
@@ -1125,12 +1583,14 @@ impl Render for MpvPreviewView {
                 format_duration(eff)
             )
         } else {
-            "Keys: Space · J/K/L · I/O · Shift+K snap · S shot · ←/→".to_string()
+            "Keys: Space · J/K/L · I/O · Shift+L loop · T TC · S shot · ←/→".to_string()
         };
 
         let has_spectrum = self.audio_spectrum.is_some();
         let show_spectrum = self.show_spectrum && has_spectrum;
-        let live_meter = if show_spectrum {
+        let live_meter = if !self.show_audio_meter {
+            None
+        } else if show_spectrum {
             self.audio_spectrum.as_ref().map(|spec| {
                 let bands: Vec<f32> = if !self.state.paused {
                     spec.bands_at(self.state.position)
@@ -1199,9 +1659,9 @@ impl Render for MpvPreviewView {
                     sample,
                     self.peak_hold_l_db,
                     self.peak_hold_r_db,
-                    theme.mono_font_family.clone(),
-                    theme.border,
-                    theme.muted_foreground,
+                    theme_mono.clone(),
+                    theme_border,
+                    theme_muted,
                 );
                 let lufs_badge = if self.show_session_lufs {
                     self.session_lufs.as_ref().and_then(|tl| {
@@ -1271,7 +1731,7 @@ impl Render for MpvPreviewView {
                                     .border(design::HAIRLINE)
                                     .border_color(design::ring::SUBTLE)
                                     .text_xs()
-                                    .font_family(theme.mono_font_family.clone())
+                                    .font_family(theme_mono.clone())
                                     .text_color(rgb(0x38bdf8))
                                     .child(badge),
                             )
@@ -1320,6 +1780,48 @@ impl Render for MpvPreviewView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                let Some((mode, start_pos, start_crop)) = this.crop_drag.clone() else {
+                                    return;
+                                };
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    this.finish_crop_drag(cx);
+                                    return;
+                                }
+                                let bounds = viewport_bounds_drag.get();
+                                let vp_w = f32::from(bounds.size.width).max(1.0);
+                                let vp_h = f32::from(bounds.size.height).max(1.0);
+                                let (_, _, pic_w, pic_h) = this.picture_rect_in_viewport(vp_w, vp_h);
+                                let dx = (f32::from(ev.position.x - start_pos.x) / pic_w) as f64;
+                                let dy = (f32::from(ev.position.y - start_pos.y) / pic_h) as f64;
+                                let (sw, sh) = this.source_dimensions.unwrap_or((1920, 1080));
+                                let src_aspect = (sw.max(1) as f64) / (sh.max(1) as f64);
+                                let updated = apply_crop_drag(mode, &start_crop, dx, dy, src_aspect);
+                                this.crop = Some(updated);
+                                cx.notify();
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.finish_crop_drag(cx);
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.finish_crop_drag(cx);
+                                }),
+                            )
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        viewport_bounds_paint.set(bounds);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
                             .when_some(self.current_frame.clone(), |el, frame| {
                                 el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                             })
@@ -1338,7 +1840,7 @@ impl Render for MpvPreviewView {
                                         .px_6()
                                         .text_center()
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(theme_muted)
                                         .child(msg),
                                 )
                             })
@@ -1361,6 +1863,7 @@ impl Render for MpvPreviewView {
                             })
                             .child(
                                 div()
+                                    .id("mpv-timecode-badge")
                                     .absolute()
                                     .bottom_2()
                                     .right_2()
@@ -1370,14 +1873,23 @@ impl Render for MpvPreviewView {
                                     .bg(design::surface::MEDIA_OVERLAY)
                                     .border(design::HAIRLINE)
                                     .border_color(design::ring::DEFAULT)
+                                    .hover(|s| s.border_color(design::ring::STRONG))
+                                    .cursor_pointer()
                                     .text_xs()
-                                    .font_family(theme.mono_font_family.clone())
+                                    .font_family(theme_mono.clone())
                                     .text_color(rgb(0xf5f5f5))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.timecode_mode = this.timecode_mode.next();
+                                        cx.notify();
+                                    }))
                                     .child(tc),
                             ),
                     ),
             )
-            // Interactive Filmstrip Trim Timeline (click anywhere to seek)
+            // Interactive Filmstrip Trim Timeline (click/drag to scrub or drag In/Out handles)
             .child(
                 div()
                     .relative()
@@ -1396,23 +1908,22 @@ impl Render for MpvPreviewView {
                             let bounds_cell = timeline_bounds_click.clone();
                             move |this, ev: &MouseDownEvent, window, cx| {
                                 this.focus_handle.focus(window, cx);
-                                this.is_scrubbing = true;
+                                this.timeline_drag = TimelineDragMode::Scrub;
                                 let bounds = bounds_cell.get();
                                 let w = f32::from(bounds.size.width).max(1.0);
                                 let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
                                     .clamp(0.0, w);
                                 let frac = (rel_x / w) as f64;
-                                let target = frac * this.state.duration.max(0.0);
-                                this.seek_absolute(target, cx);
+                                this.update_timeline_drag(frac, cx);
                             }
                         }),
                     )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        if !this.is_scrubbing {
+                        if this.timeline_drag == TimelineDragMode::None {
                             return;
                         }
                         if ev.pressed_button != Some(MouseButton::Left) {
-                            this.is_scrubbing = false;
+                            this.finish_timeline_drag(cx);
                             return;
                         }
                         let bounds = timeline_bounds_click.get();
@@ -1420,19 +1931,18 @@ impl Render for MpvPreviewView {
                         let rel_x =
                             (f32::from(ev.position.x) - f32::from(bounds.origin.x)).clamp(0.0, w);
                         let frac = (rel_x / w) as f64;
-                        let target = frac * this.state.duration.max(0.0);
-                        this.seek_absolute(target, cx);
+                        this.update_timeline_drag(frac, cx);
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| {
-                            this.is_scrubbing = false;
+                        cx.listener(|this, _, _, cx| {
+                            this.finish_timeline_drag(cx);
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| {
-                            this.is_scrubbing = false;
+                        cx.listener(|this, _, _, cx| {
+                            this.finish_timeline_drag(cx);
                         }),
                     )
                     // Background filmstrip image
@@ -1514,8 +2024,92 @@ impl Render for MpvPreviewView {
                                 .top_0()
                                 .bottom_0()
                                 .w(relative((out_frac - in_frac).max(0.005)))
-                                .border_2()
+                                .border_t_2()
+                                .border_b_2()
                                 .border_color(rgb(0xf59e0b)),
+                        )
+                    })
+                    // Draggable Left Trim-In Handle
+                    .when(dur > 0.0, |el| {
+                        let active_in = self.timeline_drag == TimelineDragMode::TrimIn
+                            || self.trim.start.is_some();
+                        el.child(
+                            div()
+                                .id("mpv-trim-in-handle")
+                                .absolute()
+                                .left(relative(in_frac.min(0.97)))
+                                .top_0()
+                                .bottom_0()
+                                .w(px(10.0))
+                                .rounded_l(px(3.0))
+                                .bg(if active_in {
+                                    rgba(0xf59e0bee)
+                                } else {
+                                    rgba(0xf59e0b66)
+                                })
+                                .hover(|s| s.bg(rgb(0xfbbf24)))
+                                .cursor_col_resize()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        cx.stop_propagation();
+                                        this.timeline_drag = TimelineDragMode::TrimIn;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(16.0))
+                                        .rounded(px(1.0))
+                                        .bg(rgb(0x111216)),
+                                ),
+                        )
+                    })
+                    // Draggable Right Trim-Out Handle
+                    .when(dur > 0.0, |el| {
+                        let active_out = self.timeline_drag == TimelineDragMode::TrimOut
+                            || self.trim.end.is_some();
+                        let right_offset = (1.0 - out_frac).clamp(0.0, 0.97);
+                        el.child(
+                            div()
+                                .id("mpv-trim-out-handle")
+                                .absolute()
+                                .right(relative(right_offset))
+                                .top_0()
+                                .bottom_0()
+                                .w(px(10.0))
+                                .rounded_r(px(3.0))
+                                .bg(if active_out {
+                                    rgba(0xf59e0bee)
+                                } else {
+                                    rgba(0xf59e0b66)
+                                })
+                                .hover(|s| s.bg(rgb(0xfbbf24)))
+                                .cursor_col_resize()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        cx.stop_propagation();
+                                        this.timeline_drag = TimelineDragMode::TrimOut;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h(px(16.0))
+                                        .rounded(px(1.0))
+                                        .bg(rgb(0x111216)),
+                                ),
                         )
                     })
                     // Subtle keyframe tick markers along the bottom edge (subsampled if > 140 keyframes)
@@ -1619,8 +2213,8 @@ impl Render for MpvPreviewView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(theme.muted_foreground)
+                                    .font_family(theme_mono.clone())
+                                    .text_color(theme_muted)
                                     .child(format!("{pos_str} / {dur_str}")),
                             )
                             .child(
@@ -1648,8 +2242,8 @@ impl Render for MpvPreviewView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(theme.muted_foreground)
+                                    .font_family(theme_mono.clone())
+                                    .text_color(theme_muted)
                                     .child(if self.muted {
                                         "0%".to_string()
                                     } else {
@@ -1694,6 +2288,32 @@ impl Render for MpvPreviewView {
                                             this.cycle_subtitle_track(cx);
                                         })),
                                 )
+                            })
+                            .child({
+                                let btn = Button::new("mpv-loop-toggle")
+                                    .xsmall()
+                                    .label(if self.loop_enabled {
+                                        "Loop: On"
+                                    } else {
+                                        "Loop: Off"
+                                    });
+                                let btn = if self.loop_enabled {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_loop(cx);
+                                }))
+                            })
+                            .when(self.audio_meter.is_some(), |el| {
+                                let active = self.show_audio_meter;
+                                let btn = Button::new("mpv-meter-toggle").xsmall().label("Meter");
+                                let btn = if active { btn.outline() } else { btn.ghost() };
+                                el.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_audio_meter = !this.show_audio_meter;
+                                    cx.notify();
+                                })))
                             })
                             .child(
                                 Button::new("mpv-timeline-layer")
@@ -1817,7 +2437,7 @@ impl Render for MpvPreviewView {
                             .text_color(if has_trim {
                                 Hsla::from(rgb(0xfbbf24))
                             } else {
-                                theme.muted_foreground
+                                theme_muted
                             })
                             .truncate()
                             .child(format!("{trim_summary}{kf_suffix}"))
@@ -1833,7 +2453,7 @@ impl Render for MpvPreviewView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(theme_muted)
                             .mr_1()
                             .child("Crop:"),
                     )
@@ -1847,6 +2467,17 @@ impl Render for MpvPreviewView {
                             this.select_crop_aspect(aspect, cx);
                         }))
                     }))
+                    .child({
+                        let btn = Button::new("crop-freeform").xsmall().label("Free");
+                        let btn = if is_freeform_crop {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(|this, _, _, cx| {
+                            this.activate_freeform_crop(cx);
+                        }))
+                    })
                     .when(self.crop.as_ref().is_some_and(|c| !c.is_full_frame()), |el| {
                         el.child(
                             Button::new("crop-left")
@@ -1933,5 +2564,32 @@ mod tests {
             ],
         };
         assert!(mpv_frame_to_render_image(good).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn timecode_display_mode_formats_and_cycles() {
+        assert_eq!(TimecodeDisplayMode::Smpte.next(), TimecodeDisplayMode::Elapsed);
+        assert_eq!(TimecodeDisplayMode::Elapsed.next(), TimecodeDisplayMode::Frames);
+        assert_eq!(TimecodeDisplayMode::Frames.next(), TimecodeDisplayMode::Smpte);
+
+        assert_eq!(TimecodeDisplayMode::Smpte.format_position(65.5, 25.0), "00:01:05:12");
+        assert_eq!(TimecodeDisplayMode::Elapsed.format_position(65.5, 25.0), "01:05.50");
+        assert_eq!(TimecodeDisplayMode::Frames.format_position(2.0, 25.0), "F 50");
+    }
+
+    #[::core::prelude::v1::test]
+    fn crop_drag_move_and_locked_aspect_resize_clamp_safely() {
+        let start = CropRect::centered_for_aspect(1920, 1080, CropAspectPreset::Ratio1x1).unwrap();
+        let moved = apply_crop_drag(CropDragMode::Move, &start, 10.0, -5.0, 16.0 / 9.0);
+        assert!((moved.x + moved.width - 1.0).abs() < 1e-6);
+        assert!((moved.y - 0.0).abs() < 1e-6);
+
+        let resized = apply_crop_drag(CropDragMode::ResizeSE, &start, -0.2, -0.1, 16.0 / 9.0);
+        assert!(resized.width >= 0.08 && resized.height >= 0.08);
+        assert!(resized.x + resized.width <= 1.0 + 1e-6);
+        assert!(resized.y + resized.height <= 1.0 + 1e-6);
+        // Preserves 1:1 aspect ratio in pixel space
+        let px_aspect = (resized.width * 1920.0) / (resized.height * 1080.0);
+        assert!((px_aspect - 1.0).abs() < 0.02);
     }
 }
