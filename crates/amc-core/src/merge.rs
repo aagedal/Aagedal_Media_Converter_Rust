@@ -860,6 +860,60 @@ impl StitchingTimeline {
         true
     }
 
+    /// Ripple-deletes a sequence time range `[start_seq, end_seq]` across one or multiple clips,
+    /// splitting or trimming overlapping clips and removing any clips completely enclosed in the range.
+    pub fn delete_sequence_range(
+        clips: &mut Vec<MergeClip>,
+        start_seq: f64,
+        end_seq: f64,
+    ) -> bool {
+        let total = Self::total_duration(clips);
+        let lo = start_seq.min(end_seq).clamp(0.0, total);
+        let hi = start_seq.max(end_seq).clamp(0.0, total);
+        if hi - lo < 0.05 {
+            return false;
+        }
+        let mut cursor = 0.0;
+        let mut next_clips = Vec::with_capacity(clips.len() + 1);
+        let mut changed = false;
+
+        for clip in clips.iter() {
+            let dur = clip.effective_duration();
+            let c_start = cursor;
+            let c_end = cursor + dur;
+            cursor = c_end;
+
+            if c_end <= lo + 1e-4 || c_start >= hi - 1e-4 {
+                next_clips.push(clip.clone());
+                continue;
+            }
+            changed = true;
+            let keep_left = (lo - c_start).max(0.0);
+            let keep_right = (c_end - hi).max(0.0);
+            let src_in = clip.trim_start();
+            let src_out = clip.trim_end();
+
+            if keep_left >= 0.05 {
+                let mut left = clip.clone();
+                left.trim.end = Some((src_in + keep_left).min(src_out));
+                next_clips.push(left);
+            }
+            if keep_right >= 0.05 {
+                let mut right = clip.clone();
+                if keep_left >= 0.05 {
+                    right.id = Uuid::new_v4();
+                }
+                right.trim.start = Some((src_out - keep_right).max(src_in));
+                next_clips.push(right);
+            }
+        }
+
+        if changed {
+            *clips = next_clips;
+        }
+        changed
+    }
+
     pub fn reset_trim(clips: &mut [MergeClip], clip_id: QueueItemId) -> bool {
         let Some(clip) = clips.iter_mut().find(|c| c.id == clip_id) else {
             return false;
@@ -1725,5 +1779,30 @@ mod tests {
             .unwrap();
         let fc = &cmd.args[cmd.args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(fc.contains("format=yuv422p10le"));
+    }
+
+    #[test]
+    fn delete_sequence_range_handles_single_and_multi_clip_spans() {
+        // Single-clip middle cut splits into two trimmed segments
+        let mut single = vec![sample_clip("a.mp4", 10.0)];
+        assert!(StitchingTimeline::delete_sequence_range(&mut single, 3.0, 7.0));
+        assert_eq!(single.len(), 2);
+        assert!((single[0].effective_duration() - 3.0).abs() < 1e-6);
+        assert!((single[1].effective_duration() - 3.0).abs() < 1e-6);
+        assert!((StitchingTimeline::total_duration(&single) - 6.0).abs() < 1e-6);
+
+        // Multi-clip span trims first clip, drops middle clip completely, trims last clip
+        let mut multi = vec![
+            sample_clip("a.mp4", 5.0),
+            sample_clip("b.mp4", 5.0),
+            sample_clip("c.mp4", 5.0),
+        ];
+        assert!(StitchingTimeline::delete_sequence_range(&mut multi, 3.0, 12.0));
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].file_name(), "a.mp4");
+        assert!((multi[0].effective_duration() - 3.0).abs() < 1e-6);
+        assert_eq!(multi[1].file_name(), "c.mp4");
+        assert!((multi[1].effective_duration() - 3.0).abs() < 1e-6);
+        assert!((StitchingTimeline::total_duration(&multi) - 6.0).abs() < 1e-6);
     }
 }
