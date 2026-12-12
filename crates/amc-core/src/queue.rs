@@ -1,6 +1,6 @@
 use crate::adjustments::MediaAdjustments;
 use crate::audio_routing::AudioRoutingConfig;
-use crate::cinema::ImageSequenceImport;
+use crate::cinema::{DcpItemMetadata, ImageSequenceImport, ImfItemMetadata};
 use crate::command::{
     TrimPlan, resolve_output_path, resolve_output_path_with_comment,
     resolve_output_path_with_processing,
@@ -82,6 +82,10 @@ pub struct QueueItem {
     pub audio_routing: Option<AudioRoutingConfig>,
     pub loudness_override: Option<LoudnessConfig>,
     pub metadata_edits: Option<MetadataEdits>,
+    /// Per-item SMPTE DCP metadata overrides (title, kind, rating, language, annotation).
+    pub dcp_metadata: Option<DcpItemMetadata>,
+    /// Per-item SMPTE IMF metadata overrides (title, kind, language, annotation).
+    pub imf_metadata: Option<ImfItemMetadata>,
     pub comment: Option<String>,
     pub include_date_tag: bool,
     pub subtitle: Option<SubtitleAttachment>,
@@ -124,6 +128,8 @@ impl QueueItem {
             audio_routing: None,
             loudness_override: None,
             metadata_edits: None,
+            dcp_metadata: None,
+            imf_metadata: None,
             comment: None,
             include_date_tag: false,
             subtitle: None,

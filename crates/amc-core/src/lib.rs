@@ -74,10 +74,12 @@ pub use capture::{
     ScheduledCaptureQueue, generate_capture_output_path, generate_screenshot_output_path,
 };
 pub use cinema::{
-    DcpConfig, DcpResolution, ImageSequenceFormat, ImageSequenceImport, ImfConfig, ImfCplParams,
-    ImfProfile, Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_assetmap_xml_with_issuer,
-    build_cpl_xml, build_cpl_xml_with_metadata, build_imf_cpl_xml, build_pkl_xml,
-    build_pkl_xml_with_metadata, build_volindex_xml, detect_image_sequence, sha1_base64,
+    DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
+    ImageSequenceImport, ImfConfig, ImfContentKind, ImfCplParams, ImfItemMetadata, ImfProfile,
+    Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_assetmap_xml_with_issuer,
+    build_cpl_xml, build_cpl_xml_full, build_cpl_xml_with_metadata, build_imf_cpl_xml,
+    build_pkl_xml, build_pkl_xml_with_metadata, build_volindex_xml, detect_image_sequence,
+    sha1_base64,
 };
 pub use cinema_validate::{
     DcpCompositionSummary, DcpValidationIssue, DcpValidationReport, DcpValidationSeverity,

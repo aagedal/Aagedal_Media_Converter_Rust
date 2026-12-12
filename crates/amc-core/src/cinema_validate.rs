@@ -1328,6 +1328,7 @@ mod tests {
             audio_channels: 6,
             audio_sample_rate: 48_000,
             audio_bit_depth: 24,
+            audio_language: Some("en".into()),
         });
         let cpl_name = format!("CPL_{cpl_uuid}.xml");
         fs::write(dir.path().join(&cpl_name), &cpl_xml).unwrap();

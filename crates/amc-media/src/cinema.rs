@@ -2,9 +2,8 @@ use crate::analytics::ffmpeg_supports_filter;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
     DcpConfig, FfmpegCommand, FfmpegProgress, ImageSequenceFormat, ImfConfig, ImfProfile,
-    Sha1Hasher, SmptePackageAsset, TrimPlan, build_assetmap_xml_with_issuer,
-    build_cpl_xml_with_metadata, build_pkl_xml_with_metadata,
-    build_volindex_xml, dcp_lut_filter_chain, ensure_dcp_lut_file,
+    Sha1Hasher, SmptePackageAsset, TrimPlan, build_assetmap_xml_with_issuer, build_cpl_xml_full,
+    build_pkl_xml_with_metadata, build_volindex_xml, dcp_lut_filter_chain, ensure_dcp_lut_file,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -65,6 +64,8 @@ fn write_smpte_manifests(
     content_kind: &str,
     issuer: &str,
     annotation: &str,
+    rating_label: &str,
+    audio_language: &str,
     fps: u32,
     duration_secs: f64,
     video_mxf: &Path,
@@ -78,17 +79,21 @@ fn write_smpte_manifests(
 
     let duration_frames = ((duration_secs.max(0.1)) * (fps as f64)).round().max(1.0) as u64;
     let ann_opt = (!annotation.trim().is_empty()).then_some(annotation);
+    let rating_opt = (!rating_label.trim().is_empty()).then_some(rating_label);
+    let lang_opt = (!audio_language.trim().is_empty()).then_some(audio_language);
 
     let cpl_name = format!("CPL_{cpl_uuid}.xml");
     let cpl_path = pkg_dir.join(&cpl_name);
     std::fs::write(
         &cpl_path,
-        build_cpl_xml_with_metadata(
+        build_cpl_xml_full(
             cpl_uuid,
             title,
             content_kind,
             issuer,
             ann_opt,
+            rating_opt,
+            lang_opt,
             fps,
             duration_frames,
             video_uuid,
@@ -232,6 +237,8 @@ fn write_imf_smpte_manifests(
         audio_channels,
         audio_sample_rate,
         audio_bit_depth,
+        audio_language: (!config.audio_language.trim().is_empty())
+            .then_some(config.audio_language.clone()),
     });
     std::fs::write(&cpl_path, cpl_xml)?;
 
@@ -505,6 +512,8 @@ where
         &config.content_kind,
         &config.issuer,
         &config.annotation,
+        &config.rating_label,
+        &config.audio_language,
         fps,
         eff_dur,
         &video_mxf,

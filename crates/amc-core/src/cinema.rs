@@ -200,6 +200,224 @@ fn default_package_issuer() -> String {
     "Aagedal Media Converter".to_string()
 }
 
+fn default_audio_language() -> String {
+    "en".to_string()
+}
+
+/// SMPTE 429-7 DCP ContentKind values (mirrors Swift `DCPContentKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DcpContentKind {
+    #[default]
+    Feature,
+    Trailer,
+    Teaser,
+    Test,
+    Rating,
+    Advertisement,
+    Short,
+    Transitional,
+    Psa,
+    Policy,
+}
+
+impl DcpContentKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Feature,
+        Self::Trailer,
+        Self::Teaser,
+        Self::Short,
+        Self::Advertisement,
+        Self::Test,
+        Self::Rating,
+        Self::Transitional,
+        Self::Psa,
+        Self::Policy,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Trailer => "trailer",
+            Self::Teaser => "teaser",
+            Self::Test => "test",
+            Self::Rating => "rating",
+            Self::Advertisement => "advertisement",
+            Self::Short => "short",
+            Self::Transitional => "transitional",
+            Self::Psa => "psa",
+            Self::Policy => "policy",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Feature => "Feature",
+            Self::Trailer => "Trailer",
+            Self::Teaser => "Teaser",
+            Self::Test => "Test",
+            Self::Rating => "Rating",
+            Self::Advertisement => "Advertisement",
+            Self::Short => "Short",
+            Self::Transitional => "Transitional",
+            Self::Psa => "PSA",
+            Self::Policy => "Policy",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "trailer" => Self::Trailer,
+            "teaser" => Self::Teaser,
+            "test" => Self::Test,
+            "rating" => Self::Rating,
+            "advertisement" => Self::Advertisement,
+            "short" => Self::Short,
+            "transitional" => Self::Transitional,
+            "psa" => Self::Psa,
+            "policy" => Self::Policy,
+            _ => Self::Feature,
+        }
+    }
+}
+
+/// Per-item SMPTE DCP metadata overrides (mirrors Swift `DCPItemMetadata` / `DCPMetadataView.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcpItemMetadata {
+    pub content_title: String,
+    #[serde(default)]
+    pub content_kind: DcpContentKind,
+    #[serde(default)]
+    pub annotation: String,
+    #[serde(default)]
+    pub rating_label: String,
+    #[serde(default = "default_audio_language")]
+    pub audio_language: String,
+}
+
+impl Default for DcpItemMetadata {
+    fn default() -> Self {
+        Self {
+            content_title: String::new(),
+            content_kind: DcpContentKind::Feature,
+            annotation: String::new(),
+            rating_label: String::new(),
+            audio_language: default_audio_language(),
+        }
+    }
+}
+
+impl DcpItemMetadata {
+    pub fn short_badge(&self) -> String {
+        let mut parts = vec![format!("DCP: {}", self.content_kind.display_name())];
+        if !self.rating_label.trim().is_empty() {
+            parts.push(self.rating_label.trim().to_string());
+        }
+        if !self.audio_language.trim().is_empty() {
+            parts.push(self.audio_language.trim().to_ascii_uppercase());
+        }
+        parts.join(" · ")
+    }
+}
+
+/// SMPTE ST 2067-3 IMF ContentKind values (mirrors Swift `IMFContentKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImfContentKind {
+    #[default]
+    Feature,
+    Trailer,
+    Episode,
+    Short,
+    Teaser,
+    Promo,
+    Advertisement,
+    Test,
+}
+
+impl ImfContentKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Feature,
+        Self::Episode,
+        Self::Short,
+        Self::Trailer,
+        Self::Teaser,
+        Self::Promo,
+        Self::Advertisement,
+        Self::Test,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Trailer => "trailer",
+            Self::Episode => "episode",
+            Self::Short => "short",
+            Self::Teaser => "teaser",
+            Self::Promo => "promo",
+            Self::Advertisement => "advertisement",
+            Self::Test => "test",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Feature => "Feature",
+            Self::Trailer => "Trailer",
+            Self::Episode => "Episode",
+            Self::Short => "Short",
+            Self::Teaser => "Teaser",
+            Self::Promo => "Promo",
+            Self::Advertisement => "Advertisement",
+            Self::Test => "Test",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "trailer" => Self::Trailer,
+            "episode" => Self::Episode,
+            "short" => Self::Short,
+            "teaser" => Self::Teaser,
+            "promo" => Self::Promo,
+            "advertisement" => Self::Advertisement,
+            "test" => Self::Test,
+            _ => Self::Feature,
+        }
+    }
+}
+
+/// Per-item SMPTE IMF metadata overrides (mirrors Swift `IMFItemMetadata` / `IMFMetadataView.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImfItemMetadata {
+    pub content_title: String,
+    #[serde(default)]
+    pub content_kind: ImfContentKind,
+    #[serde(default)]
+    pub annotation: String,
+    #[serde(default = "default_audio_language")]
+    pub audio_language: String,
+}
+
+impl Default for ImfItemMetadata {
+    fn default() -> Self {
+        Self {
+            content_title: String::new(),
+            content_kind: ImfContentKind::Feature,
+            annotation: String::new(),
+            audio_language: default_audio_language(),
+        }
+    }
+}
+
+impl ImfItemMetadata {
+    pub fn short_badge(&self) -> String {
+        let mut parts = vec![format!("IMF: {}", self.content_kind.display_name())];
+        if !self.audio_language.trim().is_empty() {
+            parts.push(self.audio_language.trim().to_ascii_uppercase());
+        }
+        parts.join(" · ")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DcpConfig {
     pub resolution: DcpResolution,
@@ -212,6 +430,10 @@ pub struct DcpConfig {
     pub issuer: String,
     #[serde(default)]
     pub annotation: String,
+    #[serde(default)]
+    pub rating_label: String,
+    #[serde(default = "default_audio_language")]
+    pub audio_language: String,
 }
 
 impl Default for DcpConfig {
@@ -224,6 +446,8 @@ impl Default for DcpConfig {
             content_kind: default_package_kind(),
             issuer: default_package_issuer(),
             annotation: String::new(),
+            rating_label: String::new(),
+            audio_language: default_audio_language(),
         }
     }
 }
@@ -262,6 +486,8 @@ pub struct ImfConfig {
     pub issuer: String,
     #[serde(default)]
     pub annotation: String,
+    #[serde(default = "default_audio_language")]
+    pub audio_language: String,
 }
 
 impl Default for ImfConfig {
@@ -272,6 +498,7 @@ impl Default for ImfConfig {
             content_kind: default_package_kind(),
             issuer: default_package_issuer(),
             annotation: String::new(),
+            audio_language: default_audio_language(),
         }
     }
 }
@@ -603,6 +830,35 @@ pub fn build_cpl_xml_with_metadata(
     video_uuid: Uuid,
     audio_uuid: Option<Uuid>,
 ) -> String {
+    build_cpl_xml_full(
+        cpl_uuid,
+        title,
+        content_kind,
+        issuer,
+        annotation,
+        None,
+        None,
+        fps,
+        duration_frames,
+        video_uuid,
+        audio_uuid,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cpl_xml_full(
+    cpl_uuid: Uuid,
+    title: &str,
+    content_kind: &str,
+    issuer: &str,
+    annotation: Option<&str>,
+    rating_label: Option<&str>,
+    audio_language: Option<&str>,
+    fps: u32,
+    duration_frames: u64,
+    video_uuid: Uuid,
+    audio_uuid: Option<Uuid>,
+) -> String {
     let reel_uuid = Uuid::new_v4();
     let issue_date = current_utc_iso8601();
     let kind_clean = if content_kind.trim().is_empty() {
@@ -619,6 +875,17 @@ pub fn build_cpl_xml_with_metadata(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(title);
+    let rating_block = match rating_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lbl) => format!(
+            "  <RatingList>\n    <Rating>\n      <Agency>http://www.mpaa.org/2003-ratings</Agency>\n      <Label>{}</Label>\n    </Rating>\n  </RatingList>\n",
+            xml_escape(lbl)
+        ),
+        None => String::new(),
+    };
+    let lang_line = match audio_language.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lang) => format!("            <Language>{}</Language>\n", xml_escape(lang)),
+        None => String::new(),
+    };
     let audio_block = match audio_uuid {
         Some(au) => format!(
             r#"          <MainSound>
@@ -627,7 +894,7 @@ pub fn build_cpl_xml_with_metadata(
             <IntrinsicDuration>{duration_frames}</IntrinsicDuration>
             <EntryPoint>0</EntryPoint>
             <Duration>{duration_frames}</Duration>
-          </MainSound>
+{lang_line}          </MainSound>
 "#
         ),
         None => String::new(),
@@ -642,7 +909,7 @@ pub fn build_cpl_xml_with_metadata(
   <Creator>Aagedal Media Converter 5.0</Creator>
   <ContentTitleText>{title}</ContentTitleText>
   <ContentKind>{kind}</ContentKind>
-  <ReelList>
+{rating_block}  <ReelList>
     <Reel>
       <Id>urn:uuid:{reel_uuid}</Id>
       <AssetList>
@@ -687,6 +954,7 @@ pub struct ImfCplParams {
     pub audio_channels: u32,
     pub audio_sample_rate: u32,
     pub audio_bit_depth: u32,
+    pub audio_language: Option<String>,
 }
 
 /// Generates a SMPTE ST 2067-3 compliant IMF Composition Playlist (`CPL`) with
@@ -735,6 +1003,18 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         let ch = params.audio_channels.max(1);
         let sr = params.audio_sample_rate.max(48_000);
         let bits = params.audio_bit_depth.max(16);
+        let lang_xml = match params
+            .audio_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(lang) => format!(
+                "\n        <r1:RFC5646SpokenLanguage>{}</r1:RFC5646SpokenLanguage>",
+                xml_escape(lang)
+            ),
+            None => String::new(),
+        };
         format!(
             r#"    <EssenceDescriptor>
       <Id>urn:uuid:{ed_id}</Id>
@@ -745,7 +1025,7 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         <r1:Locked>True</r1:Locked>
         <r1:ChannelCount>{ch}</r1:ChannelCount>
         <r1:QuantizationBits>{bits}</r1:QuantizationBits>
-        <r1:SoundCompression>urn:smpte:ul:060e2b34.04010101.04020201.01000000</r1:SoundCompression>
+        <r1:SoundCompression>urn:smpte:ul:060e2b34.04010101.04020201.01000000</r1:SoundCompression>{lang_xml}
       </r0:WAVEPCMDescriptor>
     </EssenceDescriptor>
 "#,
@@ -881,5 +1161,50 @@ mod tests {
         assert_eq!(seq.start_number, 1);
         assert_eq!(seq.frame_count, 5);
         assert!(seq.pattern_path.ends_with("shot_%04d.png"));
+    }
+
+    #[test]
+    fn dcp_and_imf_cpl_emit_rating_and_audio_language() {
+        let cpl_id = Uuid::new_v4();
+        let vid_id = Uuid::new_v4();
+        let aud_id = Uuid::new_v4();
+        let dcp_xml = build_cpl_xml_full(
+            cpl_id,
+            "My Feature",
+            DcpContentKind::Trailer.as_str(),
+            "Studio",
+            Some("Festival Cut"),
+            Some("PG-13"),
+            Some("nb"),
+            24,
+            2400,
+            vid_id,
+            Some(aud_id),
+        );
+        assert!(dcp_xml.contains("<ContentKind>trailer</ContentKind>"));
+        assert!(dcp_xml.contains("<Label>PG-13</Label>"));
+        assert!(dcp_xml.contains("<Language>nb</Language>"));
+
+        let imf_xml = build_imf_cpl_xml(&ImfCplParams {
+            cpl_uuid: cpl_id,
+            title: "Episode 1".into(),
+            content_kind: ImfContentKind::Episode.as_str().into(),
+            issuer: "Studio".into(),
+            annotation: Some("Master".into()),
+            edit_rate: (24000, 1001),
+            duration_frames: 2400,
+            video_track_uuid: vid_id,
+            video_width: 1920,
+            video_height: 1080,
+            video_bit_depth: 10,
+            video_profile: ImfProfile::App2eJ2k,
+            audio_track_uuid: Some(aud_id),
+            audio_channels: 2,
+            audio_sample_rate: 48_000,
+            audio_bit_depth: 24,
+            audio_language: Some("fr".into()),
+        });
+        assert!(imf_xml.contains("<ContentKind>episode</ContentKind>"));
+        assert!(imf_xml.contains("<r1:RFC5646SpokenLanguage>fr</r1:RFC5646SpokenLanguage>"));
     }
 }

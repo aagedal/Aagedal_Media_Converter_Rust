@@ -431,6 +431,92 @@ impl PackageMetadataSettings {
         "psa",
         "transitional",
     ];
+
+    /// Resolves effective per-item DCP metadata using the item override when present,
+    /// falling back to remembered defaults and the input filename stem (Swift `PackageMetadataSettings.resolveDCPMetadata`).
+    pub fn resolve_dcp_metadata(
+        &self,
+        item_meta: Option<&crate::cinema::DcpItemMetadata>,
+        input_path: &std::path::Path,
+    ) -> crate::cinema::DcpItemMetadata {
+        let fallback_title = input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Aagedal_DCP")
+            .to_string();
+        match item_meta {
+            Some(m) => crate::cinema::DcpItemMetadata {
+                content_title: if m.content_title.trim().is_empty() {
+                    fallback_title
+                } else {
+                    m.content_title.clone()
+                },
+                content_kind: m.content_kind,
+                annotation: if m.annotation.trim().is_empty() {
+                    self.annotation.clone()
+                } else {
+                    m.annotation.clone()
+                },
+                rating_label: m.rating_label.clone(),
+                audio_language: if m.audio_language.trim().is_empty() {
+                    "en".to_string()
+                } else {
+                    m.audio_language.clone()
+                },
+            },
+            None => crate::cinema::DcpItemMetadata {
+                content_title: fallback_title,
+                content_kind: crate::cinema::DcpContentKind::from_str_lossy(&self.dcp_content_kind),
+                annotation: self.annotation.clone(),
+                rating_label: String::new(),
+                audio_language: "en".to_string(),
+            },
+        }
+    }
+
+    /// Resolves effective per-item IMF metadata using the item override when present,
+    /// falling back to remembered defaults and the input filename stem (Swift `PackageMetadataSettings.resolveIMFMetadata`).
+    pub fn resolve_imf_metadata(
+        &self,
+        item_meta: Option<&crate::cinema::ImfItemMetadata>,
+        input_path: &std::path::Path,
+    ) -> crate::cinema::ImfItemMetadata {
+        let fallback_title = input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Aagedal_IMF")
+            .to_string();
+        match item_meta {
+            Some(m) => crate::cinema::ImfItemMetadata {
+                content_title: if m.content_title.trim().is_empty() {
+                    fallback_title
+                } else {
+                    m.content_title.clone()
+                },
+                content_kind: m.content_kind,
+                annotation: if m.annotation.trim().is_empty() {
+                    self.annotation.clone()
+                } else {
+                    m.annotation.clone()
+                },
+                audio_language: if m.audio_language.trim().is_empty() {
+                    "en".to_string()
+                } else {
+                    m.audio_language.clone()
+                },
+            },
+            None => crate::cinema::ImfItemMetadata {
+                content_title: fallback_title,
+                content_kind: crate::cinema::ImfContentKind::from_str_lossy(&self.imf_content_kind),
+                annotation: self.annotation.clone(),
+                audio_language: "en".to_string(),
+            },
+        }
+    }
 }
 
 /// Subfolder naming mode when saving outputs next to the original source file.
@@ -1216,5 +1302,42 @@ mod tests {
         assert_eq!(incoming.avmenc_path_override, local.avmenc_path_override);
         assert_eq!(incoming.avmdec_path_override, local.avmdec_path_override);
         assert_eq!(incoming.ssimulacra2_path_override, local.ssimulacra2_path_override);
+    }
+
+    #[test]
+    fn resolves_dcp_and_imf_metadata_defaults_and_overrides() {
+        let pkg = PackageMetadataSettings {
+            dcp_content_kind: "trailer".into(),
+            imf_content_kind: "episode".into(),
+            issuer: "Nordic Post".into(),
+            annotation: "Default Note".into(),
+        };
+        let src = PathBuf::from("/media/My_Film_Master.mov");
+
+        let dcp_default = pkg.resolve_dcp_metadata(None, &src);
+        assert_eq!(dcp_default.content_title, "My_Film_Master");
+        assert_eq!(dcp_default.content_kind, crate::cinema::DcpContentKind::Trailer);
+        assert_eq!(dcp_default.annotation, "Default Note");
+        assert_eq!(dcp_default.audio_language, "en");
+
+        let dcp_custom = pkg.resolve_dcp_metadata(
+            Some(&crate::cinema::DcpItemMetadata {
+                content_title: "Festival Cut".into(),
+                content_kind: crate::cinema::DcpContentKind::Short,
+                annotation: String::new(),
+                rating_label: "PG-13".into(),
+                audio_language: "nb".into(),
+            }),
+            &src,
+        );
+        assert_eq!(dcp_custom.content_title, "Festival Cut");
+        assert_eq!(dcp_custom.content_kind, crate::cinema::DcpContentKind::Short);
+        assert_eq!(dcp_custom.annotation, "Default Note");
+        assert_eq!(dcp_custom.rating_label, "PG-13");
+        assert_eq!(dcp_custom.audio_language, "nb");
+
+        let imf_default = pkg.resolve_imf_metadata(None, &src);
+        assert_eq!(imf_default.content_title, "My_Film_Master");
+        assert_eq!(imf_default.content_kind, crate::cinema::ImfContentKind::Episode);
     }
 }

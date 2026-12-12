@@ -22,6 +22,7 @@ pub type GroupDropPathsAction = Box<dyn Fn(EncodingGroupId, Vec<PathBuf>, &mut W
 
 pub struct GroupCardCallbacks {
     pub on_select: GroupAction,
+    pub on_encode_group: GroupAction,
     pub on_toggle_expand: GroupAction,
     pub on_toggle_concat: GroupAction,
     pub on_toggle_sequential: GroupAction,
@@ -49,6 +50,7 @@ pub fn render_group_card(
     group: &EncodingGroup,
     thumbnails: &HashMap<QueueItemId, Arc<RenderImage>>,
     is_selected: bool,
+    is_queue_converting: bool,
     output_dir: &Path,
     global_preset: ExportPreset,
     options: &PresetOptions,
@@ -163,6 +165,7 @@ pub fn render_group_card(
     };
 
     let on_select = callbacks.on_select;
+    let on_encode_group = callbacks.on_encode_group;
     let on_toggle_expand = callbacks.on_toggle_expand;
     let on_toggle_concat = callbacks.on_toggle_concat;
     let on_toggle_sequential = callbacks.on_toggle_sequential;
@@ -537,6 +540,23 @@ pub fn render_group_card(
                                         .items_center()
                                         .flex_wrap()
                                         .gap_1()
+                                        .when(
+                                            group.has_waiting_work() && !is_queue_converting,
+                                            |el| {
+                                                el.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "grp-encode-{gid}"
+                                                    )))
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("▶ Encode")
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        on_encode_group(gid, window, cx);
+                                                    }),
+                                                )
+                                            },
+                                        )
                                         .child(
                                             Button::new(SharedString::from(format!(
                                                 "grp-concat-{gid}"

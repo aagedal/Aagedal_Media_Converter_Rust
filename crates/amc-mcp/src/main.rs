@@ -1714,6 +1714,7 @@ fn dispatch_tool(
                             content_kind: settings.package_metadata.dcp_content_kind.clone(),
                             issuer: settings.package_metadata.issuer.clone(),
                             annotation: settings.package_metadata.annotation.clone(),
+                            ..Default::default()
                         },
                         &trim,
                         has_audio,
@@ -1756,6 +1757,7 @@ fn dispatch_tool(
                             content_kind: settings.package_metadata.imf_content_kind.clone(),
                             issuer: settings.package_metadata.issuer.clone(),
                             annotation: settings.package_metadata.annotation.clone(),
+                            ..Default::default()
                         },
                         &trim,
                         has_audio,
@@ -3520,6 +3522,7 @@ fn dispatch_tool(
                                 content_kind: pkg_meta.dcp_content_kind.clone(),
                                 issuer: pkg_meta.issuer.clone(),
                                 annotation: pkg_meta.annotation.clone(),
+                                ..Default::default()
                             },
                             &trim,
                             has_audio,
@@ -3551,6 +3554,7 @@ fn dispatch_tool(
                                 content_kind: pkg_meta.imf_content_kind.clone(),
                                 issuer: pkg_meta.issuer.clone(),
                                 annotation: pkg_meta.annotation.clone(),
+                                ..Default::default()
                             },
                             &trim,
                             has_audio,
