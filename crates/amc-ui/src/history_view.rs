@@ -1,14 +1,16 @@
 use crate::design;
 use amc_core::{
-    DcpValidationReport, DcpValidationSeverity, EncodeHistoryEntry, EncodeHistoryStore,
-    EncodeOutcome, ImfPackageSummary, LastSessionSnapshot, format_bytes, format_duration,
-    format_utc_timestamp, parse_imf_package, validate_dcp_directory,
+    CategoryStatsRow, DcpValidationReport, DcpValidationSeverity, EncodeHistoryEntry,
+    EncodeHistoryStore, EncodeOutcome, ImfPackageSummary, LastSessionSnapshot, SavedEncodingGroup,
+    SavedQueueItem, StatisticsPeriod, format_bytes, format_duration, format_utc_timestamp,
+    parse_imf_package, relink_sibling_paths, validate_dcp_directory,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -41,7 +43,9 @@ impl HistorySubTab {
 #[derive(Debug, Clone)]
 pub enum HistoryEvent {
     RequeueFiles(Vec<PathBuf>),
+    RequeueItems(Vec<SavedQueueItem>),
     RestoreSession(LastSessionSnapshot),
+    DiscardSession,
     RevealPath(PathBuf),
     RemoveEntry(Uuid),
     ClearHistory,
@@ -52,6 +56,15 @@ pub struct HistoryView {
     tab: HistorySubTab,
     store: EncodeHistoryStore,
     last_session: Option<LastSessionSnapshot>,
+    current_session_id: Uuid,
+    expanded_entries: BTreeSet<Uuid>,
+    /// Relinked replacement paths for missing files in History or Last Session.
+    relinked_paths: BTreeMap<PathBuf, PathBuf>,
+    /// Selected indices in Last Session (`(is_group, idx)` — all existing selected by default).
+    session_deselected_items: BTreeSet<usize>,
+    session_deselected_groups: BTreeSet<usize>,
+    stats_period: StatisticsPeriod,
+    stats_device_filter: Option<String>,
     search_query: String,
     search_input: Entity<InputState>,
     dcp_report: Option<DcpValidationReport>,
@@ -86,6 +99,13 @@ impl HistoryView {
             tab: HistorySubTab::History,
             store,
             last_session,
+            current_session_id: Uuid::new_v4(),
+            expanded_entries: BTreeSet::new(),
+            relinked_paths: BTreeMap::new(),
+            session_deselected_items: BTreeSet::new(),
+            session_deselected_groups: BTreeSet::new(),
+            stats_period: StatisticsPeriod::AllTime,
+            stats_device_filter: None,
             search_query: String::new(),
             search_input,
             dcp_report: None,
@@ -99,6 +119,15 @@ impl HistoryView {
         }
     }
 
+    pub fn set_current_session_id(&mut self, id: Uuid) {
+        self.current_session_id = id;
+    }
+
+    pub fn open_last_session_tab(&mut self, cx: &mut Context<Self>) {
+        self.tab = HistorySubTab::LastSession;
+        cx.notify();
+    }
+
     pub fn sync_data(
         &mut self,
         store: EncodeHistoryStore,
@@ -107,7 +136,88 @@ impl HistoryView {
     ) {
         self.store = store;
         self.last_session = last_session;
+        self.session_deselected_items.clear();
+        self.session_deselected_groups.clear();
         cx.notify();
+    }
+
+    fn resolve_path(&self, original: &PathBuf) -> PathBuf {
+        self.relinked_paths
+            .get(original)
+            .cloned()
+            .unwrap_or_else(|| original.clone())
+    }
+
+    fn locate_missing_file(
+        &mut self,
+        missing_path: PathBuf,
+        all_missing: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let fname = missing_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title(format!("Locate missing file: {fname}"))
+                        .pick_file()
+                })
+                .await;
+            let Some(located) = picked else { return };
+            let siblings = relink_sibling_paths(&all_missing, &located);
+            let _ = this.update(cx, |view, cx| {
+                view.relinked_paths.insert(missing_path.clone(), located.clone());
+                let mut sibling_count = 0usize;
+                for (orig, found) in siblings {
+                    if orig != missing_path {
+                        sibling_count += 1;
+                    }
+                    view.relinked_paths.insert(orig, found);
+                }
+                view.notice = Some(if sibling_count > 0 {
+                    format!(
+                        "Relinked {} and auto-matched {sibling_count} sibling file(s) in the same folder.",
+                        located
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                    )
+                } else {
+                    format!("Relinked to {}", located.display())
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn requeue_entry(&self, entry: &EncodeHistoryEntry, cx: &mut Context<Self>) {
+        if let Some(mut recipe) = entry.recipe.clone() {
+            recipe.source_path = self.resolve_path(&recipe.source_path);
+            if recipe.source_path.exists() {
+                cx.emit(HistoryEvent::RequeueItems(vec![recipe]));
+                return;
+            }
+        }
+        let paths: Vec<PathBuf> = if !entry.source_paths.is_empty() {
+            entry
+                .source_paths
+                .iter()
+                .map(|p| self.resolve_path(p))
+                .filter(|p| p.exists())
+                .collect()
+        } else {
+            let p = self.resolve_path(&entry.source_path);
+            if p.exists() { vec![p] } else { Vec::new() }
+        };
+        if !paths.is_empty() {
+            cx.emit(HistoryEvent::RequeueFiles(paths));
+        }
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -367,142 +477,511 @@ impl HistoryView {
                         .child("No encode history entries match yet. Completed conversions are recorded automatically."),
                 )
             })
-            .children(entries.into_iter().take(150).enumerate().map(|(idx, e)| {
-                let id = e.id;
-                let src = e.source_path.clone();
-                let out = e.output_path.clone();
-                let status_color = match e.outcome {
-                    EncodeOutcome::Succeeded => rgb(0x4ade80),
-                    EncodeOutcome::Failed => rgb(0xf87171),
-                    EncodeOutcome::Cancelled => rgb(0xfbbf24),
-                };
-                let ratio_txt = e
-                    .size_ratio()
-                    .map(|r| format!("{:.0}% of source", r * 100.0))
-                    .unwrap_or_default();
-                let speed_txt = e
-                    .speed_factor()
-                    .map(|s| format!("{s:.2}x"))
-                    .unwrap_or_else(|| format!("{:.1}s", e.encode_duration_secs));
-
-                div()
-                    .id(("hist-row", idx))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(card_bg)
-                    .border(design::HAIRLINE)
-                    .border_color(design::ring::DEFAULT)
-                    .shadow(design::shadow::card())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
+            // Interrupted-session notice banner (Swift EncodeHistoryOverlay.interruptedNotice)
+            .when(
+                entries
+                    .iter()
+                    .any(|e| e.outcome == EncodeOutcome::Interrupted),
+                |el| {
+                    let interrupted_entries: Vec<EncodeHistoryEntry> = entries
+                        .iter()
+                        .filter(|e| e.outcome == EncodeOutcome::Interrupted)
+                        .map(|e| (*e).clone())
+                        .collect();
+                    let cnt = interrupted_entries.len();
+                    el.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(design::radius::MD)
+                            .bg(rgba(0xf59e0b1a))
+                            .border(design::HAIRLINE)
+                            .border_color(rgba(0xf59e0b55))
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(0xffffff10))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(status_color)
-                                            .child(e.outcome.label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(e.file_name()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(0x3b82f622))
-                                            .text_xs()
-                                            .text_color(rgb(0x93c5fd))
-                                            .child(e.preset_name.clone()),
-                                    ),
-                            )
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(muted)
+                                    .text_color(rgb(0xfcd34d))
                                     .child(format!(
-                                        "{} · {} → {} {} · {}",
-                                        format_utc_timestamp(e.timestamp_utc),
-                                        format_bytes(e.input_size_bytes),
-                                        format_bytes(e.output_size_bytes),
-                                        ratio_txt,
-                                        speed_txt,
+                                        "{cnt} encode(s) were interrupted by an unexpected exit."
                                     )),
                             )
-                            .when_some(e.error_message.clone(), |el, err| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0xfca5a5))
-                                        .truncate()
-                                        .child(err),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
                             .child(
-                                Button::new(("hist-requeue", idx))
-                                    .label("Re-queue")
+                                Button::new("hist-requeue-interrupted")
+                                    .label("Re-queue Interrupted")
                                     .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(HistoryEvent::RequeueFiles(vec![src.clone()]));
-                                    })),
-                            )
-                            .when_some(out, |el, out_path| {
-                                el.child(
-                                    Button::new(("hist-reveal", idx))
-                                        .label("Reveal")
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(HistoryEvent::RevealPath(out_path.clone()));
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(("hist-del", idx))
-                                    .label("✕")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(HistoryEvent::RemoveEntry(id));
+                                    .outline()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut recipes = Vec::new();
+                                        let mut raw_paths = Vec::new();
+                                        for e in &interrupted_entries {
+                                            if let Some(mut r) = e.recipe.clone() {
+                                                r.source_path = this.resolve_path(&r.source_path);
+                                                if r.source_path.exists() {
+                                                    recipes.push(r);
+                                                }
+                                            } else {
+                                                let p = this.resolve_path(&e.source_path);
+                                                if p.exists() {
+                                                    raw_paths.push(p);
+                                                }
+                                            }
+                                        }
+                                        if !recipes.is_empty() {
+                                            cx.emit(HistoryEvent::RequeueItems(recipes));
+                                        }
+                                        if !raw_paths.is_empty() {
+                                            cx.emit(HistoryEvent::RequeueFiles(raw_paths));
+                                        }
                                     })),
                             ),
                     )
-            }))
+                },
+            )
+            // Session-grouped history rows with expandable details & missing-file relinking
+            .children({
+                let all_missing_sources: Vec<PathBuf> = entries
+                    .iter()
+                    .map(|e| e.source_path.clone())
+                    .filter(|p| !self.resolve_path(p).exists())
+                    .collect();
+
+                // Group consecutive entries by session_id (or UTC date when session_id is None)
+                let mut sessions: Vec<(String, bool, Vec<EncodeHistoryEntry>)> = Vec::new();
+                for e in entries.into_iter().take(150) {
+                    let is_current = e.session_id == Some(self.current_session_id);
+                    let key = if is_current {
+                        "Current Session".to_string()
+                    } else if let Some(sid) = e.session_id {
+                        let ts = format_utc_timestamp(e.timestamp_utc);
+                        format!("Session · {ts} ({})", &sid.to_string()[..6])
+                    } else {
+                        let day = format_utc_timestamp(e.timestamp_utc);
+                        format!("Day · {}", day.get(..10).unwrap_or("Earlier"))
+                    };
+                    if let Some(last) = sessions.last_mut()
+                        && last.0 == key
+                    {
+                        last.2.push(e.clone());
+                    } else {
+                        sessions.push((key, is_current, vec![e.clone()]));
+                    }
+                }
+
+                let mut global_idx = 0usize;
+                sessions.into_iter().enumerate().map(move |(sidx, (sess_label, is_current, sess_entries))| {
+                    let has_interrupted = sess_entries
+                        .iter()
+                        .any(|e| e.outcome == EncodeOutcome::Interrupted);
+                    let sess_for_requeue = sess_entries.clone();
+                    let sess_count = sess_entries.len();
+
+                    let row_elements: Vec<AnyElement> = sess_entries
+                        .into_iter()
+                        .map(|e| {
+                            let idx = global_idx;
+                            global_idx += 1;
+                            let id = e.id;
+                            let entry_clone = e.clone();
+                            let resolved_src = self.resolve_path(&e.source_path);
+                            let src_exists = resolved_src.exists();
+                            let out_opt = e.output_path.clone();
+                            let out_exists = out_opt.as_ref().is_some_and(|p| p.exists());
+                            let is_expanded = self.expanded_entries.contains(&id);
+                            let status_color = match e.outcome {
+                                EncodeOutcome::Succeeded => rgb(0x4ade80),
+                                EncodeOutcome::Failed => rgb(0xf87171),
+                                EncodeOutcome::Cancelled => rgb(0xfbbf24),
+                                EncodeOutcome::Interrupted => rgb(0xfb923c),
+                            };
+                            let ratio_txt = e
+                                .size_ratio()
+                                .map(|r| format!("{:.0}% of source", r * 100.0))
+                                .unwrap_or_default();
+                            let speed_txt = e
+                                .speed_factor()
+                                .map(|s| format!("{s:.2}x"))
+                                .unwrap_or_else(|| format!("{:.1}s", e.encode_duration_secs));
+                            let missing_for_locate = e.source_path.clone();
+                            let all_missing_cl = all_missing_sources.clone();
+                            let src_for_reveal = resolved_src.clone();
+                            let facts_line = e
+                                .source_facts
+                                .as_ref()
+                                .map(|f| f.summary_line())
+                                .filter(|s| !s.is_empty());
+                            let recipe_lines = e
+                                .recipe
+                                .as_ref()
+                                .map(|r| r.summary_lines())
+                                .unwrap_or_default();
+
+                            div()
+                                .id(("hist-row", idx))
+                                .rounded(px(8.0))
+                                .bg(card_bg)
+                                .border(design::HAIRLINE)
+                                .border_color(if is_expanded {
+                                    design::ring::SELECTED
+                                } else {
+                                    design::ring::DEFAULT
+                                })
+                                .shadow(design::shadow::card())
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .id(("hist-row-hdr", idx))
+                                        .px_3()
+                                        .py_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.expanded_entries.remove(&id) {
+                                                this.expanded_entries.insert(id);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .flex_wrap()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(muted)
+                                                                .child(if is_expanded {
+                                                                    "▾"
+                                                                } else {
+                                                                    "▸"
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_2()
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(0xffffff10))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(status_color)
+                                                                .child(e.outcome.label()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .truncate()
+                                                                .child(e.file_name()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_2()
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(0x3b82f622))
+                                                                .text_xs()
+                                                                .text_color(rgb(0x93c5fd))
+                                                                .child(e.preset_name.clone()),
+                                                        )
+                                                        .when(!src_exists, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(rgba(0xf59e0b22))
+                                                                    .text_xs()
+                                                                    .text_color(rgb(0xfcd34d))
+                                                                    .child("Source Missing"),
+                                                            )
+                                                        })
+                                                        .when_some(e.machine_name.clone(), |el, host| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .child(format!("· {host}")),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(format!(
+                                                            "{} · {} → {} {} · {}",
+                                                            format_utc_timestamp(e.timestamp_utc),
+                                                            format_bytes(e.input_size_bytes),
+                                                            format_bytes(e.output_size_bytes),
+                                                            ratio_txt,
+                                                            speed_txt,
+                                                        )),
+                                                )
+                                                .when_some(e.error_message.clone(), |el, err| {
+                                                    el.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0xfca5a5))
+                                                            .truncate()
+                                                            .child(err),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .when(!src_exists, |el| {
+                                                    el.child(
+                                                        Button::new(("hist-locate", idx))
+                                                            .label("Locate…")
+                                                            .xsmall()
+                                                            .outline()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.locate_missing_file(
+                                                                        missing_for_locate.clone(),
+                                                                        all_missing_cl.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(("hist-requeue", idx))
+                                                        .label(if e.recipe.is_some() {
+                                                            "Re-queue Recipe"
+                                                        } else {
+                                                            "Re-queue"
+                                                        })
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(!src_exists)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.requeue_entry(&entry_clone, cx);
+                                                            },
+                                                        )),
+                                                )
+                                                .when_some(out_opt.clone(), |el, out_path| {
+                                                    el.child(
+                                                        Button::new(("hist-reveal", idx))
+                                                            .label("Output")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .disabled(!out_exists)
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    cx.emit(
+                                                                        HistoryEvent::RevealPath(
+                                                                            out_path.clone(),
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(("hist-del", idx))
+                                                        .label("✕")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .on_click(cx.listener(
+                                                            move |_, _, _, cx| {
+                                                                cx.emit(HistoryEvent::RemoveEntry(
+                                                                    id,
+                                                                ));
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                // Expandable details drawer (Swift EncodeHistoryOverlay.recordDetails)
+                                .when(is_expanded, |el| {
+                                    el.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .bg(design::surface::SUBSURFACE)
+                                            .border_t(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .when_some(facts_line, |el, fl| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(rgb(0x93c5fd))
+                                                        .child(format!("Source: {fl}")),
+                                                )
+                                            })
+                                            .when(!recipe_lines.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(rgb(0xc4b5fd))
+                                                        .child(format!(
+                                                            "Recipe: {}",
+                                                            recipe_lines.join(" · ")
+                                                        )),
+                                                )
+                                            })
+                                            .when_some(e.package_metadata.clone(), |el, pm| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(muted)
+                                                        .child(format!("Package: {pm}")),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_color(muted)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "Input: {}",
+                                                                resolved_src.display()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("hist-show-src", idx))
+                                                            .label("Show Source")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .disabled(!src_exists)
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    cx.emit(
+                                                                        HistoryEvent::RevealPath(
+                                                                            src_for_reveal.clone(),
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when_some(out_opt, |el, out_p| {
+                                                el.child(
+                                                    div()
+                                                        .text_color(muted)
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "Output: {}{}",
+                                                            out_p.display(),
+                                                            if out_exists { "" } else { " (deleted)" }
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect();
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_1()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_current {
+                                                    Hsla::from(rgb(0x93c5fd))
+                                                } else {
+                                                    muted
+                                                })
+                                                .child(format!("{sess_label} ({sess_count})")),
+                                        )
+                                        .when(has_interrupted, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded(design::radius::XS)
+                                                    .bg(rgba(0xf9731622))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xfb923c))
+                                                    .child("Unexpected exit"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("hist-sess-requeue", sidx))
+                                        .label("Re-queue Session")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut recipes = Vec::new();
+                                            let mut raw = Vec::new();
+                                            for e in &sess_for_requeue {
+                                                if let Some(mut r) = e.recipe.clone() {
+                                                    r.source_path = this.resolve_path(&r.source_path);
+                                                    if r.source_path.exists() {
+                                                        recipes.push(r);
+                                                    }
+                                                } else {
+                                                    let p = this.resolve_path(&e.source_path);
+                                                    if p.exists() {
+                                                        raw.push(p);
+                                                    }
+                                                }
+                                            }
+                                            if !recipes.is_empty() {
+                                                cx.emit(HistoryEvent::RequeueItems(recipes));
+                                            }
+                                            if !raw.is_empty() {
+                                                cx.emit(HistoryEvent::RequeueFiles(raw));
+                                            }
+                                        })),
+                                ),
+                        )
+                        .children(row_elements)
+                })
+            })
             .into_any_element()
     }
 
     fn render_statistics_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let stats = self.store.statistics();
+        let stats = self
+            .store
+            .statistics_filtered(self.stats_period, self.stats_device_filter.as_deref());
+        let devices = self.store.distinct_devices();
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let card_bg = design::surface::CARD;
@@ -529,21 +1008,49 @@ impl HistoryView {
             .max()
             .unwrap_or(1)
             .max(1);
+        let max_bucket = stats
+            .timeline
+            .iter()
+            .map(|b| b.total())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        let jobs_sub = if stats.interrupted_jobs > 0 {
+            format!(
+                "{} done · {} fail · {} cancel · {} interrupted",
+                stats.succeeded_jobs,
+                stats.failed_jobs,
+                stats.cancelled_jobs,
+                stats.interrupted_jobs
+            )
+        } else {
+            format!(
+                "{} done · {} failed · {} cancelled",
+                stats.succeeded_jobs, stats.failed_jobs, stats.cancelled_jobs
+            )
+        };
 
         div()
             .flex()
             .flex_col()
             .gap_4()
+            // Top bar: title + export actions
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Lifetime Encoding Statistics"),
+                            .child(format!(
+                                "Encoding Statistics · {}",
+                                self.stats_period.label()
+                            )),
                     )
                     .child(
                         div()
@@ -562,7 +1069,7 @@ impl HistoryView {
                             )
                             .child(
                                 Button::new("stats-export-html")
-                                    .label("HTML Report")
+                                    .label("HTML / PDF Report")
                                     .xsmall()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -582,6 +1089,64 @@ impl HistoryView {
                             ),
                     ),
             )
+            // Period filter + Device filter bar
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(StatisticsPeriod::ALL.iter().enumerate().map(|(i, &p)| {
+                                let active = self.stats_period == p;
+                                let btn = Button::new(("stats-period", i))
+                                    .xsmall()
+                                    .label(p.label());
+                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.stats_period = p;
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .when(devices.len() > 1, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let active = self.stats_device_filter.is_none();
+                                    let btn = Button::new("stats-dev-all")
+                                        .xsmall()
+                                        .label("All Devices");
+                                    let btn = if active { btn.primary() } else { btn.ghost() };
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.stats_device_filter = None;
+                                        cx.notify();
+                                    }))
+                                })
+                                .children(devices.iter().enumerate().map(|(i, dev)| {
+                                    let active = self.stats_device_filter.as_deref() == Some(dev.as_str());
+                                    let dev_cl = dev.clone();
+                                    let btn = Button::new(("stats-dev", i))
+                                        .xsmall()
+                                        .label(dev.clone());
+                                    let btn = if active { btn.primary() } else { btn.ghost() };
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stats_device_filter = Some(dev_cl.clone());
+                                        cx.notify();
+                                    }))
+                                })),
+                        )
+                    }),
+            )
+            // Summary metric cards
             .child(
                 div()
                     .flex()
@@ -590,10 +1155,7 @@ impl HistoryView {
                     .child(stat_card(
                         "Total Encodes",
                         format!("{}", stats.total_jobs),
-                        format!(
-                            "{} done · {} failed · {} cancelled",
-                            stats.succeeded_jobs, stats.failed_jobs, stats.cancelled_jobs
-                        ),
+                        jobs_sub,
                         border,
                         muted,
                     ))
@@ -620,6 +1182,100 @@ impl HistoryView {
                         muted,
                     )),
             )
+            // Stacked Encodes-Over-Time Bar Chart (Swift EncodeStatisticsChart)
+            .when(!stats.timeline.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p_4()
+                        .rounded(px(8.0))
+                        .bg(card_bg)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::DEFAULT)
+                        .shadow(design::shadow::card())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child("ENCODES OVER TIME"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .text_xs()
+                                        .child(div().text_color(rgb(0x4ade80)).child("■ Done"))
+                                        .child(div().text_color(rgb(0xf87171)).child("■ Failed"))
+                                        .child(div().text_color(rgb(0xfbbf24)).child("■ Other")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(108.0))
+                                .pt_2()
+                                .flex()
+                                .items_end()
+                                .gap_1()
+                                .children(stats.timeline.iter().map(|b| {
+                                    let scale = 78.0 / max_bucket as f32;
+                                    let h_ok = (b.succeeded as f32 * scale).max(if b.succeeded > 0 { 3.0 } else { 0.0 });
+                                    let h_fail = (b.failed as f32 * scale).max(if b.failed > 0 { 3.0 } else { 0.0 });
+                                    let h_oth = (b.other as f32 * scale).max(if b.other > 0 { 3.0 } else { 0.0 });
+                                    let short_lbl = b
+                                        .label
+                                        .get(5..)
+                                        .unwrap_or(&b.label)
+                                        .to_string();
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(14.0))
+                                        .h_full()
+                                        .flex()
+                                        .flex_col()
+                                        .justify_end()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .max_w(px(28.0))
+                                                .flex()
+                                                .flex_col()
+                                                .justify_end()
+                                                .rounded(px(3.0))
+                                                .overflow_hidden()
+                                                .when(h_oth > 0.0, |el| {
+                                                    el.child(div().w_full().h(px(h_oth)).bg(rgb(0xfbbf24)))
+                                                })
+                                                .when(h_fail > 0.0, |el| {
+                                                    el.child(div().w_full().h(px(h_fail)).bg(rgb(0xf87171)))
+                                                })
+                                                .when(h_ok > 0.0, |el| {
+                                                    el.child(div().w_full().h(px(h_ok)).bg(rgb(0x4ade80)))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .truncate()
+                                                .child(short_lbl),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            // Preset Breakdown
             .child(
                 div()
                     .p_4()
@@ -636,14 +1292,14 @@ impl HistoryView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(muted)
-                            .child("PRESET BREAKDOWN"),
+                            .child("TOP PRESETS"),
                     )
                     .when(stats.by_preset.is_empty(), |el| {
                         el.child(
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("No completed encodes recorded yet."),
+                                .child("No completed encodes in this period."),
                         )
                     })
                     .children(stats.by_preset.iter().map(|row| {
@@ -683,6 +1339,53 @@ impl HistoryView {
                             )
                     })),
             )
+            // Multi-Category Rankings grid (Top Video Codecs, Containers, Resolutions, Devices)
+            .when(
+                !stats.by_video_codec.is_empty()
+                    || !stats.by_container.is_empty()
+                    || !stats.by_resolution.is_empty()
+                    || stats.by_device.len() > 1,
+                |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .when(!stats.by_video_codec.is_empty(), |el| {
+                                el.child(category_rank_card(
+                                    "TOP SOURCE CODECS",
+                                    &stats.by_video_codec,
+                                    rgb(0x38bdf8),
+                                    muted,
+                                ))
+                            })
+                            .when(!stats.by_container.is_empty(), |el| {
+                                el.child(category_rank_card(
+                                    "TOP CONTAINERS",
+                                    &stats.by_container,
+                                    rgb(0xa78bfa),
+                                    muted,
+                                ))
+                            })
+                            .when(!stats.by_resolution.is_empty(), |el| {
+                                el.child(category_rank_card(
+                                    "TOP RESOLUTIONS",
+                                    &stats.by_resolution,
+                                    rgb(0x34d399),
+                                    muted,
+                                ))
+                            })
+                            .when(stats.by_device.len() > 1, |el| {
+                                el.child(category_rank_card(
+                                    "ENCODES BY MACHINE",
+                                    &stats.by_device,
+                                    rgb(0xfbbf24),
+                                    muted,
+                                ))
+                            }),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -704,8 +1407,64 @@ impl HistoryView {
                 .into_any_element();
         };
 
-        let existing = snap.existing_items();
-        let snap_for_btn = snap.clone();
+        // Gather all missing paths across items and groups for sibling auto-relink
+        let all_missing: Vec<PathBuf> = snap
+            .items
+            .iter()
+            .chain(snap.groups.iter().flat_map(|g| g.items.iter()))
+            .map(|i| i.source_path.clone())
+            .filter(|p| !self.resolve_path(p).exists())
+            .collect();
+
+        // Build filtered snapshot honoring per-item & per-group selection + relinked paths
+        let selected_items: Vec<SavedQueueItem> = snap
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.session_deselected_items.contains(i))
+            .filter_map(|(_, item)| {
+                let mut cloned = item.clone();
+                cloned.source_path = self.resolve_path(&cloned.source_path);
+                cloned.source_path.exists().then_some(cloned)
+            })
+            .collect();
+        let selected_groups: Vec<SavedEncodingGroup> = snap
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.session_deselected_groups.contains(i))
+            .filter_map(|(_, g)| {
+                let items: Vec<SavedQueueItem> = g
+                    .items
+                    .iter()
+                    .filter_map(|it| {
+                        let mut cloned = it.clone();
+                        cloned.source_path = self.resolve_path(&cloned.source_path);
+                        cloned.source_path.exists().then_some(cloned)
+                    })
+                    .collect();
+                if items.is_empty() {
+                    None
+                } else {
+                    Some(SavedEncodingGroup {
+                        items,
+                        ..g.clone()
+                    })
+                }
+            })
+            .collect();
+
+        let total_clips = snap.total_clip_count();
+        let selected_clip_count = selected_items.len()
+            + selected_groups.iter().map(|g| g.items.len()).sum::<usize>();
+        let restore_snap = LastSessionSnapshot {
+            saved_at_utc: snap.saved_at_utc,
+            selected_preset: snap.selected_preset,
+            items: selected_items,
+            groups: selected_groups,
+        };
+        let item_count = snap.items.len();
+        let group_count = snap.groups.len();
 
         div()
             .flex()
@@ -722,6 +1481,8 @@ impl HistoryView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
@@ -732,9 +1493,7 @@ impl HistoryView {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(format!(
-                                        "Last Saved Queue ({} item(s), {} available on disk)",
-                                        snap.items.len(),
-                                        existing.len()
+                                        "Last Saved Queue ({total_clips} clip(s) across {item_count} item(s) & {group_count} group(s))"
                                     )),
                             )
                             .child(
@@ -742,82 +1501,307 @@ impl HistoryView {
                                     .text_xs()
                                     .text_color(muted)
                                     .child(format!(
-                                        "Saved at {} UTC · Preset: {}",
+                                        "Saved at {} UTC · Preset: {} · {} missing",
                                         format_utc_timestamp(snap.saved_at_utc),
                                         snap.selected_preset
                                             .map(|p| p.display_name())
-                                            .unwrap_or("Default")
+                                            .unwrap_or("Default"),
+                                        all_missing.len()
                                     )),
                             ),
                     )
                     .child(
-                        Button::new("restore-session-btn")
-                            .label("Restore Queue Session")
-                            .small()
-                            .primary()
-                            .disabled(existing.is_empty())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(HistoryEvent::RestoreSession(snap_for_btn.clone()));
-                            })),
-                    ),
-            )
-            .children(snap.items.iter().enumerate().map(|(i, item)| {
-                let exists = item.source_path.exists();
-                let name = item
-                    .source_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Untitled")
-                    .to_string();
-                let mut tags = Vec::new();
-                if let Some(p) = item.preset_override {
-                    tags.push(p.display_name().to_string());
-                }
-                if item.trim_start.is_some() || item.trim_end.is_some() {
-                    tags.push("Trimmed".into());
-                }
-                if item.crop.is_some() {
-                    tags.push("Cropped".into());
-                }
-                if item.adjustments.as_ref().is_some_and(|a| a.is_active()) {
-                    tags.push("Adjusted".into());
-                }
-                div()
-                    .id(("sess-item", i))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.0))
-                    .bg(card_bg)
-                    .border(design::HAIRLINE)
-                    .border_color(design::ring::DEFAULT)
-                    .shadow(design::shadow::card())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .gap_2()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if exists { rgb(0xf8fafc) } else { rgb(0xf87171) })
-                                    .child(if exists {
-                                        name
-                                    } else {
-                                        format!("{name} (missing)")
-                                    }),
+                                Button::new("session-sel-all")
+                                    .label("Select All")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.session_deselected_items.clear();
+                                        this.session_deselected_groups.clear();
+                                        cx.notify();
+                                    })),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(item.source_path.display().to_string()),
+                                Button::new("session-sel-none")
+                                    .label("None")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.session_deselected_items = (0..item_count).collect();
+                                        this.session_deselected_groups = (0..group_count).collect();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("discard-session-btn")
+                                    .label("Discard")
+                                    .xsmall()
+                                    .danger()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(HistoryEvent::DiscardSession);
+                                    })),
+                            )
+                            .child(
+                                Button::new("restore-session-btn")
+                                    .label(format!("Restore Selected ({selected_clip_count})"))
+                                    .small()
+                                    .primary()
+                                    .disabled(selected_clip_count == 0)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(HistoryEvent::RestoreSession(restore_snap.clone()));
+                                    })),
                             ),
-                    )
-                    .child(div().text_xs().text_color(rgb(0x93c5fd)).child(tags.join(" · ")))
-            }))
+                    ),
+            )
+            // Saved Encoding Groups section (previously omitted!)
+            .when(!snap.groups.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(format!("ENCODING GROUPS ({})", snap.groups.len())),
+                )
+                .children(snap.groups.iter().enumerate().map(|(gi, grp)| {
+                    let is_checked = !self.session_deselected_groups.contains(&gi);
+                    let avail = grp
+                        .items
+                        .iter()
+                        .filter(|it| self.resolve_path(&it.source_path).exists())
+                        .count();
+                    let all_missing_cl = all_missing.clone();
+                    div()
+                        .id(("sess-grp", gi))
+                        .p_3()
+                        .rounded(px(8.0))
+                        .bg(design::surface::GROUP_CARD)
+                        .border(design::HAIRLINE)
+                        .border_color(if is_checked {
+                            design::ring::ACCENT_SUBTLE
+                        } else {
+                            design::ring::DEFAULT
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(("sess-grp-chk", gi))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(if is_checked { "☑" } else { "☐" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.session_deselected_groups.remove(&gi) {
+                                                        this.session_deselected_groups.insert(gi);
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xf8fafc))
+                                                .child(grp.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!(
+                                                    "{avail}/{} clips · {}",
+                                                    grp.items.len(),
+                                                    if grp.concat_enabled { "Merge" } else { "Separate" }
+                                                )),
+                                        ),
+                                )
+                                .when_some(grp.preset, |el, p| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x93c5fd))
+                                            .child(p.display_name()),
+                                    )
+                                }),
+                        )
+                        .children(grp.items.iter().enumerate().map(|(ci, child)| {
+                            let resolved = self.resolve_path(&child.source_path);
+                            let exists = resolved.exists();
+                            let orig = child.source_path.clone();
+                            let am = all_missing_cl.clone();
+                            let name = resolved
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Clip")
+                                .to_string();
+                            div()
+                                .pl_6()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(if exists {
+                                            rgb(0xd4d4d8)
+                                        } else {
+                                            rgb(0xf87171)
+                                        })
+                                        .truncate()
+                                        .child(if exists {
+                                            name
+                                        } else {
+                                            format!("{name} (missing)")
+                                        }),
+                                )
+                                .when(!exists, |el| {
+                                    el.child(
+                                        Button::new(("sess-grp-loc", gi * 1000 + ci))
+                                            .label("Locate…")
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.locate_missing_file(
+                                                    orig.clone(),
+                                                    am.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                        }))
+                }))
+            })
+            // Standalone Queue Items section
+            .when(!snap.items.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(format!("QUEUE ITEMS ({})", snap.items.len())),
+                )
+                .children(snap.items.iter().enumerate().map(|(i, item)| {
+                    let resolved = self.resolve_path(&item.source_path);
+                    let exists = resolved.exists();
+                    let is_checked = !self.session_deselected_items.contains(&i);
+                    let orig = item.source_path.clone();
+                    let all_missing_cl = all_missing.clone();
+                    let name = resolved
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Untitled")
+                        .to_string();
+                    let tags = item.summary_lines();
+                    div()
+                        .id(("sess-item", i))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(card_bg)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::DEFAULT)
+                        .shadow(design::shadow::card())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    Button::new(("sess-item-chk", i))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if is_checked { "☑" } else { "☐" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.session_deselected_items.remove(&i) {
+                                                this.session_deselected_items.insert(i);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if exists {
+                                                    rgb(0xf8fafc)
+                                                } else {
+                                                    rgb(0xf87171)
+                                                })
+                                                .truncate()
+                                                .child(if exists {
+                                                    name
+                                                } else {
+                                                    format!("{name} (missing)")
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .truncate()
+                                                .child(resolved.display().to_string()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!tags.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x93c5fd))
+                                            .child(tags.join(" · ")),
+                                    )
+                                })
+                                .when(!exists, |el| {
+                                    el.child(
+                                        Button::new(("sess-item-loc", i))
+                                            .label("Locate…")
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.locate_missing_file(
+                                                    orig.clone(),
+                                                    all_missing_cl.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                }))
+            })
             .into_any_element()
     }
 
@@ -1197,6 +2181,70 @@ fn stat_card(
                 .child(value),
         )
         .child(div().text_xs().text_color(muted).child(subtitle))
+}
+
+fn category_rank_card(
+    title: &'static str,
+    rows: &[CategoryStatsRow],
+    bar_color: Rgba,
+    muted: Hsla,
+) -> Div {
+    let max_cnt = rows.iter().map(|r| r.count).max().unwrap_or(1).max(1);
+    div()
+        .flex_1()
+        .min_w(px(230.0))
+        .p_3()
+        .rounded(px(8.0))
+        .bg(design::surface::CARD)
+        .border(design::HAIRLINE)
+        .border_color(design::ring::DEFAULT)
+        .shadow(design::shadow::card())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child(title),
+        )
+        .children(rows.iter().take(6).map(|row| {
+            let frac = (row.count as f32 / max_cnt as f32).clamp(0.06, 1.0);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(div().truncate().child(row.label.clone()))
+                        .child(
+                            div().text_color(muted).child(format!(
+                                "{} · {}",
+                                row.count,
+                                format_bytes(row.output_bytes)
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .rounded(px(3.0))
+                        .bg(rgba(0xffffff12))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(frac))
+                                .rounded(px(3.0))
+                                .bg(bar_color),
+                        ),
+                )
+        }))
 }
 
 impl Render for HistoryView {

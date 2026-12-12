@@ -15,14 +15,29 @@ pub type EncodingGroupId = Uuid;
 pub enum GroupSortMode {
     #[default]
     NameAsc,
+    NameDesc,
+    DateOldest,
+    DateNewest,
     DurationDesc,
     SizeDesc,
 }
 
 impl GroupSortMode {
+    pub const ALL: &'static [Self] = &[
+        Self::NameAsc,
+        Self::NameDesc,
+        Self::DateOldest,
+        Self::DateNewest,
+        Self::DurationDesc,
+        Self::SizeDesc,
+    ];
+
     pub fn next(self) -> Self {
         match self {
-            Self::NameAsc => Self::DurationDesc,
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::DateOldest,
+            Self::DateOldest => Self::DateNewest,
+            Self::DateNewest => Self::DurationDesc,
             Self::DurationDesc => Self::SizeDesc,
             Self::SizeDesc => Self::NameAsc,
         }
@@ -30,7 +45,10 @@ impl GroupSortMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::NameAsc => "Name",
+            Self::NameAsc => "Name A→Z",
+            Self::NameDesc => "Name Z→A",
+            Self::DateOldest => "Oldest",
+            Self::DateNewest => "Newest",
             Self::DurationDesc => "Duration",
             Self::SizeDesc => "Size",
         }
@@ -38,7 +56,7 @@ impl GroupSortMode {
 }
 
 /// A group of queue items sharing conversion settings, optional concatenation (merge),
-/// sequential naming (`<GroupName>_001`), and auto-upload — mirrors Swift's `EncodingGroup`.
+/// sequential naming (`<GroupName>_001`), and post-conversion automation — mirrors Swift's `EncodingGroup`.
 #[derive(Debug, Clone)]
 pub struct EncodingGroup {
     pub id: EncodingGroupId,
@@ -51,6 +69,14 @@ pub struct EncodingGroup {
     pub concat_enabled: bool,
     pub sequential_naming_enabled: bool,
     pub upload_enabled: bool,
+    /// Automatically transcribe the encoded group output with Whisper.
+    pub transcription_enabled: bool,
+    /// Automatically run quality analytics after group conversion.
+    pub analytics_enabled: bool,
+    /// When enabled, incompatible clips in this group are conformed to `conformance_reference_item_id` before merging.
+    pub conformance_merge_enabled: bool,
+    /// Reference clip ID used for conformance ("Force") merge.
+    pub conformance_reference_item_id: Option<QueueItemId>,
     pub last_sort_mode: Option<GroupSortMode>,
     /// Status/progress/output for concatenated (merged) group execution.
     pub status: ConversionStatus,
@@ -73,6 +99,10 @@ impl EncodingGroup {
             concat_enabled: true,
             sequential_naming_enabled: false,
             upload_enabled: false,
+            transcription_enabled: false,
+            analytics_enabled: false,
+            conformance_merge_enabled: false,
+            conformance_reference_item_id: None,
             last_sort_mode: None,
             status: ConversionStatus::Waiting,
             progress: 0.0,
@@ -339,10 +369,41 @@ impl EncodingGroup {
     }
 
     pub fn sort_items(&mut self, mode: GroupSortMode) {
+        let item_date_key = |item: &QueueItem| -> i64 {
+            if let Some(meta) = &item.metadata
+                && let Some((_, ts)) = crate::camera_card::extract_recording_timestamp(meta)
+            {
+                return ts;
+            }
+            std::fs::metadata(&item.source_path)
+                .ok()
+                .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        };
         match mode {
             GroupSortMode::NameAsc => {
                 self.items
                     .sort_by(|a, b| natural_cmp(&a.file_name(), &b.file_name()));
+            }
+            GroupSortMode::NameDesc => {
+                self.items
+                    .sort_by(|a, b| natural_cmp(&b.file_name(), &a.file_name()));
+            }
+            GroupSortMode::DateOldest => {
+                self.items.sort_by(|a, b| {
+                    item_date_key(a)
+                        .cmp(&item_date_key(b))
+                        .then_with(|| natural_cmp(&a.file_name(), &b.file_name()))
+                });
+            }
+            GroupSortMode::DateNewest => {
+                self.items.sort_by(|a, b| {
+                    item_date_key(b)
+                        .cmp(&item_date_key(a))
+                        .then_with(|| natural_cmp(&a.file_name(), &b.file_name()))
+                });
             }
             GroupSortMode::DurationDesc => {
                 self.items.sort_by(|a, b| {

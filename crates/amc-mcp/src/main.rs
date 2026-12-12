@@ -1311,6 +1311,9 @@ fn record_mcp_completed_output(
         is_merge: false,
         package_metadata: None,
         source_url: None,
+        session_id: None,
+        source_facts: None,
+        recipe: None,
     });
     let _ = history.save();
 }

@@ -1420,24 +1420,87 @@ impl Render for CaptureView {
                                             .text_color(theme_muted)
                                             .child("Auto-Stop:"),
                                     )
-                                    .children(AUTO_STOP_PRESETS.iter().copied().map(
-                                        |(secs, label)| {
-                                            let active = self.settings.auto_stop_seconds == secs;
-                                            let btn = Button::new(SharedString::from(format!(
-                                                "cap-stop-{label}"
-                                            )))
-                                            .xsmall()
-                                            .disabled(busy)
-                                            .label(label);
-                                            let btn =
-                                                if active { btn.primary() } else { btn.ghost() };
-                                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.auto_stop_seconds = secs;
-                                                this.emit_settings(cx);
-                                                cx.notify();
-                                            }))
-                                        },
-                                    )),
+                                    .when(!self.is_recording, |el| {
+                                        el.children(AUTO_STOP_PRESETS.iter().copied().map(
+                                            |(secs, label)| {
+                                                let active = self.settings.auto_stop_seconds == secs;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "cap-stop-{label}"
+                                                )))
+                                                .xsmall()
+                                                .disabled(busy)
+                                                .label(label);
+                                                let btn =
+                                                    if active { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings.auto_stop_seconds = secs;
+                                                    this.emit_settings(cx);
+                                                    cx.notify();
+                                                }))
+                                            },
+                                        ))
+                                    })
+                                    // Dynamic in-recording auto-stop extension & cancel (Swift CaptureControlPanelView.autoStopMenu)
+                                    .when(self.is_recording, |el| {
+                                        let current_limit = self.active_auto_stop_secs;
+                                        let status_lbl = match current_limit {
+                                            Some(limit) => format!(
+                                                "Stopping at {} ({} left)",
+                                                format_duration(limit as f64),
+                                                format_duration(
+                                                    (limit as f64 - self.elapsed_secs).max(0.0)
+                                                )
+                                            ),
+                                            None => "Manual stop".to_string(),
+                                        };
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xfcd34d))
+                                                .child(status_lbl),
+                                        )
+                                        .children(
+                                            [(60u64, "+1m"), (300, "+5m"), (600, "+10m"), (1800, "+30m")]
+                                                .into_iter()
+                                                .map(|(add_s, lbl)| {
+                                                    Button::new(SharedString::from(format!(
+                                                        "cap-ext-{add_s}"
+                                                    )))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(lbl)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let base = this
+                                                            .active_auto_stop_secs
+                                                            .unwrap_or(this.elapsed_secs.ceil() as u64);
+                                                        let next = base.saturating_add(add_s);
+                                                        this.active_auto_stop_secs = Some(next);
+                                                        this.notice = Some(format!(
+                                                            "Auto-stop updated to {}.",
+                                                            format_duration(next as f64)
+                                                        ));
+                                                        cx.notify();
+                                                    }))
+                                                }),
+                                        )
+                                        .when(current_limit.is_some(), |el| {
+                                            el.child(
+                                                Button::new("cap-ext-cancel")
+                                                    .xsmall()
+                                                    .danger()
+                                                    .label("Cancel Auto-Stop")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.active_auto_stop_secs = None;
+                                                        this.notice = Some(
+                                                            "Auto-stop cancelled — recording will continue until stopped."
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                    }),
                             )
                             // Output folder row
                             .child(
@@ -1528,76 +1591,231 @@ impl Render for CaptureView {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme_muted)
-                                            .child(format!(
-                                                "{} queued",
-                                                self.schedule_queue.entries().len()
-                                            )),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child(format!(
+                                                        "{} queued",
+                                                        self.schedule_queue.entries().len()
+                                                    )),
+                                            )
+                                            .when(self.schedule_queue.entries().len() >= 2, |el| {
+                                                el.child(
+                                                    Button::new("csched-cancel-all")
+                                                        .danger()
+                                                        .xsmall()
+                                                        .label("Cancel All")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let ids: Vec<_> = this
+                                                                .schedule_queue
+                                                                .entries()
+                                                                .iter()
+                                                                .map(|e| e.id)
+                                                                .collect();
+                                                            for id in ids {
+                                                                this.schedule_queue.remove(id);
+                                                            }
+                                                            this.notice = Some(
+                                                                "Cancelled all scheduled recordings."
+                                                                    .into(),
+                                                            );
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let preview_start = now + self.schedule_delay_secs;
+                                let preview_entry = ScheduledCapture::new(
+                                    preview_start,
+                                    self.schedule_duration_secs,
+                                    "Preview",
+                                );
+                                let has_conflict = self
+                                    .schedule_queue
+                                    .entries()
+                                    .iter()
+                                    .any(|existing| existing.overlaps(&preview_entry));
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .flex_wrap()
+                                    .flex_col()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme_muted)
-                                            .child("Start:"),
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Start:"),
+                                            )
+                                            .children(SCHEDULE_DELAY_OPTIONS.iter().copied().map(
+                                                |(secs, label)| {
+                                                    let active = self.schedule_delay_secs == secs;
+                                                    let btn = Button::new(SharedString::from(format!(
+                                                        "csched-d-{secs}"
+                                                    )))
+                                                    .xsmall()
+                                                    .label(label);
+                                                    let btn = if active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.schedule_delay_secs = secs;
+                                                        cx.notify();
+                                                    }))
+                                                },
+                                            ))
+                                            .child(
+                                                Button::new("csched-d-minus5")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("-5m")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.schedule_delay_secs = this
+                                                            .schedule_delay_secs
+                                                            .saturating_sub(300)
+                                                            .max(60);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("csched-d-plus15")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("+15m")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.schedule_delay_secs =
+                                                            this.schedule_delay_secs.saturating_add(900);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("csched-d-plus1h")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("+1h")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.schedule_delay_secs =
+                                                            this.schedule_delay_secs.saturating_add(3600);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .child(format!(
+                                                        "({})",
+                                                        format_duration(
+                                                            self.schedule_delay_secs as f64
+                                                        )
+                                                    )),
+                                            ),
                                     )
-                                    .children(SCHEDULE_DELAY_OPTIONS.iter().copied().map(
-                                        |(secs, label)| {
-                                            let active = self.schedule_delay_secs == secs;
-                                            let btn = Button::new(SharedString::from(format!(
-                                                "csched-d-{secs}"
-                                            )))
-                                            .xsmall()
-                                            .label(label);
-                                            let btn =
-                                                if active { btn.primary() } else { btn.ghost() };
-                                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.schedule_delay_secs = secs;
-                                                cx.notify();
-                                            }))
-                                        },
-                                    ))
                                     .child(
                                         div()
-                                            .ml_2()
-                                            .text_xs()
-                                            .text_color(theme_muted)
-                                            .child("Duration:"),
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Duration:"),
+                                            )
+                                            .children(SCHEDULE_DURATION_OPTIONS.iter().copied().map(
+                                                |(dur, label)| {
+                                                    let active = self.schedule_duration_secs == dur;
+                                                    let btn = Button::new(SharedString::from(format!(
+                                                        "csched-l-{label}"
+                                                    )))
+                                                    .xsmall()
+                                                    .label(label);
+                                                    let btn = if active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.schedule_duration_secs = dur;
+                                                        cx.notify();
+                                                    }))
+                                                },
+                                            ))
+                                            .child(
+                                                Button::new("csched-l-plus15")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("+15m")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let cur = this
+                                                            .schedule_duration_secs
+                                                            .unwrap_or(0);
+                                                        this.schedule_duration_secs =
+                                                            Some(cur.saturating_add(900));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("csched-l-plus1h")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("+1h")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let cur = this
+                                                            .schedule_duration_secs
+                                                            .unwrap_or(0);
+                                                        this.schedule_duration_secs =
+                                                            Some(cur.saturating_add(3600));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .when_some(self.schedule_duration_secs, |el, d| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x93c5fd))
+                                                        .child(format!(
+                                                            "({})",
+                                                            format_duration(d as f64)
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("csched-add")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .disabled(
+                                                        self.selected_backend.is_none()
+                                                            || has_conflict,
+                                                    )
+                                                    .label("+ Schedule")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.schedule_capture(cx);
+                                                    })),
+                                            ),
                                     )
-                                    .children(SCHEDULE_DURATION_OPTIONS.iter().copied().map(
-                                        |(dur, label)| {
-                                            let active = self.schedule_duration_secs == dur;
-                                            let btn = Button::new(SharedString::from(format!(
-                                                "csched-l-{label}"
-                                            )))
-                                            .xsmall()
-                                            .label(label);
-                                            let btn =
-                                                if active { btn.primary() } else { btn.ghost() };
-                                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.schedule_duration_secs = dur;
-                                                cx.notify();
-                                            }))
-                                        },
-                                    ))
-                                    .child(
-                                        Button::new("csched-add")
-                                            .outline()
-                                            .xsmall()
-                                            .disabled(self.selected_backend.is_none())
-                                            .label("+ Schedule")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.schedule_capture(cx);
-                                            })),
-                                    ),
-                            )
+                                    .when(has_conflict, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0xfcd34d))
+                                                .child("⚠ Overlaps an already scheduled recording. Adjust Start or Duration."),
+                                        )
+                                    })
+                            })
                             .children(self.schedule_queue.entries().iter().map(|entry| {
                                 let id = entry.id;
                                 let remaining = entry.start_epoch_secs.saturating_sub(now);

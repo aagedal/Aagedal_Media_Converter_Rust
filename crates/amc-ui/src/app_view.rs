@@ -24,13 +24,14 @@ use amc_core::{
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CombinedAnalyticsReport,
     CommandExtras, ConversionStatus, DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution,
     DnxHrContainer, DnxHrProfile, DownloadSection, EncodeHistoryEntry, EncodeHistoryStore,
-    EncodeOutcome, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
+    EncodeOutcome, EncodeSourceFacts, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
     FfmpegCommandBuilder, FollowUpStatus, GroupSortMode, HardwareAccel, ImageSequenceFormat,
     ImfConfig, ImfContentKind, ImfItemMetadata, ImfProfile, LastSessionSnapshot, LoudnessConfig,
     LoudnessTarget, MatroskaMetadata, MediaAdjustments, MergeClip, MergeCompatibility,
     MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, ProResProfile, ProxyCodec,
     ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, ReplacementAudioMode, Rgb,
-    ShortcutCommand, ShortcutScope, StreamCopyContainer, SubtitleAttachment, SubtitleBurnPosition,
+    SavedQueueItem, ShortcutCommand, ShortcutScope, StreamCopyContainer, SubtitleAttachment,
+    SubtitleBurnPosition,
     SubtitleMode, TimecodeMode, TrimPlan, TvFramerateMode, TvResolutionLimit, VideoRotation,
     Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle,
     WhisperConfig, XdcamAudioChannels, XdcamFormat, detect_image_sequence, format_bytes,
@@ -223,6 +224,7 @@ pub struct ConverterAppView {
     confirm_action: Option<ConfirmAction>,
     tc_sheet_error: Option<String>,
     is_converting: bool,
+    batch_started_at: Option<std::time::Instant>,
     last_window_title: String,
     cancel_flag: Option<CancelFlag>,
     active_item_cancel_flag: Option<(QueueItemId, CancelFlag)>,
@@ -262,7 +264,9 @@ pub struct ConverterAppView {
     download_view: Entity<DownloadView>,
     history_view: Entity<HistoryView>,
     encode_history: EncodeHistoryStore,
+    app_session_id: uuid::Uuid,
     last_session: Option<LastSessionSnapshot>,
+    last_session_dismissed: bool,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
     watch_ingested_count: usize,
     _watch_task: Option<Task<()>>,
@@ -960,9 +964,12 @@ impl ConverterAppView {
             dv
         });
         let encode_history = EncodeHistoryStore::load();
+        let app_session_id = uuid::Uuid::new_v4();
         let last_session = LastSessionSnapshot::load();
         let history_view = cx.new(|cx| {
-            HistoryView::new(encode_history.clone(), last_session.clone(), window, cx)
+            let mut hv = HistoryView::new(encode_history.clone(), last_session.clone(), window, cx);
+            hv.set_current_session_id(app_session_id);
+            hv
         });
         let output_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
@@ -1349,6 +1356,9 @@ impl ConverterAppView {
                         is_merge: true,
                         package_metadata: None,
                         source_url: None,
+                        session_id: Some(this.app_session_id),
+                        source_facts: None,
+                        recipe: None,
                     });
                     let _ = this.encode_history.save();
                     this.sync_history_view(cx);
@@ -1415,12 +1425,18 @@ impl ConverterAppView {
                 CameraCardEvent::ImportAsGroups {
                     groups: incoming,
                     preset,
-                    concat_enabled,
+                    stream_copy_container,
+                    upload_enabled,
+                    auto_encode,
                 } => {
+                    if let Some(container) = stream_copy_container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        let _ = this.settings.save();
+                    }
                     let count = incoming.len();
                     let mut first_gid = None;
                     let mut probe_ids = Vec::new();
-                    for (name, paths) in incoming {
+                    for (name, paths, group_concat) in incoming {
                         let items: Vec<QueueItem> = paths
                             .iter()
                             .cloned()
@@ -1438,7 +1454,8 @@ impl ConverterAppView {
                         }
                         let mut grp = EncodingGroup::new(name, items);
                         grp.preset = Some(*preset);
-                        grp.concat_enabled = *concat_enabled;
+                        grp.concat_enabled = *group_concat;
+                        grp.upload_enabled = *upload_enabled;
                         if first_gid.is_none() {
                             first_gid = Some(grp.id);
                         }
@@ -1455,6 +1472,9 @@ impl ConverterAppView {
                         "Imported {count} encoding group(s) from memory card."
                     ));
                     this.active_page = ActivePage::Queue;
+                    if *auto_encode && !this.is_converting {
+                        this.start_conversion(cx);
+                    }
                     cx.notify();
                 }
                 CameraCardEvent::ImportToQueue { paths } => {
@@ -1799,9 +1819,43 @@ impl ConverterAppView {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
                 }
+                HistoryEvent::RequeueItems(saved_items) => {
+                    let mut added_ids = Vec::new();
+                    for saved in saved_items.iter().cloned() {
+                        if !saved.source_path.exists() {
+                            continue;
+                        }
+                        let item = saved.into_queue_item();
+                        let id = item.id;
+                        this.items.push(item);
+                        added_ids.push(id);
+                    }
+                    if this.selected_item_id.is_none() {
+                        this.selected_item_id = added_ids.first().copied();
+                    }
+                    for id in &added_ids {
+                        this.spawn_probe_and_thumbnail(*id, cx);
+                    }
+                    this.persist_last_session();
+                    this.status_notice = Some(format!(
+                        "Re-queued {} item(s) with saved recipe.",
+                        added_ids.len()
+                    ));
+                    this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
                 HistoryEvent::RestoreSession(snap) => {
                     this.restore_last_session(snap.clone(), cx);
+                    this.last_session_dismissed = true;
                     this.active_page = ActivePage::Queue;
+                    cx.notify();
+                }
+                HistoryEvent::DiscardSession => {
+                    LastSessionSnapshot::clear_saved();
+                    this.last_session = None;
+                    this.last_session_dismissed = true;
+                    this.sync_history_view(cx);
+                    this.status_notice = Some("Discarded saved last session.".into());
                     cx.notify();
                 }
                 HistoryEvent::RevealPath(path) => {
@@ -1865,6 +1919,7 @@ impl ConverterAppView {
             confirm_action: None,
             tc_sheet_error: None,
             is_converting: false,
+            batch_started_at: None,
             last_window_title: "Aagedal Media Converter".to_string(),
             cancel_flag: None,
             active_item_cancel_flag: None,
@@ -1904,7 +1959,9 @@ impl ConverterAppView {
             download_view,
             history_view,
             encode_history,
+            app_session_id,
             last_session,
+            last_session_dismissed: false,
             watch_scanner: Arc::new(Mutex::new(scanner)),
             watch_ingested_count: 0,
             _watch_task: None,
@@ -3956,6 +4013,7 @@ impl ConverterAppView {
         self.pending_auto_clear_done = false;
         self.pending_quit_after_followups = false;
         self.is_converting = true;
+        self.batch_started_at = Some(std::time::Instant::now());
         // Resolve dynamic `_2`, `_3` collision indices for unmerged group items before encoding starts.
         for grp in &mut self.groups {
             let grp_preset = grp.effective_preset(self.selected_preset);
@@ -4197,7 +4255,22 @@ impl ConverterAppView {
                                 is_merge: true,
                                 package_metadata: None,
                                 source_url: None,
+                                session_id: Some(view.app_session_id),
+                                source_facts: view
+                                    .groups
+                                    .iter()
+                                    .find(|g| g.id == gid)
+                                    .and_then(|g| g.items.first())
+                                    .and_then(|i| i.metadata.as_ref())
+                                    .map(EncodeSourceFacts::from_metadata),
+                                recipe: None,
                             });
+                            if view.settings.history_retention_days > 0 {
+                                view.encode_history.prune_by_retention_days(
+                                    view.settings.history_retention_days,
+                                    now_utc_secs(),
+                                );
+                            }
                             let _ = view.encode_history.save();
                             view.sync_history_view(cx);
                             view.sync_encode_history_if_enabled(cx);
@@ -5037,7 +5110,19 @@ impl ConverterAppView {
                             is_merge: false,
                             package_metadata,
                             source_url: source_url.clone(),
+                            session_id: Some(view.app_session_id),
+                            source_facts: view
+                                .find_item(item_id)
+                                .and_then(|i| i.metadata.as_ref())
+                                .map(EncodeSourceFacts::from_metadata),
+                            recipe: view.find_item(item_id).map(SavedQueueItem::from_queue_item),
                         });
+                        if view.settings.history_retention_days > 0 {
+                            view.encode_history.prune_by_retention_days(
+                                view.settings.history_retention_days,
+                                now_utc_secs(),
+                            );
+                        }
                         let _ = view.encode_history.save();
                         view.sync_history_view(cx);
                         view.sync_encode_history_if_enabled(cx);
@@ -5125,6 +5210,7 @@ impl ConverterAppView {
                 let any_done = done_count > 0;
                 let was_cancelled = cancel_flag.load(Ordering::Relaxed);
                 view.is_converting = false;
+                view.batch_started_at = None;
                 view.cancel_flag = None;
                 view.active_item_cancel_flag = None;
                 view.conversion_power_guard = None;
@@ -5210,8 +5296,7 @@ impl ConverterAppView {
         }
     }
 
-    fn reset_all_items(&mut self, cx: &mut Context<Self>) {
-        let clear_edits = self.settings.reset_clears_edits;
+    fn reset_all_items_with_policy(&mut self, clear_edits: bool, cx: &mut Context<Self>) {
         for item in &mut self.items {
             if item.status != ConversionStatus::Converting {
                 Self::reset_item_with_policy(item, clear_edits);
@@ -5238,6 +5323,30 @@ impl ConverterAppView {
             });
         }
         cx.notify();
+    }
+
+    fn pick_output_folder_and_start_conversion(&mut self, cx: &mut Context<Self>) {
+        let current = self.settings.output_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Choose Output Folder and Start Conversion")
+                        .set_directory(current)
+                        .pick_folder()
+                })
+                .await;
+            if let Some(dir) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.settings.output_dir = dir;
+                    let _ = view.settings.save();
+                    view.start_conversion(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn clear_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6775,7 +6884,10 @@ impl ConverterAppView {
         let builtin_presets: Vec<ExportPreset> = ExportPreset::ALL
             .iter()
             .copied()
-            .filter(|p| p.custom_slot_index().is_none())
+            .filter(|p| {
+                p.custom_slot_index().is_none()
+                    && (self.settings.is_preset_visible(*p) || *p == self.selected_preset)
+            })
             .collect();
         let custom_presets: Vec<ExportPreset> = ExportPreset::ALL
             .iter()
@@ -11386,7 +11498,16 @@ impl ConverterAppView {
                                 .chain(this.groups.iter().flat_map(|g| g.items.iter()))
                                 .cloned()
                                 .collect();
-                            if let Some(sel) = this
+                            if this.selected_item_ids.len() >= 2 {
+                                let ordered: Vec<QueueItemId> = this
+                                    .items
+                                    .iter()
+                                    .filter(|i| this.selected_item_ids.contains(&i.id))
+                                    .map(|i| i.id)
+                                    .collect();
+                                this.metadata_view
+                                    .open_for_selection(&ordered, &all_meta_items);
+                            } else if let Some(sel) = this
                                 .selected_item_id
                                 .or_else(|| all_meta_items.first().map(|i| i.id))
                             {
@@ -12529,6 +12650,15 @@ impl ConverterAppView {
                     let eff_preset = item.effective_preset(self.selected_preset);
                     let src_path = item.source_path.clone();
                     let out_path = item.output_path.clone();
+                    let upload_src = item.upload_source_file;
+                    let sidecar_srt = out_path
+                        .as_ref()
+                        .map(|p| p.with_extension("srt"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            let s = src_path.with_extension("srt");
+                            s.is_file().then_some(s)
+                        });
                     let multi_count = if self.selected_item_ids.contains(&id)
                         && self.selected_item_ids.len() >= 2
                     {
@@ -12623,6 +12753,35 @@ impl ConverterAppView {
                         false,
                         Box::new(move |this, _, cx| this.pick_subtitle_for_item(id, cx)),
                     ));
+                    rows.push(menu_row(
+                        "ctx-upload-src",
+                        if upload_src {
+                            "✓ Upload Original Source File".into()
+                        } else {
+                            "Upload Original Source File".into()
+                        },
+                        false,
+                        Box::new(move |this, _, cx| {
+                            if let Some(item) = this.find_item_mut(id) {
+                                item.upload_source_file = !item.upload_source_file;
+                                if item.upload_source_file {
+                                    item.auto_upload = true;
+                                }
+                                this.persist_last_session();
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                    if let Some(srt_path) = sidecar_srt {
+                        rows.push(menu_row(
+                            "ctx-show-srt",
+                            "Show Subtitle File in File Manager".into(),
+                            false,
+                            Box::new(move |_, _, _| {
+                                Self::reveal_path_on_disk(&srt_path);
+                            }),
+                        ));
+                    }
                     rows.push(design::divider_h().into_any_element());
                     if !is_converting {
                         rows.push(menu_row(
@@ -13855,6 +14014,9 @@ impl Render for ConverterAppView {
                 let e_ctx = entity.clone();
                 let e_ren = entity.clone();
                 let e_gpreset = entity.clone();
+                let e_gup = entity.clone();
+                let e_gsrt = entity.clone();
+                let e_gqc = entity.clone();
                 let callbacks = GroupCardCallbacks {
                     on_select: Box::new(move |gid, window, cx| {
                         e_sel.update(cx, |this, cx| {
@@ -13910,6 +14072,33 @@ impl Render for ConverterAppView {
                             if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
                                 g.sequential_naming_enabled = !g.sequential_naming_enabled;
                                 g.normalize_sequential_naming();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_upload: Box::new(move |gid, _, cx| {
+                        e_gup.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.upload_enabled = !g.upload_enabled;
+                                this.persist_last_session();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_transcription: Box::new(move |gid, _, cx| {
+                        e_gsrt.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.transcription_enabled = !g.transcription_enabled;
+                                this.persist_last_session();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_analytics: Box::new(move |gid, _, cx| {
+                        e_gqc.update(cx, |this, cx| {
+                            if let Some(g) = this.groups.iter_mut().find(|g| g.id == gid) {
+                                g.analytics_enabled = !g.analytics_enabled;
+                                this.persist_last_session();
                                 cx.notify();
                             }
                         });
@@ -14479,7 +14668,11 @@ impl Render for ConverterAppView {
             let e_mode = entity.clone();
             let e_left = entity.clone();
             let e_right = entity.clone();
+            let e_extra = entity.clone();
             let e_diffs = entity.clone();
+            let e_sec = entity.clone();
+            let e_exp = entity.clone();
+            let e_col = entity.clone();
             let e_copy = entity.clone();
             let e_copy_txt = entity.clone();
             let e_export = entity.clone();
@@ -14523,9 +14716,35 @@ impl Render for ConverterAppView {
                             cx.notify();
                         });
                     }),
+                    on_toggle_extra_target: Box::new(move |target, _, cx| {
+                        e_extra.update(cx, |this, cx| {
+                            this.metadata_view.toggle_extra_target(target);
+                            this.metadata_view.copied_notice = false;
+                            cx.notify();
+                        });
+                    }),
                     on_toggle_diffs_only: Box::new(move |_, cx| {
                         e_diffs.update(cx, |this, cx| {
                             this.metadata_view.diffs_only = !this.metadata_view.diffs_only;
+                            cx.notify();
+                        });
+                    }),
+                    on_toggle_section: Box::new(move |section, _, cx| {
+                        e_sec.update(cx, |this, cx| {
+                            this.metadata_view.toggle_section(&section);
+                            cx.notify();
+                        });
+                    }),
+                    on_expand_all: Box::new(move |_, cx| {
+                        e_exp.update(cx, |this, cx| {
+                            this.metadata_view.collapsed_sections.clear();
+                            cx.notify();
+                        });
+                    }),
+                    on_collapse_all: Box::new(move |sections, _, cx| {
+                        e_col.update(cx, |this, cx| {
+                            this.metadata_view.collapsed_sections =
+                                sections.into_iter().collect();
                             cx.notify();
                         });
                     }),
@@ -14780,10 +14999,16 @@ impl Render for ConverterAppView {
                                             .child(icon(AmcIcon::StopCircle, 16.0, rgb(0xf87171)))
                                     } else {
                                         capsule_btn("start-encode", false)
-                                            .tooltip(design::tooltip("Start batch conversion (Ctrl/Cmd+Enter)"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .tooltip(design::tooltip(
+                                                "Start batch conversion (Ctrl/Cmd+Enter · Alt+Click to pick output folder first)",
+                                            ))
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                 if can_start {
-                                                    this.start_conversion(cx);
+                                                    if ev.modifiers().alt {
+                                                        this.pick_output_folder_and_start_conversion(cx);
+                                                    } else {
+                                                        this.start_conversion(cx);
+                                                    }
                                                 }
                                             }))
                                             .child(icon(
@@ -14911,10 +15136,17 @@ impl Render for ConverterAppView {
                                     .gap(px(2.0))
                                     .child(
                                         capsule_btn("reset-all", false)
-                                            .tooltip(design::tooltip("Reset all completed & failed items"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .tooltip(design::tooltip(
+                                                "Reset all completed & failed items (Alt+Click to invert clear-edits policy)",
+                                            ))
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                 if has_resettable {
-                                                    this.reset_all_items(cx);
+                                                    let policy = if ev.modifiers().alt {
+                                                        !this.settings.reset_clears_edits
+                                                    } else {
+                                                        this.settings.reset_clears_edits
+                                                    };
+                                                    this.reset_all_items_with_policy(policy, cx);
                                                 }
                                             }))
                                             .child(icon(
@@ -15657,9 +15889,9 @@ impl Render for ConverterAppView {
                                                 .when_some(
                                                     self.last_session
                                                         .clone()
-                                                        .filter(|s| !s.existing_items().is_empty()),
+                                                        .filter(|s| s.existing_clip_count() > 0),
                                                     |el, snap| {
-                                                        let cnt = snap.existing_items().len();
+                                                        let cnt = snap.existing_clip_count();
                                                         el.child(
                                                             div().mt_4().child(
                                                                 Button::new("empty-restore-session")
@@ -15687,34 +15919,78 @@ impl Render for ConverterAppView {
                         )
                     }),
             )
-            // Floating bottom-left History button (matching SCR-20261210-qckc / qdko)
+            // Floating bottom-left History & Last Session corner controls (Swift HistoryCornerButtons)
             .when(active_page == ActivePage::Queue, |el| {
+                let last_sess_count = (!self.last_session_dismissed)
+                    .then(|| self.last_session.as_ref().map(|s| s.total_clip_count()))
+                    .flatten()
+                    .filter(|&n| n > 0);
                 el.child(
                     div()
-                        .id("floating-history-btn")
                         .absolute()
                         .bottom_3()
                         .left_3()
-                        .w(px(34.0))
-                        .h(px(34.0))
-                        .rounded(design::radius::LG)
-                        .bg(design::surface::POPOVER)
-                        .border(design::HAIRLINE)
-                        .border_color(design::ring::STRONG)
-                        .shadow(design::shadow::popover())
-                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
-                        .cursor_pointer()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .tooltip(design::tooltip("Encode History & Statistics"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_tools_menu = false;
-                            this.sync_history_view(cx);
-                            this.active_page = ActivePage::History;
-                            cx.notify();
-                        }))
-                        .child(icon(AmcIcon::History, 16.0, design::c_rgb(0xb4b4be))),
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("floating-history-btn")
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded(design::radius::LG)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::popover())
+                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(design::tooltip("Encode History & Statistics"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_tools_menu = false;
+                                    this.sync_history_view(cx);
+                                    this.active_page = ActivePage::History;
+                                    cx.notify();
+                                }))
+                                .child(icon(AmcIcon::History, 16.0, design::c_rgb(0xb4b4be))),
+                        )
+                        .when_some(last_sess_count, |el, cnt| {
+                            el.child(
+                                div()
+                                    .id("floating-last-session-pill")
+                                    .h(px(34.0))
+                                    .px_3()
+                                    .rounded(design::radius::LG)
+                                    .bg(design::surface::POPOVER)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::ACCENT_SUBTLE)
+                                    .shadow(design::shadow::popover())
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0x93c5fd))
+                                    .tooltip(design::tooltip(
+                                        "Review and selectively restore clips from your previous session",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_tools_menu = false;
+                                        this.sync_history_view(cx);
+                                        this.history_view.update(cx, |hv, cx| {
+                                            hv.open_last_session_tab(cx);
+                                        });
+                                        this.active_page = ActivePage::History;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Last Session · {cnt}")),
+                            )
+                        }),
                 )
             })
             // Floating bottom-center Conversion Progress Pill (only visible while converting)
@@ -15745,23 +16021,34 @@ impl Render for ConverterAppView {
                                         .iter()
                                         .chain(self.groups.iter().flat_map(|g| g.items.iter()))
                                         .find(|i| i.status == ConversionStatus::Converting);
+                                    let total_batch = done_count + waiting_count + usize::from(active_clip.is_some());
+                                    let current_num = (done_count + 1).min(total_batch.max(1));
+                                    let queue_eta = self
+                                        .batch_started_at
+                                        .filter(|_| overall > 2.0 && overall < 99.5)
+                                        .map(|started| {
+                                            let elapsed = started.elapsed().as_secs_f64();
+                                            let rem = elapsed * ((100.0 - overall as f64) / overall as f64);
+                                            format!(" · Queue ~{}", format_duration(rem))
+                                        })
+                                        .unwrap_or_default();
                                     let clip_caption = if let Some(ac) = active_clip {
                                         let eta_part = ac
                                             .eta_label
                                             .as_deref()
-                                            .map(|e| format!(" · {e}"))
+                                            .map(|e| format!(" · File {e}"))
                                             .unwrap_or_default();
                                         format!(
-                                            "{} · {overall:.0}%{eta_part} ({done_count} done · {waiting_count} waiting)",
+                                            "{current_num}/{total_batch} · {} · {overall:.0}%{eta_part}{queue_eta}",
                                             ac.file_name()
                                         )
                                     } else {
                                         format!(
-                                            "Converting · {overall:.0}% ({done_count} done · {waiting_count} waiting)"
+                                            "Converting · {overall:.0}%{queue_eta} ({done_count} done · {waiting_count} waiting)"
                                         )
                                     };
                                     div()
-                                        .max_w(px(420.0))
+                                        .max_w(px(480.0))
                                         .truncate()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)

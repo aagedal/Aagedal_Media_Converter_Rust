@@ -1,4 +1,4 @@
-use amc_metadata::{C2paData, CameraMetadata, XmpData};
+use amc_metadata::{AscCdl, C2paData, CameraMetadata, XmpData};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -261,6 +261,16 @@ pub struct MetadataDiffRow {
     pub differs: bool,
 }
 
+/// Multi-file metadata comparison row supporting 2 or more files side by side
+/// (ported from Swift `MetadataTable.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetadataCompareRow {
+    pub section: String,
+    pub label: String,
+    pub values: Vec<String>,
+    pub differs: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleStream {
     pub index: Option<usize>,
@@ -387,6 +397,588 @@ impl MediaMetadata {
         } else {
             Some(parts.join(" · "))
         }
+    }
+
+    /// Builds a comprehensive multi-file comparison table across all sections & streams
+    /// (General, all Video/Audio/Subtitle streams, Chapters, Camera, and C2PA Content Credentials).
+    pub fn comparison_table(files: &[&MediaMetadata]) -> Vec<MetadataCompareRow> {
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        let dash = "—";
+        let mut push = |section: &str, label: &str, values: Vec<String>| {
+            if values.iter().all(|v| v == dash) {
+                return;
+            }
+            let differs = values.len() > 1 && values.windows(2).any(|w| w[0] != w[1]);
+            rows.push(MetadataCompareRow {
+                section: section.to_string(),
+                label: label.to_string(),
+                values,
+                differs,
+            });
+        };
+        let get_tag = |m: &MediaMetadata, keys: &[&str]| -> String {
+            for k in keys {
+                if let Some(v) = m.tags.get(*k)
+                    && !v.trim().is_empty()
+                {
+                    return v.trim().to_string();
+                }
+                // Case-insensitive fallback
+                if let Some((_, v)) = m
+                    .tags
+                    .iter()
+                    .find(|(tk, tv)| tk.eq_ignore_ascii_case(k) && !tv.trim().is_empty())
+                {
+                    return v.trim().to_string();
+                }
+            }
+            dash.to_string()
+        };
+
+        // General / Container
+        push(
+            "General",
+            "Format",
+            files
+                .iter()
+                .map(|m| {
+                    m.format_long_name
+                        .clone()
+                        .or_else(|| m.format_name.clone())
+                        .or_else(|| m.native_format.clone())
+                        .unwrap_or_else(|| dash.to_string())
+                })
+                .collect(),
+        );
+        push(
+            "General",
+            "Duration",
+            files
+                .iter()
+                .map(|m| m.duration.map(format_duration).unwrap_or_else(|| dash.to_string()))
+                .collect(),
+        );
+        push(
+            "General",
+            "File Size",
+            files
+                .iter()
+                .map(|m| m.size_bytes.map(format_bytes).unwrap_or_else(|| dash.to_string()))
+                .collect(),
+        );
+        push(
+            "General",
+            "Overall Bitrate",
+            files
+                .iter()
+                .map(|m| m.bit_rate.map(format_bitrate).unwrap_or_else(|| dash.to_string()))
+                .collect(),
+        );
+        push(
+            "General",
+            "Timecode",
+            files
+                .iter()
+                .map(|m| m.timecode.clone().unwrap_or_else(|| dash.to_string()))
+                .collect(),
+        );
+        push(
+            "General",
+            "Title",
+            files
+                .iter()
+                .map(|m| {
+                    m.title
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| get_tag(m, &["title"]))
+                })
+                .collect(),
+        );
+        push(
+            "General",
+            "Comment",
+            files
+                .iter()
+                .map(|m| {
+                    m.comment
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| get_tag(m, &["comment", "description"]))
+                })
+                .collect(),
+        );
+        push(
+            "General",
+            "Artist / Author",
+            files
+                .iter()
+                .map(|m| get_tag(m, &["artist", "author", "com.apple.quicktime.author"]))
+                .collect(),
+        );
+        push(
+            "General",
+            "Creation Time",
+            files
+                .iter()
+                .map(|m| {
+                    get_tag(
+                        m,
+                        &["creation_time", "com.apple.quicktime.creationdate", "date"],
+                    )
+                })
+                .collect(),
+        );
+        push(
+            "General",
+            "Encoder",
+            files
+                .iter()
+                .map(|m| get_tag(m, &["encoder", "writing_application"]))
+                .collect(),
+        );
+        push(
+            "General",
+            "Attachments",
+            files
+                .iter()
+                .map(|m| {
+                    if m.attachments.is_empty() {
+                        dash.to_string()
+                    } else {
+                        format!("{} file(s)", m.attachments.len())
+                    }
+                })
+                .collect(),
+        );
+        push(
+            "General",
+            "Data Tracks",
+            files
+                .iter()
+                .map(|m| {
+                    if m.data_streams.is_empty() {
+                        dash.to_string()
+                    } else {
+                        m.data_streams
+                            .iter()
+                            .map(|d| {
+                                d.codec
+                                    .as_deref()
+                                    .or(d.handler_name.as_deref())
+                                    .unwrap_or("data")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                })
+                .collect(),
+        );
+        push(
+            "General",
+            "C2PA Credentials",
+            files.iter().map(|m| m.c2pa.label()).collect(),
+        );
+
+        // Video Streams
+        let max_video = files.iter().map(|m| m.video_streams.len()).max().unwrap_or(0);
+        for idx in 0..max_video {
+            let sec = if max_video == 1 {
+                "Video".to_string()
+            } else {
+                format!("Video Stream #{}", idx + 1)
+            };
+            let vs = |f: fn(&VideoStream) -> Option<String>| -> Vec<String> {
+                files
+                    .iter()
+                    .map(|m| {
+                        m.video_streams
+                            .get(idx)
+                            .and_then(f)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect()
+            };
+            push(&sec, "Codec", vs(|v| v.codec.clone()));
+            push(&sec, "Codec Long Name", vs(|v| v.codec_long_name.clone()));
+            push(&sec, "Profile", vs(|v| v.profile.clone()));
+            push(
+                &sec,
+                "Resolution",
+                vs(|v| v.oriented_dimensions().map(|(w, h)| format!("{w}×{h}"))),
+            );
+            push(
+                &sec,
+                "Pixel Aspect Ratio",
+                vs(|v| v.pixel_aspect_ratio.as_ref().map(Ratio::display)),
+            );
+            push(
+                &sec,
+                "Display Aspect Ratio",
+                vs(|v| v.display_aspect_ratio.as_ref().map(Ratio::display)),
+            );
+            push(
+                &sec,
+                "Frame Rate",
+                vs(|v| v.frame_rate.as_ref().map(FrameRate::display)),
+            );
+            push(&sec, "Pixel Format", vs(|v| v.pixel_format.clone()));
+            push(
+                &sec,
+                "Bit Depth",
+                vs(|v| v.bit_depth.map(|b| format!("{b}-bit"))),
+            );
+            push(
+                &sec,
+                "Alpha Channel",
+                files
+                    .iter()
+                    .map(|m| match m.video_streams.get(idx) {
+                        Some(v) if v.has_alpha => "Yes".to_string(),
+                        Some(_) => "No".to_string(),
+                        None => dash.to_string(),
+                    })
+                    .collect(),
+            );
+            push(
+                &sec,
+                "Scan Type",
+                vs(|v| match (v.is_interlaced, v.field_order.as_deref()) {
+                    (Some(true), Some(fo)) => Some(format!("Interlaced ({fo})")),
+                    (Some(true), None) => Some("Interlaced".to_string()),
+                    (Some(false), _) => Some("Progressive".to_string()),
+                    (None, Some(fo)) => Some(fo.to_string()),
+                    _ => None,
+                }),
+            );
+            push(
+                &sec,
+                "Rotation",
+                vs(|v| v.rotation.filter(|r| *r != 0).map(|r| format!("{r}°"))),
+            );
+            push(
+                &sec,
+                "Dynamic Range",
+                vs(|v| v.dynamic_range_label().map(str::to_string)),
+            );
+            push(&sec, "Color Primaries", vs(|v| v.color_primaries.clone()));
+            push(&sec, "Color Transfer", vs(|v| v.color_transfer.clone()));
+            push(&sec, "Color Space", vs(|v| v.color_space.clone()));
+            push(&sec, "Color Range", vs(|v| v.color_range.clone()));
+            push(
+                &sec,
+                "HDR Mastering Display",
+                vs(|v| v.hdr.as_ref().and_then(|h| h.mastering_display.clone())),
+            );
+            push(
+                &sec,
+                "HDR Content Light Level",
+                vs(|v| v.hdr.as_ref().and_then(|h| h.content_light_level.clone())),
+            );
+            push(
+                &sec,
+                "Dolby Vision",
+                vs(|v| v.hdr.as_ref().and_then(|h| h.dolby_vision.clone())),
+            );
+            push(
+                &sec,
+                "Video Bitrate",
+                vs(|v| v.bit_rate.map(format_bitrate)),
+            );
+        }
+
+        // Audio Streams
+        let max_audio = files.iter().map(|m| m.audio_streams.len()).max().unwrap_or(0);
+        if max_audio > 0 {
+            push(
+                "Audio",
+                "Track Count",
+                files.iter().map(|m| m.audio_streams.len().to_string()).collect(),
+            );
+        }
+        for idx in 0..max_audio {
+            let sec = if max_audio == 1 {
+                "Audio".to_string()
+            } else {
+                format!("Audio Stream #{}", idx + 1)
+            };
+            let aud = |f: fn(&AudioStream) -> Option<String>| -> Vec<String> {
+                files
+                    .iter()
+                    .map(|m| {
+                        m.audio_streams
+                            .get(idx)
+                            .and_then(f)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect()
+            };
+            push(&sec, "Codec", aud(|a| a.codec.clone()));
+            push(
+                &sec,
+                "Channels",
+                aud(|a| {
+                    a.channels.map(|c| match c {
+                        1 => "1 (Mono)".to_string(),
+                        2 => "2 (Stereo)".to_string(),
+                        n => format!("{n} ch"),
+                    })
+                }),
+            );
+            push(&sec, "Channel Layout", aud(|a| a.channel_layout.clone()));
+            push(
+                &sec,
+                "Sample Rate",
+                aud(|a| a.sample_rate.map(|sr| format!("{:.1} kHz", sr as f64 / 1000.0))),
+            );
+            push(
+                &sec,
+                "Bit Depth",
+                aud(|a| a.bit_depth.map(|b| format!("{b}-bit"))),
+            );
+            push(
+                &sec,
+                "Bitrate",
+                aud(|a| a.bit_rate.map(format_bitrate)),
+            );
+            push(&sec, "Language", aud(|a| a.language.clone()));
+            push(&sec, "Title", aud(|a| a.title.clone()));
+            push(
+                &sec,
+                "Default",
+                files
+                    .iter()
+                    .map(|m| match m.audio_streams.get(idx) {
+                        Some(a) if a.is_default => "Yes".to_string(),
+                        Some(_) => "No".to_string(),
+                        None => dash.to_string(),
+                    })
+                    .collect(),
+            );
+        }
+
+        // Subtitle Streams
+        let max_subs = files
+            .iter()
+            .map(|m| m.subtitle_streams.len())
+            .max()
+            .unwrap_or(0);
+        for idx in 0..max_subs {
+            let sec = if max_subs == 1 {
+                "Subtitles".to_string()
+            } else {
+                format!("Subtitle Stream #{}", idx + 1)
+            };
+            push(
+                &sec,
+                "Codec",
+                files
+                    .iter()
+                    .map(|m| {
+                        m.subtitle_streams
+                            .get(idx)
+                            .and_then(|s| s.codec.clone())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect(),
+            );
+            push(
+                &sec,
+                "Kind",
+                files
+                    .iter()
+                    .map(|m| match m.subtitle_streams.get(idx) {
+                        Some(s) => {
+                            if s.codec
+                                .as_deref()
+                                .is_some_and(crate::subtitles::is_bitmap_subtitle_codec)
+                            {
+                                "Bitmap (OCR)".to_string()
+                            } else {
+                                "Text".to_string()
+                            }
+                        }
+                        None => dash.to_string(),
+                    })
+                    .collect(),
+            );
+            push(
+                &sec,
+                "Language",
+                files
+                    .iter()
+                    .map(|m| {
+                        m.subtitle_streams
+                            .get(idx)
+                            .and_then(|s| s.language.clone())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect(),
+            );
+            push(
+                &sec,
+                "Title",
+                files
+                    .iter()
+                    .map(|m| {
+                        m.subtitle_streams
+                            .get(idx)
+                            .and_then(|s| s.title.clone())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect(),
+            );
+        }
+
+        // Chapters
+        if files.iter().any(|m| !m.chapters.is_empty()) {
+            push(
+                "Chapters",
+                "Chapter Count",
+                files.iter().map(|m| m.chapters.len().to_string()).collect(),
+            );
+        }
+
+        // Camera Metadata
+        if files.iter().any(|m| m.camera.is_some()) {
+            let cam = |f: fn(&CameraMetadata) -> Option<String>| -> Vec<String> {
+                files
+                    .iter()
+                    .map(|m| {
+                        m.camera
+                            .as_ref()
+                            .and_then(f)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect()
+            };
+            push(
+                "Camera",
+                "Make / Model",
+                cam(|c| {
+                    let parts: Vec<&str> = [c.make.as_deref(), c.model.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    (!parts.is_empty()).then(|| parts.join(" "))
+                }),
+            );
+            push("Camera", "Lens", cam(|c| c.lens_model.clone()));
+            push("Camera", "Serial Number", cam(|c| c.serial_number.clone()));
+            push(
+                "Camera",
+                "Gamma / Gamut",
+                cam(|c| {
+                    let parts: Vec<&str> = [
+                        c.capture_gamma.as_deref(),
+                        c.capture_color_primaries.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    (!parts.is_empty()).then(|| parts.join(" / "))
+                }),
+            );
+            push(
+                "Camera",
+                "ISO",
+                cam(|c| c.iso.map(|i| format!("ISO {i}"))),
+            );
+            push(
+                "Camera",
+                "White Balance",
+                cam(|c| c.white_balance_k.map(|k| format!("{k} K"))),
+            );
+            push("Camera", "Shutter", cam(|c| c.shutter_time.clone()));
+            push(
+                "Camera",
+                "Aperture",
+                cam(|c| c.f_number.map(|f| format!("f/{f:.1}"))),
+            );
+            push("Camera", "Recording Mode", cam(|c| c.recording_mode.clone()));
+            push("Camera", "Creation Date", cam(|c| c.creation_date.clone()));
+            push(
+                "Camera",
+                "ASC CDL",
+                cam(|c| c.asc_cdl.as_ref().map(AscCdl::summary)),
+            );
+        }
+
+        // C2PA Content Credentials
+        if files
+            .iter()
+            .any(|m| m.c2pa_data.is_some() || matches!(m.c2pa, C2paStatus::Present { .. }))
+        {
+            let c2 = |f: fn(&C2paData) -> Option<String>| -> Vec<String> {
+                files
+                    .iter()
+                    .map(|m| {
+                        m.c2pa_data
+                            .as_ref()
+                            .and_then(f)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect()
+            };
+            push(
+                "Content Credentials (C2PA)",
+                "Manifests",
+                c2(|d| Some(d.manifests.len().to_string())),
+            );
+            push(
+                "Content Credentials (C2PA)",
+                "Claim Generator",
+                c2(|d| {
+                    let g = &d.active_manifest()?.claim.claim_generator;
+                    (!g.is_empty()).then(|| g.clone())
+                }),
+            );
+            push(
+                "Content Credentials (C2PA)",
+                "Signer",
+                c2(|d| d.active_manifest()?.signature.signer_name.clone()),
+            );
+            push(
+                "Content Credentials (C2PA)",
+                "Algorithm",
+                c2(|d| d.active_manifest()?.signature.algorithm.clone()),
+            );
+            push(
+                "Content Credentials (C2PA)",
+                "Claim Title",
+                c2(|d| d.active_manifest()?.claim.title.clone()),
+            );
+            push(
+                "Content Credentials (C2PA)",
+                "Generative AI",
+                c2(|d| {
+                    let ai = d.manifests.iter().any(|m| m.is_ai_generated);
+                    Some(if ai { "Yes" } else { "No" }.to_string())
+                }),
+            );
+            push(
+                "Content Credentials (C2PA)",
+                "Actions",
+                c2(|d| {
+                    let actions = d
+                        .active_manifest()?
+                        .actions
+                        .iter()
+                        .map(|a| a.action.as_str())
+                        .collect::<Vec<_>>();
+                    (!actions.is_empty()).then(|| actions.join(", "))
+                }),
+            );
+        }
+
+        rows
     }
 
     pub fn comparison_rows(&self, other: &MediaMetadata) -> Vec<MetadataDiffRow> {
@@ -649,5 +1241,51 @@ mod tests {
         assert_eq!(format_duration(3661.0), "01:01:01");
         assert_eq!(format_bytes(1_572_864), "1.5 MB");
         assert_eq!(format_timecode(61.5, 25.0), "00:01:01:12");
+    }
+
+    #[test]
+    fn multi_file_comparison_table_tracks_streams_and_diffs() {
+        let a = MediaMetadata {
+            format_long_name: Some("QuickTime / MOV".into()),
+            duration: Some(12.0),
+            video_streams: vec![VideoStream {
+                codec: Some("prores".into()),
+                width: Some(1920),
+                height: Some(1080),
+                color_transfer: Some("smpte2084".into()),
+                bit_depth: Some(10),
+                ..Default::default()
+            }],
+            audio_streams: vec![AudioStream {
+                codec: Some("pcm_s24le".into()),
+                channels: Some(2),
+                sample_rate: Some(48_000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let b = MediaMetadata {
+            format_long_name: Some("MP4".into()),
+            duration: Some(12.0),
+            video_streams: vec![VideoStream {
+                codec: Some("hevc".into()),
+                width: Some(3840),
+                height: Some(2160),
+                color_transfer: Some("bt709".into()),
+                bit_depth: Some(10),
+                ..Default::default()
+            }],
+            audio_streams: vec![AudioStream {
+                codec: Some("aac".into()),
+                channels: Some(2),
+                sample_rate: Some(48_000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rows = MediaMetadata::comparison_table(&[&a, &b]);
+        assert!(rows.iter().any(|r| r.section == "Video" && r.label == "Dynamic Range" && r.differs));
+        assert!(rows.iter().any(|r| r.section == "Video" && r.label == "Bit Depth" && !r.differs));
+        assert!(rows.iter().any(|r| r.section == "Audio" && r.label == "Sample Rate" && !r.differs));
     }
 }

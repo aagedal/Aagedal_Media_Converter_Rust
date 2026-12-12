@@ -3,9 +3,9 @@ use crate::converter::CancelFlag;
 use crate::probe::probe_file;
 use crate::watch_folder::is_supported_media_file;
 use amc_core::{
-    CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, extract_recording_timestamp,
-    group_p2_clips_into_shots, is_removable_media_path, parse_iso8601_date, parse_p2_clip_xml,
-    sorted_for_import,
+    CameraCardKind, CardClipEntry, P2Shot, detect_camera_card_kind, extract_recording_time_display,
+    extract_recording_timestamp, group_p2_clips_into_shots, is_removable_media_path,
+    parse_iso8601_date, parse_iso8601_time_display, parse_p2_clip_xml, sorted_for_import,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -232,6 +232,12 @@ pub fn probe_card_entries(
                     .or_else(|| meta.as_ref().and_then(extract_recording_timestamp))
                     .map(|(d, ts)| (Some(d), Some(ts)))
                     .unwrap_or((None, None));
+                let recording_time_display = shot
+                    .clips
+                    .first()
+                    .and_then(|c| c.recording_date.as_deref())
+                    .and_then(parse_iso8601_time_display)
+                    .or_else(|| meta.as_ref().and_then(extract_recording_time_display));
                 CardClipEntry {
                     id: Uuid::new_v4(),
                     display_name: shot.name().to_string(),
@@ -240,6 +246,8 @@ pub fn probe_card_entries(
                     metadata: meta,
                     recording_day,
                     recording_epoch_secs,
+                    recording_time_display,
+                    continues_previous: false,
                     selected: true,
                 }
             })
@@ -258,6 +266,7 @@ pub fn probe_card_entries(
                 .and_then(extract_recording_timestamp)
                 .map(|(d, ts)| (Some(d), Some(ts)))
                 .unwrap_or((None, None));
+            let recording_time_display = meta.as_ref().and_then(extract_recording_time_display);
             let display_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -271,6 +280,8 @@ pub fn probe_card_entries(
                 metadata: meta,
                 recording_day,
                 recording_epoch_secs,
+                recording_time_display,
+                continues_previous: false,
                 selected: true,
             }
         })

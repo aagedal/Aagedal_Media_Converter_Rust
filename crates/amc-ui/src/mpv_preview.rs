@@ -1421,6 +1421,37 @@ impl MpvPreviewView {
                 self.tc_jump_buffer.clear();
                 cx.notify();
             }
+            // Crop shortcuts matching Swift PreviewPlayerView (C toggle crop, R reset crop, +/- scale)
+            "c" if !shift => {
+                if self.crop.is_some() {
+                    if let Some(item_id) = self.active_item_id {
+                        self.crop = None;
+                        cx.emit(MpvPreviewEvent::CropChanged {
+                            item_id,
+                            crop: None,
+                        });
+                        cx.notify();
+                    }
+                } else {
+                    self.select_crop_aspect(CropAspectPreset::Ratio16x9, cx);
+                }
+            }
+            "r" if !shift && self.crop.is_some() => {
+                if let Some(item_id) = self.active_item_id {
+                    self.crop = None;
+                    cx.emit(MpvPreviewEvent::CropChanged {
+                        item_id,
+                        crop: None,
+                    });
+                    cx.notify();
+                }
+            }
+            "=" | "+" if self.crop.is_some() => {
+                self.scale_crop(1.06, cx);
+            }
+            "-" if self.crop.is_some() => {
+                self.scale_crop(0.94, cx);
+            }
             "left" if shift => {
                 let step = 10.0 / self.source_fps.max(1.0);
                 self.seek_absolute((self.state.position - step).max(0.0), cx);
@@ -3000,6 +3031,42 @@ impl Render for MpvPreviewView {
                                         .font_family(theme_mono.clone())
                                         .text_color(rgb(0xfde68a))
                                         .child(format!("X:{px_x} Y:{px_y} · {px_w}×{px_h}")),
+                                )
+                                .child(
+                                    Button::new("crop-x-dec")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("X−")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_crop_pixels(-16, 0, 0, 0, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("crop-x-inc")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("X+")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_crop_pixels(16, 0, 0, 0, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("crop-y-dec")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Y−")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_crop_pixels(0, -16, 0, 0, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("crop-y-inc")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Y+")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adjust_crop_pixels(0, 16, 0, 0, cx);
+                                        })),
                                 )
                                 .child(
                                     Button::new("crop-w-dec")

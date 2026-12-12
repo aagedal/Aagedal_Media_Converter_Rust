@@ -69,9 +69,10 @@ pub use av2_audio::{
 };
 pub use camera_card::{
     CameraCardKind, CardClipEntry, CardGroupingMode, P2Clip, P2Shot, ProposedCardGroup,
-    detect_camera_card_kind, extract_recording_timestamp, group_p2_clips_into_shots,
-    is_camera_card_directory, is_removable_media_path, natural_cmp, parse_iso8601_date,
-    parse_p2_clip_xml, propose_card_groups, sorted_for_import,
+    detect_camera_card_kind, extract_recording_time_display, extract_recording_timestamp,
+    group_p2_clips_into_shots, is_camera_card_directory, is_removable_media_path, natural_cmp,
+    parse_iso8601_date, parse_iso8601_time_display, parse_p2_clip_xml, preview_card_output_names,
+    propose_card_groups, sorted_for_import, validate_card_name,
 };
 pub use capture::{
     CaptureAudioDevice, CaptureBackend, CaptureDisplay, CaptureFrameRate, CapturePreset,
@@ -121,9 +122,10 @@ pub use filename::{
 };
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
-    EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeStatistics, LastSessionSnapshot,
-    PresetStatsRow, SavedEncodingGroup, SavedQueueItem, SyncedHistoryDevice, format_utc_timestamp,
-    local_history_device_identity, now_utc_secs,
+    CategoryStatsRow, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,
+    EncodeStatistics, LastSessionSnapshot, PresetStatsRow, SavedEncodingGroup, SavedQueueItem,
+    StatisticsPeriod, StatisticsTimelineBucket, SyncedHistoryDevice, format_utc_timestamp,
+    local_history_device_identity, now_utc_secs, relink_sibling_paths,
 };
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
@@ -148,8 +150,8 @@ pub use amc_metadata::{
 };
 pub use metadata::{
     AttachmentStream, AudioStream, C2paStatus, Chapter, DataStream, FrameRate, HdrInfo,
-    MediaMetadata, MetadataDiffRow, Ratio, SubtitleStream, VideoStream, format_bitrate,
-    format_bytes, format_duration, format_timecode, pixel_format_has_alpha,
+    MediaMetadata, MetadataCompareRow, MetadataDiffRow, Ratio, SubtitleStream, VideoStream,
+    format_bitrate, format_bytes, format_duration, format_timecode, pixel_format_has_alpha,
 };
 pub use metadata_edit::{
     MetadataEdits, MetadataSidecarFormat, TimecodeMode, format_frames_to_timecode,
