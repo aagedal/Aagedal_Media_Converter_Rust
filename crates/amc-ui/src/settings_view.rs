@@ -2,17 +2,18 @@ use crate::design;
 use crate::icons::{AmcIcon, icon};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, Av2AudioCodec, Av2BitDepth,
-    Av2Container, Av2RateControl, CineFormProfile, CineFormQuality, CodecAudioFormat,
-    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommentDateFormat, CustomPresetSlot,
-    DcpResolution, DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel,
-    ImageSequenceFormat, ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, McpClientKind,
-    MxfWrapperMode, OutputSubfolderMode, PackageMetadataSettings, PostConversionSettings,
-    ProResProfile, ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat,
-    SettingsSyncOutcome, ShortcutCommand, ShortcutMap, ShortcutScope, SpecialCharRemovalMode,
-    StreamCopyContainer, TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit,
-    UploadSidecarKind, Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution,
-    WaveformStyle, WhisperModel, XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpQuality,
-    format_bytes, render_filename_stem_full,
+    Av2Container, Av2RateControl, CaptureFrameRate, CapturePreset, CineFormProfile,
+    CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit,
+    CommentDateFormat, CustomPresetSlot, DcpResolution, DnxHrContainer, DnxHrProfile,
+    EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat, ImfProfile, KeyBinding,
+    LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode, OutputSubfolderMode,
+    PackageMetadataSettings, PostConversionSettings, ProResProfile, ProxyCodec,
+    ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat, SettingsSyncOutcome,
+    ShortcutCommand, ShortcutMap, ShortcutScope, SpecialCharRemovalMode, StreamCopyContainer,
+    TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind,
+    Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle,
+    WhisperModel, XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpQuality, format_bytes,
+    render_filename_stem_full, step_timecode,
 };
 use amc_media::{
     CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries, ModelDiagnostic,
@@ -1872,6 +1873,22 @@ impl SettingsView {
                             }))
                         })
                         .child({
+                            let on = self.settings.confirm_quit_while_encoding;
+                            let b = Button::new("s-confirm-quit")
+                                .xsmall()
+                                .label(if on {
+                                    "Confirm Quit While Encoding: On"
+                                } else {
+                                    "Confirm Quit While Encoding: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.confirm_quit_while_encoding =
+                                    !this.settings.confirm_quit_while_encoding;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
                             let on = post.prevent_sleep_during_conversion;
                             let b = Button::new("s-post-sleep")
                                 .xsmall()
@@ -2074,6 +2091,138 @@ impl SettingsView {
                                         }),
                                 ),
                         )
+                        // Analytics comparison resolution, SSIMULACRA2 frames, VMAF model & History retention
+                        .child({
+                            let use_src = self.settings.analytics_comparison_use_source_res;
+                            let ssim2_max = self.settings.analytics_ssimulacra2_max_frames;
+                            let vmaf_m = self.settings.analytics_vmaf_model.clone();
+                            let hist_ret = self.settings.history_retention_days;
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Analytics Ref Resolution:"),
+                                        )
+                                        .child({
+                                            let b = Button::new("s-ana-res-enc")
+                                                .xsmall()
+                                                .label("Encoded");
+                                            let b = if !use_src { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.analytics_comparison_use_source_res = false;
+                                                this.commit(cx);
+                                            }))
+                                        })
+                                        .child({
+                                            let b = Button::new("s-ana-res-src")
+                                                .xsmall()
+                                                .label("Source");
+                                            let b = if use_src { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.analytics_comparison_use_source_res = true;
+                                                this.commit(cx);
+                                            }))
+                                        })
+                                        .child(
+                                            div()
+                                                .ml_2()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("SSIMULACRA2 Frames:"),
+                                        )
+                                        .children([15usize, 30, 60, 120, 240].into_iter().map(|n| {
+                                            let b = Button::new(SharedString::from(format!(
+                                                "s-ssim2-{n}"
+                                            )))
+                                            .xsmall()
+                                            .label(format!("{n}"));
+                                            let b = if ssim2_max == n {
+                                                b.primary()
+                                            } else {
+                                                b.ghost()
+                                            };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.analytics_ssimulacra2_max_frames = n;
+                                                this.commit(cx);
+                                            }))
+                                        }))
+                                        .child(
+                                            div()
+                                                .ml_2()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("VMAF:"),
+                                        )
+                                        .children(
+                                            [("default", "HD"), ("4k", "4K"), ("phone", "Phone")]
+                                                .into_iter()
+                                                .map(|(k, lbl)| {
+                                                    let active = vmaf_m == k;
+                                                    let b = Button::new(SharedString::from(format!(
+                                                        "s-vmaf-{k}"
+                                                    )))
+                                                    .xsmall()
+                                                    .label(lbl);
+                                                    let b = if active { b.primary() } else { b.ghost() };
+                                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.settings.analytics_vmaf_model =
+                                                            k.to_string();
+                                                        this.commit(cx);
+                                                    }))
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Encode History Retention:"),
+                                        )
+                                        .children(
+                                            [
+                                                (7u32, "7d"),
+                                                (30, "30d"),
+                                                (90, "90d"),
+                                                (180, "180d"),
+                                                (365, "1y"),
+                                                (0, "Forever"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(days, lbl)| {
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "s-hret-{days}"
+                                                )))
+                                                .xsmall()
+                                                .label(lbl);
+                                                let b = if hist_ret == days {
+                                                    b.primary()
+                                                } else {
+                                                    b.ghost()
+                                                };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings.history_retention_days = days;
+                                                    this.commit(cx);
+                                                }))
+                                            }),
+                                        ),
+                                )
+                        })
                         .child(
                             div()
                                 .flex()
@@ -2488,27 +2637,96 @@ impl SettingsView {
                 })
                 .child({
                     let active_tc = self.settings.default_timecode_mode;
+                    let manual_tc = self.settings.default_manual_timecode.clone();
                     div()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
+                        .flex_col()
+                        .gap_1p5()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Default Start Timecode (New Files):"),
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Default Start Timecode (New Files):"),
+                                )
+                                .children(TimecodeMode::ALL.iter().copied().map(|tm| {
+                                    let b = Button::new(SharedString::from(format!("s-dtc-{tm:?}")))
+                                        .xsmall()
+                                        .label(tm.label());
+                                    let b = if active_tc == tm { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.default_timecode_mode = tm;
+                                        this.commit(cx);
+                                    }))
+                                })),
                         )
-                        .children(TimecodeMode::ALL.iter().copied().map(|tm| {
-                            let b = Button::new(SharedString::from(format!("s-dtc-{tm:?}")))
-                                .xsmall()
-                                .label(tm.label());
-                            let b = if active_tc == tm { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.default_timecode_mode = tm;
-                                this.commit(cx);
-                            }))
-                        }))
+                        .when(active_tc == TimecodeMode::Manual, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Default Manual Timecode:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(design::radius::XS)
+                                            .bg(design::surface::WELL)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::DEFAULT)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(rgb(0x93c5fd))
+                                            .child(manual_tc),
+                                    )
+                                    .children(
+                                        [(-250i64, "-10s"), (-25, "-1s"), (-1, "-1f"), (1, "+1f"), (25, "+1s"), (250, "+10s")]
+                                            .into_iter()
+                                            .map(|(delta, lbl)| {
+                                                Button::new(SharedString::from(format!(
+                                                    "s-mtc-{lbl}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(lbl)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(next) = step_timecode(
+                                                        &this.settings.default_manual_timecode,
+                                                        delta,
+                                                        25.0,
+                                                    ) {
+                                                        this.settings.default_manual_timecode =
+                                                            next;
+                                                        this.commit(cx);
+                                                    }
+                                                }))
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("s-mtc-reset")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("01:00:00:00")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.default_manual_timecode =
+                                                    "01:00:00:00".to_string();
+                                                this.commit(cx);
+                                            })),
+                                    ),
+                            )
+                        })
                 })
                 .into_any_element(),
             cx,
@@ -2679,6 +2897,92 @@ impl SettingsView {
             cx,
         );
 
+        // Screen Capture Defaults Card (Swift ScreenCaptureSettingsView parity)
+        let cap_preset = self.settings.capture.preset;
+        let cap_fps = self.settings.capture.frame_rate;
+        let cap_hide_cursor = self.settings.capture.hide_cursor;
+        let cap_auto_enq = self.settings.capture.auto_enqueue;
+        let capture_card = self.section_box(
+            "Screen Capture Defaults",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
+                    "Default Capture Preset",
+                    CapturePreset::ALL
+                        .iter()
+                        .copied()
+                        .map(|p| {
+                            let b = Button::new(SharedString::from(format!("s-cap-p-{p:?}")))
+                                .xsmall()
+                                .label(p.short_label());
+                            let b = if cap_preset == p { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.capture.preset = p;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Default Frame Rate",
+                    CaptureFrameRate::ALL
+                        .iter()
+                        .copied()
+                        .map(|fr| {
+                            let b = Button::new(SharedString::from(format!("s-cap-fr-{fr:?}")))
+                                .xsmall()
+                                .label(fr.label());
+                            let b = if cap_fps == fr { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.capture.frame_rate = fr;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let b = Button::new("s-cap-cursor").xsmall().label(if cap_hide_cursor {
+                                "Hide Cursor: On"
+                            } else {
+                                "Hide Cursor: Off"
+                            });
+                            let b = if cap_hide_cursor { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.capture.hide_cursor =
+                                    !this.settings.capture.hide_cursor;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("s-cap-enq").xsmall().label(if cap_auto_enq {
+                                "Auto-Enqueue Captures: On"
+                            } else {
+                                "Auto-Enqueue Captures: Off"
+                            });
+                            let b = if cap_auto_enq { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.capture.auto_enqueue =
+                                    !this.settings.capture.auto_enqueue;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -2702,6 +3006,7 @@ impl SettingsView {
             .child(naming_card)
             .child(post_card)
             .child(screenshot_card)
+            .child(capture_card)
             .child(cache_and_comments_card)
             .child(sync_card)
             .child(behavior_card)
@@ -3099,6 +3404,190 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                // Extended AV2 settings (QP/Bitrate, Speed, Resolution, Audio Bitrate, Parallel Chunks, Threads)
+                if opts.av2.rate_control == Av2RateControl::ConstantQuality {
+                    let qp = opts.av2.quality_qp;
+                    detail_rows.push(
+                        form_row(
+                            "Quality (QP)",
+                            vec![
+                                Button::new("pmd-av2-qp-m")
+                                    .outline()
+                                    .xsmall()
+                                    .label("-10")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.av2.quality_qp =
+                                            this.settings.preset_options.av2.quality_qp.saturating_sub(10);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element(),
+                                div()
+                                    .px_2()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("QP {qp}"))
+                                    .into_any_element(),
+                                Button::new("pmd-av2-qp-p")
+                                    .outline()
+                                    .xsmall()
+                                    .label("+10")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.av2.quality_qp =
+                                            (this.settings.preset_options.av2.quality_qp + 10).min(255);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element(),
+                            ],
+                        )
+                        .into_any_element(),
+                    );
+                } else {
+                    let kbps = opts.av2.target_bitrate_kbps;
+                    detail_rows.push(
+                        form_row(
+                            "Target Bitrate",
+                            [1500u32, 3000, 5000, 8000, 12000]
+                                .into_iter()
+                                .map(|br| {
+                                    let b = Button::new(SharedString::from(format!(
+                                        "pmd-av2-br-{br}"
+                                    )))
+                                    .xsmall()
+                                    .label(format!("{}k", br));
+                                    let b = if kbps == br { b.primary() } else { b.outline() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.av2.target_bitrate_kbps = br;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                detail_rows.push(
+                    form_row(
+                        "Encoding Speed",
+                        [2u32, 4, 6, 8, 9]
+                            .into_iter()
+                            .map(|sp| {
+                                let b = Button::new(SharedString::from(format!("pmd-av2-sp-{sp}")))
+                                    .xsmall()
+                                    .label(format!("{sp}"));
+                                let b = if opts.av2.speed == sp {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.av2.speed = sp;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Resolution Limit",
+                        CodecResolutionLimit::ALL
+                            .iter()
+                            .copied()
+                            .map(|rl| {
+                                let b = Button::new(SharedString::from(format!("pmd-av2-rl-{rl:?}")))
+                                    .xsmall()
+                                    .label(rl.label());
+                                let b = if opts.av2.resolution_limit == rl {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.av2.resolution_limit = rl;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Audio Bitrate",
+                        AudioBitrate::ALL
+                            .iter()
+                            .copied()
+                            .map(|ab| {
+                                let b = Button::new(SharedString::from(format!("pmd-av2-ab-{ab:?}")))
+                                    .xsmall()
+                                    .label(ab.label());
+                                let b = if opts.av2.audio_bitrate == ab {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.av2.audio_bitrate = ab;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Parallel Chunks",
+                        [(0u32, "Auto"), (1, "1 (Single)"), (2, "2"), (4, "4"), (8, "8")]
+                            .into_iter()
+                            .map(|(n, lbl)| {
+                                let b = Button::new(SharedString::from(format!("pmd-av2-pc-{n}")))
+                                    .xsmall()
+                                    .label(lbl);
+                                let b = if opts.av2.parallel_chunks == n {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.av2.parallel_chunks = n;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Threads / Worker",
+                        [(0u32, "Auto"), (2, "2"), (4, "4"), (8, "8")]
+                            .into_iter()
+                            .map(|(n, lbl)| {
+                                let b = Button::new(SharedString::from(format!("pmd-av2-th-{n}")))
+                                    .xsmall()
+                                    .label(lbl);
+                                let b = if opts.av2.threads == n {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.av2.threads = n;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
             }
             ExportPreset::Vp9 => {
                 detail_rows.push(
@@ -3168,6 +3657,81 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.vp9_speed = s;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Quality (CRF)",
+                        CodecQualityLevel::ALL
+                            .iter()
+                            .copied()
+                            .map(|q| {
+                                let b = Button::new(SharedString::from(format!("pmd-vp9q-{q:?}")))
+                                    .xsmall()
+                                    .label(q.label());
+                                let b = if opts.quality == q {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.quality = q;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Resolution Limit",
+                        CodecResolutionLimit::ALL
+                            .iter()
+                            .copied()
+                            .map(|r| {
+                                let b = Button::new(SharedString::from(format!("pmd-vp9r-{r:?}")))
+                                    .xsmall()
+                                    .label(r.label());
+                                let b = if opts.resolution_limit == r {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.resolution_limit = r;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Audio Bitrate",
+                        AudioBitrate::ALL
+                            .iter()
+                            .copied()
+                            .map(|ab| {
+                                let b = Button::new(SharedString::from(format!("pmd-vp9ab-{ab:?}")))
+                                    .xsmall()
+                                    .label(ab.label());
+                                let b = if opts.audio_bitrate == ab {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.audio_bitrate = ab;
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -3361,6 +3925,81 @@ impl SettingsView {
                 );
             }
             ExportPreset::TvAvcIntra => {
+                detail_rows.push(
+                    form_row(
+                        "Resolution",
+                        TvResolutionLimit::ALL
+                            .iter()
+                            .copied()
+                            .map(|r| {
+                                let b = Button::new(SharedString::from(format!("pmd-avci-r-{r:?}")))
+                                    .xsmall()
+                                    .label(r.label());
+                                let b = if opts.tv_resolution == r {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.tv_resolution = r;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Frame Rate",
+                        TvFramerateMode::ALL
+                            .iter()
+                            .copied()
+                            .map(|fr| {
+                                let b = Button::new(SharedString::from(format!("pmd-avci-f-{fr:?}")))
+                                    .xsmall()
+                                    .label(fr.label());
+                                let b = if opts.tv_framerate == fr {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.tv_framerate = fr;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Audio Channels",
+                        XdcamAudioChannels::ALL
+                            .iter()
+                            .copied()
+                            .map(|ch| {
+                                let b = Button::new(SharedString::from(format!("pmd-avci-a-{ch:?}")))
+                                    .xsmall()
+                                    .label(ch.label());
+                                let b = if opts.xdcam_audio_channels == ch {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.xdcam_audio_channels = ch;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
                 detail_rows.push(
                     form_row(
                         "MXF Wrapper",
@@ -4187,13 +4826,24 @@ impl SettingsView {
                     // Preset-Specific Controls
                     .child(div().w_full().flex().flex_col().gap_2().children(detail_rows))
                     .child(design::divider_h())
-                    // Shared Toggles: Keep Subtitles + Loudness Normalization (matching SCR-20261210-qxsg)
+                    // Shared Toggles: Preset Visibility + Keep Subtitles + Loudness Normalization
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .child(toggle_row(
+                                "pmd-show-in-picker",
+                                "Show in Preset Picker",
+                                "Display this preset in the main toolbar preset dropdown menu",
+                                self.settings.is_preset_visible(selected),
+                                Box::new(move |this, cx| {
+                                    this.settings.toggle_preset_visibility(selected);
+                                    this.commit(cx);
+                                }),
+                                cx,
+                            ))
                             .child(toggle_row(
                                 "pmd-keep-subs",
                                 "Keep Subtitles",
@@ -6510,6 +7160,60 @@ impl SettingsView {
                             b.on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.watch_folder_include_subfolders =
                                     !this.settings.watch_folder_include_subfolders;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .child(self.pill_row(
+                    "File Settling Time",
+                    [2u64, 3, 5, 10, 15]
+                        .into_iter()
+                        .map(|secs| {
+                            let active = self.settings.watch_folder_settling_secs == secs;
+                            let b = Button::new(SharedString::from(format!("sw-settle-{secs}")))
+                                .xsmall()
+                                .label(format!("{secs}s"));
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.watch_folder_settling_secs = secs;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let on = self.settings.watch_folder_activate_on_launch;
+                            let b = Button::new("sw-on-launch").xsmall().label(if on {
+                                "Activate on Launch: On"
+                            } else {
+                                "Activate on Launch: Off"
+                            });
+                            let b = if on { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.watch_folder_activate_on_launch =
+                                    !this.settings.watch_folder_activate_on_launch;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = self.settings.watch_folder_keep_awake;
+                            let b = Button::new("sw-keep-awake").xsmall().label(if on {
+                                "Keep Awake While Watching: On"
+                            } else {
+                                "Keep Awake While Watching: Off"
+                            });
+                            let b = if on { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.watch_folder_keep_awake =
+                                    !this.settings.watch_folder_keep_awake;
                                 this.commit(cx);
                             }))
                         }),

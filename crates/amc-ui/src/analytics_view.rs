@@ -75,6 +75,9 @@ pub struct AnalyticsView {
     audio_phase_result: Option<AudioPhaseReport>,
     video_events_result: Option<VideoEventReport>,
     video_event_filter: Option<VideoEventKind>,
+    video_event_black_min_dur: f64,
+    video_event_freeze_min_dur: f64,
+    video_event_scene_threshold: f64,
 
     // Execution state
     is_running: bool,
@@ -133,6 +136,9 @@ impl AnalyticsView {
             audio_phase_result: None,
             video_events_result: None,
             video_event_filter: None,
+            video_event_black_min_dur: 0.25,
+            video_event_freeze_min_dur: 1.0,
+            video_event_scene_threshold: 12.0,
             is_running: false,
             running_label: String::new(),
             cancel_flag: None,
@@ -649,10 +655,15 @@ impl AnalyticsView {
         self.notice = None;
         cx.notify();
 
+        let black_min = self.video_event_black_min_dur;
+        let freeze_min = self.video_event_freeze_min_dur;
+        let scene_th = self.video_event_scene_threshold;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { detect_video_events(&ffmpeg, &path, 0.25, 1.0, 12.0, cancel) })
+                .spawn(async move {
+                    detect_video_events(&ffmpeg, &path, black_min, freeze_min, scene_th, cancel)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != run_gen {
@@ -2247,6 +2258,71 @@ impl Render for AnalyticsView {
                                                     .text_xs()
                                                     .text_color(theme_muted)
                                                     .child("Detects black frames, frozen video, and shot changes with EDL/CSV marker export."),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt_1()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Black ≥"),
+                                                    )
+                                                    .children([0.1f64, 0.25, 0.5, 1.0].into_iter().map(|d| {
+                                                        let active = (self.video_event_black_min_dur - d).abs() < 0.01;
+                                                        let b = Button::new(SharedString::from(format!("an-ev-b-{d}")))
+                                                            .xsmall()
+                                                            .label(format!("{d:.2}s"));
+                                                        let b = if active { b.primary() } else { b.ghost() };
+                                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.video_event_black_min_dur = d;
+                                                            cx.notify();
+                                                        }))
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .ml_1()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Freeze ≥"),
+                                                    )
+                                                    .children([0.5f64, 1.0, 2.0, 5.0].into_iter().map(|d| {
+                                                        let active = (self.video_event_freeze_min_dur - d).abs() < 0.01;
+                                                        let b = Button::new(SharedString::from(format!("an-ev-f-{d}")))
+                                                            .xsmall()
+                                                            .label(format!("{d:.1}s"));
+                                                        let b = if active { b.primary() } else { b.ghost() };
+                                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.video_event_freeze_min_dur = d;
+                                                            cx.notify();
+                                                        }))
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .ml_1()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Scene:"),
+                                                    )
+                                                    .children(
+                                                        [(8.0f64, "Sensitive"), (12.0, "Default"), (20.0, "Strict")]
+                                                            .into_iter()
+                                                            .map(|(th, lbl)| {
+                                                                let active = (self.video_event_scene_threshold - th).abs() < 0.1;
+                                                                let b = Button::new(SharedString::from(format!("an-ev-s-{lbl}")))
+                                                                    .xsmall()
+                                                                    .label(lbl);
+                                                                let b = if active { b.primary() } else { b.ghost() };
+                                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.video_event_scene_threshold = th;
+                                                                    cx.notify();
+                                                                }))
+                                                            }),
+                                                    ),
                                             ),
                                     )
                                     .child(

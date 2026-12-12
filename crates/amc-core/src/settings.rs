@@ -887,12 +887,67 @@ pub struct AppSettings {
     /// Default manual timecode value used when `default_timecode_mode == TimecodeMode::Manual`.
     #[serde(default = "default_manual_timecode")]
     pub default_manual_timecode: String,
+    /// Presets hidden from the main toolbar preset picker (Swift `PresetManager.visiblePresets`).
+    #[serde(default)]
+    pub hidden_presets: Vec<ExportPreset>,
+    /// Encode history retention in days (`0` = Forever; Swift `HistorySettingsView`).
+    #[serde(default = "default_history_retention_days")]
+    pub history_retention_days: u32,
+    /// Ask for confirmation before quitting while an encode is in progress.
+    #[serde(default = "default_true")]
+    pub confirm_quit_while_encoding: bool,
+    /// Watch-folder file settling time in seconds before auto-importing.
+    #[serde(default = "default_watch_settling_secs")]
+    pub watch_folder_settling_secs: u64,
+    /// Activate Watch Folder monitoring automatically when the app launches.
+    #[serde(default)]
+    pub watch_folder_activate_on_launch: bool,
+    /// Keep the system awake while Watch Folder mode is active.
+    #[serde(default)]
+    pub watch_folder_keep_awake: bool,
+    /// Ignore watch-folder files older than N days (`0` = disabled).
+    #[serde(default)]
+    pub watch_folder_ignore_older_days: u32,
+    /// Auto-delete watch-folder source files older than N days (`0` = disabled).
+    #[serde(default)]
+    pub watch_folder_delete_source_days: u32,
+    /// Compare analytics at source resolution instead of encoded resolution.
+    #[serde(default)]
+    pub analytics_comparison_use_source_res: bool,
+    /// Maximum sampled frames for SSIMULACRA2 quality analysis (5..500).
+    #[serde(default = "default_ssimulacra2_max_frames")]
+    pub analytics_ssimulacra2_max_frames: usize,
+    /// Selected VMAF model (`default`, `4k`, `phone`).
+    #[serde(default = "default_vmaf_model")]
+    pub analytics_vmaf_model: String,
+    /// Master enable toggle for output filename processing rules.
+    #[serde(default = "default_true")]
+    pub filename_processing_enabled: bool,
+    /// Mute audio by default on newly added VideoLoop items.
+    #[serde(default)]
+    pub videoloop_mute_by_default: bool,
     #[serde(default)]
     pub shortcuts: ShortcutMap,
 }
 
 fn default_manual_timecode() -> String {
     "01:00:00:00".to_string()
+}
+
+fn default_history_retention_days() -> u32 {
+    90
+}
+
+fn default_watch_settling_secs() -> u64 {
+    3
+}
+
+fn default_ssimulacra2_max_frames() -> usize {
+    60
+}
+
+fn default_vmaf_model() -> String {
+    "default".to_string()
 }
 
 fn default_true() -> bool {
@@ -994,12 +1049,47 @@ impl Default for AppSettings {
             package_metadata: PackageMetadataSettings::default(),
             default_timecode_mode: TimecodeMode::default(),
             default_manual_timecode: default_manual_timecode(),
+            hidden_presets: Vec::new(),
+            history_retention_days: default_history_retention_days(),
+            confirm_quit_while_encoding: true,
+            watch_folder_settling_secs: default_watch_settling_secs(),
+            watch_folder_activate_on_launch: false,
+            watch_folder_keep_awake: false,
+            watch_folder_ignore_older_days: 0,
+            watch_folder_delete_source_days: 0,
+            analytics_comparison_use_source_res: false,
+            analytics_ssimulacra2_max_frames: default_ssimulacra2_max_frames(),
+            analytics_vmaf_model: default_vmaf_model(),
+            filename_processing_enabled: true,
+            videoloop_mute_by_default: false,
             shortcuts: ShortcutMap::default(),
         }
     }
 }
 
 impl AppSettings {
+    /// Returns whether `preset` should be shown in the main preset picker.
+    pub fn is_preset_visible(&self, preset: ExportPreset) -> bool {
+        !self.hidden_presets.contains(&preset)
+    }
+
+    /// Toggles visibility of `preset` in the preset picker (keeping at least 1 preset visible).
+    pub fn toggle_preset_visibility(&mut self, preset: ExportPreset) {
+        if let Some(pos) = self.hidden_presets.iter().position(|p| *p == preset) {
+            self.hidden_presets.remove(pos);
+        } else if self.visible_presets().len() > 1 {
+            self.hidden_presets.push(preset);
+        }
+    }
+
+    /// Returns all visible presets in canonical order.
+    pub fn visible_presets(&self) -> Vec<ExportPreset> {
+        ExportPreset::ALL
+            .iter()
+            .copied()
+            .filter(|p| self.is_preset_visible(*p))
+            .collect()
+    }
     pub fn config_path() -> Option<PathBuf> {
         ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
             .map(|dirs| dirs.config_dir().join("settings.toml"))

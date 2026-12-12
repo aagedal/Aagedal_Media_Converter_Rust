@@ -108,6 +108,12 @@ pub struct QueueItem {
     pub embed_subtitles: bool,
     /// Automatically upload encoded output via rclone after conversion (overrides global toggle when true).
     pub auto_upload: bool,
+    /// When enabled, uploads the original source file instead of the encoded output (Swift `uploadSourceFile`).
+    pub upload_source_file: bool,
+    /// Optional preferred audio stream index for transcription (selected via TrackPickerSheet).
+    pub selected_audio_stream_index: Option<usize>,
+    /// Optional preferred bitmap subtitle stream index for OCR (selected via TrackPickerSheet).
+    pub selected_bitmap_subtitle_stream_index: Option<usize>,
     pub analytics_status: FollowUpStatus,
     pub subtitle_status: FollowUpStatus,
     pub upload_status: FollowUpStatus,
@@ -147,6 +153,9 @@ impl QueueItem {
             auto_transcribe: false,
             embed_subtitles: false,
             auto_upload: false,
+            upload_source_file: false,
+            selected_audio_stream_index: None,
+            selected_bitmap_subtitle_stream_index: None,
             analytics_status: FollowUpStatus::Idle,
             subtitle_status: FollowUpStatus::Idle,
             upload_status: FollowUpStatus::Idle,

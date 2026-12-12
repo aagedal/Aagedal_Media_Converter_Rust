@@ -192,83 +192,102 @@ impl FullscreenPlayerView {
             view.start_render_loop(cx);
         }
 
-        if let Some(ffmpeg) = ffmpeg_path {
-            let clip_for_strip = path.clone();
-            let ff_for_strip = ffmpeg.clone();
-            cx.spawn(async move |this, cx| {
-                let strip = cx
-                    .background_executor()
-                    .spawn(async move {
-                        extract_filmstrip_png(&ff_for_strip, &clip_for_strip, duration, 12, 128, 72)
-                            .ok()
-                            .and_then(|png| png_bytes_to_render_image(&png))
-                    })
-                    .await;
-                if let Some(img) = strip {
-                    let _ = this.update(cx, |view, cx| {
-                        view.filmstrip = Some(img);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-
-            let clip_for_wave = path.clone();
-            let ff_for_wave = ffmpeg.clone();
-            cx.spawn(async move |this, cx| {
-                let wave = cx
-                    .background_executor()
-                    .spawn(async move {
-                        extract_waveform_png(&ff_for_wave, &clip_for_wave, 1280, 64)
-                            .ok()
-                            .and_then(|png| png_bytes_to_render_image(&png))
-                    })
-                    .await;
-                if let Some(img) = wave {
-                    let _ = this.update(cx, |view, cx| {
-                        view.waveform = Some(img);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-
-            let ffmpeg_lufs = ffmpeg.clone();
-            let path_lufs = path.clone();
-            cx.spawn(async move |this, cx| {
-                let track = cx
-                    .background_executor()
-                    .spawn(async move {
-                        extract_audio_meter_track_with_channels(&ffmpeg, &path, Some(2), 50).ok()
-                    })
-                    .await;
-                if let Some(meter) = track {
-                    let _ = this.update(cx, |view, cx| {
-                        view.audio_meter = Some(meter);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-
-            cx.spawn(async move |this, cx| {
-                let lufs = cx
-                    .background_executor()
-                    .spawn(async move {
-                        extract_playback_lufs_timeline(&ffmpeg_lufs, &path_lufs, Some(2)).ok()
-                    })
-                    .await;
-                if let Some(timeline) = lufs {
-                    let _ = this.update(cx, |view, cx| {
-                        view.session_lufs = Some(timeline);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
+        view.spawn_clip_assets(cx);
 
         view
+    }
+
+    /// Extracts filmstrip, waveform, stereo audio meter, and session LUFS for the current clip
+    /// (guarded by `expected_item_id` so playlist steps never race with stale extractions).
+    fn spawn_clip_assets(&mut self, cx: &mut Context<Self>) {
+        let Some(ffmpeg) = self.ffmpeg_path.clone() else {
+            return;
+        };
+        let expected_id = self.item_id;
+        let path = self.path.clone();
+        let duration = (self.state.duration > 0.0).then_some(self.state.duration);
+
+        let clip_for_strip = path.clone();
+        let ff_for_strip = ffmpeg.clone();
+        cx.spawn(async move |this, cx| {
+            let strip = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_filmstrip_png(&ff_for_strip, &clip_for_strip, duration, 12, 128, 72)
+                        .ok()
+                        .and_then(|png| png_bytes_to_render_image(&png))
+                })
+                .await;
+            if let Some(img) = strip {
+                let _ = this.update(cx, |view, cx| {
+                    if view.item_id == expected_id {
+                        view.filmstrip = Some(img);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        let clip_for_wave = path.clone();
+        let ff_for_wave = ffmpeg.clone();
+        cx.spawn(async move |this, cx| {
+            let wave = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_waveform_png(&ff_for_wave, &clip_for_wave, 1280, 64)
+                        .ok()
+                        .and_then(|png| png_bytes_to_render_image(&png))
+                })
+                .await;
+            if let Some(img) = wave {
+                let _ = this.update(cx, |view, cx| {
+                    if view.item_id == expected_id {
+                        view.waveform = Some(img);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        let ffmpeg_lufs = ffmpeg.clone();
+        let path_lufs = path.clone();
+        cx.spawn(async move |this, cx| {
+            let track = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_audio_meter_track_with_channels(&ffmpeg, &path, Some(2), 50).ok()
+                })
+                .await;
+            if let Some(meter) = track {
+                let _ = this.update(cx, |view, cx| {
+                    if view.item_id == expected_id {
+                        view.audio_meter = Some(meter);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let lufs = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_playback_lufs_timeline(&ffmpeg_lufs, &path_lufs, Some(2)).ok()
+                })
+                .await;
+            if let Some(timeline) = lufs {
+                let _ = this.update(cx, |view, cx| {
+                    if view.item_id == expected_id {
+                        view.session_lufs = Some(timeline);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn start_render_loop(&mut self, cx: &mut Context<Self>) {
@@ -761,6 +780,8 @@ impl FullscreenPlayerView {
                 guard.apply_media_adjustments(adj);
             }
         }
+        // Re-extract filmstrip, waveform, audio meter, and session LUFS for the newly loaded clip!
+        self.spawn_clip_assets(cx);
         self.notice = Some(format!(
             "Clip {}/{}: {}",
             self.playlist_index + 1,
@@ -1260,22 +1281,23 @@ impl Render for FullscreenPlayerView {
                                         )),
                                 ),
                         )
-                        .when_some(speed_badge, |el, badge| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .top_4()
-                                    .left_4()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(rgba(0xf59e0bdd))
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0x111216))
-                                    .child(badge),
-                            )
-                        })
+                    })
+                    // Floating JKL speed badge stays visible even when HUD is hidden (Swift parity)
+                    .when_some(speed_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_4()
+                                .left_4()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(rgba(0xf59e0bdd))
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x111216))
+                                .child(badge),
+                        )
                     }),
             )
             // Bottom Transport + Waveform/Filmstrip Timeline Deck

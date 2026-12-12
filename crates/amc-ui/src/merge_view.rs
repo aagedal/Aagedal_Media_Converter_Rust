@@ -190,6 +190,9 @@ pub struct MergeView {
     cancel_flag: Option<CancelFlag>,
     last_output: Option<PathBuf>,
     notice: Option<String>,
+    /// Two-step Conformance ("Force") Merge modal dialog (`Some(1)` = Pick Reference, `Some(2)` = Review & Confirm).
+    conformance_dialog_step: Option<u8>,
+    conformance_dialog_ref_idx: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -275,6 +278,8 @@ impl MergeView {
             cancel_flag: None,
             last_output: None,
             notice: None,
+            conformance_dialog_step: None,
+            conformance_dialog_ref_idx: 0,
             _subscriptions: vec![stem_sub],
         };
 
@@ -1226,10 +1231,14 @@ impl MergeView {
         let cancel = Arc::new(AtomicBool::new(false));
         let source_paths: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
         let media_duration_secs = Some(plan.total_duration()).filter(|&d| d > 0.0);
-        let ref_idx = self
-            .selected_clip_id
-            .and_then(|sel| self.clips.iter().position(|c| c.id == sel))
-            .unwrap_or(0);
+        let ref_idx = if self.conformance_dialog_ref_idx < self.clips.len() {
+            self.conformance_dialog_ref_idx
+        } else {
+            self.selected_clip_id
+                .and_then(|sel| self.clips.iter().position(|c| c.id == sel))
+                .unwrap_or(0)
+        };
+        self.conformance_dialog_step = None;
         let started_at = std::time::Instant::now();
 
         self.is_merging = true;
@@ -2187,7 +2196,7 @@ impl Render for MergeView {
                                                             .xsmall()
                                                             .label("+")
                                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.timeline_zoom = (this.timeline_zoom * 1.5).min(8.0);
+                                                                this.timeline_zoom = (this.timeline_zoom * 1.5).min(32.0);
                                                                 cx.notify();
                                                             })),
                                                     ),
@@ -2571,7 +2580,8 @@ impl Render for MergeView {
                                         .as_ref()
                                         .map(|t| {
                                             format!(
-                                                "Ref #1 ({}) · {}×{} {} @ {:.2} fps",
+                                                "Ref #{} ({}) · {}×{} {} @ {:.2} fps",
+                                                conformance_ref_idx + 1,
                                                 t.reference_file_name,
                                                 t.width,
                                                 t.height,
@@ -2621,16 +2631,42 @@ impl Render for MergeView {
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new("merge-conform-btn")
-                                                            .primary()
-                                                            .xsmall()
-                                                            .disabled(!can_merge)
-                                                            .label(format!(
-                                                                "Conform {non_cnt} & Merge"
-                                                            ))
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.start_conformance_merge(cx);
-                                                            })),
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                Button::new("merge-conform-dialog-btn")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .disabled(!can_merge)
+                                                                    .label("Force Merge…")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.conformance_dialog_ref_idx =
+                                                                                conformance_ref_idx;
+                                                                            this.conformance_dialog_step =
+                                                                                Some(1);
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("merge-conform-btn")
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .disabled(!can_merge)
+                                                                    .label(format!(
+                                                                        "Conform {non_cnt} & Merge"
+                                                                    ))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.conformance_dialog_ref_idx =
+                                                                                conformance_ref_idx;
+                                                                            this.start_conformance_merge(cx);
+                                                                        },
+                                                                    )),
+                                                            ),
                                                     ),
                                             )
                                             .children(diffs.into_iter().map(|line| {
@@ -3006,6 +3042,318 @@ impl Render for MergeView {
                             })),
                     ),
             )
+            // Two-step Conformance ("Force") Merge modal dialog (Swift ConformanceMergeDialog)
+            .when_some(self.conformance_dialog_step, |el, step| {
+                let ref_idx = self
+                    .conformance_dialog_ref_idx
+                    .min(self.clips.len().saturating_sub(1));
+                let dialog_report = analyze_conformance(&self.clips, ref_idx);
+                let mismatched = dialog_report.non_conforming_count();
+                let target_codec = dialog_report
+                    .target
+                    .as_ref()
+                    .map(|t| t.video_codec.clone())
+                    .unwrap_or_default();
+                let target_summary = dialog_report
+                    .target
+                    .as_ref()
+                    .map(|t| {
+                        format!(
+                            "{}×{} · {} · {:.2} fps · {} ch {}",
+                            t.width,
+                            t.height,
+                            t.video_codec.to_uppercase(),
+                            t.fps,
+                            t.audio_channels.unwrap_or(0),
+                            t.audio_codec
+                                .as_deref()
+                                .unwrap_or("none")
+                                .to_uppercase()
+                        )
+                    })
+                    .unwrap_or_else(|| "Unprobed reference clip".to_string());
+                let codec_supported = !target_codec.is_empty()
+                    && !matches!(
+                        target_codec.to_ascii_lowercase().as_str(),
+                        "braw" | "r3d" | "redcode" | "arriraw" | "xocn"
+                    );
+
+                el.child(
+                    div()
+                        .id("conformance-dialog-scrim")
+                        .absolute()
+                        .inset_0()
+                        .bg(design::surface::SCRIM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.conformance_dialog_step = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("conformance-dialog-card")
+                                .w(px(580.0))
+                                .max_h(px(540.0))
+                                .p_4()
+                                .rounded(design::radius::XL)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::modal())
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(if step == 1 {
+                                                    "Force Merge — Step 1 of 2: Choose Reference Format"
+                                                } else {
+                                                    "Force Merge — Step 2 of 2: Review Conformance Plan"
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("conf-dlg-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("✕")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.conformance_dialog_step = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(step == 1, |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Select the clip whose resolution, frame rate, video codec, and audio format all mismatched clips will be conformed to. Matching clips are kept lossless via stream copy."),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("conf-dlg-clips")
+                                            .max_h(px(320.0))
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .children(self.clips.iter().enumerate().map(|(ci, clip)| {
+                                                let active = ci == ref_idx;
+                                                let dims = match clip.dimensions {
+                                                    Some((w, h)) => format!("{w}×{h}"),
+                                                    None => "?".into(),
+                                                };
+                                                let fps = clip
+                                                    .fps
+                                                    .map(|f| format!("{f:.2} fps"))
+                                                    .unwrap_or_else(|| "? fps".into());
+                                                let vcodec = clip
+                                                    .video_codec
+                                                    .as_deref()
+                                                    .unwrap_or("?")
+                                                    .to_uppercase();
+                                                let acodec = clip
+                                                    .audio_codec
+                                                    .as_deref()
+                                                    .unwrap_or("none")
+                                                    .to_uppercase();
+                                                div()
+                                                    .id(("conf-ref-row", ci))
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(design::radius::MD)
+                                                    .bg(if active {
+                                                        design::surface::CARD_SELECTED
+                                                    } else {
+                                                        design::surface::SUBSURFACE
+                                                    })
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(if active {
+                                                        design::ring::SELECTED
+                                                    } else {
+                                                        design::ring::SUBTLE
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.conformance_dialog_ref_idx = ci;
+                                                        cx.notify();
+                                                    }))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{} #{} {}",
+                                                                if active { "●" } else { "○" },
+                                                                ci + 1,
+                                                                clip.file_name()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child(format!(
+                                                                "{dims} · {fps} · {vcodec} / {acodec}"
+                                                            )),
+                                                    )
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("conf-s1-cancel")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.conformance_dialog_step = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("conf-s1-next")
+                                                    .primary()
+                                                    .small()
+                                                    .label("Next: Review Plan →")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.conformance_dialog_step = Some(2);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                .when(step == 2, |el| {
+                                    el.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(design::radius::MD)
+                                            .bg(design::surface::SUBSURFACE)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::ACCENT_SUBTLE)
+                                            .text_xs()
+                                            .text_color(rgb(0x93c5fd))
+                                            .child(format!(
+                                                "Reference (#{}): {target_summary}",
+                                                ref_idx + 1
+                                            )),
+                                    )
+                                    .when(!codec_supported, |el| {
+                                        el.child(
+                                            div()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(design::radius::SM)
+                                                .bg(rgba(0xef444422))
+                                                .border(design::HAIRLINE)
+                                                .border_color(rgba(0xef444466))
+                                                .text_xs()
+                                                .text_color(rgb(0xfca5a5))
+                                                .child(format!(
+                                                    "Target reference codec `{target_codec}` cannot be encoded directly by FFmpeg. Choose a different reference clip or use Re-encode mode."
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("conf-dlg-diffs")
+                                            .max_h(px(280.0))
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .children(dialog_report.clips.iter().map(|c| {
+                                                let ok = c.conforms;
+                                                div()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded(design::radius::SM)
+                                                    .bg(design::surface::SUBSURFACE)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "#{} {}",
+                                                                c.clip_index + 1,
+                                                                c.file_name
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(if ok {
+                                                                rgb(0x86efac)
+                                                            } else {
+                                                                rgb(0xfcd34d)
+                                                            })
+                                                            .truncate()
+                                                            .child(if ok {
+                                                                "Already matches — stream copy".to_string()
+                                                            } else {
+                                                                format!(
+                                                                    "Re-encode: {}",
+                                                                    c.mismatches.join(", ")
+                                                                )
+                                                            }),
+                                                    )
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                Button::new("conf-s2-back")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("← Choose Reference")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.conformance_dialog_step = Some(1);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("conf-s2-run")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(!codec_supported || !can_merge)
+                                                    .label(format!(
+                                                        "Conform {mismatched} Clip(s) & Merge"
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_conformance_merge(cx);
+                                                    })),
+                                            ),
+                                    )
+                                }),
+                        ),
+                )
+            })
     }
 }
 

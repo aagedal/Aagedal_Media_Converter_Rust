@@ -18,6 +18,7 @@ pub enum EncodeOutcome {
     Succeeded,
     Failed,
     Cancelled,
+    Interrupted,
 }
 
 impl EncodeOutcome {
@@ -26,8 +27,172 @@ impl EncodeOutcome {
             Self::Succeeded => "Done",
             Self::Failed => "Failed",
             Self::Cancelled => "Cancelled",
+            Self::Interrupted => "Interrupted",
         }
     }
+}
+
+/// Snapshot of probed source media facts recorded at encode time (Swift `SourceFacts` parity).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EncodeSourceFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channels: Option<u32>,
+}
+
+impl EncodeSourceFacts {
+    pub fn from_metadata(meta: &crate::metadata::MediaMetadata) -> Self {
+        let v = meta.primary_video();
+        let a = meta.audio_streams.first();
+        let (width, height) = v
+            .and_then(|vs| vs.oriented_dimensions())
+            .map(|(w, h)| (Some(w), Some(h)))
+            .unwrap_or((None, None));
+        let container = meta
+            .format_name
+            .as_deref()
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
+        Self {
+            container,
+            video_codec: v.and_then(|vs| vs.codec.as_deref()).map(|s| s.to_uppercase()),
+            audio_codec: a.and_then(|au| au.codec.as_deref()).map(|s| s.to_uppercase()),
+            width,
+            height,
+            fps: v.and_then(|vs| vs.frame_rate.as_ref()).map(|f| f.as_f64()),
+            audio_channels: a.and_then(|au| au.channels),
+        }
+    }
+
+    pub fn resolution_bucket(&self) -> &'static str {
+        let Some(h) = self.height else {
+            return if self.audio_codec.is_some() {
+                "Audio Only"
+            } else {
+                "Unknown"
+            };
+        };
+        let w = self.width.unwrap_or(0);
+        let long = w.max(h);
+        if long >= 3800 || h >= 2160 {
+            "4K UHD+"
+        } else if long >= 2500 || h >= 1440 {
+            "1440p / 2.5K"
+        } else if long >= 1900 || h >= 1080 {
+            "1080p HD"
+        } else if long >= 1260 || h >= 720 {
+            "720p HD"
+        } else {
+            "SD (<720p)"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if let (Some(w), Some(h)) = (self.width, self.height) {
+            parts.push(format!("{w}×{h}"));
+        }
+        if let Some(fps) = self.fps
+            && fps.is_finite()
+            && fps > 0.0
+        {
+            if (fps - fps.round()).abs() < 0.01 {
+                parts.push(format!("{} fps", fps.round() as i64));
+            } else {
+                parts.push(format!("{fps:.2} fps"));
+            }
+        }
+        if let Some(vc) = &self.video_codec {
+            parts.push(vc.clone());
+        }
+        if let Some(ac) = &self.audio_codec {
+            let ch = match self.audio_channels {
+                Some(1) => " Mono".to_string(),
+                Some(2) => " Stereo".to_string(),
+                Some(n) => format!(" {n}ch"),
+                None => String::new(),
+            };
+            parts.push(format!("{ac}{ch}"));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Time-range filter for Encode Statistics (ported from Swift `StatisticsPeriod`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StatisticsPeriod {
+    Days7,
+    Days30,
+    Days90,
+    Year1,
+    #[default]
+    AllTime,
+}
+
+impl StatisticsPeriod {
+    pub const ALL: &'static [Self] = &[
+        Self::Days7,
+        Self::Days30,
+        Self::Days90,
+        Self::Year1,
+        Self::AllTime,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Days7 => "7 Days",
+            Self::Days30 => "30 Days",
+            Self::Days90 => "90 Days",
+            Self::Year1 => "1 Year",
+            Self::AllTime => "All Time",
+        }
+    }
+
+    pub fn cutoff_utc(self, now_utc: u64) -> Option<u64> {
+        let days = match self {
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+            Self::Year1 => 365,
+            Self::AllTime => return None,
+        };
+        Some(now_utc.saturating_sub(days * 86_400))
+    }
+}
+
+/// One time-bucket bar in the Encodes-over-Time chart (`EncodeStatisticsChart` parity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatisticsTimelineBucket {
+    pub label: String,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub other: usize,
+}
+
+impl StatisticsTimelineBucket {
+    pub fn total(&self) -> usize {
+        self.succeeded + self.failed + self.other
+    }
+}
+
+/// Generic ranked breakdown row (Top Codecs / Top Containers / Top Resolutions / By Device).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryStatsRow {
+    pub label: String,
+    pub count: usize,
+    pub output_bytes: u64,
 }
 
 /// Persistent record of a completed/failed encode (ported from Swift `EncodeHistoryModels.swift`).
@@ -63,6 +228,15 @@ pub struct EncodeHistoryEntry {
     /// Optional source URL preserved from `yt-dlp` / `yt-dlp-rs` downloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// Optional app launch session ID for grouping history records by session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
+    /// Probed source media facts captured at encode time (video/audio codec, resolution, fps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_facts: Option<EncodeSourceFacts>,
+    /// Full item recipe snapshot so Re-queue restores trim, crop, adjustments, routing & overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<SavedQueueItem>,
 }
 
 impl EncodeHistoryEntry {
@@ -118,25 +292,85 @@ pub struct EncodeStatistics {
     pub succeeded_jobs: usize,
     pub failed_jobs: usize,
     pub cancelled_jobs: usize,
+    pub interrupted_jobs: usize,
     pub total_input_bytes: u64,
     pub total_output_bytes: u64,
     pub total_media_duration_secs: f64,
     pub total_encode_duration_secs: f64,
     pub by_preset: Vec<PresetStatsRow>,
+    #[serde(default)]
+    pub timeline: Vec<StatisticsTimelineBucket>,
+    #[serde(default)]
+    pub by_video_codec: Vec<CategoryStatsRow>,
+    #[serde(default)]
+    pub by_container: Vec<CategoryStatsRow>,
+    #[serde(default)]
+    pub by_resolution: Vec<CategoryStatsRow>,
+    #[serde(default)]
+    pub by_device: Vec<CategoryStatsRow>,
 }
 
 impl EncodeStatistics {
     pub fn from_entries(entries: &[EncodeHistoryEntry]) -> Self {
+        Self::from_entries_filtered(entries, StatisticsPeriod::AllTime, None, now_utc_secs())
+    }
+
+    pub fn from_entries_filtered(
+        entries: &[EncodeHistoryEntry],
+        period: StatisticsPeriod,
+        device_filter: Option<&str>,
+        now_utc: u64,
+    ) -> Self {
+        let cutoff = period.cutoff_utc(now_utc);
+        let filtered: Vec<&EncodeHistoryEntry> = entries
+            .iter()
+            .filter(|e| cutoff.is_none_or(|c| e.timestamp_utc >= c))
+            .filter(|e| {
+                let Some(dev) = device_filter else {
+                    return true;
+                };
+                e.machine_name
+                    .as_deref()
+                    .or(e.device_id.as_deref())
+                    .unwrap_or("This Machine")
+                    == dev
+            })
+            .collect();
+
         let mut stats = Self {
-            total_jobs: entries.len(),
+            total_jobs: filtered.len(),
             ..Default::default()
         };
         let mut preset_map: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+        let mut codec_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut container_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut res_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut device_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut timeline_map: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        let bucket_monthly = matches!(period, StatisticsPeriod::Year1 | StatisticsPeriod::AllTime);
 
-        for entry in entries {
+        for entry in filtered {
+            let ts_str = format_utc_timestamp(entry.timestamp_utc);
+            let bucket_key = if bucket_monthly {
+                ts_str.get(..7).unwrap_or("Unknown").to_string()
+            } else {
+                ts_str.get(..10).unwrap_or("Unknown").to_string()
+            };
+            let tb = timeline_map.entry(bucket_key).or_insert((0, 0, 0));
+
+            let dev_name = entry
+                .machine_name
+                .clone()
+                .or_else(|| entry.device_id.clone())
+                .unwrap_or_else(|| "This Machine".to_string());
+            let drow = device_map.entry(dev_name).or_insert((0, 0));
+            drow.0 += 1;
+            drow.1 = drow.1.saturating_add(entry.output_size_bytes);
+
             match entry.outcome {
                 EncodeOutcome::Succeeded => {
                     stats.succeeded_jobs += 1;
+                    tb.0 += 1;
                     stats.total_input_bytes = stats
                         .total_input_bytes
                         .saturating_add(entry.input_size_bytes);
@@ -153,9 +387,42 @@ impl EncodeStatistics {
                     row.0 += 1;
                     row.1 = row.1.saturating_add(entry.input_size_bytes);
                     row.2 = row.2.saturating_add(entry.output_size_bytes);
+
+                    if let Some(facts) = &entry.source_facts {
+                        if let Some(vc) = &facts.video_codec {
+                            let r = codec_map.entry(vc.clone()).or_insert((0, 0));
+                            r.0 += 1;
+                            r.1 = r.1.saturating_add(entry.output_size_bytes);
+                        }
+                        let res = facts.resolution_bucket().to_string();
+                        let rr = res_map.entry(res).or_insert((0, 0));
+                        rr.0 += 1;
+                        rr.1 = rr.1.saturating_add(entry.output_size_bytes);
+                    }
+                    let cont = entry
+                        .output_path
+                        .as_ref()
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_uppercase())
+                        .or_else(|| entry.source_facts.as_ref().and_then(|f| f.container.clone()))
+                        .unwrap_or_else(|| "OTHER".to_string());
+                    let cr = container_map.entry(cont).or_insert((0, 0));
+                    cr.0 += 1;
+                    cr.1 = cr.1.saturating_add(entry.output_size_bytes);
                 }
-                EncodeOutcome::Failed => stats.failed_jobs += 1,
-                EncodeOutcome::Cancelled => stats.cancelled_jobs += 1,
+                EncodeOutcome::Failed => {
+                    stats.failed_jobs += 1;
+                    tb.1 += 1;
+                }
+                EncodeOutcome::Cancelled => {
+                    stats.cancelled_jobs += 1;
+                    tb.2 += 1;
+                }
+                EncodeOutcome::Interrupted => {
+                    stats.interrupted_jobs += 1;
+                    tb.2 += 1;
+                }
             }
         }
 
@@ -170,6 +437,37 @@ impl EncodeStatistics {
             .collect();
         rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.preset_name.cmp(&b.preset_name)));
         stats.by_preset = rows;
+
+        let into_cat = |map: BTreeMap<String, (usize, u64)>| -> Vec<CategoryStatsRow> {
+            let mut v: Vec<CategoryStatsRow> = map
+                .into_iter()
+                .map(|(label, (count, output_bytes))| CategoryStatsRow {
+                    label,
+                    count,
+                    output_bytes,
+                })
+                .collect();
+            v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+            v
+        };
+        stats.by_video_codec = into_cat(codec_map);
+        stats.by_container = into_cat(container_map);
+        stats.by_resolution = into_cat(res_map);
+        stats.by_device = into_cat(device_map);
+        stats.timeline = timeline_map
+            .into_iter()
+            .map(|(label, (succeeded, failed, other))| StatisticsTimelineBucket {
+                label,
+                succeeded,
+                failed,
+                other,
+            })
+            .collect();
+        // Cap displayed timeline buckets to the most recent 24 buckets
+        if stats.timeline.len() > 24 {
+            let start = stats.timeline.len() - 24;
+            stats.timeline = stats.timeline[start..].to_vec();
+        }
         stats
     }
 
@@ -248,8 +546,41 @@ impl EncodeHistoryStore {
         self.entries.clear();
     }
 
+    /// Removes entries older than `retention_days` (0 = keep forever). Returns number removed.
+    pub fn prune_by_retention_days(&mut self, retention_days: u32, now_utc: u64) -> usize {
+        if retention_days == 0 {
+            return 0;
+        }
+        let cutoff = now_utc.saturating_sub(retention_days as u64 * 86_400);
+        let before = self.entries.len();
+        self.entries.retain(|e| e.timestamp_utc >= cutoff);
+        before - self.entries.len()
+    }
+
+    /// Returns distinct machine/device labels present in this store.
+    pub fn distinct_devices(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for e in &self.entries {
+            let name = e
+                .machine_name
+                .clone()
+                .or_else(|| e.device_id.clone())
+                .unwrap_or_else(|| "This Machine".to_string());
+            set.insert(name);
+        }
+        set.into_iter().collect()
+    }
+
     pub fn statistics(&self) -> EncodeStatistics {
         EncodeStatistics::from_entries(&self.entries)
+    }
+
+    pub fn statistics_filtered(
+        &self,
+        period: StatisticsPeriod,
+        device_filter: Option<&str>,
+    ) -> EncodeStatistics {
+        EncodeStatistics::from_entries_filtered(&self.entries, period, device_filter, now_utc_secs())
     }
 
     pub fn export_json(&self) -> String {
@@ -374,6 +705,7 @@ impl EncodeHistoryStore {
         add("overview", "succeeded", &stats.succeeded_jobs.to_string());
         add("overview", "failed", &stats.failed_jobs.to_string());
         add("overview", "cancelled", &stats.cancelled_jobs.to_string());
+        add("overview", "interrupted", &stats.interrupted_jobs.to_string());
         add(
             "overview",
             "media_seconds_encoded",
@@ -398,6 +730,18 @@ impl EncodeHistoryStore {
 
         for row in &stats.by_preset {
             add("preset", &row.preset_name, &row.count.to_string());
+        }
+        for row in &stats.by_video_codec {
+            add("video_codec", &row.label, &row.count.to_string());
+        }
+        for row in &stats.by_container {
+            add("container", &row.label, &row.count.to_string());
+        }
+        for row in &stats.by_resolution {
+            add("resolution", &row.label, &row.count.to_string());
+        }
+        for row in &stats.by_device {
+            add("device", &row.label, &row.count.to_string());
         }
         out
     }
@@ -516,6 +860,8 @@ pub struct SavedQueueItem {
     pub embed_subtitles: bool,
     #[serde(default)]
     pub auto_upload: bool,
+    #[serde(default)]
+    pub upload_source_file: bool,
 }
 
 impl SavedQueueItem {
@@ -540,7 +886,51 @@ impl SavedQueueItem {
             auto_transcribe: item.auto_transcribe,
             embed_subtitles: item.embed_subtitles,
             auto_upload: item.auto_upload,
+            upload_source_file: item.upload_source_file,
         }
+    }
+
+    /// Compact human-readable recipe lines matching Swift `EncodeRecipe.summaryLines`.
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(p) = self.preset_override {
+            lines.push(format!("Preset: {}", p.display_name()));
+        }
+        if self.trim_start.is_some() || self.trim_end.is_some() {
+            let s = self.trim_start.map(format_duration).unwrap_or_else(|| "00:00".into());
+            let e = self.trim_end.map(format_duration).unwrap_or_else(|| "End".into());
+            lines.push(format!("Trim: {s} → {e}"));
+        }
+        if self.crop.as_ref().is_some_and(|c| !c.is_full_frame()) {
+            lines.push("Cropped".to_string());
+        }
+        if self
+            .adjustments
+            .as_ref()
+            .is_some_and(|a| *a != MediaAdjustments::default())
+        {
+            lines.push("Adjustments".to_string());
+        }
+        if self.audio_routing.as_ref().is_some_and(|r| {
+            r.mute_all
+                || r.channel_operation.is_some()
+                || r.tracks.iter().any(|t| !t.enabled)
+        }) {
+            lines.push("Audio routing".to_string());
+        }
+        if let Some(c) = self.comment.as_deref().filter(|s| !s.trim().is_empty()) {
+            lines.push(format!("Comment: {}", c.trim()));
+        }
+        if self.auto_transcribe {
+            lines.push(if self.embed_subtitles { "Auto SRT + Embed" } else { "Auto SRT" }.into());
+        }
+        if self.auto_analytics {
+            lines.push("Auto Analytics".into());
+        }
+        if self.auto_upload {
+            lines.push(if self.upload_source_file { "Upload Source" } else { "Auto Upload" }.into());
+        }
+        lines
     }
 
     pub fn into_queue_item(self) -> QueueItem {
@@ -565,6 +955,7 @@ impl SavedQueueItem {
         item.auto_transcribe = self.auto_transcribe;
         item.embed_subtitles = self.embed_subtitles;
         item.auto_upload = self.auto_upload;
+        item.upload_source_file = self.upload_source_file;
         item.status = ConversionStatus::Waiting;
         item
     }
@@ -732,6 +1123,10 @@ pub struct SavedEncodingGroup {
     pub concat_enabled: bool,
     pub sequential_naming_enabled: bool,
     pub upload_enabled: bool,
+    #[serde(default)]
+    pub transcription_enabled: bool,
+    #[serde(default)]
+    pub analytics_enabled: bool,
     pub items: Vec<SavedQueueItem>,
 }
 
@@ -744,6 +1139,8 @@ impl SavedEncodingGroup {
             concat_enabled: group.concat_enabled,
             sequential_naming_enabled: group.sequential_naming_enabled,
             upload_enabled: group.upload_enabled,
+            transcription_enabled: group.transcription_enabled,
+            analytics_enabled: group.analytics_enabled,
             items: group.items.iter().map(SavedQueueItem::from_queue_item).collect(),
         }
     }
@@ -760,6 +1157,8 @@ impl SavedEncodingGroup {
         g.concat_enabled = self.concat_enabled;
         g.sequential_naming_enabled = self.sequential_naming_enabled;
         g.upload_enabled = self.upload_enabled;
+        g.transcription_enabled = self.transcription_enabled;
+        g.analytics_enabled = self.analytics_enabled;
         g
     }
 }
@@ -857,6 +1256,39 @@ impl LastSessionSnapshot {
             let _ = fs::remove_file(path);
         }
     }
+
+    /// Total number of individual clips across standalone items and encoding groups.
+    pub fn total_clip_count(&self) -> usize {
+        self.items.len() + self.groups.iter().map(|g| g.items.len()).sum::<usize>()
+    }
+
+    /// Total number of still-existing clips across standalone items and groups.
+    pub fn existing_clip_count(&self) -> usize {
+        self.existing_items().len()
+            + self
+                .existing_groups()
+                .iter()
+                .map(|g| g.items.len())
+                .sum::<usize>()
+    }
+}
+
+/// Given a set of missing file paths and a single newly located file path, finds any sibling
+/// missing files that now exist in the same parent folder (ported from Swift `HistoryRelinker`).
+pub fn relink_sibling_paths(missing_paths: &[PathBuf], located_path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Some(new_dir) = located_path.parent() else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for missing in missing_paths {
+        if let Some(name) = missing.file_name() {
+            let candidate = new_dir.join(name);
+            if candidate.exists() {
+                matches.push((missing.clone(), candidate));
+            }
+        }
+    }
+    matches
 }
 
 pub fn now_utc_secs() -> u64 {
@@ -934,6 +1366,9 @@ mod tests {
             is_merge: false,
             package_metadata: None,
             source_url: None,
+            session_id: None,
+            source_facts: None,
+            recipe: None,
         });
         store.record(EncodeHistoryEntry {
             id: Uuid::new_v4(),
@@ -953,6 +1388,9 @@ mod tests {
             is_merge: false,
             package_metadata: None,
             source_url: None,
+            session_id: None,
+            source_facts: None,
+            recipe: None,
         });
 
         let stats = store.statistics();
@@ -1027,6 +1465,9 @@ mod tests {
             is_merge: false,
             package_metadata: None,
             source_url: None,
+            session_id: None,
+            source_facts: None,
+            recipe: None,
         };
         let remote_json = serde_json::to_string_pretty(&serde_json::json!({
             "device_id": "remote-mac",
@@ -1057,6 +1498,9 @@ mod tests {
             is_merge: false,
             package_metadata: None,
             source_url: None,
+            session_id: None,
+            source_facts: None,
+            recipe: None,
         });
 
         let (merged, devices) = local_store
@@ -1100,5 +1544,97 @@ mod tests {
         assert_eq!(restored[0].preset, Some(ExportPreset::ProRes));
         assert!(restored[0].concat_enabled);
         assert_eq!(restored[0].items.len(), 2);
+    }
+
+    #[test]
+    fn filters_statistics_by_period_prunes_retention_and_relinks_siblings() {
+        let now = 1_770_000_000u64;
+        let mut store = EncodeHistoryStore::default();
+        store.record(EncodeHistoryEntry {
+            id: Uuid::new_v4(),
+            timestamp_utc: now - 2 * 86_400,
+            source_path: PathBuf::from("/media/recent.mov"),
+            output_path: Some(PathBuf::from("/out/recent.mp4")),
+            preset_name: "H.265".into(),
+            outcome: EncodeOutcome::Succeeded,
+            input_size_bytes: 1000,
+            output_size_bytes: 400,
+            media_duration_secs: Some(10.0),
+            encode_duration_secs: 2.0,
+            error_message: None,
+            device_id: Some("d1".into()),
+            machine_name: Some("Studio".into()),
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
+            session_id: None,
+            source_facts: Some(EncodeSourceFacts {
+                container: Some("MOV".into()),
+                video_codec: Some("PRORES".into()),
+                audio_codec: Some("PCM".into()),
+                width: Some(3840),
+                height: Some(2160),
+                fps: Some(25.0),
+                audio_channels: Some(2),
+            }),
+            recipe: None,
+        });
+        store.record(EncodeHistoryEntry {
+            id: Uuid::new_v4(),
+            timestamp_utc: now - 40 * 86_400,
+            source_path: PathBuf::from("/media/old.mov"),
+            output_path: None,
+            preset_name: "H.264".into(),
+            outcome: EncodeOutcome::Interrupted,
+            input_size_bytes: 1000,
+            output_size_bytes: 0,
+            media_duration_secs: None,
+            encode_duration_secs: 0.0,
+            error_message: None,
+            device_id: Some("d2".into()),
+            machine_name: Some("Laptop".into()),
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
+            session_id: None,
+            source_facts: None,
+            recipe: None,
+        });
+
+        let stats_7d = EncodeStatistics::from_entries_filtered(
+            &store.entries,
+            StatisticsPeriod::Days7,
+            None,
+            now,
+        );
+        assert_eq!(stats_7d.total_jobs, 1);
+        assert_eq!(stats_7d.by_video_codec[0].label, "PRORES");
+        assert_eq!(stats_7d.by_resolution[0].label, "4K UHD+");
+
+        let stats_all = EncodeStatistics::from_entries_filtered(
+            &store.entries,
+            StatisticsPeriod::AllTime,
+            None,
+            now,
+        );
+        assert_eq!(stats_all.interrupted_jobs, 1);
+        assert_eq!(stats_all.by_device.len(), 2);
+
+        let removed = store.prune_by_retention_days(30, now);
+        assert_eq!(removed, 1);
+        assert_eq!(store.entries.len(), 1);
+
+        // Sibling relinking
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mov");
+        let b = dir.path().join("b.mov");
+        fs::write(&a, b"1").unwrap();
+        fs::write(&b, b"2").unwrap();
+        let missing = vec![PathBuf::from("/old/a.mov"), PathBuf::from("/old/b.mov")];
+        let relinked = relink_sibling_paths(&missing, &a);
+        assert_eq!(relinked.len(), 2);
+        assert_eq!(relinked[1].1, b);
     }
 }

@@ -1,7 +1,8 @@
 use crate::design;
 use amc_core::{
     CameraCardKind, CardClipEntry, CardGroupingMode, ExportPreset, MergeClip, MergeCompatibility,
-    MergeMode, TrimPlan, format_duration, propose_card_groups,
+    MergeMode, StreamCopyContainer, TrimPlan, format_duration, preview_card_output_names,
+    propose_card_groups, validate_card_name,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, prepare_p2_shot, probe_card_entries, probe_file, scan_camera_card,
@@ -26,9 +27,12 @@ pub enum CameraCardEvent {
         preferred_mode: MergeMode,
     },
     ImportAsGroups {
-        groups: Vec<(String, Vec<PathBuf>)>,
+        /// `(group_name, clip_paths, per_group_concat_enabled)`
+        groups: Vec<(String, Vec<PathBuf>, bool)>,
         preset: ExportPreset,
-        concat_enabled: bool,
+        stream_copy_container: Option<StreamCopyContainer>,
+        upload_enabled: bool,
+        auto_encode: bool,
     },
     ImportToQueue {
         paths: Vec<PathBuf>,
@@ -40,9 +44,19 @@ const CARD_PRESETS: &[ExportPreset] = &[
     ExportPreset::StreamCopy,
     ExportPreset::H264,
     ExportPreset::H265,
+    ExportPreset::Av1,
+    ExportPreset::Vp9,
     ExportPreset::ProRes,
     ExportPreset::DnxHr,
-    ExportPreset::Av1,
+    ExportPreset::CineForm,
+    ExportPreset::LosslessFfv1,
+    ExportPreset::TvHevc,
+    ExportPreset::TvAvcIntra,
+    ExportPreset::XdcamHd422,
+    ExportPreset::Proxy,
+    ExportPreset::VideoLoop,
+    ExportPreset::VideoLoopWithSound,
+    ExportPreset::AudioOnly,
 ];
 
 pub struct CameraCardImportView {
@@ -55,7 +69,11 @@ pub struct CameraCardImportView {
 
     master_name_input: Entity<InputState>,
     selected_preset: ExportPreset,
+    stream_copy_container: StreamCopyContainer,
     grouping_mode: CardGroupingMode,
+    concat_enabled: bool,
+    upload_enabled: bool,
+    auto_encode_enabled: bool,
 
     is_scanning: bool,
     is_preparing_p2: bool,
@@ -98,7 +116,11 @@ impl CameraCardImportView {
             entries: Vec::new(),
             master_name_input,
             selected_preset: ExportPreset::StreamCopy,
+            stream_copy_container: StreamCopyContainer::KeepCurrent,
             grouping_mode: CardGroupingMode::SingleTimeline,
+            concat_enabled: true,
+            upload_enabled: false,
+            auto_encode_enabled: false,
             is_scanning: false,
             is_preparing_p2: false,
             p2_progress: 0.0,
@@ -198,6 +220,13 @@ impl CameraCardImportView {
         }
     }
 
+    fn toggle_continues_previous(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.continues_previous = !e.continues_previous;
+            cx.notify();
+        }
+    }
+
     fn select_all(&mut self, selected: bool, cx: &mut Context<Self>) {
         for e in &mut self.entries {
             e.selected = selected;
@@ -268,14 +297,34 @@ impl CameraCardImportView {
         if self.is_preparing_p2 {
             return;
         }
-        let master_name = self.resolved_master_name(cx);
+        let raw_name = self.master_name_input.read(cx).value().to_string();
+        let master_name = match validate_card_name(&raw_name) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
         let proposed = propose_card_groups(&self.entries, self.grouping_mode, &master_name);
         if proposed.is_empty() {
             self.notice = Some("Select at least one clip to import.".into());
             cx.notify();
             return;
         }
+        if proposed.iter().any(|g| g.has_unmergeable_span) {
+            self.notice = Some(
+                "A marked spanned recording has incompatible or unprobed clips. Uncheck its continuation mark or use Force Merge in the Timeline Editor."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let preset = self.selected_preset;
+        let want_concat = self.concat_enabled;
+        let upload_enabled = self.upload_enabled;
+        let auto_encode = self.auto_encode_enabled;
+        let sc_container = (preset == ExportPreset::StreamCopy).then_some(self.stream_copy_container);
         let needs_p2 = proposed
             .iter()
             .any(|g| g.clips.iter().any(|c| c.p2_shot.is_some()));
@@ -284,14 +333,18 @@ impl CameraCardImportView {
             let groups = proposed
                 .into_iter()
                 .map(|g| {
+                    // Disable concatenation automatically on incompatible/unknown groups
+                    let group_concat = want_concat && g.compatibility.is_compatible();
                     let paths = g.clips.into_iter().map(|c| c.source_path).collect();
-                    (g.label, paths)
+                    (g.label, paths, group_concat)
                 })
                 .collect();
             cx.emit(CameraCardEvent::ImportAsGroups {
                 groups,
                 preset,
-                concat_enabled: true,
+                stream_copy_container: sc_container,
+                upload_enabled,
+                auto_encode,
             });
             return;
         }
@@ -311,10 +364,11 @@ impl CameraCardImportView {
         cx.spawn(async move |this, cx| {
             let total: usize = proposed.iter().map(|g| g.clips.len()).sum::<usize>().max(1);
             let mut done = 0usize;
-            let mut out_groups: Vec<(String, Vec<PathBuf>)> = Vec::new();
+            let mut out_groups: Vec<(String, Vec<PathBuf>, bool)> = Vec::new();
             let mut err_msg: Option<String> = None;
 
             'outer: for g in proposed {
+                let group_concat = want_concat && g.compatibility.is_compatible();
                 let mut paths = Vec::with_capacity(g.clips.len());
                 for entry in g.clips {
                     let name = entry.display_name.clone();
@@ -351,7 +405,7 @@ impl CameraCardImportView {
                         }
                     }
                 }
-                out_groups.push((g.label, paths));
+                out_groups.push((g.label, paths, group_concat));
             }
 
             let _ = this.update(cx, |view, cx| {
@@ -364,7 +418,9 @@ impl CameraCardImportView {
                     cx.emit(CameraCardEvent::ImportAsGroups {
                         groups: out_groups,
                         preset,
-                        concat_enabled: true,
+                        stream_copy_container: sc_container,
+                        upload_enabled,
+                        auto_encode,
                     });
                 }
                 cx.notify();
@@ -760,6 +816,32 @@ impl Render for CameraCardImportView {
                     })
                     .when(!self.entries.is_empty() && !self.is_scanning, |el| {
                         let first_for_timeline = first_group.clone();
+                        let raw_master = self.master_name_input.read(cx).value().to_string();
+                        let name_validation = validate_card_name(&raw_master);
+                        let name_valid = name_validation.is_ok();
+                        let any_unmergeable_span = groups.iter().any(|g| g.has_unmergeable_span);
+                        let is_videoloop = matches!(
+                            self.selected_preset,
+                            ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
+                        );
+                        let preview_ext = match self.selected_preset {
+                            ExportPreset::StreamCopy => self
+                                .stream_copy_container
+                                .extension()
+                                .unwrap_or("mp4"),
+                            ExportPreset::ProRes | ExportPreset::DnxHr | ExportPreset::CineForm => "mov",
+                            ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422 => "mxf",
+                            ExportPreset::Vp9 => "webm",
+                            ExportPreset::LosslessFfv1 => "mkv",
+                            ExportPreset::AudioOnly => "wav",
+                            _ => "mp4",
+                        };
+                        let output_preview = preview_card_output_names(
+                            &raw_master,
+                            selected_count,
+                            self.concat_enabled,
+                            preview_ext,
+                        );
                         el.child(
                             // Import configuration panel
                             div()
@@ -810,12 +892,27 @@ impl Render for CameraCardImportView {
                                                 })),
                                         ),
                                 )
+                                // Live output filename preview or validation error
+                                .child(
+                                    div()
+                                        .pl(px(117.0))
+                                        .text_xs()
+                                        .text_color(if name_valid {
+                                            theme_muted
+                                        } else {
+                                            Hsla::from(rgb(0xf87171))
+                                        })
+                                        .child(match name_validation {
+                                            Ok(_) => format!("Output preview: {output_preview}"),
+                                            Err(err) => format!("⚠ {err}"),
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .flex_wrap()
-                                        .gap_2()
+                                        .gap_1()
                                         .child(
                                             div()
                                                 .w(px(105.0))
@@ -838,6 +935,84 @@ impl Render for CameraCardImportView {
                                             }))
                                         })),
                                 )
+                                // Stream Copy Container picker (Swift CameraCardImportView)
+                                .when(self.selected_preset == ExportPreset::StreamCopy, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(105.0))
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Container:"),
+                                            )
+                                            .children(StreamCopyContainer::ALL.iter().copied().map(|c| {
+                                                let active = self.stream_copy_container == c;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "card-sc-{c:?}"
+                                                )))
+                                                .xsmall()
+                                                .label(c.label());
+                                                let btn = if active { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.stream_copy_container = c;
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    )
+                                })
+                                // VideoLoop warning banner with 1-click preset switch (Swift parity)
+                                .when(is_videoloop, |el| {
+                                    el.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(design::radius::SM)
+                                            .bg(rgba(0xf59e0b1a))
+                                            .border(design::HAIRLINE)
+                                            .border_color(rgba(0xf59e0b55))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0xfcd34d))
+                                                    .child("VideoLoop is not recommended for camera card ingest."),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("card-use-avci")
+                                                            .xsmall()
+                                                            .outline()
+                                                            .label("Use TV AVC-Intra")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.selected_preset = ExportPreset::TvAvcIntra;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("card-use-prores")
+                                                            .xsmall()
+                                                            .outline()
+                                                            .label("Use ProRes")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.selected_preset = ExportPreset::ProRes;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -866,6 +1041,78 @@ impl Render for CameraCardImportView {
                                             }))
                                         })),
                                 )
+                                // Concat, Upload & Auto-Encode toggles (Swift CameraCardImportView)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(105.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("Import Options:"),
+                                        )
+                                        .child({
+                                            let btn = Button::new("card-opt-concat")
+                                                .xsmall()
+                                                .label(if self.concat_enabled {
+                                                    "☑ Concatenate clips"
+                                                } else {
+                                                    "☐ Concatenate clips"
+                                                });
+                                            let btn = if self.concat_enabled { btn.primary() } else { btn.outline() };
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.concat_enabled = !this.concat_enabled;
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .child({
+                                            let btn = Button::new("card-opt-upload")
+                                                .xsmall()
+                                                .label(if self.upload_enabled {
+                                                    "☑ Upload after conversion"
+                                                } else {
+                                                    "☐ Upload after conversion"
+                                                });
+                                            let btn = if self.upload_enabled { btn.primary() } else { btn.outline() };
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.upload_enabled = !this.upload_enabled;
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .child({
+                                            let btn = Button::new("card-opt-autoenc")
+                                                .xsmall()
+                                                .label(if self.auto_encode_enabled {
+                                                    "☑ Start encoding after import"
+                                                } else {
+                                                    "☐ Start encoding after import"
+                                                });
+                                            let btn = if self.auto_encode_enabled { btn.primary() } else { btn.outline() };
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.auto_encode_enabled = !this.auto_encode_enabled;
+                                                cx.notify();
+                                            }))
+                                        }),
+                                )
+                                // Unmergeable spanned recording guard banner
+                                .when(any_unmergeable_span, |el| {
+                                    el.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(design::radius::SM)
+                                            .bg(rgba(0xf973161f))
+                                            .border(design::HAIRLINE)
+                                            .border_color(rgba(0xf9731666))
+                                            .text_xs()
+                                            .text_color(rgb(0xfdba74))
+                                            .child("⚠ One or more clips marked \"Continues previous\" have mismatched or incomplete format metadata. Uncheck the span mark or use Force Merge in the Timeline Editor."),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -902,7 +1149,12 @@ impl Render for CameraCardImportView {
                                                     Button::new("card-import-groups-btn")
                                                         .outline()
                                                         .small()
-                                                        .disabled(groups.is_empty() || busy)
+                                                        .disabled(
+                                                            groups.is_empty()
+                                                                || busy
+                                                                || !name_valid
+                                                                || any_unmergeable_span,
+                                                        )
                                                         .label(format!(
                                                             "Import as {} Group(s)",
                                                             groups.len()
@@ -1023,15 +1275,30 @@ impl Render for CameraCardImportView {
                                             })),
                                         ),
                                 )
-                                .children(group.clips.iter().map(|entry| {
+                                .when(self.concat_enabled && group.requires_review(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xfcd34d))
+                                            .child("Formats conflict or metadata is incomplete — this group will import without concatenation unless you Force Merge in Timeline."),
+                                    )
+                                })
+                                .children(group.clips.iter().enumerate().map(|(cidx, entry)| {
                                     let eid = entry.id;
+                                    let continues = entry.continues_previous;
                                     let mut parts = Vec::new();
                                     if let Some(d) = entry.duration() {
                                         parts.push(format_duration(d));
                                     }
                                     parts.push(entry.format_summary());
                                     if let Some(day) = &entry.recording_day {
-                                        parts.push(day.clone());
+                                        if let Some(t) = &entry.recording_time_display {
+                                            parts.push(format!("{day} {t}"));
+                                        } else {
+                                            parts.push(day.clone());
+                                        }
+                                    } else {
+                                        parts.push("Date unknown".to_string());
                                     }
                                     if let Some(shot) = &entry.p2_shot
                                         && shot.is_missing_parts()
@@ -1047,7 +1314,11 @@ impl Render for CameraCardImportView {
                                         .rounded(px(7.0))
                                         .bg(design::surface::SUBSURFACE)
                                         .border(design::HAIRLINE)
-                                        .border_color(design::ring::SUBTLE)
+                                        .border_color(if continues {
+                                            design::ring::ACCENT_SUBTLE
+                                        } else {
+                                            design::ring::SUBTLE
+                                        })
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.toggle_entry(eid, cx);
@@ -1083,10 +1354,38 @@ impl Render for CameraCardImportView {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(theme_muted)
-                                                .truncate()
-                                                .child(parts.join("  ·  ")),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .when(cidx > 0 || gidx > 0, |el| {
+                                                    let btn = Button::new(SharedString::from(
+                                                        format!("card-span-{eid}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .label(if continues {
+                                                        "↳ Continues prev"
+                                                    } else {
+                                                        "Continues prev"
+                                                    });
+                                                    let btn = if continues {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    el.child(btn.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_continues_previous(eid, cx);
+                                                        },
+                                                    )))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .truncate()
+                                                        .child(parts.join("  ·  ")),
+                                                ),
                                         )
                                 }))
                         }))

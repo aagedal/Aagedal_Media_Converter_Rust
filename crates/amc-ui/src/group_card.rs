@@ -32,6 +32,9 @@ pub struct GroupCardCallbacks {
     pub on_toggle_expand: GroupAction,
     pub on_toggle_concat: GroupAction,
     pub on_toggle_sequential: GroupAction,
+    pub on_toggle_upload: GroupAction,
+    pub on_toggle_transcription: GroupAction,
+    pub on_toggle_analytics: GroupAction,
     pub on_open_timeline: GroupAction,
     pub on_add_files: GroupAction,
     pub on_sort: GroupAction,
@@ -186,6 +189,9 @@ pub fn render_group_card(
     let on_toggle_expand = callbacks.on_toggle_expand;
     let on_toggle_concat = callbacks.on_toggle_concat;
     let on_toggle_sequential = callbacks.on_toggle_sequential;
+    let on_toggle_upload = callbacks.on_toggle_upload;
+    let on_toggle_transcription = callbacks.on_toggle_transcription;
+    let on_toggle_analytics = callbacks.on_toggle_analytics;
     let on_open_timeline = callbacks.on_open_timeline;
     let on_add_files = callbacks.on_add_files;
     let on_sort = callbacks.on_sort;
@@ -548,19 +554,56 @@ pub fn render_group_card(
                                                 )
                                             },
                                         )
-                                        .when(group.upload_enabled, |el| {
-                                            el.child(
-                                                div()
-                                                    .px_2()
-                                                    .py(px(2.0))
-                                                    .rounded(design::radius::PILL)
-                                                    .bg(design::chip::CYAN.bg)
-                                                    .border(design::HAIRLINE)
-                                                    .border_color(design::chip::CYAN.border)
-                                                    .text_xs()
-                                                    .text_color(design::chip::CYAN.fg)
-                                                    .child("☁ Upload"),
+                                        .child({
+                                            let active = group.transcription_enabled;
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "grp-srt-{gid}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(is_busy)
+                                            .label(if active { "✓ SRT" } else { "SRT" });
+                                            let btn = if active { btn.primary() } else { btn.ghost() };
+                                            btn.tooltip(
+                                                "Toggle automatic Whisper transcription for this group",
                                             )
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_transcription(gid, window, cx);
+                                            })
+                                        })
+                                        .child({
+                                            let active = group.analytics_enabled;
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "grp-qc-{gid}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(is_busy)
+                                            .label(if active { "✓ QC" } else { "QC" });
+                                            let btn = if active { btn.primary() } else { btn.ghost() };
+                                            btn.tooltip(
+                                                "Toggle automatic quality analytics for this group",
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_analytics(gid, window, cx);
+                                            })
+                                        })
+                                        .child({
+                                            let active = group.upload_enabled;
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "grp-up-{gid}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(is_busy)
+                                            .label(if active { "☁ Upload" } else { "Upload" });
+                                            let btn = if active { btn.primary() } else { btn.ghost() };
+                                            btn.tooltip(
+                                                "Toggle automatic cloud upload after conversion",
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_upload(gid, window, cx);
+                                            })
                                         })
                                         .child(
                                             div()
@@ -710,7 +753,12 @@ pub fn render_group_card(
                                                 )))
                                                 .ghost()
                                                 .xsmall()
-                                                .label("Sort")
+                                                .label(
+                                                    group
+                                                        .last_sort_mode
+                                                        .map(|m| format!("Sort: {}", m.label()))
+                                                        .unwrap_or_else(|| "Sort".to_string()),
+                                                )
                                                 .on_click(move |_, window, cx| {
                                                     cx.stop_propagation();
                                                     on_sort(gid, window, cx);

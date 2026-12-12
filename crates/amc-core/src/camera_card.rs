@@ -394,7 +394,7 @@ impl CardGroupingMode {
         match self {
             Self::SingleTimeline => "Single Timeline",
             Self::RecordingDay => "Split by Recording Day",
-            Self::RecordingDayAndGaps => "Split by Day & Gaps (>30m)",
+            Self::RecordingDayAndGaps => "Split by Day & Gaps (>2h)",
         }
     }
 }
@@ -410,8 +410,12 @@ pub struct CardClipEntry {
     pub metadata: Option<MediaMetadata>,
     /// Extracted `YYYY-MM-DD` recording date (from camera/XMP/container metadata).
     pub recording_day: Option<String>,
-    /// Extracted UTC unix timestamp in seconds (used for >30m gap splitting).
+    /// Extracted UTC unix timestamp in seconds (used for >2h gap splitting).
     pub recording_epoch_secs: Option<i64>,
+    /// Optional human-readable recording time (`HH:MM`) for review UI.
+    pub recording_time_display: Option<String>,
+    /// User-marked spanned recording continuation (`Continues previous recording`).
+    pub continues_previous: bool,
     pub selected: bool,
 }
 
@@ -446,6 +450,9 @@ pub struct ProposedCardGroup {
     pub label: String,
     pub clips: Vec<CardClipEntry>,
     pub compatibility: MergeCompatibility,
+    /// True if a user-marked `continues_previous` spanned recording inside this group has
+    /// incompatible or unknown stream metadata (blocking safe automatic concatenation).
+    pub has_unmergeable_span: bool,
 }
 
 impl ProposedCardGroup {
@@ -455,10 +462,45 @@ impl ProposedCardGroup {
             .map(|c| c.duration().unwrap_or(0.0))
             .sum()
     }
+
+    pub fn requires_review(&self) -> bool {
+        !matches!(self.compatibility, MergeCompatibility::Compatible) || self.has_unmergeable_span
+    }
 }
 
-/// Parses an ISO-8601 (`2026-04-12T14:30:05Z`, `2026-04-12 14:30:05`) or EXIF
-/// (`2026:04:12 14:30:05`) date/time string into `(YYYY-MM-DD, approximate_unix_seconds)`.
+/// Validates a user-entered Camera Card import name (rejecting empty or path-separator names).
+pub fn validate_card_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a card or shoot name before importing.");
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(':') || trimmed.contains('\0') {
+        return Err("Card name cannot contain '/', '\\', or ':' characters.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Generates a live preview of the output filenames that will be produced by a card import.
+pub fn preview_card_output_names(
+    card_name: &str,
+    clip_count: usize,
+    concat_enabled: bool,
+    extension: &str,
+) -> String {
+    let clean = card_name.trim();
+    let stem = if clean.is_empty() { "CameraCard" } else { clean };
+    let ext = extension.trim_start_matches('.');
+    if concat_enabled || clip_count <= 1 {
+        format!("{stem}.{ext}")
+    } else if clip_count == 2 {
+        format!("{stem}_001.{ext}, {stem}_002.{ext}")
+    } else {
+        format!("{stem}_001.{ext}, {stem}_002.{ext}, … ({clip_count} files)")
+    }
+}
+
+/// Parses an ISO-8601 (`2026-04-12T14:30:05Z`, `2026-04-12T14:30:05+02:00`, `2026-04-12 14:30:05`)
+/// or EXIF (`2026:04:12 14:30:05`) date/time string into `(YYYY-MM-DD, unix_utc_seconds)`.
 pub fn parse_iso8601_date(raw: &str) -> Option<(String, i64)> {
     let trimmed = raw.trim();
     let date_part = trimmed.get(..10)?;
@@ -488,6 +530,32 @@ pub fn parse_iso8601_date(raw: &str) -> Option<(String, i64)> {
         (0, 0, 0)
     };
 
+    // Parse optional timezone suffix (+HH:MM, -HH:MM, +HHMM, -HHMM) to normalize epoch to UTC
+    let tz_offset_secs: i64 = if let Some(rest) = trimmed.get(19..) {
+        let rest = rest.trim();
+        // Skip fractional seconds like ".123"
+        let tz_part = if let Some(stripped) = rest.strip_prefix('.') {
+            stripped.trim_start_matches(|c: char| c.is_ascii_digit())
+        } else {
+            rest
+        };
+        if let Some(sign) = tz_part.chars().next().filter(|&c| c == '+' || c == '-') {
+            let digits: String = tz_part[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 4 {
+                let tz_h = digits[0..2].parse::<i64>().unwrap_or(0).min(14);
+                let tz_m = digits[2..4].parse::<i64>().unwrap_or(0).min(59);
+                let total = tz_h * 3600 + tz_m * 60;
+                if sign == '+' { total } else { -total }
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
     // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm)
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -496,9 +564,23 @@ pub fn parse_iso8601_date(raw: &str) -> Option<(String, i64)> {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    let secs = days * 86400 + hour * 3600 + min * 60 + sec;
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
 
     Some((format!("{year:04}-{month:02}-{day:02}"), secs))
+}
+
+/// Extracts a human-readable `HH:MM` local recording time from an ISO-8601/EXIF timestamp string.
+pub fn parse_iso8601_time_display(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let t = trimmed.get(11..16).filter(|s| s.is_ascii())?;
+    let mut parts = t.split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(format!("{h:02}:{m:02}"))
+    } else {
+        None
+    }
 }
 
 /// Extracts recording day & timestamp from probed `MediaMetadata`.
@@ -525,10 +607,61 @@ pub fn extract_recording_timestamp(meta: &MediaMetadata) -> Option<(String, i64)
     None
 }
 
-const LONG_GAP_SECONDS: i64 = 30 * 60;
+/// Extracts the formatted `HH:MM` recording time string from `MediaMetadata`.
+pub fn extract_recording_time_display(meta: &MediaMetadata) -> Option<String> {
+    if let Some(cam) = &meta.camera
+        && let Some(date) = &cam.creation_date
+        && let Some(t) = parse_iso8601_time_display(date)
+    {
+        return Some(t);
+    }
+    if let Some(xmp) = &meta.xmp
+        && let Some(date) = &xmp.create_date
+        && let Some(t) = parse_iso8601_time_display(date)
+    {
+        return Some(t);
+    }
+    for key in ["creation_time", "com.apple.quicktime.creationdate", "date"] {
+        if let Some(val) = meta.tags.get(key)
+            && let Some(t) = parse_iso8601_time_display(val)
+        {
+            return Some(t);
+        }
+    }
+    None
+}
 
-/// Partitions selected camera card clips into proposed groups based on recording day,
-/// optional long gaps, and contiguous stream-copy compatibility.
+/// Gap-splitting threshold matching Swift `CameraCardRecordingGrouping.swift` (2 hours).
+const LONG_GAP_SECONDS: i64 = 2 * 60 * 60;
+
+/// Checks whether a contiguous list of clips contains any user-marked spanned recording
+/// (`continues_previous == true`) whose clips are not stream-copy compatible.
+fn span_has_unmergeable_segments(clips: &[CardClipEntry]) -> bool {
+    let mut i = 0;
+    while i < clips.len() {
+        let mut end = i + 1;
+        while end < clips.len() && clips[end].continues_previous {
+            end += 1;
+        }
+        if end - i > 1 {
+            let merge_clips: Vec<MergeClip> = clips[i..end]
+                .iter()
+                .map(|c| c.to_merge_clip(c.source_path.clone()))
+                .collect();
+            if !matches!(
+                check_stream_copy_compatibility(&merge_clips),
+                MergeCompatibility::Compatible
+            ) {
+                return true;
+            }
+        }
+        i = end;
+    }
+    false
+}
+
+/// Partitions selected camera card clips into proposed groups based on spanned-recording
+/// continuations (`continues_previous`), recording day, optional >2h gaps, and stream-copy compatibility.
 pub fn propose_card_groups(
     clips: &[CardClipEntry],
     mode: CardGroupingMode,
@@ -550,25 +683,40 @@ pub fn propose_card_groups(
             .map(|c| c.to_merge_clip(c.source_path.clone()))
             .collect();
         let compat = check_stream_copy_compatibility(&merge_clips);
+        let unmergeable = span_has_unmergeable_segments(&selected);
         return vec![ProposedCardGroup {
             label: base_name.to_string(),
             clips: selected,
             compatibility: compat,
+            has_unmergeable_span: unmergeable,
         }];
+    }
+
+    // 0. Bind user-marked `continues_previous` clips into indivisible logical recording spans
+    let mut logical_spans: Vec<Vec<CardClipEntry>> = Vec::new();
+    for clip in selected {
+        if clip.continues_previous
+            && let Some(prev_span) = logical_spans.last_mut()
+        {
+            prev_span.push(clip);
+        } else {
+            logical_spans.push(vec![clip]);
+        }
     }
 
     let split_on_gaps = mode == CardGroupingMode::RecordingDayAndGaps;
 
-    // 1. Split by recording day (and optional >30 min gaps), keeping order intact
-    let mut dated_buckets: Vec<(Option<String>, Vec<CardClipEntry>)> = Vec::new();
-    for clip in selected {
-        let should_split = if let Some((prev_day, prev_clips)) = dated_buckets.last() {
-            let day_changed = *prev_day != clip.recording_day;
+    // 1. Split logical spans by recording day (and optional >2h gaps), keeping spans indivisible
+    let mut dated_buckets: Vec<(Option<String>, Vec<Vec<CardClipEntry>>)> = Vec::new();
+    for span in logical_spans {
+        let first_clip = &span[0];
+        let should_split = if let Some((prev_day, prev_spans)) = dated_buckets.last() {
+            let day_changed = *prev_day != first_clip.recording_day;
             let gap_too_long = if split_on_gaps
                 && !day_changed
-                && let Some(last_clip) = prev_clips.last()
+                && let Some(last_clip) = prev_spans.last().and_then(|s| s.last())
                 && let (Some(prev_ts), Some(cur_ts)) =
-                    (last_clip.recording_epoch_secs, clip.recording_epoch_secs)
+                    (last_clip.recording_epoch_secs, first_clip.recording_epoch_secs)
             {
                 let prev_end = prev_ts + last_clip.duration().unwrap_or(0.0).round() as i64;
                 (cur_ts - prev_end).abs() > LONG_GAP_SECONDS
@@ -581,35 +729,35 @@ pub fn propose_card_groups(
         };
 
         if should_split {
-            dated_buckets.push((clip.recording_day.clone(), vec![clip]));
+            dated_buckets.push((first_clip.recording_day.clone(), vec![span]));
         } else if let Some((_, bucket)) = dated_buckets.last_mut() {
-            bucket.push(clip);
+            bucket.push(span);
         }
     }
 
-    // 2. Partition each bucket contiguously by stream-copy compatibility
+    // 2. Partition each bucket contiguously by stream-copy compatibility (never splitting a span)
     let mut groups: Vec<ProposedCardGroup> = Vec::new();
     let mut day_counts: HashMap<String, usize> = HashMap::new();
 
     for (day_opt, bucket) in dated_buckets {
         let mut current: Vec<CardClipEntry> = Vec::new();
-        for clip in bucket {
+        for span in bucket {
             if current.is_empty() {
-                current.push(clip);
+                current.extend(span);
                 continue;
             }
             let mut candidate: Vec<MergeClip> = current
                 .iter()
                 .map(|c| c.to_merge_clip(c.source_path.clone()))
                 .collect();
-            candidate.push(clip.to_merge_clip(clip.source_path.clone()));
+            candidate.extend(span.iter().map(|c| c.to_merge_clip(c.source_path.clone())));
             let compat = check_stream_copy_compatibility(&candidate);
             if matches!(compat, MergeCompatibility::Incompatible { .. }) {
                 let flushed = std::mem::take(&mut current);
                 push_proposed_group(&mut groups, &mut day_counts, base_name, &day_opt, flushed);
-                current.push(clip);
+                current.extend(span);
             } else {
-                current.push(clip);
+                current.extend(span);
             }
         }
         if !current.is_empty() {
@@ -642,10 +790,12 @@ fn push_proposed_group(
         .map(|c| c.to_merge_clip(c.source_path.clone()))
         .collect();
     let compatibility = check_stream_copy_compatibility(&merge_clips);
+    let has_unmergeable_span = span_has_unmergeable_segments(&clips);
     groups.push(ProposedCardGroup {
         label,
         clips,
         compatibility,
+        has_unmergeable_span,
     });
 }
 
@@ -747,6 +897,8 @@ mod tests {
             }),
             recording_day: Some(day.into()),
             recording_epoch_secs: Some(ts),
+            recording_time_display: Some("10:00".into()),
+            continues_previous: false,
             selected: true,
         }
     }
@@ -776,5 +928,38 @@ mod tests {
         let (day, secs) = parse_iso8601_date("2026:05:14 09:15:30").unwrap();
         assert_eq!(day, "2026-05-14");
         assert!(secs > 1_700_000_000);
+        // Timezone offset adjustment (+02:00 is 2h earlier in UTC than Z)
+        let (_, utc_z) = parse_iso8601_date("2026-05-14T12:00:00Z").unwrap();
+        let (_, utc_plus2) = parse_iso8601_date("2026-05-14T14:00:00+02:00").unwrap();
+        assert_eq!(utc_z, utc_plus2);
+        assert_eq!(
+            parse_iso8601_time_display("2026-05-14T14:35:00+02:00").as_deref(),
+            Some("14:35")
+        );
+    }
+
+    #[test]
+    fn spans_stay_indivisible_and_flag_unmergeable_mismatches() {
+        let mut c1 = make_entry("A001.MP4", "2026-05-01", 1_777_620_000, 1920, 1080);
+        let mut c2 = make_entry("A002.MP4", "2026-05-01", 1_777_625_000, 1920, 1080);
+        // 1.4h gap is under 2h threshold, and continues_previous binds them together
+        c2.continues_previous = true;
+        let groups = propose_card_groups(&[c1.clone(), c2], CardGroupingMode::RecordingDayAndGaps, "Card");
+        assert_eq!(groups.len(), 1);
+        assert!(!groups[0].has_unmergeable_span);
+
+        // Incompatible resolution marked as continuation -> unmergeable span flagged
+        let mut bad_span = make_entry("A003.MP4", "2026-05-01", 1_777_620_020, 3840, 2160);
+        bad_span.continues_previous = true;
+        c1.continues_previous = false;
+        let groups2 = propose_card_groups(&[c1, bad_span], CardGroupingMode::RecordingDay, "Card");
+        assert_eq!(groups2.len(), 1);
+        assert!(groups2[0].has_unmergeable_span);
+        assert!(validate_card_name("Shoot/1").is_err());
+        assert!(validate_card_name("Shoot_A").is_ok());
+        assert_eq!(
+            preview_card_output_names("Shoot_A", 3, false, "mov"),
+            "Shoot_A_001.mov, Shoot_A_002.mov, … (3 files)"
+        );
     }
 }
