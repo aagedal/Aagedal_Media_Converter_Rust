@@ -33,6 +33,7 @@ pub enum ShortcutCommand {
     ToggleWatchDrawer,
     FocusSearch,
     ToggleDateTag,
+    OpenQuickUrlOverlay,
     NextTip,
     // Preview & Trim commands
     PreviewPlayPause,
@@ -68,6 +69,7 @@ impl ShortcutCommand {
         Self::ToggleWatchDrawer,
         Self::FocusSearch,
         Self::ToggleDateTag,
+        Self::OpenQuickUrlOverlay,
         Self::NextTip,
         Self::PreviewPlayPause,
         Self::PreviewStepBack,
@@ -101,6 +103,7 @@ impl ShortcutCommand {
             | Self::ToggleWatchDrawer
             | Self::FocusSearch
             | Self::ToggleDateTag
+            | Self::OpenQuickUrlOverlay
             | Self::NextTip => ShortcutScope::Global,
             Self::PreviewPlayPause
             | Self::PreviewStepBack
@@ -135,6 +138,7 @@ impl ShortcutCommand {
             Self::ToggleWatchDrawer => "Toggle Watch Folder Drawer",
             Self::FocusSearch => "Search Metadata",
             Self::ToggleDateTag => "Toggle Date Tag on Selected Clip",
+            Self::OpenQuickUrlOverlay => "Quick Download URL Overlay",
             Self::NextTip => "Show Next Workflow Tip",
             Self::PreviewPlayPause => "Play / Pause",
             Self::PreviewStepBack => "Step Frame Back",
@@ -169,6 +173,7 @@ impl ShortcutCommand {
             Self::ToggleWatchDrawer => KeyBinding::primary("w"),
             Self::FocusSearch => KeyBinding::primary("f"),
             Self::ToggleDateTag => KeyBinding::primary("d"),
+            Self::OpenQuickUrlOverlay => KeyBinding::primary("u"),
             Self::NextTip => KeyBinding::primary("r"),
             Self::PreviewPlayPause => KeyBinding::plain("space"),
             Self::PreviewStepBack => KeyBinding::plain("left"),

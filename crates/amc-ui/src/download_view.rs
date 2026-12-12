@@ -205,6 +205,62 @@ impl DownloadView {
         cx.notify();
     }
 
+    pub fn recent_history_entries(&self) -> &[amc_core::DownloadHistoryEntry] {
+        &self.history.entries
+    }
+
+    pub fn prefill_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.url_input.update(cx, |input, cx| {
+            input.set_value(url, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Starts a quick download initiated from the global `URLInputOverlay` (`Ctrl/Cmd+U`).
+    pub fn enqueue_quick_download(
+        &mut self,
+        url: String,
+        audio_only: bool,
+        live_from_start: bool,
+        section: Option<DownloadSection>,
+        auto_enqueue: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let trimmed = url.trim().to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err("URL must start with http:// or https://".to_string());
+        }
+        self.auto_enqueue = auto_enqueue;
+        let quality = if audio_only {
+            match self.quality {
+                YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus => {
+                    self.quality
+                }
+                _ => YtDlpQuality::AudioM4a,
+            }
+        } else if matches!(
+            self.quality,
+            YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+        ) {
+            YtDlpQuality::Best
+        } else {
+            self.quality
+        };
+        let options = DownloadRequestOptions {
+            section,
+            live_from_start,
+        };
+        if self.start_download_url_with_options(trimmed, quality, options, cx) {
+            Ok(())
+        } else {
+            Err(self
+                .notice
+                .clone()
+                .unwrap_or_else(|| "Could not start download.".to_string()))
+        }
+    }
+
     fn emit_settings(&self, cx: &mut Context<Self>) {
         cx.emit(DownloadEvent::SettingsChanged {
             quality: self.quality,

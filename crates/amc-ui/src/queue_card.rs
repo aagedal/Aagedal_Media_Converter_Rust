@@ -149,6 +149,9 @@ pub fn render_draggable_file_chip(
 
 pub struct QueueCardCallbacks {
     pub on_select: QueueCardSelectAction,
+    pub on_encode_item: QueueCardAction,
+    pub on_preset_override: QueueCardAction,
+    pub on_package_metadata: QueueCardAction,
     pub on_preview: QueueCardAction,
     pub on_audio_routing: QueueCardAction,
     pub on_inspector: QueueCardAction,
@@ -174,6 +177,7 @@ pub fn render_queue_card(
     thumbnail: Option<Arc<RenderImage>>,
     is_selected: bool,
     is_multi_selected: bool,
+    is_queue_converting: bool,
     inline_comment_input: Option<&Entity<InputState>>,
     output_dir: &Path,
     global_preset: ExportPreset,
@@ -309,6 +313,13 @@ pub fn render_queue_card(
         .short_badge();
     let sub_badge = item.subtitle.as_ref().map(|s| s.short_badge());
     let meta_badge = item.metadata_edits.as_ref().and_then(|m| m.short_badge());
+    let effective_preset = item.effective_preset(global_preset);
+    let effective_preset_name = effective_preset.resolved_display_name(options);
+    let package_meta_badge = match effective_preset {
+        ExportPreset::Dcp => item.dcp_metadata.as_ref().map(|m| m.short_badge()),
+        ExportPreset::Imf => item.imf_metadata.as_ref().map(|m| m.short_badge()),
+        _ => None,
+    };
     let seq_badge = item.image_sequence.as_ref().map(|s| s.short_badge());
 
     let analytics_followup_badge: Option<(design::TintStyle, String)> = match &item.analytics_status {
@@ -354,6 +365,9 @@ pub fn render_queue_card(
     };
 
     let on_select = callbacks.on_select;
+    let on_encode_item = callbacks.on_encode_item;
+    let on_preset_override = callbacks.on_preset_override;
+    let on_package_metadata = callbacks.on_package_metadata;
     let on_preview = std::rc::Rc::new(callbacks.on_preview);
     let on_audio_routing = callbacks.on_audio_routing;
     let on_inspector = callbacks.on_inspector;
@@ -561,6 +575,21 @@ pub fn render_queue_card(
                             .text_color(badge_fg)
                             .child(compact_status),
                     )
+                    .when(
+                        item.status == ConversionStatus::Waiting && !is_queue_converting,
+                        |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("encode-compact-{id}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Encode")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        on_encode_item(id, window, cx);
+                                    }),
+                            )
+                        },
+                    )
                     .child(
                         Button::new(SharedString::from(format!("preview-{id}")))
                             .ghost()
@@ -672,9 +701,12 @@ pub fn render_queue_card(
     };
 
     let on_preview_thumb = on_preview.clone();
-    let on_preview_bar = on_preview.clone();
     let show_progress_row =
         item.status == ConversionStatus::Converting || item.error_message.is_some();
+    let can_encode_now = item.status == ConversionStatus::Waiting && !is_queue_converting;
+    let can_override_preset = item.status != ConversionStatus::Converting && !is_queue_converting;
+    let has_preset_override = item.preset_override.is_some();
+    let is_package_preset = matches!(effective_preset, ExportPreset::Dcp | ExportPreset::Imf);
 
     div()
         .id(SharedString::from(format!("queue-card-{id}")))
@@ -1023,6 +1055,9 @@ pub fn render_queue_card(
                         .when_some(meta_badge, |el, label| {
                             el.child(chip_pill(design::chip::TEAL, label))
                         })
+                        .when_some(package_meta_badge.clone(), |el, label| {
+                            el.child(chip_pill(design::chip::INDIGO, label))
+                        })
                         .when_some(seq_badge, |el, label| {
                             el.child(chip_pill(design::chip::INDIGO, label))
                         })
@@ -1096,7 +1131,7 @@ pub fn render_queue_card(
                                 .items_center()
                                 .flex_wrap()
                                 .gap(px(4.0))
-                                // Green Play / Preview (or Stop while converting)
+                                // Green Encode Play button (SwiftUI VideoFileCellView: encodes this item now, or Stop while converting)
                                 .child(if item.status == ConversionStatus::Converting {
                                     div()
                                         .id(SharedString::from(format!("cancel-item-{id}")))
@@ -1127,13 +1162,23 @@ pub fn render_queue_card(
                                         )
                                         .into_any_element()
                                 } else {
+                                    let encode_tip = if can_encode_now {
+                                        "Encode this file now"
+                                    } else if is_queue_converting {
+                                        "Wait for current conversion to finish"
+                                    } else {
+                                        "Reset item to encode again"
+                                    };
                                     div()
-                                        .id(SharedString::from(format!("preview-{id}")))
+                                        .id(SharedString::from(format!("encode-item-{id}")))
                                         .w(px(28.0))
                                         .h(px(26.0))
                                         .rounded(design::radius::SM)
-                                        .hover(|s| s.bg(design::surface::CAPSULE))
-                                        .cursor_pointer()
+                                        .when(can_encode_now, |el| {
+                                            el.hover(|s| s.bg(design::surface::CAPSULE))
+                                                .cursor_pointer()
+                                        })
+                                        .when(!can_encode_now, |el| el.opacity(0.4))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1142,11 +1187,132 @@ pub fn render_queue_card(
                                         })
                                         .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
-                                            on_preview_bar(id, window, cx);
+                                            if can_encode_now {
+                                                on_encode_item(id, window, cx);
+                                            }
                                         })
-                                        .tooltip(design::tooltip("Preview & trim clip"))
+                                        .tooltip(design::tooltip(encode_tip))
                                         .child(icon(AmcIcon::PlaySolid, 15.0, rgb(0x4ade80)))
                                         .into_any_element()
+                                })
+                                // Per-item Preset Override button (SwiftUI VideoFileCellView+Preset.swift)
+                                .child({
+                                    let preset_tip = if has_preset_override {
+                                        format!(
+                                            "Preset for this item: {effective_preset_name}. Click to change."
+                                        )
+                                    } else {
+                                        format!(
+                                            "Uses queue preset ({effective_preset_name}). Click to choose a preset for this item only."
+                                        )
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("preset-override-{id}")))
+                                        .px(px(6.0))
+                                        .h(px(26.0))
+                                        .rounded(design::radius::SM)
+                                        .bg(if has_preset_override {
+                                            design::chip::BLUE.bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .border(design::HAIRLINE)
+                                        .border_color(if has_preset_override {
+                                            design::chip::BLUE.border
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .when(can_override_preset, |el| {
+                                            el.hover(|s| s.bg(design::surface::CAPSULE))
+                                                .cursor_pointer()
+                                        })
+                                        .when(!can_override_preset, |el| el.opacity(0.45))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            if can_override_preset {
+                                                on_preset_override(id, window, cx);
+                                            }
+                                        })
+                                        .tooltip(design::tooltip(preset_tip))
+                                        .child(icon(
+                                            AmcIcon::Sparkles,
+                                            13.0,
+                                            if has_preset_override {
+                                                rgb(0x60a5fa)
+                                            } else {
+                                                rgb(0xa1a1aa)
+                                            },
+                                        ))
+                                        .when(has_preset_override, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .max_w(px(96.0))
+                                                    .truncate()
+                                                    .child(effective_preset_name.clone()),
+                                            )
+                                        })
+                                })
+                                // Per-item DCP / IMF Package Metadata button (SwiftUI DCPMetadataView / IMFMetadataView)
+                                .when(is_package_preset, |el| {
+                                    let is_dcp = effective_preset == ExportPreset::Dcp;
+                                    let has_custom = package_meta_badge.is_some();
+                                    let lbl = if is_dcp { "DCP Meta" } else { "IMF Meta" };
+                                    let tip = if is_dcp {
+                                        "Edit DCP Composition Playlist metadata (title, kind, rating, language)"
+                                    } else {
+                                        "Edit IMF Composition Playlist metadata (title, kind, language)"
+                                    };
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("pkg-meta-{id}")))
+                                            .px(px(7.0))
+                                            .h(px(26.0))
+                                            .rounded(design::radius::SM)
+                                            .bg(if has_custom {
+                                                design::chip::INDIGO.bg
+                                            } else {
+                                                design::surface::SUBSURFACE
+                                            })
+                                            .border(design::HAIRLINE)
+                                            .border_color(if has_custom {
+                                                design::chip::INDIGO.border
+                                            } else {
+                                                design::ring::DEFAULT
+                                            })
+                                            .hover(|s| s.bg(design::surface::CAPSULE))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_package_metadata(id, window, cx);
+                                            })
+                                            .tooltip(design::tooltip(tip))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if has_custom {
+                                                        rgb(0xc7d2fe)
+                                                    } else {
+                                                        rgb(0xd4d4d8)
+                                                    })
+                                                    .child(lbl),
+                                            ),
+                                    )
                                 })
                                 // Audio Track Routing sliders
                                 .child(

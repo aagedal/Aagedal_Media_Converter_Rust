@@ -22,10 +22,11 @@ use amc_core::{
     Av2AudioCodec, Av2BitDepth, Av2Container, Av2RateControl, Av2SourceGeometry, Av2TrimPlan,
     CineFormProfile, CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel,
     CodecResolutionLimit, CombinedAnalyticsReport, CommandExtras, ConversionStatus, DcpConfig,
-    DcpResolution, DnxHrContainer, DnxHrProfile, EncodeHistoryEntry, EncodeHistoryStore,
-    EncodeOutcome, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
-    FfmpegCommandBuilder, FollowUpStatus, GroupSortMode, HardwareAccel, ImageSequenceFormat,
-    ImfConfig, ImfProfile, LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MatroskaMetadata,
+    DcpContentKind, DcpItemMetadata, DcpResolution, DnxHrContainer, DnxHrProfile, DownloadSection,
+    EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodingGroup, EncodingGroupId,
+    EncodingSpeed, ExportPreset, FfmpegCommandBuilder, FollowUpStatus, GroupSortMode,
+    HardwareAccel, ImageSequenceFormat, ImfConfig, ImfContentKind, ImfItemMetadata, ImfProfile,
+    LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MatroskaMetadata,
     MediaAdjustments, MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode,
     NativeWaveformRenderConfig, ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueItem,
     QueueItemId, QueueState, Rgb, ShortcutCommand, ShortcutScope, StreamCopyContainer,
@@ -97,6 +98,21 @@ enum ActiveSheet {
     Preview(QueueItemId),
     AudioRouting(QueueItemId),
     Inspector,
+    DcpMetadata(QueueItemId),
+    ImfMetadata(QueueItemId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConversionTarget {
+    All,
+    SingleItem(QueueItemId),
+    SingleGroup(EncodingGroupId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetOverrideTarget {
+    Item(QueueItemId),
+    BatchSelected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +203,17 @@ pub struct ConverterAppView {
     show_preset_drawer: bool,
     show_preset_quick_select: bool,
     preset_quick_select_index: usize,
+    preset_override_target: Option<PresetOverrideTarget>,
+    show_watch_pending_popover: bool,
+    show_url_overlay: bool,
+    url_overlay_audio_only: bool,
+    url_overlay_live_from_start: bool,
+    url_overlay_clip_enabled: bool,
+    url_overlay_auto_enqueue: bool,
+    url_overlay_history_idx: Option<usize>,
+    url_overlay_error: Option<String>,
+    dcp_draft_kind: DcpContentKind,
+    imf_draft_kind: ImfContentKind,
     show_about_modal: bool,
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
@@ -218,6 +245,13 @@ pub struct ConverterAppView {
     metadata_search_input: Entity<InputState>,
     queue_search_input: Entity<InputState>,
     inline_comment_input: Entity<InputState>,
+    url_overlay_input: Entity<InputState>,
+    url_overlay_clip_start: Entity<InputState>,
+    url_overlay_clip_end: Entity<InputState>,
+    pkg_title_input: Entity<InputState>,
+    pkg_annotation_input: Entity<InputState>,
+    pkg_rating_input: Entity<InputState>,
+    pkg_lang_input: Entity<InputState>,
     syncing_output_input: bool,
     tip_index: usize,
     _subscriptions: Vec<Subscription>,
@@ -401,6 +435,13 @@ impl ConverterAppView {
             || self.metadata_search_input.focus_handle(cx).is_focused(window)
             || self.queue_search_input.focus_handle(cx).is_focused(window)
             || self.inline_comment_input.focus_handle(cx).is_focused(window)
+            || self.url_overlay_input.focus_handle(cx).is_focused(window)
+            || self.url_overlay_clip_start.focus_handle(cx).is_focused(window)
+            || self.url_overlay_clip_end.focus_handle(cx).is_focused(window)
+            || self.pkg_title_input.focus_handle(cx).is_focused(window)
+            || self.pkg_annotation_input.focus_handle(cx).is_focused(window)
+            || self.pkg_rating_input.focus_handle(cx).is_focused(window)
+            || self.pkg_lang_input.focus_handle(cx).is_focused(window)
     }
 
     fn item_matches_queue_search(&self, item: &QueueItem) -> bool {
@@ -868,6 +909,49 @@ impl ConverterAppView {
         let inline_comment_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Metadata comment (Enter to finish · Tab next)…")
         });
+        let url_overlay_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste video or stream URL (Enter to download, ↑/↓ history)…")
+        });
+        let url_overlay_clip_start =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Start (e.g. 1:30)"));
+        let url_overlay_clip_end =
+            cx.new(|cx| InputState::new(window, cx).placeholder("End (e.g. 4:10)"));
+        let pkg_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Title shown on server / player"));
+        let pkg_annotation_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional annotation note"));
+        let pkg_rating_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. PG-13"));
+        let pkg_lang_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. en, fr, nb"));
+        let url_overlay_sub =
+            cx.subscribe_in(&url_overlay_input, window, |this, _, event, window, cx| {
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.submit_url_overlay(window, cx);
+                    }
+                    InputEvent::Change => {
+                        this.url_overlay_error = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            });
+        let url_clip_start_sub =
+            cx.subscribe_in(&url_overlay_clip_start, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.url_overlay_error = None;
+                    cx.notify();
+                }
+            });
+        let url_clip_end_sub =
+            cx.subscribe_in(&url_overlay_clip_end, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.url_overlay_error = None;
+                    cx.notify();
+                }
+            });
         let meta_search_sub =
             cx.subscribe_in(&metadata_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1003,38 +1087,56 @@ impl ConverterAppView {
             }
         });
 
-        let analytics_sub = cx.subscribe(&analytics_view, |this, _, event: &AnalyticsEvent, cx| {
-            match event {
-                AnalyticsEvent::ApplyTrim {
-                    item_id,
-                    start,
-                    end,
-                } => {
-                    if let Some(item) = this.find_item_mut(*item_id) {
-                        let next_trim = TrimPlan {
-                            start: *start,
-                            end: *end,
-                        };
-                        let crop = item.crop.clone();
-                        item.trim = next_trim.clone();
+        let analytics_sub = cx.subscribe_in(
+            &analytics_view,
+            window,
+            |this, _, event: &AnalyticsEvent, window, cx| {
+                match event {
+                    AnalyticsEvent::ApplyTrim {
+                        item_id,
+                        start,
+                        end,
+                    } => {
+                        if let Some(item) = this.find_item_mut(*item_id) {
+                            let next_trim = TrimPlan {
+                                start: *start,
+                                end: *end,
+                            };
+                            let crop = item.crop.clone();
+                            item.trim = next_trim.clone();
+                            this.mpv_preview.update(cx, |pv, cx| {
+                                pv.sync_item_edits(*item_id, next_trim, crop, cx);
+                            });
+                            cx.notify();
+                        }
+                    }
+                    AnalyticsEvent::ApplyLoudnessTarget { item_id, config } => {
+                        if let Some(item) = this.find_item_mut(*item_id) {
+                            item.loudness_override = Some(config.clone());
+                            cx.notify();
+                        }
+                    }
+                    AnalyticsEvent::SeekPreview { item_id, time_secs } => {
+                        let id = *item_id;
+                        let target_secs = (*time_secs).max(0.0);
+                        this.active_page = ActivePage::Queue;
+                        this.preview_item(id, window, cx);
                         this.mpv_preview.update(cx, |pv, cx| {
-                            pv.sync_item_edits(*item_id, next_trim, crop, cx);
+                            pv.seek_absolute(target_secs, cx);
                         });
+                        this.status_notice = Some(format!(
+                            "Opened preview at {}.",
+                            format_duration(target_secs)
+                        ));
+                        cx.notify();
+                    }
+                    AnalyticsEvent::Close => {
+                        this.active_page = ActivePage::Queue;
                         cx.notify();
                     }
                 }
-                AnalyticsEvent::ApplyLoudnessTarget { item_id, config } => {
-                    if let Some(item) = this.find_item_mut(*item_id) {
-                        item.loudness_override = Some(config.clone());
-                        cx.notify();
-                    }
-                }
-                AnalyticsEvent::Close => {
-                    this.active_page = ActivePage::Queue;
-                    cx.notify();
-                }
-            }
-        });
+            },
+        );
 
         let merge_sub = cx.subscribe(&merge_view, |this, _, event: &MergeEvent, cx| match event {
             MergeEvent::RequestSyncFromQueue => {
@@ -1619,6 +1721,12 @@ impl ConverterAppView {
             scanner.seed_existing_with_options(dir, Some(&settings.output_dir), opts);
         }
 
+        let init_url_auto_enqueue = settings.ytdlp_auto_enqueue;
+        let init_dcp_kind =
+            DcpContentKind::from_str_lossy(&settings.package_metadata.dcp_content_kind);
+        let init_imf_kind =
+            ImfContentKind::from_str_lossy(&settings.package_metadata.imf_content_kind);
+
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             binaries,
@@ -1651,6 +1759,17 @@ impl ConverterAppView {
             show_preset_drawer: false,
             show_preset_quick_select: false,
             preset_quick_select_index: 0,
+            preset_override_target: None,
+            show_watch_pending_popover: false,
+            show_url_overlay: false,
+            url_overlay_audio_only: false,
+            url_overlay_live_from_start: false,
+            url_overlay_clip_enabled: false,
+            url_overlay_auto_enqueue: init_url_auto_enqueue,
+            url_overlay_history_idx: None,
+            url_overlay_error: None,
+            dcp_draft_kind: init_dcp_kind,
+            imf_draft_kind: init_imf_kind,
             show_about_modal: false,
             show_watch_drawer: false,
             show_all_item_overrides: false,
@@ -1682,6 +1801,13 @@ impl ConverterAppView {
             metadata_search_input,
             queue_search_input,
             inline_comment_input,
+            url_overlay_input,
+            url_overlay_clip_start,
+            url_overlay_clip_end,
+            pkg_title_input,
+            pkg_annotation_input,
+            pkg_rating_input,
+            pkg_lang_input,
             syncing_output_input: false,
             tip_index: (now_utc_secs() as usize) % WORKFLOW_TIPS.len(),
             _subscriptions: vec![
@@ -1706,6 +1832,9 @@ impl ConverterAppView {
                 meta_search_sub,
                 queue_search_sub,
                 inline_comment_sub,
+                url_overlay_sub,
+                url_clip_start_sub,
+                url_clip_end_sub,
             ],
         };
 
@@ -3511,6 +3640,18 @@ impl ConverterAppView {
     }
 
     fn start_conversion(&mut self, cx: &mut Context<Self>) {
+        self.start_conversion_for(ConversionTarget::All, cx);
+    }
+
+    fn start_single_item_conversion(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        self.start_conversion_for(ConversionTarget::SingleItem(item_id), cx);
+    }
+
+    fn start_single_group_conversion(&mut self, group_id: EncodingGroupId, cx: &mut Context<Self>) {
+        self.start_conversion_for(ConversionTarget::SingleGroup(group_id), cx);
+    }
+
+    fn start_conversion_for(&mut self, target: ConversionTarget, cx: &mut Context<Self>) {
         if self.is_converting {
             return;
         }
@@ -3522,17 +3663,36 @@ impl ConverterAppView {
         };
         let bmxtranswrap_path = self.binaries.bmxtranswrap.clone();
         let avmenc_path = self.binaries.avmenc.clone();
-        let has_waiting_groups = self.groups.iter().any(|g| g.has_waiting_work());
-        if !QueueState::has_waiting(&self.items) && !has_waiting_groups {
+        let has_waiting_work = match target {
+            ConversionTarget::All => {
+                QueueState::has_waiting(&self.items)
+                    || self.groups.iter().any(|g| g.has_waiting_work())
+            }
+            ConversionTarget::SingleItem(id) => self
+                .find_item(id)
+                .is_some_and(|i| i.status == ConversionStatus::Waiting),
+            ConversionTarget::SingleGroup(gid) => self
+                .groups
+                .iter()
+                .find(|g| g.id == gid)
+                .is_some_and(|g| g.has_waiting_work()),
+        };
+        if !has_waiting_work {
             return;
         }
 
-        // Preflight dependency & adjustment compatibility check for every waiting item & group
-        for item in self
-            .items
-            .iter()
-            .filter(|i| i.status == ConversionStatus::Waiting)
-        {
+        // Preflight dependency & adjustment compatibility check for targeted waiting items & groups
+        for item in self.items.iter().filter(|i| {
+            i.status == ConversionStatus::Waiting
+                && matches!(
+                    target,
+                    ConversionTarget::All | ConversionTarget::SingleItem(_)
+                )
+                && match target {
+                    ConversionTarget::SingleItem(id) => i.id == id,
+                    _ => true,
+                }
+        }) {
             let preset = item.effective_preset(self.selected_preset);
             if let Err(reason) =
                 check_conversion_preflight(preset, &self.settings.preset_options, &self.binaries)
@@ -3549,7 +3709,16 @@ impl ConverterAppView {
                 return;
             }
         }
-        for grp in self.groups.iter().filter(|g| g.has_waiting_work()) {
+        for grp in self.groups.iter().filter(|g| {
+            g.has_waiting_work()
+                && match target {
+                    ConversionTarget::All => true,
+                    ConversionTarget::SingleGroup(gid) => g.id == gid,
+                    ConversionTarget::SingleItem(id) => {
+                        !g.concat_enabled && g.items.iter().any(|i| i.id == id)
+                    }
+                }
+        }) {
             let grp_preset = grp.preset.unwrap_or(self.selected_preset);
             if let Err(reason) =
                 check_conversion_preflight(grp_preset, &self.settings.preset_options, &self.binaries)
@@ -3559,7 +3728,13 @@ impl ConverterAppView {
                 return;
             }
             if !grp.concat_enabled {
-                for item in grp.items.iter().filter(|i| i.status == ConversionStatus::Waiting) {
+                for item in grp.items.iter().filter(|i| {
+                    i.status == ConversionStatus::Waiting
+                        && match target {
+                            ConversionTarget::SingleItem(id) => i.id == id,
+                            _ => true,
+                        }
+                }) {
                     let preset = item.effective_preset(grp_preset);
                     if let Err(reason) = check_conversion_preflight(
                         preset,
@@ -3629,6 +3804,11 @@ impl ConverterAppView {
                             g.concat_enabled
                                 && !g.items.is_empty()
                                 && g.status == ConversionStatus::Waiting
+                                && match target {
+                                    ConversionTarget::All => true,
+                                    ConversionTarget::SingleGroup(gid) => g.id == gid,
+                                    ConversionTarget::SingleItem(_) => false,
+                                }
                         })?;
                         let grp_preset = grp.effective_preset(global_preset);
                         let out_dir = grp
@@ -3860,16 +4040,47 @@ impl ConverterAppView {
                         let global_preset = view.selected_preset;
                         let settings_snapshot = view.settings.clone();
 
-                        let (next_id, base_preset, force_upload) = if let Some((item_id, gpreset, gupload)) =
-                            view.groups.iter().find_map(|g| {
-                                g.next_waiting_item_id()
-                                    .map(|id| (id, g.effective_preset(global_preset), g.upload_enabled))
-                            })
-                        {
-                            (item_id, gpreset, gupload)
-                        } else {
-                            let id = QueueState::next_waiting_id(&view.items)?;
-                            (id, global_preset, false)
+                        let (next_id, base_preset, force_upload) = match target {
+                            ConversionTarget::SingleItem(target_id) => {
+                                if let Some((gpreset, gupload)) = view.groups.iter().find_map(|g| {
+                                    if !g.concat_enabled
+                                        && g.items.iter().any(|i| {
+                                            i.id == target_id && i.status == ConversionStatus::Waiting
+                                        })
+                                    {
+                                        Some((g.effective_preset(global_preset), g.upload_enabled))
+                                    } else {
+                                        None
+                                    }
+                                }) {
+                                    (target_id, gpreset, gupload)
+                                } else if view.items.iter().any(|i| {
+                                    i.id == target_id && i.status == ConversionStatus::Waiting
+                                }) {
+                                    (target_id, global_preset, false)
+                                } else {
+                                    return None;
+                                }
+                            }
+                            ConversionTarget::SingleGroup(target_gid) => {
+                                let grp = view.groups.iter().find(|g| g.id == target_gid)?;
+                                let item_id = grp.next_waiting_item_id()?;
+                                (item_id, grp.effective_preset(global_preset), grp.upload_enabled)
+                            }
+                            ConversionTarget::All => {
+                                if let Some((item_id, gpreset, gupload)) =
+                                    view.groups.iter().find_map(|g| {
+                                        g.next_waiting_item_id().map(|id| {
+                                            (id, g.effective_preset(global_preset), g.upload_enabled)
+                                        })
+                                    })
+                                {
+                                    (item_id, gpreset, gupload)
+                                } else {
+                                    let id = QueueState::next_waiting_id(&view.items)?;
+                                    (id, global_preset, false)
+                                }
+                            }
                         };
 
                         let comment_settings = view.settings.comment_settings.clone();
@@ -3917,6 +4128,8 @@ impl ConverterAppView {
                         }
                         let subtitle = item.subtitle.clone();
                         let image_sequence = item.image_sequence.clone();
+                        let dcp_item_meta = item.dcp_metadata.clone();
+                        let imf_item_meta = item.imf_metadata.clone();
                         let source_meta = item.metadata.clone();
                         let has_audio = item
                             .metadata
@@ -3963,6 +4176,8 @@ impl ConverterAppView {
                             duration,
                             force_upload,
                             keep_subtitles,
+                            dcp_item_meta,
+                            imf_item_meta,
                         ))
                     })
                     .ok()
@@ -3990,6 +4205,8 @@ impl ConverterAppView {
                     duration,
                     force_upload,
                     keep_subtitles,
+                    dcp_item_meta,
+                    imf_item_meta,
                 )) = next_job
                 else {
                     break;
@@ -4182,57 +4399,65 @@ impl ConverterAppView {
                     ExportPreset::Dcp | ExportPreset::Imf | ExportPreset::ImageSequence
                 ) {
                     let pkg_dir = output_path.with_extension("");
-                    let title = pkg_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Aagedal_Package")
-                        .to_string();
                     let src_clone = source_path.clone();
                     let trim_clone = trim.clone();
                     let opts_clone = options.clone();
                     let pkg_meta = pkg_meta_cfg.clone();
+                    let dcp_override = dcp_item_meta.clone();
+                    let imf_override = imf_item_meta.clone();
                     cx.background_executor().spawn(async move {
                         match preset {
-                            ExportPreset::Dcp => run_dcp_package(
-                                &ffmpeg_for_worker,
-                                &src_clone,
-                                &pkg_dir,
-                                &DcpConfig {
-                                    resolution: opts_clone.dcp_resolution,
-                                    fps: opts_clone.dcp_fps,
-                                    max_bitrate_mbps: opts_clone.dcp_max_bitrate_mbps,
-                                    content_title: title,
-                                    content_kind: pkg_meta.dcp_content_kind,
-                                    issuer: pkg_meta.issuer,
-                                    annotation: pkg_meta.annotation,
-                                },
-                                &trim_clone,
-                                has_audio,
-                                duration,
-                                cancel_for_worker,
-                                |prog| {
-                                    let _ = tx.send(prog);
-                                },
-                            ),
-                            ExportPreset::Imf => run_imf_package(
-                                &ffmpeg_for_worker,
-                                &src_clone,
-                                &pkg_dir,
-                                &ImfConfig {
-                                    profile: opts_clone.imf_profile,
-                                    content_title: title,
-                                    content_kind: pkg_meta.imf_content_kind,
-                                    issuer: pkg_meta.issuer,
-                                    annotation: pkg_meta.annotation,
-                                },
-                                &trim_clone,
-                                has_audio,
-                                duration,
-                                cancel_for_worker,
-                                |prog| {
-                                    let _ = tx.send(prog);
-                                },
-                            ),
+                            ExportPreset::Dcp => {
+                                let resolved = pkg_meta
+                                    .resolve_dcp_metadata(dcp_override.as_ref(), &src_clone);
+                                run_dcp_package(
+                                    &ffmpeg_for_worker,
+                                    &src_clone,
+                                    &pkg_dir,
+                                    &DcpConfig {
+                                        resolution: opts_clone.dcp_resolution,
+                                        fps: opts_clone.dcp_fps,
+                                        max_bitrate_mbps: opts_clone.dcp_max_bitrate_mbps,
+                                        content_title: resolved.content_title,
+                                        content_kind: resolved.content_kind.as_str().to_string(),
+                                        issuer: pkg_meta.issuer,
+                                        annotation: resolved.annotation,
+                                        rating_label: resolved.rating_label,
+                                        audio_language: resolved.audio_language,
+                                    },
+                                    &trim_clone,
+                                    has_audio,
+                                    duration,
+                                    cancel_for_worker,
+                                    |prog| {
+                                        let _ = tx.send(prog);
+                                    },
+                                )
+                            }
+                            ExportPreset::Imf => {
+                                let resolved = pkg_meta
+                                    .resolve_imf_metadata(imf_override.as_ref(), &src_clone);
+                                run_imf_package(
+                                    &ffmpeg_for_worker,
+                                    &src_clone,
+                                    &pkg_dir,
+                                    &ImfConfig {
+                                        profile: opts_clone.imf_profile,
+                                        content_title: resolved.content_title,
+                                        content_kind: resolved.content_kind.as_str().to_string(),
+                                        issuer: pkg_meta.issuer,
+                                        annotation: resolved.annotation,
+                                        audio_language: resolved.audio_language,
+                                    },
+                                    &trim_clone,
+                                    has_audio,
+                                    duration,
+                                    cancel_for_worker,
+                                    |prog| {
+                                        let _ = tx.send(prog);
+                                    },
+                                )
+                            }
                             _ => run_image_sequence_export(
                                 &ffmpeg_for_worker,
                                 &src_clone,
@@ -8184,6 +8409,17 @@ impl ConverterAppView {
             if self.show_about_modal {
                 self.show_about_modal = false;
                 cx.notify();
+            } else if self.show_url_overlay {
+                self.show_url_overlay = false;
+                self.url_overlay_error = None;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            } else if self.preset_override_target.is_some() {
+                self.preset_override_target = None;
+                cx.notify();
+            } else if self.show_watch_pending_popover {
+                self.show_watch_pending_popover = false;
+                cx.notify();
             } else if self.show_preset_quick_select {
                 self.show_preset_quick_select = false;
                 cx.notify();
@@ -8191,10 +8427,20 @@ impl ConverterAppView {
                 self.show_tools_menu = false;
                 cx.notify();
             } else if self.active_sheet.is_some() {
-                if matches!(self.active_sheet, Some(ActiveSheet::Preview(_))) {
-                    self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                match self.active_sheet {
+                    Some(ActiveSheet::Preview(_)) => {
+                        self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                    }
+                    Some(ActiveSheet::DcpMetadata(id)) => {
+                        self.save_dcp_metadata_sheet(id, cx);
+                    }
+                    Some(ActiveSheet::ImfMetadata(id)) => {
+                        self.save_imf_metadata_sheet(id, cx);
+                    }
+                    _ => {}
                 }
                 self.active_sheet = None;
+                self.focus_handle.focus(window, cx);
                 cx.notify();
             } else if self.show_preset_drawer {
                 self.show_preset_drawer = false;
@@ -8248,9 +8494,18 @@ impl ConverterAppView {
         }
 
         // Block global shortcuts while modal overlays are open (Swift 4.8 modal isolation),
-        // and route keyboard navigation directly to PresetQuickSelectOverlay when active.
-        if self.show_about_modal {
+        // and route keyboard navigation directly to active overlays.
+        if self.show_about_modal || self.preset_override_target.is_some() {
             cx.stop_propagation();
+            return;
+        }
+
+        if self.show_url_overlay {
+            let key = event.keystroke.key.as_str();
+            if !cmd_mod && !alt_mod && !shift_mod && (key == "up" || key == "down") {
+                self.cycle_url_overlay_history(key == "up", window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
 
@@ -8399,6 +8654,16 @@ impl ConverterAppView {
                             item.file_name()
                         ));
                         cx.notify();
+                    }
+                }
+                ShortcutCommand::OpenQuickUrlOverlay => {
+                    if self.show_url_overlay {
+                        self.show_url_overlay = false;
+                        self.url_overlay_error = None;
+                        self.focus_handle.focus(window, cx);
+                        cx.notify();
+                    } else {
+                        self.open_url_overlay(window, cx);
                     }
                 }
                 ShortcutCommand::NextTip => {
@@ -8578,6 +8843,299 @@ impl ConverterAppView {
         self.show_tools_menu = false;
         self.active_sheet = Some(ActiveSheet::Inspector);
         cx.notify();
+    }
+
+    fn apply_preset_override(
+        &mut self,
+        target: PresetOverrideTarget,
+        preset: Option<ExportPreset>,
+        cx: &mut Context<Self>,
+    ) {
+        let effective_override = preset.filter(|&p| p != self.selected_preset);
+        match target {
+            PresetOverrideTarget::Item(id) => {
+                if let Some(item) = self.find_item_mut(id) {
+                    item.preset_override = effective_override;
+                    let name = item.file_name();
+                    self.status_notice = Some(match effective_override {
+                        Some(p) => format!(
+                            "Preset override for {name}: {}",
+                            p.resolved_display_name(&self.settings.preset_options)
+                        ),
+                        None => format!("{name} now uses the queue preset."),
+                    });
+                }
+            }
+            PresetOverrideTarget::BatchSelected => {
+                let ids = self.selected_item_ids.clone();
+                let mut count = 0usize;
+                for item in &mut self.items {
+                    if ids.contains(&item.id) && item.status != ConversionStatus::Converting {
+                        item.preset_override = effective_override;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    self.status_notice = Some(match effective_override {
+                        Some(p) => format!(
+                            "Set preset override ({}) on {count} selected clip(s).",
+                            p.resolved_display_name(&self.settings.preset_options)
+                        ),
+                        None => format!("Reset {count} selected clip(s) to queue preset."),
+                    });
+                }
+            }
+        }
+        self.preset_override_target = None;
+        self.persist_last_session();
+        cx.notify();
+    }
+
+    fn open_package_metadata_for_item(
+        &mut self,
+        id: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.find_item(id).cloned() else {
+            return;
+        };
+        let eff = item.effective_preset(self.selected_preset);
+        self.show_tools_menu = false;
+        self.preset_override_target = None;
+        match eff {
+            ExportPreset::Dcp => self.open_dcp_metadata_sheet(id, window, cx),
+            ExportPreset::Imf => self.open_imf_metadata_sheet(id, window, cx),
+            _ => {}
+        }
+    }
+
+    fn open_dcp_metadata_sheet(
+        &mut self,
+        id: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.find_item(id).cloned() else {
+            return;
+        };
+        let resolved = self
+            .settings
+            .package_metadata
+            .resolve_dcp_metadata(item.dcp_metadata.as_ref(), &item.source_path);
+        self.dcp_draft_kind = resolved.content_kind;
+        self.pkg_title_input.update(cx, |inp, cx| {
+            inp.set_value(resolved.content_title, window, cx);
+        });
+        self.pkg_annotation_input.update(cx, |inp, cx| {
+            inp.set_value(resolved.annotation, window, cx);
+        });
+        self.pkg_rating_input.update(cx, |inp, cx| {
+            inp.set_value(resolved.rating_label, window, cx);
+        });
+        self.pkg_lang_input.update(cx, |inp, cx| {
+            inp.set_value(resolved.audio_language, window, cx);
+        });
+        self.active_sheet = Some(ActiveSheet::DcpMetadata(id));
+        cx.notify();
+    }
+
+    fn save_dcp_metadata_sheet(&mut self, id: QueueItemId, cx: &mut Context<Self>) {
+        let title = self.pkg_title_input.read(cx).value().trim().to_string();
+        let annotation = self.pkg_annotation_input.read(cx).value().trim().to_string();
+        let rating = self.pkg_rating_input.read(cx).value().trim().to_string();
+        let lang_raw = self.pkg_lang_input.read(cx).value().trim().to_string();
+        let audio_language = if lang_raw.is_empty() {
+            "en".to_string()
+        } else {
+            lang_raw
+        };
+        let kind = self.dcp_draft_kind;
+        if let Some(item) = self.find_item_mut(id) {
+            item.dcp_metadata = Some(DcpItemMetadata {
+                content_title: title,
+                content_kind: kind,
+                annotation,
+                rating_label: rating,
+                audio_language,
+            });
+        }
+        self.settings.package_metadata.dcp_content_kind = kind.as_str().to_string();
+        self.save_settings_safely();
+    }
+
+    fn open_imf_metadata_sheet(
+        &mut self,
+        id: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.find_item(id).cloned() else {
+            return;
+        };
+        let resolved = self
+            .settings
+            .package_metadata
+            .resolve_imf_metadata(item.imf_metadata.as_ref(), &item.source_path);
+        self.imf_draft_kind = resolved.content_kind;
+        self.pkg_title_input.update(cx, |inp, cx| {
+            inp.set_value(resolved.content_title, window, cx);
+        });
+        self.pkg_annotation_input.update(cx, |inp, cx| {
+            inp.set_value(resolved.annotation, window, cx);
+        });
+        self.pkg_lang_input.update(cx, |inp, cx| {
+            inp.set_value(resolved.audio_language, window, cx);
+        });
+        self.active_sheet = Some(ActiveSheet::ImfMetadata(id));
+        cx.notify();
+    }
+
+    fn save_imf_metadata_sheet(&mut self, id: QueueItemId, cx: &mut Context<Self>) {
+        let title = self.pkg_title_input.read(cx).value().trim().to_string();
+        let annotation = self.pkg_annotation_input.read(cx).value().trim().to_string();
+        let lang_raw = self.pkg_lang_input.read(cx).value().trim().to_string();
+        let audio_language = if lang_raw.is_empty() {
+            "en".to_string()
+        } else {
+            lang_raw
+        };
+        let kind = self.imf_draft_kind;
+        if let Some(item) = self.find_item_mut(id) {
+            item.imf_metadata = Some(ImfItemMetadata {
+                content_title: title,
+                content_kind: kind,
+                annotation,
+                audio_language,
+            });
+        }
+        self.settings.package_metadata.imf_content_kind = kind.as_str().to_string();
+        self.save_settings_safely();
+    }
+
+    fn open_url_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tools_menu = false;
+        self.show_preset_drawer = false;
+        self.show_watch_pending_popover = false;
+        self.preset_override_target = None;
+        self.show_url_overlay = true;
+        self.url_overlay_error = None;
+        self.url_overlay_history_idx = None;
+        self.url_overlay_auto_enqueue = self.settings.ytdlp_auto_enqueue;
+
+        // Auto-prefill from clipboard if input is currently empty and clipboard holds an HTTP(S) URL.
+        let current_val = self.url_overlay_input.read(cx).value().trim().to_string();
+        if current_val.is_empty()
+            && let Some(clip) = cx.read_from_clipboard()
+            && let Some(text) = clip.text()
+        {
+            let trimmed = text.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if (lower.starts_with("http://") || lower.starts_with("https://"))
+                && !trimmed.contains('\n')
+            {
+                self.url_overlay_input.update(cx, |inp, cx| {
+                    inp.set_value(trimmed.to_string(), window, cx);
+                });
+            }
+        }
+        self.url_overlay_input.update(cx, |inp, cx| {
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cycle_url_overlay_history(
+        &mut self,
+        older: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let urls: Vec<String> = self
+            .download_view
+            .read(cx)
+            .recent_history_entries()
+            .iter()
+            .map(|e| e.url.clone())
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        let next_idx = match (self.url_overlay_history_idx, older) {
+            (None, true) => Some(0),
+            (None, false) => None,
+            (Some(i), true) => Some((i + 1).min(urls.len() - 1)),
+            (Some(0), false) => None,
+            (Some(i), false) => Some(i - 1),
+        };
+        self.url_overlay_history_idx = next_idx;
+        let next_val = next_idx.and_then(|i| urls.get(i).cloned()).unwrap_or_default();
+        self.url_overlay_input.update(cx, |inp, cx| {
+            inp.set_value(next_val, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn submit_url_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.url_overlay_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.url_overlay_error = Some("Enter a video or stream URL first.".into());
+            cx.notify();
+            return;
+        }
+        let section = if self.url_overlay_clip_enabled && !self.url_overlay_live_from_start {
+            let start = self.url_overlay_clip_start.read(cx).value().to_string();
+            let end = self.url_overlay_clip_end.read(cx).value().to_string();
+            match DownloadSection::from_text_fields(&start, &end) {
+                Ok(sec) => sec,
+                Err(err) => {
+                    self.url_overlay_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let audio_only = self.url_overlay_audio_only;
+        let live_from_start = self.url_overlay_live_from_start;
+        let auto_enqueue = self.url_overlay_auto_enqueue;
+
+        let res = self.download_view.update(cx, |dv, cx| {
+            dv.enqueue_quick_download(
+                url.clone(),
+                audio_only,
+                live_from_start,
+                section,
+                auto_enqueue,
+                cx,
+            )
+        });
+        match res {
+            Ok(()) => {
+                self.url_overlay_input.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                });
+                self.url_overlay_clip_start.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                });
+                self.url_overlay_clip_end.update(cx, |inp, cx| {
+                    inp.set_value(String::new(), window, cx);
+                });
+                self.url_overlay_error = None;
+                self.show_url_overlay = false;
+                self.status_notice = Some(format!(
+                    "Started download ({}) — progress visible in Web Downloader.",
+                    if audio_only { "Audio Only" } else { "Video" }
+                ));
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.url_overlay_error = Some(err);
+                cx.notify();
+            }
+        }
     }
 
     /// SwiftUI-style Preview & Trim modal sheet (`SCR-20261210-qdnz`) with Quiet polish.
@@ -10044,6 +10602,1114 @@ impl ConverterAppView {
                     ),
             )
     }
+
+    /// SwiftUI `PresetOverridePopoverView`: compact per-item (or multi-select batch) preset picker.
+    fn render_preset_override_popover(
+        &self,
+        target: PresetOverrideTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let opts = &self.settings.preset_options;
+        let queue_preset = self.selected_preset;
+        let queue_preset_name = queue_preset.resolved_display_name(opts);
+
+        let (heading, current_override) = match target {
+            PresetOverrideTarget::Item(id) => {
+                let item = self.find_item(id);
+                let title = item
+                    .map(|i| format!("Preset for {}", i.file_name()))
+                    .unwrap_or_else(|| "Preset for This Item".to_string());
+                (title, item.and_then(|i| i.preset_override))
+            }
+            PresetOverrideTarget::BatchSelected => (
+                format!("Preset for {} Selected Clips", self.selected_item_ids.len()),
+                None,
+            ),
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.preset_override_target = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(340.0))
+                    .max_h(px(520.0))
+                    .p_4()
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(heading),
+                            )
+                            .child(
+                                Button::new("preset-ovr-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Esc")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preset_override_target = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Queue preset (clear override) row
+                    .child({
+                        let is_sel = current_override.is_none()
+                            && matches!(target, PresetOverrideTarget::Item(_));
+                        div()
+                            .id("preset-ovr-queue-default")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(design::radius::MD)
+                            .bg(if is_sel {
+                                design::chip::BLUE.bg
+                            } else {
+                                design::surface::SUBSURFACE
+                            })
+                            .border(design::HAIRLINE)
+                            .border_color(if is_sel {
+                                design::ring::SELECTED
+                            } else {
+                                design::ring::SUBTLE
+                            })
+                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_preset_override(target, None, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .text_xs()
+                                            .text_color(rgb(0x60a5fa))
+                                            .child(if is_sel { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child("Use Queue Preset"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(queue_preset_name),
+                            )
+                    })
+                    .child(design::divider_h())
+                    .child(
+                        div()
+                            .id("preset-ovr-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(ExportPreset::ALL.iter().copied().enumerate().map(
+                                |(idx, preset)| {
+                                    let is_override = current_override == Some(preset);
+                                    let is_queue = preset == queue_preset;
+                                    let name = preset.resolved_display_name(opts);
+                                    div()
+                                        .id(SharedString::from(format!("preset-ovr-row-{idx}")))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(design::radius::SM)
+                                        .bg(if is_override {
+                                            design::chip::BLUE.bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.apply_preset_override(target, Some(preset), cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .w(px(14.0))
+                                                        .text_xs()
+                                                        .text_color(rgb(0x60a5fa))
+                                                        .child(if is_override { "✓" } else { "" }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(fg)
+                                                        .truncate()
+                                                        .child(name),
+                                                ),
+                                        )
+                                        .when(is_queue, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded(design::radius::PILL)
+                                                    .bg(design::chip::NEUTRAL.bg)
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("Queue"),
+                                            )
+                                        })
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    /// SwiftUI `DCPMetadataView.swift`: per-item DCP CPL/PKL metadata modal sheet.
+    fn render_dcp_metadata_sheet(
+        &self,
+        item_id: QueueItemId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let item_name = self
+            .find_item(item_id)
+            .map(|i| i.file_name())
+            .unwrap_or_else(|| "Clip".to_string());
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.save_dcp_metadata_sheet(item_id, cx);
+                    this.active_sheet = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(620.0))
+                    .p_5()
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("DCP Metadata"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(item_name),
+                                    ),
+                            )
+                            .child(
+                                Button::new("dcp-meta-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Done")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_dcp_metadata_sheet(item_id, cx);
+                                        this.active_sheet = None;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("Content Title"))
+                            .child(Input::new(&self.pkg_title_input).small()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(muted).child("Content Kind"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(DcpContentKind::ALL.iter().copied().enumerate().map(
+                                        |(i, kind)| {
+                                            let active = self.dcp_draft_kind == kind;
+                                            let btn = Button::new(("dcp-kind", i))
+                                                .xsmall()
+                                                .label(kind.display_name());
+                                            let btn = if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dcp_draft_kind = kind;
+                                                cx.notify();
+                                            }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Rating (e.g. PG-13)"))
+                                    .child(Input::new(&self.pkg_rating_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Audio Language (RFC 5646)"))
+                                    .child(Input::new(&self.pkg_lang_input).small()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("Annotation"))
+                            .child(Input::new(&self.pkg_annotation_input).small()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("These fields are embedded in the DCP's Composition Playlist (CPL) and Packing List (PKL)."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("dcp-meta-reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Reset to Defaults")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(it) = this.find_item_mut(item_id) {
+                                            it.dcp_metadata = None;
+                                        }
+                                        this.open_dcp_metadata_sheet(item_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dcp-meta-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save DCP Metadata")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_dcp_metadata_sheet(item_id, cx);
+                                        this.active_sheet = None;
+                                        this.status_notice = Some("Saved DCP package metadata.".into());
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// SwiftUI `IMFMetadataView.swift`: per-item IMF CPL/PKL metadata modal sheet.
+    fn render_imf_metadata_sheet(
+        &self,
+        item_id: QueueItemId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let item_name = self
+            .find_item(item_id)
+            .map(|i| i.file_name())
+            .unwrap_or_else(|| "Clip".to_string());
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.save_imf_metadata_sheet(item_id, cx);
+                    this.active_sheet = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(600.0))
+                    .p_5()
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("IMF Metadata"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(item_name),
+                                    ),
+                            )
+                            .child(
+                                Button::new("imf-meta-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Done")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_imf_metadata_sheet(item_id, cx);
+                                        this.active_sheet = None;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("Content Title"))
+                            .child(Input::new(&self.pkg_title_input).small()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(muted).child("Content Kind"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(ImfContentKind::ALL.iter().copied().enumerate().map(
+                                        |(i, kind)| {
+                                            let active = self.imf_draft_kind == kind;
+                                            let btn = Button::new(("imf-kind", i))
+                                                .xsmall()
+                                                .label(kind.display_name());
+                                            let btn = if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.imf_draft_kind = kind;
+                                                cx.notify();
+                                            }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(200.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Audio Language (RFC 5646)"))
+                                    .child(Input::new(&self.pkg_lang_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Annotation"))
+                                    .child(Input::new(&self.pkg_annotation_input).small()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("These fields are embedded in the SMPTE ST 2067-3 Composition Playlist (CPL) and Packing List (PKL)."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("imf-meta-reset")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Reset to Defaults")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(it) = this.find_item_mut(item_id) {
+                                            it.imf_metadata = None;
+                                        }
+                                        this.open_imf_metadata_sheet(item_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("imf-meta-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save IMF Metadata")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_imf_metadata_sheet(item_id, cx);
+                                        this.active_sheet = None;
+                                        this.status_notice = Some("Saved IMF package metadata.".into());
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// SwiftUI `URLInputOverlay.swift`: fast keyboard-driven URL downloader modal (`Ctrl/Cmd+U`).
+    fn render_url_input_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let recent: Vec<(String, String)> = self
+            .download_view
+            .read(cx)
+            .recent_history_entries()
+            .iter()
+            .take(6)
+            .map(|e| {
+                let title = if e.title.trim().is_empty() {
+                    e.url.clone()
+                } else {
+                    e.title.clone()
+                };
+                (e.url.clone(), title)
+            })
+            .collect();
+        let active_dl = self.download_view.read(cx).active_count();
+        let has_tool = self.binaries.yt_dlp.is_some() || self.binaries.yt_dlp_rs.is_some();
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.show_url_overlay = false;
+                    this.url_overlay_error = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(640.0))
+                    .p_5()
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon(AmcIcon::DownloadCircle, 18.0, rgb(0x2dd4bf)))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("Quick Download URL"),
+                                    )
+                                    .when(active_dl > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded(design::radius::PILL)
+                                                .bg(design::chip::CYAN.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::chip::CYAN.border)
+                                                .text_xs()
+                                                .text_color(design::chip::CYAN.fg)
+                                                .child(format!("{active_dl} active")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("url-ov-open-full")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Full Downloader →")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let draft = this
+                                                    .url_overlay_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if !draft.is_empty() {
+                                                    this.download_view.update(cx, |dv, cx| {
+                                                        dv.prefill_url(draft, window, cx);
+                                                    });
+                                                }
+                                                this.show_url_overlay = false;
+                                                this.active_page = ActivePage::Downloads;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("url-ov-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Esc")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.show_url_overlay = false;
+                                                this.url_overlay_error = None;
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.url_overlay_input).small()))
+                            .child(
+                                Button::new("url-ov-paste")
+                                    .outline()
+                                    .small()
+                                    .label("Paste")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(clip) = cx.read_from_clipboard()
+                                            && let Some(text) = clip.text()
+                                        {
+                                            let trimmed = text.trim().to_string();
+                                            if !trimmed.is_empty() {
+                                                this.url_overlay_input.update(cx, |inp, cx| {
+                                                    inp.set_value(trimmed, window, cx);
+                                                });
+                                                this.url_overlay_error = None;
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    // Options row: Audio Only · Record from Start · Clip Section · Auto-Enqueue
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child({
+                                let on = self.url_overlay_audio_only;
+                                let btn = Button::new("url-ov-audio")
+                                    .xsmall()
+                                    .label("Audio Only");
+                                let btn = if on { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_audio_only = !this.url_overlay_audio_only;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.url_overlay_live_from_start;
+                                let btn = Button::new("url-ov-live")
+                                    .xsmall()
+                                    .label("Record from Start");
+                                let btn = if on { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_live_from_start =
+                                        !this.url_overlay_live_from_start;
+                                    if this.url_overlay_live_from_start {
+                                        this.url_overlay_clip_enabled = false;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.url_overlay_clip_enabled
+                                    && !self.url_overlay_live_from_start;
+                                let btn = Button::new("url-ov-clip")
+                                    .xsmall()
+                                    .disabled(self.url_overlay_live_from_start)
+                                    .label("Clip Section");
+                                let btn = if on { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_clip_enabled = !this.url_overlay_clip_enabled;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.url_overlay_auto_enqueue;
+                                let btn = Button::new("url-ov-autoq")
+                                    .xsmall()
+                                    .label(if on {
+                                        "Auto-Add to Queue: On"
+                                    } else {
+                                        "Auto-Add to Queue: Off"
+                                    });
+                                let btn = if on { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_auto_enqueue = !this.url_overlay_auto_enqueue;
+                                    cx.notify();
+                                }))
+                            }),
+                    )
+                    // Optional Clip Section start/end inputs
+                    .when(
+                        self.url_overlay_clip_enabled && !self.url_overlay_live_from_start,
+                        |el| {
+                            el.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded(design::radius::MD)
+                                    .bg(design::surface::WELL)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(muted).child("Section:"))
+                                    .child(
+                                        div()
+                                            .w(px(140.0))
+                                            .child(Input::new(&self.url_overlay_clip_start).xsmall()),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child("→"))
+                                    .child(
+                                        div()
+                                            .w(px(140.0))
+                                            .child(Input::new(&self.url_overlay_clip_end).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("MM:SS or HH:MM:SS"),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(!has_tool, |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(design::radius::SM)
+                                .bg(design::banner::WARNING.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::banner::WARNING.border)
+                                .text_xs()
+                                .text_color(design::banner::WARNING.fg)
+                                .child("Neither yt-dlp nor yt-dlp-rs was detected on PATH. Configure binary paths in Settings → Tools."),
+                        )
+                    })
+                    .when_some(self.url_overlay_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(design::radius::SM)
+                                .bg(design::banner::DANGER.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::banner::DANGER.border)
+                                .text_xs()
+                                .text_color(design::banner::DANGER.fg)
+                                .child(err),
+                        )
+                    })
+                    // Recent download history quick-pick list
+                    .when(!recent.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .child("Recent URLs (click or press ↑/↓)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .children(recent.into_iter().enumerate().map(
+                                            |(idx, (url, title))| {
+                                                let url_click = url.clone();
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "url-ov-hist-{idx}"
+                                                    )))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(design::radius::SM)
+                                                    .bg(design::surface::SUBSURFACE)
+                                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.url_overlay_input.update(
+                                                                cx,
+                                                                |inp, cx| {
+                                                                    inp.set_value(
+                                                                        url_click.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.url_overlay_error = None;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(fg)
+                                                            .truncate()
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .max_w(px(220.0))
+                                                            .truncate()
+                                                            .child(url),
+                                                    )
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Enter Download · ↑/↓ History · Esc Close"),
+                            )
+                            .child(
+                                Button::new("url-ov-submit")
+                                    .primary()
+                                    .small()
+                                    .disabled(!has_tool)
+                                    .label("Download")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_url_overlay(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// SwiftUI `WatchFolderPendingView.swift`: popover listing watch-folder files currently copying or settling.
+    fn render_watch_pending_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let watch_root = self.settings.watch_folder_path.as_deref();
+        let pending = self
+            .watch_scanner
+            .lock()
+            .map(|g| g.pending_details())
+            .unwrap_or_default();
+        let now = now_utc_secs();
+
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_watch_pending_popover = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(50.0))
+                    .left(px(16.0))
+                    .w(px(400.0))
+                    .max_h(px(380.0))
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::popover())
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px_3p5()
+                            .py_2p5()
+                            .border_b(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child("Waiting in Watch Folder"),
+                            )
+                            .child(
+                                Button::new("wf-pending-open-drawer")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Watch Controls")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_watch_pending_popover = false;
+                                        this.show_watch_drawer = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(if pending.is_empty() {
+                        div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("All files have been imported.")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("wf-pending-list")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(pending.into_iter().enumerate().map(|(i, file)| {
+                                let rel = file.relative_display(watch_root);
+                                let status_text = if file.is_growing {
+                                    "Copying…".to_string()
+                                } else {
+                                    let elapsed = now.saturating_sub(file.last_changed_utc);
+                                    let remaining = 3u64.saturating_sub(elapsed);
+                                    if remaining > 0 {
+                                        format!("Unchanged, importing in ~{remaining}s")
+                                    } else {
+                                        "Importing shortly".to_string()
+                                    }
+                                };
+                                let icon_color = if file.is_growing {
+                                    rgb(0x60a5fa)
+                                } else {
+                                    rgb(0xfbbf24)
+                                };
+                                div()
+                                    .id(SharedString::from(format!("wf-pend-row-{i}")))
+                                    .px_3p5()
+                                    .py_2()
+                                    .when(i > 0, |el| {
+                                        el.border_t(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .gap_2p5()
+                                    .child(
+                                        div().pt(px(2.0)).child(icon(
+                                            if file.is_growing {
+                                                AmcIcon::DownloadCircle
+                                            } else {
+                                                AmcIcon::Clock
+                                            },
+                                            14.0,
+                                            icon_color,
+                                        )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(rel),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!(
+                                                        "{status_text} · {}",
+                                                        format_bytes(file.size_bytes)
+                                                    )),
+                                            ),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
+            )
+    }
 }
 
 impl Render for ConverterAppView {
@@ -10089,6 +11755,11 @@ impl Render for ConverterAppView {
                 .filter(|g| g.effective_status() == ConversionStatus::Done)
                 .count();
 
+        let watch_pending_count = self
+            .watch_scanner
+            .lock()
+            .map(|g| g.pending_files().len())
+            .unwrap_or(0);
         let entity = cx.entity().clone();
         let group_cards: Vec<AnyElement> = self
             .groups
@@ -10099,6 +11770,7 @@ impl Render for ConverterAppView {
             })
             .map(|group| {
                 let e_sel = entity.clone();
+                let e_enc_grp = entity.clone();
                 let e_exp = entity.clone();
                 let e_con = entity.clone();
                 let e_seq = entity.clone();
@@ -10123,6 +11795,11 @@ impl Render for ConverterAppView {
                     on_select: Box::new(move |gid, window, cx| {
                         e_sel.update(cx, |this, cx| {
                             this.select_group(gid, window, cx);
+                        });
+                    }),
+                    on_encode_group: Box::new(move |gid, _, cx| {
+                        e_enc_grp.update(cx, |this, cx| {
+                            this.start_single_group_conversion(gid, cx);
                         });
                     }),
                     on_toggle_expand: Box::new(move |gid, _, cx| {
@@ -10439,6 +12116,7 @@ impl Render for ConverterAppView {
                     group,
                     &self.thumbnails,
                     self.selected_group_id == Some(group.id),
+                    self.is_converting,
                     &grp_out_dir,
                     self.selected_preset,
                     &self.settings.preset_options,
@@ -10459,6 +12137,9 @@ impl Render for ConverterAppView {
             })
             .map(|item| {
                 let e_select = entity.clone();
+                let e_encode_item = entity.clone();
+                let e_preset_ovr = entity.clone();
+                let e_pkg_meta = entity.clone();
                 let e_preview = entity.clone();
                 let e_audio = entity.clone();
                 let e_inspector = entity.clone();
@@ -10481,6 +12162,24 @@ impl Render for ConverterAppView {
                     on_select: Box::new(move |id, modifiers, window, cx| {
                         e_select.update(cx, |this, cx| {
                             this.handle_card_select(id, modifiers, window, cx);
+                        });
+                    }),
+                    on_encode_item: Box::new(move |id, _, cx| {
+                        e_encode_item.update(cx, |this, cx| {
+                            this.start_single_item_conversion(id, cx);
+                        });
+                    }),
+                    on_preset_override: Box::new(move |id, _, cx| {
+                        e_preset_ovr.update(cx, |this, cx| {
+                            this.show_tools_menu = false;
+                            this.show_preset_drawer = false;
+                            this.preset_override_target = Some(PresetOverrideTarget::Item(id));
+                            cx.notify();
+                        });
+                    }),
+                    on_package_metadata: Box::new(move |id, window, cx| {
+                        e_pkg_meta.update(cx, |this, cx| {
+                            this.open_package_metadata_for_item(id, window, cx);
                         });
                     }),
                     on_preview: Box::new(move |id, window, cx| {
@@ -10657,6 +12356,7 @@ impl Render for ConverterAppView {
                     self.thumbnails.get(&item.id).cloned(),
                     self.selected_item_id == Some(item.id),
                     is_multi_sel,
+                    self.is_converting,
                     inline_editor,
                     &item_out_dir,
                     self.selected_preset,
@@ -10906,6 +12606,51 @@ impl Render for ConverterAppView {
                                         .text_color(design::chip::BLUE.fg)
                                         .child(format!("{overall:.0}%")),
                                 )
+                            })
+                            .when(watch_pending_count > 0, |el| {
+                                let tip = if watch_pending_count == 1 {
+                                    "1 watch-folder file is waiting to finish copying"
+                                } else {
+                                    "Watch-folder files are waiting to finish copying"
+                                };
+                                el.child(
+                                    div()
+                                        .id("watch-pending-pill")
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(design::radius::PILL)
+                                        .bg(design::chip::AMBER.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(if self.show_watch_pending_popover {
+                                            design::ring::SELECTED
+                                        } else {
+                                            design::chip::AMBER.border
+                                        })
+                                        .hover(|s| s.bg(design::c_rgba(0xf59e0b38)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_tools_menu = false;
+                                            this.show_preset_drawer = false;
+                                            this.show_watch_pending_popover =
+                                                !this.show_watch_pending_popover;
+                                            cx.notify();
+                                        }))
+                                        .tooltip(design::tooltip(tip))
+                                        .child(icon(AmcIcon::Clock, 12.0, rgb(0xfbbf24)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(design::chip::AMBER.fg)
+                                                .child(format!("{watch_pending_count} Waiting")),
+                                        ),
+                                )
                             }),
                     )
                     // Right: Grouped Icon Toolbar Capsules matching SwiftUI (SCR-20261210-qckc / qdko)
@@ -11028,18 +12773,23 @@ impl Render for ConverterAppView {
                                         capsule_btn(
                                             "downloads-toggle",
                                             active_page == ActivePage::Downloads
+                                                || self.show_url_overlay
                                                 || active_downloads > 0,
                                         )
-                                        .tooltip(design::tooltip("Web video downloader (yt-dlp)"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .tooltip(design::tooltip(
+                                            "Quick download URL overlay (Ctrl/Cmd+U)",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.show_tools_menu = false;
-                                            this.active_page =
-                                                if this.active_page == ActivePage::Downloads {
-                                                    ActivePage::Queue
-                                                } else {
-                                                    ActivePage::Downloads
-                                                };
-                                            cx.notify();
+                                            if this.active_page == ActivePage::Downloads {
+                                                this.active_page = ActivePage::Queue;
+                                                cx.notify();
+                                            } else if this.show_url_overlay {
+                                                this.show_url_overlay = false;
+                                                cx.notify();
+                                            } else {
+                                                this.open_url_overlay(window, cx);
+                                            }
                                         }))
                                         .child(icon(
                                             AmcIcon::DownloadCircle,
@@ -11601,6 +13351,20 @@ impl Render for ConverterAppView {
                                                             )),
                                                     )
                                                     .child(
+                                                        Button::new("batch-preset-sel")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .disabled(self.is_converting)
+                                                            .label("Set Preset…")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.preset_override_target =
+                                                                        Some(PresetOverrideTarget::BatchSelected);
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
                                                         Button::new("batch-mute-sel")
                                                             .outline()
                                                             .xsmall()
@@ -11859,6 +13623,17 @@ impl Render for ConverterAppView {
                 ActiveSheet::Preview(id) => el.child(self.render_preview_sheet(id, cx)),
                 ActiveSheet::AudioRouting(id) => el.child(self.render_audio_routing_sheet(id, cx)),
                 ActiveSheet::Inspector => el.child(self.render_inspector_sheet(cx)),
+                ActiveSheet::DcpMetadata(id) => el.child(self.render_dcp_metadata_sheet(id, cx)),
+                ActiveSheet::ImfMetadata(id) => el.child(self.render_imf_metadata_sheet(id, cx)),
+            })
+            .when_some(self.preset_override_target, |el, target| {
+                el.child(self.render_preset_override_popover(target, cx))
+            })
+            .when(self.show_watch_pending_popover, |el| {
+                el.child(self.render_watch_pending_popover(cx))
+            })
+            .when(self.show_url_overlay, |el| {
+                el.child(self.render_url_input_overlay(cx))
             })
             .when(self.show_preset_quick_select, |el| {
                 el.child(self.render_preset_quick_select_overlay(cx))

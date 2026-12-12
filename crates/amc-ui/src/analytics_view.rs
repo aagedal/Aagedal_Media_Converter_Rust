@@ -39,6 +39,10 @@ pub enum AnalyticsEvent {
         item_id: QueueItemId,
         config: LoudnessConfig,
     },
+    SeekPreview {
+        item_id: QueueItemId,
+        time_secs: f64,
+    },
     Close,
 }
 
@@ -70,6 +74,7 @@ pub struct AnalyticsView {
     audio_peak_result: Option<AudioPeakReport>,
     audio_phase_result: Option<AudioPhaseReport>,
     video_events_result: Option<VideoEventReport>,
+    video_event_filter: Option<VideoEventKind>,
 
     // Execution state
     is_running: bool,
@@ -127,6 +132,7 @@ impl AnalyticsView {
             audio_peak_result: None,
             audio_phase_result: None,
             video_events_result: None,
+            video_event_filter: None,
             is_running: false,
             running_label: String::new(),
             cancel_flag: None,
@@ -1363,29 +1369,75 @@ impl Render for AnalyticsView {
                                             .child("No silence intervals detected above the configured minimum duration."),
                                     )
                                 } else {
+                                    let active_dur = self
+                                        .selected_item_id
+                                        .and_then(|id| self.items.iter().find(|i| i.id == id))
+                                        .and_then(|i| i.duration)
+                                        .filter(|&d| d > 0.1)
+                                        .or_else(|| {
+                                            intervals
+                                                .iter()
+                                                .filter_map(|s| s.end.or(Some(s.start + 1.0)))
+                                                .fold(None, |acc: Option<f64>, v| {
+                                                    Some(acc.map_or(v, |a| a.max(v)))
+                                                })
+                                        })
+                                        .unwrap_or(1.0);
+                                    let sel_for_sil = self.selected_item_id;
                                     el.child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap_1()
+                                            .gap_1p5()
+                                            // Visual silence timeline bar (green = audio, amber = silence)
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(18.0))
+                                                    .rounded(design::radius::SM)
+                                                    .overflow_hidden()
+                                                    .bg(rgba(0x22c55e33))
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::SUBTLE)
+                                                    .children(intervals.iter().map(|seg| {
+                                                        let start_frac = (seg.start / active_dur)
+                                                            .clamp(0.0, 1.0)
+                                                            as f32;
+                                                        let end_s = seg.end.unwrap_or(active_dur);
+                                                        let width_frac = ((end_s - seg.start)
+                                                            .max(0.0)
+                                                            / active_dur)
+                                                            .clamp(0.008, 1.0 - start_frac as f64)
+                                                            as f32;
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .left(relative(start_frac))
+                                                            .w(relative(width_frac))
+                                                            .bg(rgba(0xf59e0bcc))
+                                                    })),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme_muted)
                                                     .child(if intervals.len() > 16 {
                                                         format!(
-                                                            "Found {} silent intervals (showing first 16):",
+                                                            "Found {} silent intervals (showing first 16 · click to jump in Preview):",
                                                             intervals.len()
                                                         )
                                                     } else {
                                                         format!(
-                                                            "Found {} silent interval(s):",
+                                                            "Found {} silent interval(s) (click to jump in Preview):",
                                                             intervals.len()
                                                         )
                                                     }),
                                             )
                                             .children(intervals.iter().enumerate().take(16).map(
                                                 |(idx, seg)| {
+                                                    let start_t = seg.start;
                                                     let end_lbl = seg
                                                         .end
                                                         .map(format_duration)
@@ -1395,12 +1447,35 @@ impl Render for AnalyticsView {
                                                         .map(|d| format!("{d:.2}s"))
                                                         .unwrap_or_else(|| "to end".to_string());
                                                     div()
+                                                        .id(SharedString::from(format!(
+                                                            "an-sil-row-{idx}"
+                                                        )))
                                                         .px_3()
                                                         .py(px(5.0))
                                                         .rounded(design::radius::SM)
                                                         .bg(design::surface::SUBSURFACE)
                                                         .border(design::HAIRLINE)
                                                         .border_color(design::ring::SUBTLE)
+                                                        .when(sel_for_sil.is_some(), |d| {
+                                                            d.hover(|s| {
+                                                                s.bg(design::surface::CAPSULE_HOVER)
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    if let Some(item_id) =
+                                                                        sel_for_sil
+                                                                    {
+                                                                        cx.emit(
+                                                                            AnalyticsEvent::SeekPreview {
+                                                                                item_id,
+                                                                                time_secs: start_t,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ))
+                                                        })
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
@@ -1878,6 +1953,7 @@ impl Render for AnalyticsView {
                                             ),
                                     )
                                     .when_some(self.audio_peak_result.clone(), |el, p| {
+                                        let peak_bars = downsample_audio_peak_bars(&p, 64);
                                         el.child(
                                             div()
                                                 .flex()
@@ -1910,6 +1986,38 @@ impl Render for AnalyticsView {
                                                     cx,
                                                 )),
                                         )
+                                        .when(!peak_bars.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(64.0))
+                                                    .px_2()
+                                                    .py_1p5()
+                                                    .rounded(design::radius::SM)
+                                                    .bg(design::surface::WELL)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::SUBTLE)
+                                                    .flex()
+                                                    .items_end()
+                                                    .gap(px(2.0))
+                                                    .children(peak_bars.into_iter().map(
+                                                        |(frac, clipped, hot)| {
+                                                            let bar_col = if clipped {
+                                                                rgb(0xef4444)
+                                                            } else if hot {
+                                                                rgb(0xf59e0b)
+                                                            } else {
+                                                                rgb(0x22c55e)
+                                                            };
+                                                            div()
+                                                                .flex_1()
+                                                                .h(relative(frac))
+                                                                .rounded(px(1.5))
+                                                                .bg(bar_col)
+                                                        },
+                                                    )),
+                                            )
+                                        })
                                     }),
                             )
                             .child(
@@ -1949,6 +2057,8 @@ impl Render for AnalyticsView {
                                     )
                                     .when_some(self.audio_phase_result.clone(), |el, ph| {
                                         let bad = ph.out_of_phase_percent > 1.0;
+                                        let phase_bars = downsample_phase_bars(&ph.samples, 64);
+                                        let sel_for_phase = self.selected_item_id;
                                         el.child(
                                             div()
                                                 .flex()
@@ -1969,36 +2079,136 @@ impl Render for AnalyticsView {
                                                     cx,
                                                 )),
                                         )
+                                        // Bipolar stereo phase correlation timeline (-1.0 to +1.0)
+                                        .when(!phase_bars.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(64.0))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(design::radius::SM)
+                                                    .bg(design::surface::WELL)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::SUBTLE)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.0))
+                                                    // Center zero-phase line
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .top(relative(0.5))
+                                                            .h(px(1.0))
+                                                            .bg(design::ring::DEFAULT),
+                                                    )
+                                                    .children(phase_bars.into_iter().map(|val| {
+                                                        let mag = (val.abs() as f32).clamp(0.08, 1.0);
+                                                        if val >= 0.0 {
+                                                            div()
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .flex()
+                                                                        .items_end()
+                                                                        .child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .h(relative(mag))
+                                                                                .rounded(px(1.0))
+                                                                                .bg(rgb(0x22c55e)),
+                                                                        ),
+                                                                )
+                                                                .child(div().flex_1())
+                                                        } else {
+                                                            div()
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(div().flex_1())
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .flex()
+                                                                        .items_start()
+                                                                        .child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .h(relative(mag))
+                                                                                .rounded(px(1.0))
+                                                                                .bg(rgb(0xef4444)),
+                                                                        ),
+                                                                )
+                                                        }
+                                                    })),
+                                            )
+                                        })
                                         .when(!ph.out_of_phase_intervals.is_empty(), |col| {
-                                            let shown: Vec<String> = ph
+                                            let shown: Vec<(f64, String)> = ph
                                                 .out_of_phase_intervals
                                                 .iter()
                                                 .take(12)
                                                 .map(|iv| {
-                                                    format!(
-                                                        "{} – {} (min {:+.2})",
-                                                        format_duration(iv.start_secs),
-                                                        format_duration(iv.end_secs),
-                                                        iv.min_phase
+                                                    (
+                                                        iv.start_secs,
+                                                        format!(
+                                                            "{} – {} (min {:+.2})",
+                                                            format_duration(iv.start_secs),
+                                                            format_duration(iv.end_secs),
+                                                            iv.min_phase
+                                                        ),
                                                     )
                                                 })
                                                 .collect();
                                             col.child(
                                                 div()
-                                                    .mt_2()
+                                                    .mt_1()
                                                     .flex()
                                                     .flex_wrap()
                                                     .gap_1()
-                                                    .children(shown.into_iter().map(|s| {
-                                                        div()
-                                                            .px_2()
-                                                            .py(px(2.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(rgba(0xdc262622))
-                                                            .text_xs()
-                                                            .text_color(rgb(0xfca5a5))
-                                                            .child(s)
-                                                    })),
+                                                    .children(shown.into_iter().enumerate().map(
+                                                        |(idx, (start_t, s))| {
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "an-phase-iv-{idx}"
+                                                                )))
+                                                                .px_2()
+                                                                .py(px(2.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(0xdc262622))
+                                                                .when(sel_for_phase.is_some(), |d| {
+                                                                    d.hover(|st| {
+                                                                        st.bg(rgba(0xdc262644))
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        move |_, _, _, cx| {
+                                                                            if let Some(item_id) =
+                                                                                sel_for_phase
+                                                                            {
+                                                                                cx.emit(
+                                                                                    AnalyticsEvent::SeekPreview {
+                                                                                        item_id,
+                                                                                        time_secs: start_t,
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(rgb(0xfca5a5))
+                                                                .child(s)
+                                                        },
+                                                    )),
                                             )
                                         })
                                     }),
@@ -2144,6 +2354,29 @@ impl Render for AnalyticsView {
                                     ),
                             )
                             .when_some(self.video_events_result.clone(), |el, ev| {
+                                let sel_for_ev = self.selected_item_id;
+                                let ev_dur = self
+                                    .selected_item_id
+                                    .and_then(|id| self.items.iter().find(|i| i.id == id))
+                                    .and_then(|i| i.duration)
+                                    .filter(|&d| d > 0.1)
+                                    .or_else(|| {
+                                        ev.events
+                                            .iter()
+                                            .map(|e| e.end_secs.unwrap_or(e.start_secs + 0.5))
+                                            .fold(None, |acc: Option<f64>, v| {
+                                                Some(acc.map_or(v, |a| a.max(v)))
+                                            })
+                                    })
+                                    .unwrap_or(1.0);
+                                let filtered_events: Vec<_> = ev
+                                    .events
+                                    .iter()
+                                    .filter(|e| {
+                                        self.video_event_filter.is_none_or(|f| e.kind == f)
+                                    })
+                                    .cloned()
+                                    .collect();
                                 el.child(
                                     div()
                                         .flex()
@@ -2171,39 +2404,283 @@ impl Render for AnalyticsView {
                                             cx,
                                         )),
                                 )
-                                .when(!ev.events.is_empty(), |el2| {
+                                // Filter tabs for event kinds
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children(
+                                            [
+                                                (None, format!("All ({})", ev.events.len())),
+                                                (
+                                                    Some(VideoEventKind::BlackFrame),
+                                                    format!(
+                                                        "Black ({})",
+                                                        ev.count_kind(VideoEventKind::BlackFrame)
+                                                    ),
+                                                ),
+                                                (
+                                                    Some(VideoEventKind::FreezeFrame),
+                                                    format!(
+                                                        "Freeze ({})",
+                                                        ev.count_kind(VideoEventKind::FreezeFrame)
+                                                    ),
+                                                ),
+                                                (
+                                                    Some(VideoEventKind::SceneCut),
+                                                    format!(
+                                                        "Scene Cuts ({})",
+                                                        ev.count_kind(VideoEventKind::SceneCut)
+                                                    ),
+                                                ),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (flt, lbl))| {
+                                                let active = self.video_event_filter == flt;
+                                                let btn = Button::new(("an-ev-flt", i))
+                                                    .xsmall()
+                                                    .label(lbl);
+                                                let btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.video_event_filter = flt;
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        ),
+                                )
+                                // Color-coded video event timeline bar
+                                .when(!filtered_events.is_empty(), |el2| {
                                     el2.child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(px(18.0))
+                                            .rounded(design::radius::SM)
+                                            .overflow_hidden()
+                                            .bg(design::surface::WELL)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                            .children(filtered_events.iter().take(200).map(|e| {
+                                                let left_f =
+                                                    (e.start_secs / ev_dur).clamp(0.0, 0.995) as f32;
+                                                let w_f = e
+                                                    .end_secs
+                                                    .map(|end| {
+                                                        ((end - e.start_secs).max(0.0) / ev_dur)
+                                                            .clamp(0.006, 1.0 - left_f as f64)
+                                                            as f32
+                                                    })
+                                                    .unwrap_or(0.006);
+                                                let col = match e.kind {
+                                                    VideoEventKind::BlackFrame => rgb(0xef4444),
+                                                    VideoEventKind::FreezeFrame => rgb(0xf59e0b),
+                                                    VideoEventKind::SceneCut => rgb(0x60a5fa),
+                                                };
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left(relative(left_f))
+                                                    .w(relative(w_f))
+                                                    .bg(col)
+                                            })),
+                                    )
+                                    .child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .gap_1()
-                                            .children(ev.events.iter().take(25).map(|e| {
-                                                let span = e
-                                                    .end_secs
-                                                    .map(|end| {
-                                                        format!(
-                                                            "{} → {} ({:.2}s)",
-                                                            format_duration(e.start_secs),
-                                                            format_duration(end),
-                                                            e.duration_secs()
+                                            .children(filtered_events.iter().enumerate().take(25).map(
+                                                |(idx, e)| {
+                                                    let start_t = e.start_secs;
+                                                    let span = e
+                                                        .end_secs
+                                                        .map(|end| {
+                                                            format!(
+                                                                "{} → {} ({:.2}s)",
+                                                                format_duration(e.start_secs),
+                                                                format_duration(end),
+                                                                e.duration_secs()
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            format_duration(e.start_secs)
+                                                        });
+                                                    let tag_col = match e.kind {
+                                                        VideoEventKind::BlackFrame => rgb(0xf87171),
+                                                        VideoEventKind::FreezeFrame => rgb(0xfbbf24),
+                                                        VideoEventKind::SceneCut => rgb(0x60a5fa),
+                                                    };
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "an-ev-row-{idx}"
+                                                        )))
+                                                        .px_2p5()
+                                                        .py(px(4.0))
+                                                        .rounded(design::radius::SM)
+                                                        .bg(design::surface::SUBSURFACE)
+                                                        .border(design::HAIRLINE)
+                                                        .border_color(design::ring::SUBTLE)
+                                                        .when(sel_for_ev.is_some(), |d| {
+                                                            d.hover(|s| {
+                                                                s.bg(design::surface::CAPSULE_HOVER)
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    if let Some(item_id) =
+                                                                        sel_for_ev
+                                                                    {
+                                                                        cx.emit(
+                                                                            AnalyticsEvent::SeekPreview {
+                                                                                item_id,
+                                                                                time_secs: start_t,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ))
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_xs()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(tag_col)
+                                                                        .child(format!(
+                                                                            "[{}]",
+                                                                            e.kind.label()
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(theme_muted)
+                                                                        .child(span),
+                                                                ),
                                                         )
-                                                    })
-                                                    .unwrap_or_else(|| {
-                                                        format_duration(e.start_secs)
-                                                    });
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme_muted)
-                                                    .child(format!(
-                                                        "[{}] {}",
-                                                        e.kind.label(),
-                                                        span
-                                                    ))
-                                            })),
+                                                        .when(sel_for_ev.is_some(), |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_color(rgb(0x93c5fd))
+                                                                    .child("Preview →"),
+                                                            )
+                                                        })
+                                                },
+                                            )),
                                     )
                                 })
                             }),
                     ),
             )
+    }
+}
+
+/// Downsamples windowed audio peak samples into `(height_fraction_0_to_1, is_clipped, is_hot)` bars
+/// on a `-60 dBFS .. 0 dBFS` meter scale, preserving the loudest peak per bucket.
+fn downsample_audio_peak_bars(report: &AudioPeakReport, max_bars: usize) -> Vec<(f32, bool, bool)> {
+    if report.samples.is_empty() || max_bars == 0 {
+        return Vec::new();
+    }
+    let count = report.samples.len().min(max_bars);
+    let step = report.samples.len() as f64 / count as f64;
+    (0..count)
+        .map(|i| {
+            let start = (i as f64 * step).floor() as usize;
+            let end = (((i + 1) as f64 * step).ceil() as usize)
+                .max(start + 1)
+                .min(report.samples.len());
+            let max_peak = report.samples[start..end]
+                .iter()
+                .map(|s| s.peak_dbfs)
+                .fold(-96.0_f64, f64::max);
+            let frac = (((max_peak + 60.0) / 60.0).clamp(0.05, 1.0)) as f32;
+            let clipped = max_peak >= report.clip_threshold_dbfs;
+            let hot = !clipped && max_peak >= -6.0;
+            (frac, clipped, hot)
+        })
+        .collect()
+}
+
+/// Downsamples stereo phase samples into `<= max_bars` values in `-1.0..=1.0`, preserving local minima
+/// so out-of-phase dips remain clearly visible.
+fn downsample_phase_bars(samples: &[(f64, f64)], max_bars: usize) -> Vec<f64> {
+    if samples.is_empty() || max_bars == 0 {
+        return Vec::new();
+    }
+    let count = samples.len().min(max_bars);
+    let step = samples.len() as f64 / count as f64;
+    (0..count)
+        .map(|i| {
+            let start = (i as f64 * step).floor() as usize;
+            let end = (((i + 1) as f64 * step).ceil() as usize)
+                .max(start + 1)
+                .min(samples.len());
+            samples[start..end]
+                .iter()
+                .map(|&(_, p)| p)
+                .fold(1.0_f64, f64::min)
+                .clamp(-1.0, 1.0)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amc_core::AudioPeakSample;
+
+    #[::core::prelude::v1::test]
+    fn downsamples_peak_and_phase_bars_preserving_extremes() {
+        let report = AudioPeakReport {
+            max_peak_dbfs: -0.1,
+            mean_rms_dbfs: -18.0,
+            clipped_windows: 1,
+            clip_threshold_dbfs: -0.5,
+            samples: vec![
+                AudioPeakSample {
+                    time_secs: 0.0,
+                    peak_dbfs: -40.0,
+                    rms_dbfs: -45.0,
+                },
+                AudioPeakSample {
+                    time_secs: 1.0,
+                    peak_dbfs: -0.1,
+                    rms_dbfs: -10.0,
+                },
+                AudioPeakSample {
+                    time_secs: 2.0,
+                    peak_dbfs: -3.0,
+                    rms_dbfs: -12.0,
+                },
+                AudioPeakSample {
+                    time_secs: 3.0,
+                    peak_dbfs: -24.0,
+                    rms_dbfs: -30.0,
+                },
+            ],
+        };
+        let bars = downsample_audio_peak_bars(&report, 2);
+        assert_eq!(bars.len(), 2);
+        assert!(bars[0].1, "first bucket must preserve clipped peak");
+        assert!(bars[1].2, "second bucket must preserve hot -3 dBFS peak");
+
+        let phase = downsample_phase_bars(&[(0.0, 0.9), (0.5, -0.75), (1.0, 0.8), (1.5, 0.6)], 2);
+        assert_eq!(phase.len(), 2);
+        assert!((phase[0] - (-0.75)).abs() < 1e-6);
+        assert!((phase[1] - 0.6).abs() < 1e-6);
     }
 }

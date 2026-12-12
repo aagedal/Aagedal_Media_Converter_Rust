@@ -39,6 +39,26 @@ pub struct PendingWatchFile {
     pub size_bytes: u64,
     pub is_growing: bool,
     pub first_seen_utc: u64,
+    pub last_changed_utc: u64,
+}
+
+impl PendingWatchFile {
+    /// Display path relative to the watch folder root (or filename fallback).
+    pub fn relative_display(&self, watch_root: Option<&Path>) -> String {
+        if let Some(root) = watch_root
+            && let Ok(rel) = self.path.strip_prefix(root)
+        {
+            let s = rel.to_string_lossy();
+            if !s.is_empty() {
+                return s.into_owned();
+            }
+        }
+        self.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
 }
 
 /// Configuration passed into each `WatchFolderScanner::poll_with_options` tick.
@@ -108,7 +128,7 @@ fn normalize_key(path: &Path) -> PathBuf {
 pub struct WatchFolderScanner {
     ledger: HashMap<PathBuf, LedgerEntry>,
     ledger_path: Option<PathBuf>,
-    pending: HashMap<PathBuf, (FileFingerprint, bool, u64)>,
+    pending: HashMap<PathBuf, (FileFingerprint, bool, u64, u64)>,
 }
 
 impl Default for WatchFolderScanner {
@@ -245,16 +265,17 @@ impl WatchFolderScanner {
         files
     }
 
-    /// Returns detailed status of each pending/settling file for the Watch Folder drawer.
+    /// Returns detailed status of each pending/settling file for the Watch Folder drawer & popover.
     pub fn pending_details(&self) -> Vec<PendingWatchFile> {
         let mut items: Vec<PendingWatchFile> = self
             .pending
             .iter()
-            .map(|(path, (fp, is_growing, first_seen))| PendingWatchFile {
+            .map(|(path, (fp, is_growing, first_seen, last_changed))| PendingWatchFile {
                 path: path.clone(),
                 size_bytes: fp.size,
                 is_growing: *is_growing,
                 first_seen_utc: *first_seen,
+                last_changed_utc: *last_changed,
             })
             .collect();
         items.sort_by(|a, b| a.path.cmp(&b.path));
@@ -326,7 +347,7 @@ impl WatchFolderScanner {
 
             seen_this_poll.insert(path.clone());
             match self.pending.get(&path).copied() {
-                Some((prev_fp, _, _)) if prev_fp == fp => {
+                Some((prev_fp, _, _, _)) if prev_fp == fp => {
                     self.pending.remove(&path);
                     self.ledger.insert(
                         key,
@@ -341,12 +362,12 @@ impl WatchFolderScanner {
                     ledger_dirty = true;
                     ready.push(path);
                 }
-                Some((_, _, first_seen)) => {
+                Some((_, _, first_seen, _)) => {
                     // Size or mtime still changing -> mark as actively copying/growing
-                    self.pending.insert(path, (fp, true, first_seen));
+                    self.pending.insert(path, (fp, true, first_seen, now));
                 }
                 None => {
-                    self.pending.insert(path, (fp, false, now));
+                    self.pending.insert(path, (fp, false, now, now));
                 }
             }
         }

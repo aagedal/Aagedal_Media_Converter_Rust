@@ -253,6 +253,10 @@ pub struct AudioPhaseReport {
     pub sample_count: usize,
     pub out_of_phase_intervals: Vec<AudioPhaseInterval>,
     pub out_of_phase_percent: f64,
+    /// Downsampled `(time_secs, phase)` timeline points (`<= 240`, preserving local minima)
+    /// for visual phase correlation charts.
+    #[serde(default)]
+    pub samples: Vec<(f64, f64)>,
 }
 
 /// Parses `aphasemeter=video=0,ametadata=print:file=-` output lines into a phase correlation report.
@@ -317,6 +321,26 @@ pub fn parse_audio_phase_output(output: &str, warn_threshold: f64) -> Option<Aud
         intervals.push(iv);
     }
 
+    let max_chart_points = 240usize;
+    let samples = if points.len() <= max_chart_points {
+        points.clone()
+    } else {
+        let bucket_size = points.len().div_ceil(max_chart_points);
+        points
+            .chunks(bucket_size)
+            .map(|chunk| {
+                // Preserve the worst (minimum) phase value in each bucket so out-of-phase dips stay visible.
+                let mut worst = chunk[0];
+                for &pt in &chunk[1..] {
+                    if pt.1 < worst.1 {
+                        worst = pt;
+                    }
+                }
+                worst
+            })
+            .collect()
+    };
+
     Some(AudioPhaseReport {
         average_phase: sum / points.len() as f64,
         min_phase: min_p,
@@ -324,6 +348,7 @@ pub fn parse_audio_phase_output(output: &str, warn_threshold: f64) -> Option<Aud
         sample_count: points.len(),
         out_of_phase_intervals: intervals,
         out_of_phase_percent: (bad_count as f64 / points.len() as f64) * 100.0,
+        samples,
     })
 }
 
