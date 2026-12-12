@@ -56,6 +56,7 @@ pub struct HistoryView {
     search_input: Entity<InputState>,
     dcp_report: Option<DcpValidationReport>,
     dcp_verify_hashes: bool,
+    dcp_show_info: bool,
     imf_summary: Option<ImfPackageSummary>,
     cinema_busy: bool,
     confirm_clear_history: bool,
@@ -89,6 +90,7 @@ impl HistoryView {
             search_input,
             dcp_report: None,
             dcp_verify_hashes: true,
+            dcp_show_info: true,
             imf_summary: None,
             cinema_busy: false,
             confirm_clear_history: false,
@@ -148,11 +150,44 @@ impl HistoryView {
         handle.detach();
     }
 
+    fn validate_dcp_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.cinema_busy {
+            return;
+        }
+        let target_dir = if dir.is_file() {
+            dir.parent().map(PathBuf::from).unwrap_or(dir)
+        } else {
+            dir
+        };
+        let verify_hashes = self.dcp_verify_hashes;
+        self.cinema_busy = true;
+        self.notice = Some(format!(
+            "Validating DCP package ({})…",
+            target_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("folder")
+        ));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { validate_dcp_directory(&target_dir, verify_hashes) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.cinema_busy = false;
+                view.notice = Some(report.summary_line());
+                view.dcp_report = Some(report);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn pick_and_validate_dcp(&mut self, cx: &mut Context<Self>) {
         if self.cinema_busy {
             return;
         }
-        let verify_hashes = self.dcp_verify_hashes;
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -164,19 +199,7 @@ impl HistoryView {
                 .await;
             let Some(dir) = picked else { return };
             let _ = this.update(cx, |view, cx| {
-                view.cinema_busy = true;
-                view.notice = Some("Validating DCP package…".into());
-                cx.notify();
-            });
-            let report = cx
-                .background_executor()
-                .spawn(async move { validate_dcp_directory(&dir, verify_hashes) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.cinema_busy = false;
-                view.notice = Some(report.summary_line());
-                view.dcp_report = Some(report);
-                cx.notify();
+                view.validate_dcp_dir(dir, cx);
             });
         })
         .detach();
@@ -806,7 +829,7 @@ impl HistoryView {
             .flex()
             .flex_col()
             .gap_4()
-            // DCP Validator Card
+            // DCP Validator Card (supports folder picker + drag-and-drop of DCP folder or ASSETMAP/CPL)
             .child(
                 div()
                     .p_4()
@@ -815,6 +838,11 @@ impl HistoryView {
                     .border(design::HAIRLINE)
                     .border_color(design::ring::DEFAULT)
                     .shadow(design::shadow::card())
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        if let Some(first) = paths.paths().first().cloned() {
+                            this.validate_dcp_dir(first, cx);
+                        }
+                    }))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -837,7 +865,7 @@ impl HistoryView {
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .child("Verifies VOLINDEX, ASSETMAP, PKL, CPL cross-references, file sizes, and SHA-1 digests natively."),
+                                            .child("Drop a DCP folder / ASSETMAP here or browse to verify VOLINDEX, ASSETMAP, PKL, CPL, sizes & SHA-1 digests."),
                                     ),
                             )
                             .child(
@@ -860,6 +888,20 @@ impl HistoryView {
                                             })),
                                     )
                                     .child(
+                                        Button::new("dcp-info-toggle")
+                                            .label(if self.dcp_show_info {
+                                                "Info: Shown"
+                                            } else {
+                                                "Info: Hidden"
+                                            })
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dcp_show_info = !this.dcp_show_info;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("dcp-validate-btn")
                                             .label("Validate DCP Folder…")
                                             .small()
@@ -874,6 +916,11 @@ impl HistoryView {
                     .when_some(self.dcp_report.clone(), |el, report| {
                         let valid = report.is_valid();
                         let text_export = report.to_plain_text();
+                        let text_copy = text_export.clone();
+                        let report_dir = report.directory.clone();
+                        let show_info = self.dcp_show_info;
+                        let mut sorted_issues = report.issues.clone();
+                        sorted_issues.sort_by_key(|i| i.severity);
                         el.child(
                             div()
                                 .p_3()
@@ -890,6 +937,7 @@ impl HistoryView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap_2()
                                         .child(
                                             div()
                                                 .text_xs()
@@ -906,22 +954,76 @@ impl HistoryView {
                                                 )),
                                         )
                                         .child(
-                                            Button::new("dcp-export-report")
-                                                .label("Save Report")
-                                                .xsmall()
-                                                .ghost()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.export_named_file(
-                                                        "dcp_validation_report.txt".into(),
-                                                        text_export.clone(),
-                                                        cx,
-                                                    );
-                                                })),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("dcp-revalidate")
+                                                        .label("Validate Again")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(self.cinema_busy)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.validate_dcp_dir(
+                                                                    report_dir.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dcp-copy-report")
+                                                        .label("Copy Report")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        text_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                this.notice = Some(
+                                                                    "Copied DCP validation report to clipboard."
+                                                                        .into(),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dcp-export-report")
+                                                        .label("Save Report")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.export_named_file(
+                                                                    "dcp_validation_report.txt"
+                                                                        .into(),
+                                                                    text_export.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 )
                                 .children(report.compositions.iter().map(|c| {
+                                    let pic = c
+                                        .picture_size
+                                        .as_deref()
+                                        .map(|s| format!(" · {s}"))
+                                        .unwrap_or_default();
+                                    let ch = c
+                                        .sound_channels
+                                        .map(|n| format!(" · {n}ch PCM"))
+                                        .unwrap_or_default();
+                                    let enc = if c.encrypted { " · [ENCRYPTED]" } else { "" };
                                     div().text_xs().text_color(rgb(0x93c5fd)).child(format!(
-                                        "CPL: {} [{}, {}] · {} reel(s), {} frames @ {}",
+                                        "CPL: {} [{}, {}] · {} reel(s), {} frames @ {}{pic}{ch}{enc}",
                                         c.title,
                                         c.standard,
                                         c.content_kind,
@@ -930,23 +1032,37 @@ impl HistoryView {
                                         c.edit_rate
                                     ))
                                 }))
-                                .children(report.issues.iter().map(|iss| {
-                                    let col = match iss.severity {
-                                        DcpValidationSeverity::Error => rgb(0xf87171),
-                                        DcpValidationSeverity::Warning => rgb(0xfbbf24),
-                                        DcpValidationSeverity::Bv21 => rgb(0x60a5fa),
-                                        DcpValidationSeverity::Info => rgb(0x4ade80),
-                                    };
-                                    div()
-                                        .text_xs()
-                                        .text_color(col)
-                                        .child(format!(
-                                            "[{}] {}: {}",
-                                            iss.severity.label(),
-                                            iss.code,
-                                            iss.message
-                                        ))
-                                })),
+                                .children(
+                                    sorted_issues
+                                        .into_iter()
+                                        .filter(move |iss| {
+                                            show_info
+                                                || iss.severity != DcpValidationSeverity::Info
+                                        })
+                                        .map(|iss| {
+                                            let col = match iss.severity {
+                                                DcpValidationSeverity::Error => rgb(0xf87171),
+                                                DcpValidationSeverity::Warning => rgb(0xfbbf24),
+                                                DcpValidationSeverity::Bv21 => rgb(0x60a5fa),
+                                                DcpValidationSeverity::Info => rgb(0x4ade80),
+                                            };
+                                            let file_tag = iss
+                                                .file
+                                                .as_deref()
+                                                .map(|f| format!(" ({f})"))
+                                                .unwrap_or_default();
+                                            div()
+                                                .text_xs()
+                                                .text_color(col)
+                                                .child(format!(
+                                                    "[{}] {}: {}{}",
+                                                    iss.severity.label(),
+                                                    iss.code,
+                                                    iss.message,
+                                                    file_tag
+                                                ))
+                                        }),
+                                ),
                         )
                     }),
             )

@@ -62,6 +62,10 @@ pub struct DcpCompositionSummary {
     pub duration_frames: u64,
     pub edit_rate: String,
     pub encrypted: bool,
+    #[serde(default)]
+    pub picture_size: Option<String>,
+    #[serde(default)]
+    pub sound_channels: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +408,8 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
         let encrypted = cpl_xml.contains("<KeyId>");
 
         let mut total_frames = 0u64;
+        let mut picture_size: Option<String> = None;
+        let mut sound_channels: Option<u32> = None;
         for reel in &reels {
             // Check MainPicture or first Duration in each reel
             if let Some(dur) = extract_tag_text(reel, "Duration")
@@ -428,6 +434,20 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
                         {
+                            if let Ok(info) = inspect_mxf_essence(asset_path) {
+                                if tag == "MainPicture"
+                                    && picture_size.is_none()
+                                    && let (Some(w), Some(h)) = (info.stored_width, info.stored_height)
+                                {
+                                    picture_size = Some(format!("{w}x{h}"));
+                                }
+                                if tag == "MainSound"
+                                    && sound_channels.is_none()
+                                    && let Some(ch) = info.channel_count
+                                {
+                                    sound_channels = Some(ch);
+                                }
+                            }
                             validate_mxf_track_essence(tag, asset_path, &mut report.issues);
                         }
                     }
@@ -461,6 +481,8 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
             duration_frames: total_frames,
             edit_rate,
             encrypted,
+            picture_size,
+            sound_channels,
         });
     }
 

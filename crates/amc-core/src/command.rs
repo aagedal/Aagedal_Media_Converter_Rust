@@ -1,12 +1,14 @@
-use crate::adjustments::MediaAdjustments;
-use crate::audio_routing::AudioRoutingConfig;
+use crate::adjustments::{MediaAdjustments, ReplacementAudioMode};
+use crate::audio_routing::{
+    AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, ChannelDownmix,
+};
 use crate::cinema::ImageSequenceImport;
 use crate::crop::CropRect;
 use crate::filename::{
     DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings, render_filename_stem_full,
 };
 use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
-use crate::metadata_edit::MetadataEdits;
+use crate::metadata_edit::{MetadataEdits, TimecodeMode};
 use crate::mxf_broadcast::StreamCopyEndCut;
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
@@ -332,8 +334,28 @@ impl FfmpegCommandBuilder {
 
         // Speed changes invalidate subtitle & chapter timestamps (Swift 4.8).
         let soft_mux_sub = subtitle.filter(|s| {
-            s.mode == SubtitleMode::SoftMux && preset_supports_soft_subtitles && !has_speed_change
+            s.mode == SubtitleMode::SoftMux
+                && !s.is_embedded()
+                && preset_supports_soft_subtitles
+                && !has_speed_change
         });
+        let replacement_audio = adjustments
+            .and_then(|a| {
+                a.replacement_audio_path
+                    .as_deref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| (p, a.replacement_audio_mode))
+            })
+            .filter(|_| {
+                !matches!(
+                    preset,
+                    ExportPreset::StreamCopy
+                        | ExportPreset::VideoLoop
+                        | ExportPreset::AnimatedStill
+                        | ExportPreset::WaveformVideo
+                        | ExportPreset::ImageSequence
+                )
+            });
 
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
@@ -385,6 +407,8 @@ impl FfmpegCommandBuilder {
         }
 
         // Optional external subtitle input for SoftMux
+        let mut next_input_idx: usize = 1;
+        let mut soft_mux_input_idx: Option<usize> = None;
         if let Some(sub) = soft_mux_sub {
             if let Some(start) = trim.start {
                 args.push("-ss".into());
@@ -392,6 +416,16 @@ impl FfmpegCommandBuilder {
             }
             args.push("-i".into());
             args.push(sub.path.to_string_lossy().into_owned());
+            soft_mux_input_idx = Some(next_input_idx);
+            next_input_idx += 1;
+        }
+
+        // Optional external replacement audio input
+        let mut replacement_audio_input: Option<(usize, ReplacementAudioMode)> = None;
+        if let Some((rep_path, rep_mode)) = replacement_audio {
+            args.push("-i".into());
+            args.push(rep_path.to_string_lossy().into_owned());
+            replacement_audio_input = Some((next_input_idx, rep_mode));
         }
 
         // Duration limit when end trim is set (with optional B-frame-safe Stream Copy cut)
@@ -444,7 +478,7 @@ impl FfmpegCommandBuilder {
         if preset.supports_video_filters()
             && let Some(sub) = subtitle.filter(|s| s.mode == SubtitleMode::BurnIn)
         {
-            let burn = sub.ffmpeg_burn_filter();
+            let burn = sub.ffmpeg_burn_filter_for_input(Some(input));
             if let Some(start) = trim.start
                 && start > 0.0005
             {
@@ -474,7 +508,9 @@ impl FfmpegCommandBuilder {
         }
 
         // Map soft-mux subtitle stream if attached
-        if let Some(sub) = soft_mux_sub {
+        if let Some(sub) = soft_mux_sub
+            && let Some(sub_in) = soft_mux_input_idx
+        {
             let ext = output
                 .extension()
                 .and_then(|e| e.to_str())
@@ -482,7 +518,7 @@ impl FfmpegCommandBuilder {
             let sub_codec = SubtitleAttachment::soft_codec_for_extension(ext);
             args.extend([
                 "-map".into(),
-                "1:0".into(),
+                format!("{sub_in}:0"),
                 "-c:s".into(),
                 sub_codec.into(),
                 "-metadata:s:s:0".into(),
@@ -490,8 +526,41 @@ impl FfmpegCommandBuilder {
             ]);
         }
 
-        // Apply custom audio track routing if configured
-        if let Some(routing) = audio_routing
+        // Apply external replacement / mixed audio if configured
+        if let Some((rep_in, rep_mode)) = replacement_audio_input {
+            // Remove default `-map 0:a?` / `-map 0:a`
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "-map"
+                    && i + 1 < args.len()
+                    && (args[i + 1] == "0:a?" || args[i + 1] == "0:a")
+                {
+                    args.drain(i..=i + 1);
+                    continue;
+                }
+                i += 1;
+            }
+            Self::promote_audio_copy_to_aac(&mut args, options);
+            match rep_mode {
+                ReplacementAudioMode::Replace => {
+                    args.extend(["-map".into(), format!("{rep_in}:a:0")]);
+                    if !args.iter().any(|a| a == "-shortest") {
+                        args.push("-shortest".into());
+                    }
+                }
+                ReplacementAudioMode::Mix => {
+                    let graph = format!(
+                        "[0:a:0][{rep_in}:a:0]amix=inputs=2:duration=first:normalize=0[amc_aout]"
+                    );
+                    args.extend([
+                        "-filter_complex".into(),
+                        graph,
+                        "-map".into(),
+                        "[amc_aout]".into(),
+                    ]);
+                }
+            }
+        } else if let Some(routing) = audio_routing
             && routing.is_custom()
             && !matches!(
                 preset,
@@ -549,6 +618,16 @@ impl FfmpegCommandBuilder {
         }
         if let Some(edits) = metadata_edits {
             edits.append_ffmpeg_args(&mut args);
+            if edits.effective_timecode_mode() == TimecodeMode::Disable {
+                let ext = output
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "mov" | "mp4" | "m4v") {
+                    args.extend(["-write_tmcd".into(), "0".into()]);
+                }
+            }
         }
         if let Some(comment) = extras
             .comment
@@ -674,7 +753,7 @@ impl FfmpegCommandBuilder {
             args.extend(["-map".into(), "0:v?".into()]);
         }
 
-        if routing.mute_all || enabled.is_empty() {
+        if routing.mute_all || (enabled.is_empty() && routing.channel_operation.is_none()) {
             // AudioOnly already emits `-vn`; adding `-an` would leave zero output streams.
             if preset == ExportPreset::AudioOnly {
                 return;
@@ -698,6 +777,98 @@ impl FfmpegCommandBuilder {
             return;
         }
 
+        if let Some(op) = &routing.channel_operation {
+            let passthrough = preset == ExportPreset::StreamCopy;
+            if passthrough {
+                Self::promote_audio_copy_to_aac(args, options);
+            }
+            match op {
+                AudioChannelOperation::MergeToStereo(indices) if indices.len() >= 2 => {
+                    let inputs: String = indices.iter().map(|i| format!("[0:a:{i}]")).collect();
+                    let pan = if indices.len() == 2 {
+                        "pan=stereo|c0<c0+c2|c1<c1+c3"
+                    } else {
+                        "pan=stereo|c0<c0|c1<c1"
+                    };
+                    let graph = format!("{inputs}amerge=inputs={},{pan}[amc_aout]", indices.len());
+                    args.extend([
+                        "-filter_complex".into(),
+                        graph,
+                        "-map".into(),
+                        "[amc_aout]".into(),
+                    ]);
+                    if passthrough {
+                        args.extend(["-c:a:0".into(), "aac".into(), "-b:a:0".into(), "256k".into()]);
+                    }
+                    return;
+                }
+                AudioChannelOperation::SplitToMono {
+                    stream_index,
+                    layout,
+                } => {
+                    let eff_layout = if layout.trim().is_empty() {
+                        "stereo"
+                    } else {
+                        layout.trim()
+                    };
+                    let graph = format!(
+                        "[0:a:{stream_index}]channelsplit=channel_layout={eff_layout}[splitL][splitR];[splitL]aformat=channel_layouts=mono[L];[splitR]aformat=channel_layouts=mono[R]"
+                    );
+                    args.extend([
+                        "-filter_complex".into(),
+                        graph,
+                        "-map".into(),
+                        "[L]".into(),
+                        "-map".into(),
+                        "[R]".into(),
+                    ]);
+                    if passthrough {
+                        args.extend([
+                            "-c:a:0".into(),
+                            "aac".into(),
+                            "-b:a:0".into(),
+                            "256k".into(),
+                            "-c:a:1".into(),
+                            "aac".into(),
+                            "-b:a:1".into(),
+                            "256k".into(),
+                        ]);
+                    }
+                    return;
+                }
+                AudioChannelOperation::SwapChannels(stream_index) => {
+                    let graph = format!("[0:a:{stream_index}]pan=stereo|c0=c1|c1=c0[amc_aout]");
+                    args.extend([
+                        "-filter_complex".into(),
+                        graph,
+                        "-map".into(),
+                        "[amc_aout]".into(),
+                    ]);
+                    if passthrough {
+                        args.extend(["-c:a:0".into(), "aac".into(), "-b:a:0".into(), "256k".into()]);
+                    }
+                    return;
+                }
+                AudioChannelOperation::ExtractChannel {
+                    stream_index,
+                    channel_index,
+                } => {
+                    let graph = format!("[0:a:{stream_index}]pan=mono|c0=c{channel_index}[amc_aout]");
+                    args.extend([
+                        "-filter_complex".into(),
+                        graph,
+                        "-map".into(),
+                        "[amc_aout]".into(),
+                    ]);
+                    if passthrough {
+                        args.extend(["-c:a:0".into(), "aac".into(), "-b:a:0".into(), "256k".into()]);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if routing.mixdown_to_stereo && enabled.len() >= 2 && preset != ExportPreset::StreamCopy {
             Self::promote_audio_copy_to_aac(args, options);
             let inputs: String = enabled
@@ -713,16 +884,50 @@ impl FfmpegCommandBuilder {
         }
 
         let mut needs_audio_reencode = false;
+        let passthrough_default = preset == ExportPreset::StreamCopy;
         for (out_idx, track) in enabled.iter().enumerate() {
             args.extend([
                 "-map".into(),
                 format!("0:a:{}", track.source_audio_index),
             ]);
-            if preset != ExportPreset::StreamCopy
-                && let Some(ch) = track.downmix.channel_count()
-            {
+            let is_downmixed = track.downmix != ChannelDownmix::Original;
+            if let Some(ch) = track.downmix.channel_count() {
                 needs_audio_reencode = true;
                 args.extend([format!("-ac:a:{out_idx}"), ch.to_string()]);
+            }
+            match track.encoding {
+                AudioTrackEncoding::Preset => {
+                    if passthrough_default && is_downmixed {
+                        args.extend([
+                            format!("-c:a:{out_idx}"),
+                            "aac".into(),
+                            format!("-b:a:{out_idx}"),
+                            "256k".into(),
+                        ]);
+                    }
+                }
+                AudioTrackEncoding::Copy => {
+                    if !is_downmixed {
+                        args.extend([format!("-c:a:{out_idx}"), "copy".into()]);
+                    } else if passthrough_default {
+                        args.extend([
+                            format!("-c:a:{out_idx}"),
+                            "aac".into(),
+                            format!("-b:a:{out_idx}"),
+                            "256k".into(),
+                        ]);
+                    }
+                }
+                enc => {
+                    if let Some(kbps) = enc.aac_bitrate_kbps() {
+                        args.extend([
+                            format!("-c:a:{out_idx}"),
+                            "aac".into(),
+                            format!("-b:a:{out_idx}"),
+                            format!("{kbps}k"),
+                        ]);
+                    }
+                }
             }
             if let Some(title) = track.custom_title.as_deref().filter(|t| !t.trim().is_empty()) {
                 args.extend([
@@ -731,7 +936,7 @@ impl FfmpegCommandBuilder {
                 ]);
             }
         }
-        if needs_audio_reencode {
+        if needs_audio_reencode && !passthrough_default {
             Self::promote_audio_copy_to_aac(args, options);
         }
     }
@@ -2086,9 +2291,12 @@ mod tests {
                 enabled: true,
                 downmix: ChannelDownmix::Stereo,
                 custom_title: None,
+                encoding: AudioTrackEncoding::Preset,
+                mca_override: crate::audio_routing::AudioTrackMcaOverride::Auto,
             }],
             mixdown_to_stereo: false,
             mute_all: false,
+            channel_operation: None,
         };
         let cmd = FfmpegCommandBuilder::build_with_extras(
             Path::new("/tmp/in.mkv"),
@@ -2395,5 +2603,158 @@ mod tests {
             crate::preset::parse_preset_name("hevc", &imported.preset_options),
             Some(ExportPreset::H265)
         );
+    }
+
+    #[test]
+    fn builds_channel_ops_replacement_audio_embedded_burn_and_disabled_tc() {
+        // 1. Audio channel operation: MergeToStereo + SwapChannels + SplitToMono
+        let mut routing = AudioRoutingConfig {
+            channel_operation: Some(AudioChannelOperation::MergeToStereo(vec![0, 1])),
+            ..Default::default()
+        };
+        let cmd_merge = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        let fc = cmd_merge
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-filter_complex")
+            .map(|w| w[1].as_str())
+            .unwrap();
+        assert!(fc.contains("amerge=inputs=2"));
+
+        routing.channel_operation = Some(AudioChannelOperation::SplitToMono {
+            stream_index: 0,
+            layout: "stereo".into(),
+        });
+        let cmd_split = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mov"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(cmd_split.args.windows(2).any(|w| w[0] == "-map" && w[1] == "[L]"));
+        assert!(cmd_split.args.windows(2).any(|w| w[0] == "-map" && w[1] == "[R]"));
+
+        // 2. External replacement audio (Replace and Mix modes)
+        let adj_replace = MediaAdjustments {
+            replacement_audio_path: Some(PathBuf::from("/tmp/vo.wav")),
+            replacement_audio_mode: ReplacementAudioMode::Replace,
+            ..Default::default()
+        };
+        let cmd_rep = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                adjustments: Some(&adj_replace),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(cmd_rep.args.windows(2).any(|w| w[0] == "-i" && w[1] == "/tmp/vo.wav"));
+        assert!(cmd_rep.args.windows(2).any(|w| w[0] == "-map" && w[1] == "1:a:0"));
+        assert!(cmd_rep.args.contains(&"-shortest".to_string()));
+
+        let adj_mix = MediaAdjustments {
+            replacement_audio_path: Some(PathBuf::from("/tmp/music.wav")),
+            replacement_audio_mode: ReplacementAudioMode::Mix,
+            ..Default::default()
+        };
+        let cmd_mix = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                adjustments: Some(&adj_mix),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(cmd_mix
+            .args
+            .iter()
+            .any(|a| a.contains("[0:a:0][1:a:0]amix=inputs=2")));
+
+        // 3. Embedded subtitle burn-in with top position & background box + disabled timecode
+        let mut sub = SubtitleAttachment::from_embedded_stream(1, Some("eng"));
+        sub.burn_style.background_box = true;
+        sub.burn_style.position = crate::subtitles::SubtitleBurnPosition::Top;
+        sub.burn_style.font_size = 30;
+        let edits = MetadataEdits {
+            timecode_mode: TimecodeMode::Disable,
+            ..Default::default()
+        };
+        let cmd_sub = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/tmp/source.mkv"),
+            Path::new("/tmp/out.mov"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                subtitle: Some(&sub),
+                metadata_edits: Some(&edits),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        let vf = cmd_sub
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-vf")
+            .map(|w| w[1].as_str())
+            .unwrap();
+        assert!(vf.contains(":si=1:"));
+        assert!(vf.contains("Alignment=8"));
+        assert!(vf.contains("BorderStyle=3"));
+        assert!(cmd_sub.args.windows(2).any(|w| w[0] == "-write_tmcd" && w[1] == "0"));
+
+        // 4. SpecialCharRemovalMode (Loose keeps Unicode, Strict strips non-ASCII) & CommentDateFormat
+        let loose = crate::filename::FileNameProcessingSettings {
+            special_char_mode: crate::filename::SpecialCharRemovalMode::Loose,
+            ..Default::default()
+        };
+        assert_eq!(loose.sanitize_source_stem("Café! #1"), "Café 1");
+        let strict = crate::filename::FileNameProcessingSettings {
+            special_char_mode: crate::filename::SpecialCharRemovalMode::Strict,
+            ..Default::default()
+        };
+        assert_eq!(strict.sanitize_source_stem("Café! #1"), "Caf 1");
+
+        let cs = crate::settings::CommentSettings {
+            date_format: crate::settings::CommentDateFormat::DdMmmYyyy,
+            ..Default::default()
+        };
+        let formatted = cs.format_comment(Some("Master"), true, "2026-12-12").unwrap();
+        assert!(formatted.contains("12 Dec 2026"));
     }
 }

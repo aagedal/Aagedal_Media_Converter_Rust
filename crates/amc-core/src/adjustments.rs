@@ -1,4 +1,34 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// How an external replacement audio track is combined with the source clip
+/// (ported from Swift `MediaAdjustmentsView.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReplacementAudioMode {
+    /// Replace source audio completely with the external audio file.
+    #[default]
+    Replace,
+    /// Mix source audio and the external audio file together via `amix`.
+    Mix,
+}
+
+impl ReplacementAudioMode {
+    pub const ALL: &'static [Self] = &[Self::Replace, Self::Mix];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Replace => "Replace Audio",
+            Self::Mix => "Mix with Original",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Replace => "Replace",
+            Self::Mix => "Mix",
+        }
+    }
+}
 
 /// Rotation applied during video re-encoding (mirrors Swift `MediaAdjustments.Rotation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -80,6 +110,12 @@ pub struct MediaAdjustments {
     /// Audio delay/advance offset in milliseconds (`-5000..=5000`).
     #[serde(default)]
     pub audio_offset_ms: i32,
+    /// Optional external audio/movie file used to replace or mix with the clip's audio.
+    #[serde(default)]
+    pub replacement_audio_path: Option<PathBuf>,
+    /// Whether `replacement_audio_path` replaces original audio or mixes with it.
+    #[serde(default)]
+    pub replacement_audio_mode: ReplacementAudioMode,
 }
 
 fn default_speed() -> f64 {
@@ -100,6 +136,8 @@ impl Default for MediaAdjustments {
             audio_fade_out: 0.0,
             audio_gain_db: 0.0,
             audio_offset_ms: 0,
+            replacement_audio_path: None,
+            replacement_audio_mode: ReplacementAudioMode::Replace,
         }
     }
 }
@@ -141,12 +179,19 @@ impl MediaAdjustments {
             || self.video_fade_out > 0.001
     }
 
+    pub fn has_replacement_audio(&self) -> bool {
+        self.replacement_audio_path
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+    }
+
     pub fn has_audio_adjustments(&self) -> bool {
         self.has_speed_change()
             || self.audio_fade_in > 0.001
             || self.audio_fade_out > 0.001
             || self.audio_gain_db.abs() > 0.05
             || self.audio_offset_ms != 0
+            || self.has_replacement_audio()
     }
 
     pub fn is_active(&self) -> bool {
@@ -310,6 +355,12 @@ impl MediaAdjustments {
         if self.audio_offset_ms != 0 {
             parts.push(format!("{:+}ms", self.audio_offset_ms));
         }
+        if self.has_replacement_audio() {
+            parts.push(match self.replacement_audio_mode {
+                ReplacementAudioMode::Replace => "Ext Audio".into(),
+                ReplacementAudioMode::Mix => "Mix Audio".into(),
+            });
+        }
         if parts.is_empty() {
             None
         } else {
@@ -363,6 +414,7 @@ mod tests {
             audio_fade_out: 1.0,
             audio_gain_db: 3.5,
             audio_offset_ms: 150,
+            ..Default::default()
         };
         assert!(adj.is_active());
         assert_eq!(adj.adjusted_duration(Some(20.0)), Some(5.0));

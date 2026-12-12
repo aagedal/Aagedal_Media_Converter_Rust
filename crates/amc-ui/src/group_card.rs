@@ -5,6 +5,7 @@ use amc_core::{
     PresetOptions, QueueItemId, format_bytes, format_duration,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +16,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub type GroupAction = Box<dyn Fn(EncodingGroupId, &mut Window, &mut App)>;
+pub type GroupContextMenuAction =
+    Box<dyn Fn(EncodingGroupId, Point<Pixels>, &mut Window, &mut App)>;
 pub type GroupItemAction = Rc<dyn Fn(EncodingGroupId, QueueItemId, &mut Window, &mut App)>;
 pub type GroupMoveItemAction = Rc<dyn Fn(EncodingGroupId, usize, isize, &mut Window, &mut App)>;
 pub type GroupDropCardAction = Box<dyn Fn(EncodingGroupId, QueueItemId, &mut Window, &mut App)>;
@@ -22,7 +25,10 @@ pub type GroupDropPathsAction = Box<dyn Fn(EncodingGroupId, Vec<PathBuf>, &mut W
 
 pub struct GroupCardCallbacks {
     pub on_select: GroupAction,
+    pub on_context_menu: GroupContextMenuAction,
     pub on_encode_group: GroupAction,
+    pub on_start_inline_rename: GroupAction,
+    pub on_preset_override: GroupAction,
     pub on_toggle_expand: GroupAction,
     pub on_toggle_concat: GroupAction,
     pub on_toggle_sequential: GroupAction,
@@ -51,6 +57,7 @@ pub fn render_group_card(
     thumbnails: &HashMap<QueueItemId, Arc<RenderImage>>,
     is_selected: bool,
     is_queue_converting: bool,
+    inline_rename_input: Option<&Entity<InputState>>,
     output_dir: &Path,
     global_preset: ExportPreset,
     options: &PresetOptions,
@@ -164,8 +171,18 @@ pub fn render_group_card(
         design::shadow::card()
     };
 
+    let will_overwrite_concat =
+        group.concat_enabled && status == ConversionStatus::Waiting && expected_out.exists();
+    let group_preset_label = group
+        .effective_preset(global_preset)
+        .resolved_display_name(options);
+    let has_group_preset_override = group.preset.is_some();
+
     let on_select = callbacks.on_select;
+    let on_context_menu = callbacks.on_context_menu;
     let on_encode_group = callbacks.on_encode_group;
+    let on_start_inline_rename = callbacks.on_start_inline_rename;
+    let on_preset_override = callbacks.on_preset_override;
     let on_toggle_expand = callbacks.on_toggle_expand;
     let on_toggle_concat = callbacks.on_toggle_concat;
     let on_toggle_sequential = callbacks.on_toggle_sequential;
@@ -213,6 +230,10 @@ pub fn render_group_card(
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     on_select(gid, window, cx);
+                })
+                .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    on_context_menu(gid, ev.position, window, cx);
                 })
                 .drag_over::<DraggedQueueCard>(|style, _, _, _| {
                     style
@@ -362,14 +383,41 @@ pub fn render_group_card(
                                                 on_toggle_expand(gid, window, cx);
                                             }),
                                         )
-                                        .child(
+                                        .child(if let Some(rename_input) = inline_rename_input {
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "grp-inline-rename-{gid}"
+                                                )))
+                                                .w(px(180.0))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(|_, _, cx| cx.stop_propagation())
+                                                .child(Input::new(rename_input).xsmall())
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id(SharedString::from(format!("grp-name-{gid}")))
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.foreground)
                                                 .truncate()
-                                                .child(group.name.clone()),
-                                        )
+                                                .cursor_text()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |ev: &MouseDownEvent, window, cx| {
+                                                        if ev.click_count >= 2 && !is_busy {
+                                                            cx.stop_propagation();
+                                                            on_start_inline_rename(gid, window, cx);
+                                                        }
+                                                    },
+                                                )
+                                                .tooltip(design::tooltip(
+                                                    "Double-click to rename group",
+                                                ))
+                                                .child(group.name.clone())
+                                                .into_any_element()
+                                        })
                                         .child(
                                             div()
                                                 .text_xs()
@@ -379,9 +427,17 @@ pub fn render_group_card(
                                         .child(
                                             div()
                                                 .text_sm()
-                                                .text_color(rgb(0x93c5fd))
+                                                .text_color(if will_overwrite_concat {
+                                                    rgb(0xfbbf24)
+                                                } else {
+                                                    rgb(0x93c5fd)
+                                                })
                                                 .truncate()
-                                                .child(out_label),
+                                                .child(if will_overwrite_concat {
+                                                    format!("⚠ {out_label}")
+                                                } else {
+                                                    out_label
+                                                }),
                                         ),
                                 )
                                 .child(
@@ -389,6 +445,36 @@ pub fn render_group_card(
                                         .flex()
                                         .items_center()
                                         .gap_1()
+                                        .child({
+                                            let tint = if has_group_preset_override {
+                                                design::chip::CYAN
+                                            } else {
+                                                design::chip::NEUTRAL
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!("grp-preset-{gid}")))
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(design::radius::PILL)
+                                                .bg(tint.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(tint.border)
+                                                .hover(|s| s.border_color(design::ring::SELECTED))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(tint.fg)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_preset_override(gid, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(
+                                                    "Choose format preset for this encoding group",
+                                                ))
+                                                .child(format!("{group_preset_label} ▾"))
+                                        })
                                         .child({
                                             let tint = if group.concat_enabled {
                                                 design::chip::BLUE

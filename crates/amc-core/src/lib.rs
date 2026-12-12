@@ -38,7 +38,9 @@ pub mod upload;
 pub mod waveform_render;
 pub mod ytdlp_router;
 
-pub use adjustments::{MediaAdjustments, VideoRotation, chained_atempo_filters};
+pub use adjustments::{
+    MediaAdjustments, ReplacementAudioMode, VideoRotation, chained_atempo_filters,
+};
 pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
 pub use analytics::{
     AudioPeakReport, AudioPeakSample, AudioPhaseInterval, AudioPhaseReport, BitrateAnalysisReport,
@@ -46,7 +48,10 @@ pub use analytics::{
     parse_audio_peak_output, parse_audio_phase_output, parse_bitrate_packets_json,
     parse_video_events_stderr,
 };
-pub use audio_routing::{AudioRoutingConfig, AudioTrackRoute, ChannelDownmix};
+pub use audio_routing::{
+    AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, AudioTrackMcaOverride,
+    AudioTrackRoute, ChannelDownmix,
+};
 pub use av2::{
     Av2AudioCodec, Av2BitDepth, Av2CommandPlan, Av2Container, Av2RateControl, Av2SegmentCommand,
     Av2SegmentPlan, Av2Settings, Av2SourceGeometry, Av2TrimPlan, IvfConcatResult, IvfError,
@@ -110,8 +115,9 @@ pub use error_reasons::{
     extract_ffmpeg_error_reason, extract_wrapper_error_reason, truncate_for_display,
 };
 pub use filename::{
-    DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings, render_filename_stem,
-    render_filename_stem_full, render_filename_stem_with_comment, sanitize_output_stem,
+    DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings, SpecialCharRemovalMode,
+    render_filename_stem, render_filename_stem_full, render_filename_stem_with_comment,
+    sanitize_output_stem,
 };
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
@@ -146,8 +152,10 @@ pub use metadata::{
     format_bytes, format_duration, format_timecode, pixel_format_has_alpha,
 };
 pub use metadata_edit::{
-    MetadataEdits, MetadataSidecarFormat, render_metadata_plain_text, render_metadata_report_html,
-    render_metadata_sidecar, sidecar_path_for, validate_timecode,
+    MetadataEdits, MetadataSidecarFormat, TimecodeMode, format_frames_to_timecode,
+    is_drop_frame_rate, offset_timecode_by_seconds, parse_timecode_jump, parse_timecode_to_frames,
+    render_metadata_plain_text, render_metadata_report_html, render_metadata_sidecar,
+    sidecar_path_for, step_timecode, validate_timecode, validate_timecode_with_fps,
 };
 pub use mxf_broadcast::{
     FrameCrcPacket, McaInputStream, McaStandardSoundfield, StreamCopyEndCut,
@@ -155,9 +163,9 @@ pub use mxf_broadcast::{
     parse_framecrc_packets, renumber_mxf_mpeg2_first_gop, write_mxf_index_temporal_offsets,
 };
 pub use subtitles::{
-    SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnStyle, SubtitleMappingPlan,
-    SubtitleMode, SubtitleSrtMethod, SubtitleSrtOwnershipEntry, SubtitleSrtOwnershipLedger,
-    is_bitmap_subtitle_codec,
+    SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnPosition, SubtitleBurnStyle,
+    SubtitleMappingPlan, SubtitleMode, SubtitleSrtMethod, SubtitleSrtOwnershipEntry,
+    SubtitleSrtOwnershipLedger, is_bitmap_subtitle_codec,
 };
 pub use transcription::{
     SpeakerSegment, SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat,
@@ -188,8 +196,8 @@ pub use screenshot::{
     ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
 };
 pub use settings::{
-    AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentSettings, McpClientKind,
-    OutputDestinationSettings, OutputSubfolderMode, PackageMetadataSettings,
+    AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat, CommentSettings,
+    McpClientKind, OutputDestinationSettings, OutputSubfolderMode, PackageMetadataSettings,
     PostConversionSettings, PreviewCacheCleanupPolicy, SettingsSyncOutcome, YtDlpCookieSource,
     YtDlpQuality, atomic_write_string, default_capture_dir,
 };

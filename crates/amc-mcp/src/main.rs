@@ -1206,6 +1206,14 @@ fn parse_media_adjustments(args: &Value) -> Result<Option<MediaAdjustments>, Str
             .and_then(Value::as_i64)
             .map(|v| v.clamp(-30_000, 30_000) as i32)
             .unwrap_or(0),
+        replacement_audio_path: args
+            .get("replacement_audio_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
+        replacement_audio_mode: match args.get("replacement_audio_mode").and_then(Value::as_str) {
+            Some("mix") => amc_core::ReplacementAudioMode::Mix,
+            _ => amc_core::ReplacementAudioMode::Replace,
+        },
     };
     Ok(adj.is_active().then_some(adj))
 }
