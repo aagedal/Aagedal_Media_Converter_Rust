@@ -1,6 +1,6 @@
 use crate::capture::CaptureSettings;
 use crate::filename::{DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings};
-use crate::metadata_edit::MetadataSidecarFormat;
+use crate::metadata_edit::{MetadataSidecarFormat, TimecodeMode};
 use crate::preset::{ExportPreset, PresetOptions};
 use crate::screenshot::ScreenshotSettings;
 use crate::shortcuts::ShortcutMap;
@@ -60,6 +60,80 @@ impl YtDlpCookieSource {
     }
 }
 
+/// Date formatting styles for comment date tags (ported from Swift `CommentSettings.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CommentDateFormat {
+    #[default]
+    IsoYyyyMmDd,
+    CompactYyyyMmDd,
+    DdMmYyyySlash,
+    MmDdYyyySlash,
+    DdMmYyyyDot,
+    YyyyMmDdDot,
+    MmmDdYyyy,
+    DdMmmYyyy,
+}
+
+impl CommentDateFormat {
+    pub const ALL: &'static [Self] = &[
+        Self::IsoYyyyMmDd,
+        Self::CompactYyyyMmDd,
+        Self::DdMmYyyySlash,
+        Self::MmDdYyyySlash,
+        Self::DdMmYyyyDot,
+        Self::YyyyMmDdDot,
+        Self::MmmDdYyyy,
+        Self::DdMmmYyyy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IsoYyyyMmDd => "YYYY-MM-DD",
+            Self::CompactYyyyMmDd => "YYYYMMDD",
+            Self::DdMmYyyySlash => "DD/MM/YYYY",
+            Self::MmDdYyyySlash => "MM/DD/YYYY",
+            Self::DdMmYyyyDot => "DD.MM.YYYY",
+            Self::YyyyMmDdDot => "YYYY.MM.DD",
+            Self::MmmDdYyyy => "MMM DD, YYYY",
+            Self::DdMmmYyyy => "DD MMM YYYY",
+        }
+    }
+
+    pub fn format_ymd(self, ymd: &str) -> String {
+        let trimmed = ymd.trim();
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        if parts.len() != 3 {
+            return trimmed.to_string();
+        }
+        let (y, m, d) = (parts[0], parts[1], parts[2]);
+        let month_name = match m {
+            "01" => "Jan",
+            "02" => "Feb",
+            "03" => "Mar",
+            "04" => "Apr",
+            "05" => "May",
+            "06" => "Jun",
+            "07" => "Jul",
+            "08" => "Aug",
+            "09" => "Sep",
+            "10" => "Oct",
+            "11" => "Nov",
+            "12" => "Dec",
+            _ => m,
+        };
+        match self {
+            Self::IsoYyyyMmDd => format!("{y}-{m}-{d}"),
+            Self::CompactYyyyMmDd => format!("{y}{m}{d}"),
+            Self::DdMmYyyySlash => format!("{d}/{m}/{y}"),
+            Self::MmDdYyyySlash => format!("{m}/{d}/{y}"),
+            Self::DdMmYyyyDot => format!("{d}.{m}.{y}"),
+            Self::YyyyMmDdDot => format!("{y}.{m}.{d}"),
+            Self::MmmDdYyyy => format!("{month_name} {d}, {y}"),
+            Self::DdMmmYyyy => format!("{d} {month_name} {y}"),
+        }
+    }
+}
+
 /// Comment formatting & optional date-tag injection settings (ported from Swift `CommentSettings.swift`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentSettings {
@@ -71,6 +145,8 @@ pub struct CommentSettings {
     pub separator: String,
     #[serde(default = "default_date_tag_prefix")]
     pub date_tag_prefix: String,
+    #[serde(default)]
+    pub date_format: CommentDateFormat,
     #[serde(default)]
     pub include_date_tag_by_default: bool,
 }
@@ -90,6 +166,7 @@ impl Default for CommentSettings {
             suffix: String::new(),
             separator: default_comment_separator(),
             date_tag_prefix: default_date_tag_prefix(),
+            date_format: CommentDateFormat::default(),
             include_date_tag_by_default: false,
         }
     }
@@ -112,11 +189,12 @@ impl CommentSettings {
             parts.push(raw.to_string());
         }
         if include_date_tag && !date_ymd.trim().is_empty() {
+            let formatted_date = self.date_format.format_ymd(date_ymd);
             let dp = self.date_tag_prefix.trim();
             if dp.is_empty() {
-                parts.push(date_ymd.trim().to_string());
+                parts.push(formatted_date);
             } else {
-                parts.push(format!("{dp} {}", date_ymd.trim()));
+                parts.push(format!("{dp} {formatted_date}"));
             }
         }
         let suff = self.suffix.trim();
@@ -803,8 +881,18 @@ pub struct AppSettings {
     pub preview_cache_policy: PreviewCacheCleanupPolicy,
     #[serde(default)]
     pub package_metadata: PackageMetadataSettings,
+    /// Default start timecode mode applied to newly queued video items.
+    #[serde(default)]
+    pub default_timecode_mode: TimecodeMode,
+    /// Default manual timecode value used when `default_timecode_mode == TimecodeMode::Manual`.
+    #[serde(default = "default_manual_timecode")]
+    pub default_manual_timecode: String,
     #[serde(default)]
     pub shortcuts: ShortcutMap,
+}
+
+fn default_manual_timecode() -> String {
+    "01:00:00:00".to_string()
 }
 
 fn default_true() -> bool {
@@ -904,6 +992,8 @@ impl Default for AppSettings {
             comment_settings: CommentSettings::default(),
             preview_cache_policy: PreviewCacheCleanupPolicy::default(),
             package_metadata: PackageMetadataSettings::default(),
+            default_timecode_mode: TimecodeMode::default(),
+            default_manual_timecode: default_manual_timecode(),
             shortcuts: ShortcutMap::default(),
         }
     }

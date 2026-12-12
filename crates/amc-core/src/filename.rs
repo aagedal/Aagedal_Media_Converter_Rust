@@ -3,6 +3,37 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{name}{suffix}";
 
+/// 3-tier special character sanitization mode (ported from Swift `FileNameSettingsView.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpecialCharRemovalMode {
+    #[default]
+    Off,
+    /// Strip OS-illegal / shell-hostile symbols while keeping Unicode letters & accents.
+    Loose,
+    /// Restrict to plain ASCII alphanumerics plus `_`, `-`, `.`, and space.
+    Strict,
+}
+
+impl SpecialCharRemovalMode {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Loose, Self::Strict];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Loose => "Loose (Keep Unicode)",
+            Self::Strict => "Strict (ASCII Only)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Loose,
+            Self::Loose => Self::Strict,
+            Self::Strict => Self::Off,
+        }
+    }
+}
+
 /// Filename sanitization, preset suffix, and `{counter}` configuration
 /// (ported from Swift `FileNameSettings.swift` + `FileNameProcessor.swift`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +46,8 @@ pub struct FileNameProcessingSettings {
     pub convert_scandinavian_chars: bool,
     #[serde(default)]
     pub remove_special_chars: bool,
+    #[serde(default)]
+    pub special_char_mode: SpecialCharRemovalMode,
     #[serde(default = "default_true")]
     pub include_preset_suffix: bool,
     #[serde(default = "default_counter_padding")]
@@ -42,6 +75,7 @@ impl Default for FileNameProcessingSettings {
             replace_spaces_with_underscores: false,
             convert_scandinavian_chars: false,
             remove_special_chars: false,
+            special_char_mode: SpecialCharRemovalMode::Off,
             include_preset_suffix: true,
             counter_padding: default_counter_padding(),
             next_counter: default_next_counter(),
@@ -50,11 +84,23 @@ impl Default for FileNameProcessingSettings {
 }
 
 impl FileNameProcessingSettings {
+    /// Effective special-character removal mode (upgrades legacy `remove_special_chars = true` to `Loose`).
+    pub fn effective_special_char_mode(&self) -> SpecialCharRemovalMode {
+        if self.special_char_mode != SpecialCharRemovalMode::Off {
+            self.special_char_mode
+        } else if self.remove_special_chars {
+            SpecialCharRemovalMode::Loose
+        } else {
+            SpecialCharRemovalMode::Off
+        }
+    }
+
     /// Applies configured filename sanitization rules to a source filename stem.
     pub fn sanitize_source_stem(&self, stem: &str) -> String {
         if !self.enabled {
             return stem.to_string();
         }
+        let mode = self.effective_special_char_mode();
         let mut out = String::with_capacity(stem.len() + 8);
         for ch in stem.chars() {
             if self.convert_scandinavian_chars {
@@ -90,10 +136,18 @@ impl FileNameProcessingSettings {
                 out.push('_');
                 continue;
             }
-            if self.remove_special_chars
-                && !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' '))
-            {
-                continue;
+            match mode {
+                SpecialCharRemovalMode::Off => {}
+                SpecialCharRemovalMode::Loose => {
+                    if !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' ')) {
+                        continue;
+                    }
+                }
+                SpecialCharRemovalMode::Strict => {
+                    if !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' ')) {
+                        continue;
+                    }
+                }
             }
             out.push(ch);
         }
@@ -309,6 +363,7 @@ mod tests {
             include_preset_suffix: false,
             counter_padding: 4,
             next_counter: 7,
+            ..Default::default()
         };
         let s = render_filename_stem_full(
             "{sourceName}_{counter}_{framerate}{presetSuffix}",

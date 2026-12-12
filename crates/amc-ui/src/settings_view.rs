@@ -3,16 +3,16 @@ use crate::icons::{AmcIcon, icon};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, Av2AudioCodec, Av2BitDepth,
     Av2Container, Av2RateControl, CineFormProfile, CineFormQuality, CodecAudioFormat,
-    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DcpResolution,
-    DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat,
-    ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode,
-    OutputSubfolderMode, PackageMetadataSettings, PostConversionSettings, ProResProfile,
-    ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat,
-    SettingsSyncOutcome, ShortcutCommand, ShortcutMap, ShortcutScope, StreamCopyContainer,
-    TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadSidecarKind, Vp9BitDepth,
-    Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle, WhisperModel,
-    XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpQuality, format_bytes,
-    render_filename_stem_full,
+    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommentDateFormat, CustomPresetSlot,
+    DcpResolution, DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel,
+    ImageSequenceFormat, ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, McpClientKind,
+    MxfWrapperMode, OutputSubfolderMode, PackageMetadataSettings, PostConversionSettings,
+    ProResProfile, ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat,
+    SettingsSyncOutcome, ShortcutCommand, ShortcutMap, ShortcutScope, SpecialCharRemovalMode,
+    StreamCopyContainer, TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit,
+    UploadSidecarKind, Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution,
+    WaveformStyle, WhisperModel, XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpQuality,
+    format_bytes, render_filename_stem_full,
 };
 use amc_media::{
     CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries, ModelDiagnostic,
@@ -1383,7 +1383,6 @@ impl SettingsView {
 
         let proc_spaces = self.settings.filename_processing.replace_spaces_with_underscores;
         let proc_scandi = self.settings.filename_processing.convert_scandinavian_chars;
-        let proc_special = self.settings.filename_processing.remove_special_chars;
         let proc_suffix = self.settings.filename_processing.include_preset_suffix;
         let proc_pad = self.settings.filename_processing.counter_padding;
         let proc_next = self.settings.filename_processing.next_counter;
@@ -1451,17 +1450,24 @@ impl SettingsView {
                             }))
                         })
                         .child({
+                            let mode = self.settings.filename_processing.effective_special_char_mode();
                             let b = Button::new("s-fn-special")
                                 .xsmall()
-                                .label(if proc_special {
-                                    "Strip Special Chars: On"
-                                } else {
-                                    "Strip Special Chars: Off"
-                                });
-                            let b = if proc_special { b.primary() } else { b.ghost() };
+                                .label(format!("Special Chars: {}", mode.label()));
+                            let b = if mode != SpecialCharRemovalMode::Off {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
                             b.on_click(cx.listener(|this, _, _, cx| {
+                                let next = this
+                                    .settings
+                                    .filename_processing
+                                    .effective_special_char_mode()
+                                    .next();
+                                this.settings.filename_processing.special_char_mode = next;
                                 this.settings.filename_processing.remove_special_chars =
-                                    !this.settings.filename_processing.remove_special_chars;
+                                    next != SpecialCharRemovalMode::Off;
                                 this.commit(cx);
                             }))
                         })
@@ -2461,6 +2467,49 @@ impl SettingsView {
                                 )),
                         ),
                 )
+                .child({
+                    let active_df = self.settings.comment_settings.date_format;
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child("Date Format:"))
+                        .children(CommentDateFormat::ALL.iter().copied().map(|df| {
+                            let b = Button::new(SharedString::from(format!("s-cdf-{df:?}")))
+                                .xsmall()
+                                .label(df.label());
+                            let b = if active_df == df { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.comment_settings.date_format = df;
+                                this.commit(cx);
+                            }))
+                        }))
+                })
+                .child({
+                    let active_tc = self.settings.default_timecode_mode;
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Default Start Timecode (New Files):"),
+                        )
+                        .children(TimecodeMode::ALL.iter().copied().map(|tm| {
+                            let b = Button::new(SharedString::from(format!("s-dtc-{tm:?}")))
+                                .xsmall()
+                                .label(tm.label());
+                            let b = if active_tc == tm { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.default_timecode_mode = tm;
+                                this.commit(cx);
+                            }))
+                        }))
+                })
                 .into_any_element(),
             cx,
         );
@@ -3544,6 +3593,114 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Frame Rate",
+                        [8u32, 12, 15, 24, 30]
+                            .into_iter()
+                            .map(|fps| {
+                                let b = Button::new(SharedString::from(format!("pmd-asfps-{fps}")))
+                                    .xsmall()
+                                    .label(format!("{fps} fps"));
+                                let b = if opts.animated_still.fps == fps {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.animated_still.fps = fps;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Max Dimension",
+                        [(0u32, "Source"), (480, "480px"), (720, "720px"), (1080, "1080px")]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (dim, lbl))| {
+                                let b = Button::new(("pmd-asdim", i)).xsmall().label(lbl);
+                                let b = if opts.animated_still.max_dimension == dim {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.animated_still.max_dimension = dim;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                let as_lossless = opts.animated_still.lossless;
+                let as_q = opts.animated_still.quality;
+                let as_loop = opts.animated_still.loop_count == 0;
+                detail_rows.push(
+                    form_row(
+                        "Quality & Loop",
+                        vec![
+                            {
+                                let b = Button::new("pmd-as-ll").xsmall().label(if as_lossless {
+                                    "Lossless: On"
+                                } else {
+                                    "Lossless: Off"
+                                });
+                                let b = if as_lossless { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.preset_options.animated_still.lossless =
+                                        !this.settings.preset_options.animated_still.lossless;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            Button::new("pmd-as-q")
+                                .outline()
+                                .xsmall()
+                                .disabled(as_lossless)
+                                .label(format!("Quality: {as_q}"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.preset_options.animated_still.quality =
+                                        match this.settings.preset_options.animated_still.quality {
+                                            0..=59 => 60,
+                                            60..=74 => 75,
+                                            75..=89 => 90,
+                                            _ => 50,
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element(),
+                            {
+                                let b = Button::new("pmd-as-loop").xsmall().label(if as_loop {
+                                    "Loop: Forever"
+                                } else {
+                                    "Loop: Once"
+                                });
+                                let b = if as_loop { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.preset_options.animated_still.loop_count =
+                                        if this.settings.preset_options.animated_still.loop_count
+                                            == 0
+                                        {
+                                            1
+                                        } else {
+                                            0
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                        ],
                     )
                     .into_any_element(),
                 );
@@ -6835,6 +6992,41 @@ impl SettingsView {
                             .into_any_element()
                         }))
                         .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Max Subtitle Line Length",
+                    vec![
+                        Button::new("si-wml-dec")
+                            .outline()
+                            .xsmall()
+                            .label("−2")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.whisper_max_line_length = this
+                                    .settings
+                                    .whisper_max_line_length
+                                    .saturating_sub(2)
+                                    .max(20);
+                                this.commit(cx);
+                            }))
+                            .into_any_element(),
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{} chars", self.settings.whisper_max_line_length))
+                            .into_any_element(),
+                        Button::new("si-wml-inc")
+                            .outline()
+                            .xsmall()
+                            .label("+2")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.whisper_max_line_length =
+                                    (this.settings.whisper_max_line_length + 2).min(80);
+                                this.commit(cx);
+                            }))
+                            .into_any_element(),
+                    ],
                     cx,
                 ))
                 .child(self.pill_row(

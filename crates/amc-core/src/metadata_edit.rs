@@ -106,15 +106,53 @@ pub fn sidecar_path_for(output_path: &Path, format: MetadataSidecarFormat) -> st
     output_path.with_file_name(name)
 }
 
+/// Controls how start timecode metadata is written on output
+/// (ported from Swift `TimecodeConfig.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TimecodeMode {
+    /// Keep the source file's start timecode (offset by trim-in when trimmed).
+    #[default]
+    PreserveSource,
+    /// Write an explicit manual SMPTE start timecode (`HH:MM:SS:FF` or `HH:MM:SS;FF`).
+    Manual,
+    /// Explicitly omit/disable start timecode metadata on the output.
+    Disable,
+}
+
+impl TimecodeMode {
+    pub const ALL: &'static [Self] = &[Self::PreserveSource, Self::Manual, Self::Disable];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PreserveSource => "Preserve Source",
+            Self::Manual => "Manual Override",
+            Self::Disable => "Disable",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PreserveSource => "SRC",
+            Self::Manual => "MAN",
+            Self::Disable => "NO TC",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataEdits {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
     pub comment: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     pub copyright: Option<String>,
     pub genre: Option<String>,
     pub creation_time: Option<String>,
+    /// Timecode handling mode (`PreserveSource`, `Manual`, or `Disable`).
+    #[serde(default)]
+    pub timecode_mode: TimecodeMode,
     /// Optional SMPTE start timecode override (e.g. `01:00:00:00` or `01:00:00;00`).
     pub timecode_override: Option<String>,
     #[serde(default)]
@@ -122,13 +160,41 @@ pub struct MetadataEdits {
 }
 
 impl MetadataEdits {
+    /// Effective timecode mode, preserving backward compatibility with legacy configs that
+    /// populated `timecode_override` while `timecode_mode` defaulted to `PreserveSource`.
+    pub fn effective_timecode_mode(&self) -> TimecodeMode {
+        match self.timecode_mode {
+            TimecodeMode::Disable => TimecodeMode::Disable,
+            TimecodeMode::Manual => TimecodeMode::Manual,
+            TimecodeMode::PreserveSource => {
+                if self
+                    .timecode_override
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    TimecodeMode::Manual
+                } else {
+                    TimecodeMode::PreserveSource
+                }
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.strip_existing_metadata
+            && self.effective_timecode_mode() == TimecodeMode::PreserveSource
             && self.title.as_deref().is_none_or(|s| s.trim().is_empty())
             && self.artist.as_deref().is_none_or(|s| s.trim().is_empty())
             && self.album.as_deref().is_none_or(|s| s.trim().is_empty())
             && self.comment.as_deref().is_none_or(|s| s.trim().is_empty())
-            && self.copyright.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .description
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .copyright
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
             && self.genre.as_deref().is_none_or(|s| s.trim().is_empty())
             && self
                 .creation_time
@@ -144,23 +210,30 @@ impl MetadataEdits {
         if self.is_empty() {
             return None;
         }
-        if let Some(tc) = self
-            .timecode_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(format!("TC {tc}"));
+        match self.effective_timecode_mode() {
+            TimecodeMode::Disable => return Some("No TC".to_string()),
+            TimecodeMode::Manual => {
+                if let Some(tc) = self
+                    .timecode_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(format!("TC {tc}"));
+                }
+            }
+            TimecodeMode::PreserveSource => {}
         }
         Some("Meta Edit".to_string())
     }
 
     pub fn append_ffmpeg_args(&self, args: &mut Vec<String>) {
-        let pairs: [(&str, Option<&str>); 7] = [
+        let pairs: [(&str, Option<&str>); 8] = [
             ("title", self.title.as_deref()),
             ("artist", self.artist.as_deref()),
             ("album", self.album.as_deref()),
             ("comment", self.comment.as_deref()),
+            ("description", self.description.as_deref()),
             ("copyright", self.copyright.as_deref()),
             ("genre", self.genre.as_deref()),
             ("creation_time", self.creation_time.as_deref()),
@@ -173,14 +246,23 @@ impl MetadataEdits {
             }
         }
 
-        if let Some(tc) = self
-            .timecode_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| validate_timecode(s))
-        {
-            args.push("-timecode".into());
-            args.push(tc.to_string());
+        match self.effective_timecode_mode() {
+            TimecodeMode::Manual => {
+                if let Some(tc) = self
+                    .timecode_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| validate_timecode(s))
+                {
+                    args.push("-timecode".into());
+                    args.push(tc.to_string());
+                }
+            }
+            TimecodeMode::Disable => {
+                args.push("-metadata".into());
+                args.push("timecode=".into());
+            }
+            TimecodeMode::PreserveSource => {}
         }
     }
 }
@@ -417,9 +499,261 @@ pub fn validate_timecode(tc: &str) -> bool {
     if !digits.iter().all(|b| b.is_ascii_digit()) {
         return false;
     }
+    let hh: u8 = tc[0..2].parse().unwrap_or(99);
     let mm: u8 = tc[3..5].parse().unwrap_or(99);
     let ss: u8 = tc[6..8].parse().unwrap_or(99);
-    mm < 60 && ss < 60
+    hh < 24 && mm < 60 && ss < 60
+}
+
+/// Returns `true` for standard NTSC drop-frame rates (`29.97` or `59.94` fps).
+pub fn is_drop_frame_rate(fps: f64) -> bool {
+    (fps - 29.97).abs() < 0.05 || (fps - 59.94).abs() < 0.1
+}
+
+/// Nominal integer timebase for SMPTE timecode math (e.g. `29.97 -> 30`, `23.976 -> 24`).
+fn nominal_fps(fps: f64) -> i64 {
+    if !fps.is_finite() || fps <= 0.5 {
+        return 25;
+    }
+    (fps.round() as i64).clamp(1, 240)
+}
+
+/// Drop-frame count skipped at the start of every non-10th minute (`2` for 29.97, `4` for 59.94).
+fn drop_frames_per_minute(fps: f64) -> i64 {
+    if (fps - 59.94).abs() < 0.1 {
+        4
+    } else if (fps - 29.97).abs() < 0.05 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Validates a SMPTE timecode against an optional frame rate, checking frame bounds and
+/// drop-frame legality (rejecting `;` on non-DF rates and skipped frame numbers like `00:01:00;00`).
+pub fn validate_timecode_with_fps(tc: &str, fps: Option<f64>) -> Result<(), String> {
+    let trimmed = tc.trim();
+    if !validate_timecode(trimmed) {
+        return Err("Expected HH:MM:SS:FF or drop-frame HH:MM:SS;FF (00–23h, 00–59m/s).".into());
+    }
+    let is_df = trimmed.as_bytes()[8] == b';';
+    let mm: i64 = trimmed[3..5].parse().unwrap_or(0);
+    let ss: i64 = trimmed[6..8].parse().unwrap_or(0);
+    let ff: i64 = trimmed[9..11].parse().unwrap_or(0);
+
+    if let Some(rate) = fps.filter(|r| r.is_finite() && *r > 0.5) {
+        let nom = nominal_fps(rate);
+        if ff >= nom {
+            return Err(format!(
+                "Frame number {ff:02} exceeds maximum {:02} for {rate:.3} fps.",
+                nom - 1
+            ));
+        }
+        if is_df {
+            let drop = drop_frames_per_minute(rate);
+            if drop == 0 {
+                return Err(format!(
+                    "Drop-frame (;) is only valid for 29.97 or 59.94 fps (clip is {rate:.3} fps)."
+                ));
+            }
+            if ss == 0 && (mm % 10) != 0 && ff < drop {
+                return Err(format!(
+                    "Drop-frame timecode skips frames 00–{:02} on non-10th minutes.",
+                    drop - 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses a SMPTE timecode into an integer frame number from `00:00:00:00`.
+pub fn parse_timecode_to_frames(tc: &str, fps: f64) -> Option<i64> {
+    let trimmed = tc.trim();
+    if !validate_timecode(trimmed) {
+        return None;
+    }
+    let is_df = trimmed.as_bytes()[8] == b';';
+    let hh: i64 = trimmed[0..2].parse().ok()?;
+    let mm: i64 = trimmed[3..5].parse().ok()?;
+    let ss: i64 = trimmed[6..8].parse().ok()?;
+    let ff: i64 = trimmed[9..11].parse().ok()?;
+    let nom = nominal_fps(fps);
+    let total_minutes = hh * 60 + mm;
+    let mut frames = ((total_minutes * 60) + ss) * nom + ff;
+    if is_df {
+        let drop = drop_frames_per_minute(fps);
+        if drop > 0 {
+            let dropped = drop * (total_minutes - (total_minutes / 10));
+            frames -= dropped;
+        }
+    }
+    Some(frames.max(0))
+}
+
+/// Formats an integer frame count into a SMPTE `HH:MM:SS:FF` (or `HH:MM:SS;FF` when `drop_frame`)
+/// string, wrapping safely within 24 hours.
+pub fn format_frames_to_timecode(frames: i64, fps: f64, drop_frame: bool) -> String {
+    let nom = nominal_fps(fps);
+    let drop = if drop_frame {
+        drop_frames_per_minute(fps)
+    } else {
+        0
+    };
+    let frames_per_day = if drop > 0 {
+        let total_minutes = 24 * 60;
+        total_minutes * 60 * nom - drop * (total_minutes - total_minutes / 10)
+    } else {
+        24 * 3600 * nom
+    };
+    let mut f = frames.rem_euclid(frames_per_day.max(1));
+
+    let sep = if drop > 0 { ';' } else { ':' };
+    if drop > 0 {
+        let frames_per_10min = 10 * 60 * nom - 9 * drop;
+        let frames_per_min = 60 * nom - drop;
+        let ten_min_blocks = f / frames_per_10min;
+        let rem = f % frames_per_10min;
+        let extra_mins = if rem >= 60 * nom {
+            1 + (rem - 60 * nom) / frames_per_min
+        } else {
+            0
+        };
+        let total_dropped = drop * (9 * ten_min_blocks + extra_mins);
+        f += total_dropped;
+    }
+
+    let ff = f % nom;
+    let total_secs = f / nom;
+    let ss = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mm = total_mins % 60;
+    let hh = (total_mins / 60) % 24;
+    format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}")
+}
+
+/// Nudges a valid SMPTE timecode forward or backward by `delta_frames`, honoring drop-frame rules.
+pub fn step_timecode(tc: &str, delta_frames: i64, fps: f64) -> Option<String> {
+    let trimmed = tc.trim();
+    let is_df = trimmed.as_bytes().get(8).copied() == Some(b';') && is_drop_frame_rate(fps);
+    let current = parse_timecode_to_frames(trimmed, fps)?;
+    let next = (current + delta_frames).max(0);
+    Some(format_frames_to_timecode(next, fps, is_df))
+}
+
+/// Offsets a source SMPTE timecode by `offset_secs` seconds (used for Source Timecode display
+/// in the Trim / Fullscreen players and trim-in timecode shifts).
+pub fn offset_timecode_by_seconds(tc: &str, offset_secs: f64, fps: f64) -> Option<String> {
+    let rate = if fps.is_finite() && fps > 0.5 {
+        fps
+    } else {
+        25.0
+    };
+    let delta_frames = (offset_secs * rate).round() as i64;
+    step_timecode(tc, delta_frames, rate)
+}
+
+/// Parses SwiftUI-style timecode jump expressions into a target timeline position in seconds:
+/// - Relative: `+10`, `-5.5`, `+01:00`, `-00:00:02:12`
+/// - Frame-only: `..15` (same HH:MM:SS, jump to frame 15) or `f120` (absolute frame 120)
+/// - Absolute SMPTE: `HH:MM:SS:FF` or `HH:MM:SS;FF` (if `source_tc` is provided and input is >= source TC, subtracts source TC offset)
+/// - Short time: `MM:SS` or plain seconds (`42.5`)
+pub fn parse_timecode_jump(
+    raw: &str,
+    current_secs: f64,
+    duration_secs: f64,
+    fps: f64,
+    source_tc: Option<&str>,
+) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let rate = if fps.is_finite() && fps > 0.5 {
+        fps
+    } else {
+        25.0
+    };
+    let clamp_pos = |pos: f64| {
+        if duration_secs > 0.0 {
+            pos.clamp(0.0, duration_secs)
+        } else {
+            pos.max(0.0)
+        }
+    };
+
+    // Frame-only shorthand `..FF`
+    if let Some(ff_str) = s.strip_prefix("..") {
+        let ff: i64 = ff_str.parse().ok()?;
+        let whole_sec = current_secs.floor();
+        let nom = nominal_fps(rate);
+        let target = whole_sec + (ff.clamp(0, nom - 1) as f64 / rate);
+        return Some(clamp_pos(target));
+    }
+
+    // Absolute frame index `f123` / `F123`
+    if let Some(f_str) = s.strip_prefix('f').or_else(|| s.strip_prefix('F')) {
+        let frames: i64 = f_str.trim().parse().ok()?;
+        return Some(clamp_pos(frames.max(0) as f64 / rate));
+    }
+
+    // Relative offset `+...` or `-...`
+    if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
+        let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
+        let delta_secs = parse_duration_or_smpte_secs(rest.trim(), rate)?;
+        return Some(clamp_pos(current_secs + sign * delta_secs));
+    }
+
+    // Full SMPTE timecode `HH:MM:SS:FF` / `HH:MM:SS;FF`
+    if validate_timecode(s) {
+        let frames = parse_timecode_to_frames(s, rate)?;
+        if let Some(src) = source_tc
+            && let Some(src_frames) = parse_timecode_to_frames(src, rate)
+            && frames >= src_frames
+        {
+            let rel_secs = (frames - src_frames) as f64 / rate;
+            if duration_secs <= 0.0 || rel_secs <= duration_secs + 0.5 {
+                return Some(clamp_pos(rel_secs));
+            }
+        }
+        return Some(clamp_pos(frames as f64 / rate));
+    }
+
+    let abs_secs = parse_duration_or_smpte_secs(s, rate)?;
+    Some(clamp_pos(abs_secs))
+}
+
+fn parse_duration_or_smpte_secs(s: &str, rate: f64) -> Option<f64> {
+    if validate_timecode(s) {
+        return parse_timecode_to_frames(s, rate).map(|f| f as f64 / rate);
+    }
+    if s.contains(':') || s.contains(';') {
+        let parts: Vec<&str> = s.split([':', ';']).collect();
+        match parts.len() {
+            2 => {
+                let mm: f64 = parts[0].parse().ok()?;
+                let ss: f64 = parts[1].parse().ok()?;
+                return Some(mm * 60.0 + ss);
+            }
+            3 => {
+                let hh: f64 = parts[0].parse().ok()?;
+                let mm: f64 = parts[1].parse().ok()?;
+                let ss: f64 = parts[2].parse().ok()?;
+                return Some(hh * 3600.0 + mm * 60.0 + ss);
+            }
+            4 => {
+                let hh: i64 = parts[0].parse().ok()?;
+                let mm: i64 = parts[1].parse().ok()?;
+                let ss: i64 = parts[2].parse().ok()?;
+                let ff: i64 = parts[3].parse().ok()?;
+                let nom = nominal_fps(rate);
+                let total_frames = ((hh * 3600 + mm * 60 + ss) * nom) + ff;
+                return Some(total_frames as f64 / rate);
+            }
+            _ => return None,
+        }
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 #[cfg(test)]
@@ -431,7 +765,55 @@ mod tests {
         assert!(validate_timecode("01:00:00:00"));
         assert!(validate_timecode("23:59:59;29"));
         assert!(!validate_timecode("01:65:00:00"));
+        assert!(!validate_timecode("25:00:00:00"));
         assert!(!validate_timecode("not-a-tc"));
+    }
+
+    #[test]
+    fn validates_drop_frame_rules_and_steps_timecode() {
+        assert!(validate_timecode_with_fps("00:01:00;02", Some(29.97)).is_ok());
+        assert!(validate_timecode_with_fps("00:01:00;00", Some(29.97)).is_err());
+        assert!(validate_timecode_with_fps("00:10:00;00", Some(29.97)).is_ok());
+        assert!(validate_timecode_with_fps("00:01:00;02", Some(25.0)).is_err());
+        assert!(validate_timecode_with_fps("00:00:00:25", Some(25.0)).is_err());
+
+        // Stepping across non-10th minute boundary in 29.97 DF skips ;00 and ;01
+        assert_eq!(
+            step_timecode("00:00:59;29", 1, 29.97).as_deref(),
+            Some("00:01:00;02")
+        );
+        assert_eq!(
+            step_timecode("00:01:00;02", -1, 29.97).as_deref(),
+            Some("00:00:59;29")
+        );
+        // 10th minute does NOT skip
+        assert_eq!(
+            step_timecode("00:09:59;29", 1, 29.97).as_deref(),
+            Some("00:10:00;00")
+        );
+        // Non-drop-frame stepping
+        assert_eq!(
+            step_timecode("01:00:00:00", 10, 25.0).as_deref(),
+            Some("01:00:00:10")
+        );
+    }
+
+    #[test]
+    fn parses_timecode_jump_expressions() {
+        let p = parse_timecode_jump("+10", 15.0, 120.0, 25.0, None).unwrap();
+        assert!((p - 25.0).abs() < 1e-6);
+
+        let p2 = parse_timecode_jump("-01:00", 80.0, 120.0, 25.0, None).unwrap();
+        assert!((p2 - 20.0).abs() < 1e-6);
+
+        let p3 = parse_timecode_jump("f50", 0.0, 120.0, 25.0, None).unwrap();
+        assert!((p3 - 2.0).abs() < 1e-6);
+
+        let p4 = parse_timecode_jump("01:00:10:00", 0.0, 120.0, 25.0, Some("01:00:00:00")).unwrap();
+        assert!((p4 - 10.0).abs() < 1e-6);
+
+        let p5 = parse_timecode_jump("..12", 5.0, 120.0, 24.0, None).unwrap();
+        assert!((p5 - 5.5).abs() < 1e-6);
     }
 
     #[test]
@@ -439,6 +821,8 @@ mod tests {
         let edits = MetadataEdits {
             title: Some("Master Cut".into()),
             artist: Some("Truls".into()),
+            description: Some("Broadcast grade".into()),
+            timecode_mode: TimecodeMode::Manual,
             timecode_override: Some("01:00:00:00".into()),
             ..Default::default()
         };
@@ -446,7 +830,18 @@ mod tests {
         edits.append_ffmpeg_args(&mut args);
         assert!(args.contains(&"title=Master Cut".to_string()));
         assert!(args.contains(&"artist=Truls".to_string()));
+        assert!(args.contains(&"description=Broadcast grade".to_string()));
         assert!(args.contains(&"-timecode".to_string()));
         assert!(args.contains(&"01:00:00:00".to_string()));
+
+        let disabled = MetadataEdits {
+            timecode_mode: TimecodeMode::Disable,
+            ..Default::default()
+        };
+        assert!(!disabled.is_empty());
+        assert_eq!(disabled.short_badge().as_deref(), Some("No TC"));
+        let mut dargs = Vec::new();
+        disabled.append_ffmpeg_args(&mut dargs);
+        assert!(dargs.contains(&"timecode=".to_string()));
     }
 }

@@ -2,7 +2,7 @@ use crate::design;
 use crate::icons::{AmcIcon, icon};
 use amc_core::{
     ConversionStatus, ExportPreset, FileNameProcessingSettings, FollowUpStatus, PresetOptions,
-    QueueItem, QueueItemId, format_bytes, format_duration,
+    QueueItem, QueueItemId, TimecodeMode, format_bytes, format_duration,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 pub type QueueCardAction = Box<dyn Fn(QueueItemId, &mut Window, &mut App)>;
 pub type QueueCardSelectAction = Box<dyn Fn(QueueItemId, Modifiers, &mut Window, &mut App)>;
+pub type QueueCardContextMenuAction =
+    Box<dyn Fn(QueueItemId, Point<Pixels>, &mut Window, &mut App)>;
 pub type QueueReorderAction = Box<dyn Fn(QueueItemId, QueueItemId, &mut Window, &mut App)>;
 
 /// Drag payload for dragging an encoded output file out of the app into Finder,
@@ -149,13 +151,18 @@ pub fn render_draggable_file_chip(
 
 pub struct QueueCardCallbacks {
     pub on_select: QueueCardSelectAction,
+    pub on_context_menu: QueueCardContextMenuAction,
     pub on_encode_item: QueueCardAction,
     pub on_preset_override: QueueCardAction,
     pub on_package_metadata: QueueCardAction,
     pub on_preview: QueueCardAction,
+    pub on_fullscreen_play: QueueCardAction,
+    pub on_timecode: QueueCardAction,
     pub on_audio_routing: QueueCardAction,
     pub on_inspector: QueueCardAction,
     pub on_start_inline_comment: QueueCardAction,
+    pub on_start_inline_rename: QueueCardAction,
+    pub on_error_details: QueueCardAction,
     pub on_toggle_mute: QueueCardAction,
     pub on_transcribe: QueueCardAction,
     pub on_analytics: QueueCardAction,
@@ -179,6 +186,7 @@ pub fn render_queue_card(
     is_multi_selected: bool,
     is_queue_converting: bool,
     inline_comment_input: Option<&Entity<InputState>>,
+    inline_rename_input: Option<&Entity<InputState>>,
     output_dir: &Path,
     global_preset: ExportPreset,
     options: &PresetOptions,
@@ -209,6 +217,41 @@ pub fn render_queue_card(
         .and_then(|n| n.to_str())
         .unwrap_or("output")
         .to_string();
+    let will_overwrite_existing =
+        item.status == ConversionStatus::Waiting && expected_out.exists();
+    let exported_size_label = if item.status == ConversionStatus::Done {
+        item.output_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .filter(|m| m.is_file())
+            .map(|m| format!("Export: {}", format_bytes(m.len())))
+    } else {
+        None
+    };
+    let is_interlaced = item
+        .metadata
+        .as_ref()
+        .and_then(|m| m.primary_video())
+        .is_some_and(|v| v.is_interlaced == Some(true));
+    let tc_mode = item
+        .metadata_edits
+        .as_ref()
+        .map(|e| e.effective_timecode_mode())
+        .unwrap_or(TimecodeMode::PreserveSource);
+    let source_tc = item.metadata.as_ref().and_then(|m| m.timecode.as_deref());
+    let has_video = item
+        .metadata
+        .as_ref()
+        .is_none_or(|m| !m.video_streams.is_empty());
+    let trimmed_dur_label = if item.trim.start.is_some() || item.trim.end.is_some() {
+        let s = item.trim.start.unwrap_or(0.0);
+        item.trim
+            .end
+            .or_else(|| item.metadata.as_ref().and_then(|m| m.duration))
+            .map(|e| format_duration((e - s).max(0.0)))
+    } else {
+        None
+    };
 
     let status_badge = design::status::badge(item.status);
     let (badge_bg, badge_border, badge_fg) = (status_badge.bg, status_badge.border, status_badge.fg);
@@ -365,13 +408,18 @@ pub fn render_queue_card(
     };
 
     let on_select = callbacks.on_select;
+    let on_context_menu = callbacks.on_context_menu;
     let on_encode_item = callbacks.on_encode_item;
     let on_preset_override = callbacks.on_preset_override;
     let on_package_metadata = callbacks.on_package_metadata;
     let on_preview = std::rc::Rc::new(callbacks.on_preview);
+    let on_fullscreen_play = callbacks.on_fullscreen_play;
+    let on_timecode = callbacks.on_timecode;
     let on_audio_routing = callbacks.on_audio_routing;
     let on_inspector = callbacks.on_inspector;
     let on_start_inline_comment = callbacks.on_start_inline_comment;
+    let on_start_inline_rename = callbacks.on_start_inline_rename;
+    let on_error_details = callbacks.on_error_details;
     let on_toggle_mute = callbacks.on_toggle_mute;
     let on_transcribe = callbacks.on_transcribe;
     let on_analytics = callbacks.on_analytics;
@@ -447,6 +495,10 @@ pub fn render_queue_card(
             .cursor_pointer()
             .on_click(move |ev: &ClickEvent, window, cx| {
                 on_select(id, ev.modifiers(), window, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                on_context_menu(id, ev.position, window, cx);
             })
             .on_drag(card_drag_payload, |drag, _, _, cx| {
                 let label = drag.label.clone();
@@ -727,6 +779,10 @@ pub fn render_queue_card(
         .on_click(move |ev: &ClickEvent, window, cx| {
             on_select(id, ev.modifiers(), window, cx);
         })
+        .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            on_context_menu(id, ev.position, window, cx);
+        })
         .on_drag(card_drag_payload, |drag, _, _, cx| {
             let label = drag.label.clone();
             let subtitle = if drag.output_path.is_some() {
@@ -835,24 +891,94 @@ pub fn render_queue_card(
                             },
                         )),
                 )
-                // Top-right: Reset / status icon circle
+                // Top-right: Timecode badge (SRC / MAN / NO TC) opening Timecode Configuration
+                .when(has_video, |el| {
+                    let (tc_label, tc_bg, tc_border, tc_fg, tc_tip) = match tc_mode {
+                        TimecodeMode::Manual => {
+                            let val = item
+                                .metadata_edits
+                                .as_ref()
+                                .and_then(|e| e.timecode_override.as_deref())
+                                .unwrap_or("MAN");
+                            (
+                                "MAN".to_string(),
+                                design::c_rgba(0xd97706d9),
+                                design::chip::AMBER.border,
+                                rgb(0xfef3c7),
+                                format!("Manual Timecode: {val} — Click to configure"),
+                            )
+                        }
+                        TimecodeMode::Disable => (
+                            "NO TC".to_string(),
+                            design::surface::MEDIA_OVERLAY,
+                            design::ring::DEFAULT,
+                            rgb(0x9ca3af),
+                            "Timecode disabled — Click to configure".to_string(),
+                        ),
+                        TimecodeMode::PreserveSource => {
+                            if let Some(src) = source_tc {
+                                (
+                                    "SRC".to_string(),
+                                    design::c_rgba(0x1d4ed8d9),
+                                    design::chip::BLUE.border,
+                                    rgb(0xdbeafe),
+                                    format!("Source Timecode: {src} — Click to configure"),
+                                )
+                            } else {
+                                (
+                                    "TC".to_string(),
+                                    design::surface::MEDIA_OVERLAY,
+                                    design::ring::DEFAULT,
+                                    rgb(0xd4d4d8),
+                                    "Configure start timecode".to_string(),
+                                )
+                            }
+                        }
+                    };
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("q-tc-corner-{id}")))
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .px(px(7.0))
+                            .h(px(22.0))
+                            .rounded(design::radius::PILL)
+                            .bg(tc_bg)
+                            .border(design::HAIRLINE)
+                            .border_color(tc_border)
+                            .hover(|s| s.border_color(design::ring::SELECTED))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tc_fg)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_timecode(id, window, cx);
+                            })
+                            .tooltip(design::tooltip(tc_tip))
+                            .child(tc_label),
+                    )
+                })
+                // Center: Quick Play in Fullscreen Player button
                 .child(
                     div()
-                        .id(SharedString::from(format!("q-reset-corner-{id}")))
+                        .id(SharedString::from(format!("q-play-center-{id}")))
                         .absolute()
-                        .top(px(6.0))
-                        .right(px(6.0))
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .w(px(34.0))
+                        .h(px(34.0))
                         .rounded(design::radius::PILL)
-                        .bg(design::surface::MEDIA_OVERLAY)
+                        .bg(design::c_rgba(0x09090ba8))
                         .border(design::HAIRLINE)
-                        .border_color(if item.status.is_terminal() {
-                            design::ring::SELECTED
-                        } else {
-                            design::ring::DEFAULT
+                        .border_color(design::ring::STRONG)
+                        .hover(|s| {
+                            s.bg(design::c_rgba(0x2563ebe6))
+                                .border_color(rgb(0x93c5fd))
                         })
-                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -860,28 +986,21 @@ pub fn render_queue_card(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            on_reset(id, window, cx);
+                            on_fullscreen_play(id, window, cx);
                         })
-                        .tooltip(design::tooltip("Reset conversion status"))
-                        .child(icon(
-                            AmcIcon::ResetCircle,
-                            13.0,
-                            if item.status.is_terminal() {
-                                rgb(0x60a5fa)
-                            } else {
-                                rgb(0xd4d4d8)
-                            },
-                        )),
+                        .tooltip(design::tooltip("Play in Fullscreen Player"))
+                        .child(icon(AmcIcon::PlaySolid, 14.0, rgb(0xffffff))),
                 )
-                // Bottom-left: Trim / Preview scissors circle
+                // Bottom-left: Trim / Preview scissors badge (shows trimmed duration when active)
                 .child(
                     div()
                         .id(SharedString::from(format!("q-trim-corner-{id}")))
                         .absolute()
                         .bottom(px(6.0))
                         .left(px(6.0))
-                        .w(px(26.0))
                         .h(px(26.0))
+                        .when(trimmed_dur_label.is_some(), |el| el.px_2())
+                        .when(trimmed_dur_label.is_none(), |el| el.w(px(26.0)))
                         .rounded(design::radius::PILL)
                         .bg(design::surface::MEDIA_OVERLAY)
                         .border(design::HAIRLINE)
@@ -894,6 +1013,7 @@ pub fn render_queue_card(
                         .flex()
                         .items_center()
                         .justify_center()
+                        .gap_1()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, window, cx| {
@@ -909,7 +1029,16 @@ pub fn render_queue_card(
                             } else {
                                 rgb(0xe4e4e7)
                             },
-                        )),
+                        ))
+                        .when_some(trimmed_dur_label, |el, dur_txt| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xfcd34d))
+                                    .child(dur_txt),
+                            )
+                        }),
                 )
                 // Bottom-right: Metadata Info circle
                 .child(
@@ -965,7 +1094,7 @@ pub fn render_queue_card(
                 .flex_col()
                 .gap(px(7.0))
                 .child(
-                    // Row 1: Bold Source → Output filename
+                    // Row 1: Bold Source → Output filename (double-click output name to rename inline)
                     div()
                         .w_full()
                         .flex()
@@ -988,14 +1117,64 @@ pub fn render_queue_card(
                                 .flex_shrink_0()
                                 .child("→"),
                         )
-                        .child(
+                        .child(if let Some(rename_input) = inline_rename_input {
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .truncate()
-                                .child(out_name),
-                        ),
+                                .id(SharedString::from(format!("inline-rename-{id}")))
+                                .flex_1()
+                                .min_w(px(140.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(Input::new(rename_input).xsmall())
+                                .into_any_element()
+                        } else {
+                            let can_rename = item.status != ConversionStatus::Converting;
+                            div()
+                                .id(SharedString::from(format!("out-name-{id}")))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count >= 2 && can_rename {
+                                        cx.stop_propagation();
+                                        on_start_inline_rename(id, window, cx);
+                                    }
+                                })
+                                .tooltip(design::tooltip(if will_overwrite_existing {
+                                    "Existing file will be overwritten — Double-click to rename output"
+                                } else {
+                                    "Double-click to rename output file"
+                                }))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if will_overwrite_existing {
+                                            Hsla::from(rgb(0xfbbf24))
+                                        } else {
+                                            theme.foreground
+                                        })
+                                        .truncate()
+                                        .child(out_name),
+                                )
+                                .when(will_overwrite_existing, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(design::radius::PILL)
+                                            .bg(design::chip::AMBER.bg)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::chip::AMBER.border)
+                                            .text_xs()
+                                            .text_color(design::chip::AMBER.fg)
+                                            .flex_shrink_0()
+                                            .child("Overwrite"),
+                                    )
+                                })
+                                .into_any_element()
+                        }),
                 )
                 .child(
                     // Row 2: Outlined Status Pill + Active Override Chips
@@ -1025,6 +1204,12 @@ pub fn render_queue_card(
                                         .child(status_pill_text),
                                 ),
                         )
+                        .when(is_interlaced, |el| {
+                            el.child(chip_pill(design::chip::AMBER, "Interlaced".to_string()))
+                        })
+                        .when_some(exported_size_label, |el, label| {
+                            el.child(chip_pill(design::chip::GREEN, label))
+                        })
                         .when_some(preset_override_badge, |el, label| {
                             el.child(chip_pill(design::chip::CYAN, label))
                         })
@@ -1104,6 +1289,8 @@ pub fn render_queue_card(
                                     })
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_xs()
                                             .text_color(if item.status == ConversionStatus::Failed {
                                                 Hsla::from(rgb(0xfca5a5))
@@ -1112,7 +1299,21 @@ pub fn render_queue_card(
                                             })
                                             .truncate()
                                             .child(progress_caption),
-                                    ),
+                                    )
+                                    .when(item.status == ConversionStatus::Failed, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "err-details-{id}"
+                                            )))
+                                            .outline()
+                                            .xsmall()
+                                            .label("Details…")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_error_details(id, window, cx);
+                                            }),
+                                        )
+                                    }),
                             )
                         }),
                 )
@@ -1559,7 +1760,7 @@ pub fn render_queue_card(
                                         )
                                 }),
                         )
-                        // Far-right vertical divider + red circular Remove button
+                        // Far-right vertical divider + optional Reset + red circular Remove button
                         .when(item.status != ConversionStatus::Converting, |el| {
                             el.child(
                                 div()
@@ -1567,6 +1768,33 @@ pub fn render_queue_card(
                                     .items_center()
                                     .gap_1()
                                     .child(v_sep())
+                                    .when(item.status.is_terminal(), |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!("q-reset-bar-{id}")))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_reset(id, window, cx);
+                                                })
+                                                .tooltip(design::tooltip("Reset conversion status"))
+                                                .child(icon(
+                                                    AmcIcon::ResetCircle,
+                                                    15.0,
+                                                    rgb(0x60a5fa),
+                                                )),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("remove-{id}")))

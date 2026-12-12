@@ -96,6 +96,16 @@ impl CropRect {
         })
     }
 
+    pub fn full_frame() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            preset: None,
+        }
+    }
+
     pub fn is_full_frame(&self) -> bool {
         self.x <= 0.001 && self.y <= 0.001 && self.width >= 0.999 && self.height >= 0.999
     }
