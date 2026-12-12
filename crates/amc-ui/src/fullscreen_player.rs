@@ -24,11 +24,34 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub type TrimSyncCallback = Arc<dyn Fn(QueueItemId, TrimPlan) + Send + Sync>;
+pub type PositionSyncCallback = Arc<dyn Fn(QueueItemId, f64) + Send + Sync>;
+
+/// Lightweight playlist entry for stepping through queue/group clips inside Fullscreen Player
+/// (ported from Swift `FullscreenPlayerView.swift`).
+#[derive(Debug, Clone)]
+pub struct FullscreenPlaylistItem {
+    pub item_id: QueueItemId,
+    pub path: PathBuf,
+    pub fps: Option<f64>,
+    pub duration: Option<f64>,
+    pub trim: TrimPlan,
+    pub crop: Option<CropRect>,
+    pub adjustments: Option<MediaAdjustments>,
+    pub source_dimensions: Option<(u32, u32)>,
+    pub source_timecode: Option<String>,
+    pub audio_track_count: usize,
+    pub subtitle_track_count: usize,
+}
 
 pub struct FullscreenPlayerView {
     focus_handle: FocusHandle,
     item_id: QueueItemId,
     path: PathBuf,
+    playlist: Vec<FullscreenPlaylistItem>,
+    playlist_index: usize,
+    auto_next: bool,
+    loop_queue: bool,
+    source_timecode: Option<String>,
     ffmpeg_path: Option<PathBuf>,
     output_dir: PathBuf,
     screenshot_settings: ScreenshotSettings,
@@ -64,6 +87,7 @@ pub struct FullscreenPlayerView {
     muted: bool,
     show_hud: bool,
     on_trim_changed: Option<TrimSyncCallback>,
+    on_position_sync: Option<PositionSyncCallback>,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     _power_guard: Option<PowerAssertionGuard>,
     _poll_task: Option<Task<()>>,
@@ -115,6 +139,11 @@ impl FullscreenPlayerView {
             focus_handle,
             item_id,
             path: path.clone(),
+            playlist: Vec::new(),
+            playlist_index: 0,
+            auto_next: false,
+            loop_queue: false,
+            source_timecode: None,
             ffmpeg_path: ffmpeg_path.clone(),
             output_dir: path
                 .parent()
@@ -153,6 +182,7 @@ impl FullscreenPlayerView {
             muted: false,
             show_hud: true,
             on_trim_changed,
+            on_position_sync: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             _power_guard: Some(PowerAssertionGuard::acquire("Fullscreen video playback")),
             _poll_task: None,
@@ -297,6 +327,17 @@ impl FullscreenPlayerView {
                             (view.peak_hold_r_db - 0.6).max(sample.right_peak_db).max(METER_FLOOR_DB);
                         peak_changed = (prev_l - view.peak_hold_l_db).abs() > 0.05
                             || (prev_r - view.peak_hold_r_db).abs() > 0.05;
+                    }
+                    if view.auto_next && view.playlist.len() > 1 && !view.state.paused {
+                        let end_target = view
+                            .trim
+                            .end
+                            .unwrap_or(view.state.duration)
+                            .max(0.0);
+                        if end_target > 0.25 && view.state.position >= end_target - 0.12 {
+                            view.step_playlist(1, cx);
+                            return;
+                        }
                     }
                     if let Some(img) = frame {
                         view.current_frame = Some(img);
@@ -632,6 +673,136 @@ impl FullscreenPlayerView {
         .detach();
     }
 
+    pub fn set_playlist(
+        &mut self,
+        items: Vec<FullscreenPlaylistItem>,
+        current_index: usize,
+        source_timecode: Option<String>,
+        on_position_sync: Option<PositionSyncCallback>,
+        cx: &mut Context<Self>,
+    ) {
+        self.playlist = items;
+        self.playlist_index = current_index.min(self.playlist.len().saturating_sub(1));
+        self.source_timecode = source_timecode;
+        self.on_position_sync = on_position_sync;
+        cx.notify();
+    }
+
+    fn step_playlist(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.playlist.len() <= 1 {
+            return;
+        }
+        let len = self.playlist.len() as isize;
+        let next_raw = self.playlist_index as isize + delta;
+        let next_idx = if next_raw < 0 {
+            if self.loop_queue {
+                (len - 1) as usize
+            } else {
+                return;
+            }
+        } else if next_raw >= len {
+            if self.loop_queue {
+                0
+            } else {
+                return;
+            }
+        } else {
+            next_raw as usize
+        };
+        if next_idx == self.playlist_index {
+            return;
+        }
+        // Save current trim back into playlist slot before switching
+        if let Some(slot) = self.playlist.get_mut(self.playlist_index) {
+            slot.trim = self.trim.clone();
+        }
+        let entry = self.playlist[next_idx].clone();
+        self.playlist_index = next_idx;
+        self.item_id = entry.item_id;
+        self.path = entry.path.clone();
+        self.title = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Player")
+            .to_string();
+        self.source_fps = entry
+            .fps
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(25.0);
+        self.source_dimensions = entry.source_dimensions;
+        self.source_timecode = entry.source_timecode;
+        self.crop = entry.crop;
+        self.adjustments = entry.adjustments.clone();
+        self.trim = entry.trim.clone();
+        self.audio_track_count = entry.audio_track_count;
+        self.subtitle_track_count = entry.subtitle_track_count;
+        self.selected_audio_track = None;
+        self.selected_subtitle_track = None;
+        self.filmstrip = None;
+        self.waveform = None;
+        self.audio_meter = None;
+        self.session_lufs = None;
+        self.state.position = self.trim.start.unwrap_or(0.0);
+        self.state.duration = entry
+            .duration
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            let _ = guard.load_file_at(&self.path, self.trim.start);
+            let _ = guard.set_ab_loop(
+                if self.auto_next { None } else { self.trim.start },
+                if self.auto_next { None } else { self.trim.end },
+            );
+            if let Some(adj) = &self.adjustments {
+                guard.apply_media_adjustments(adj);
+            }
+        }
+        self.notice = Some(format!(
+            "Clip {}/{}: {}",
+            self.playlist_index + 1,
+            self.playlist.len(),
+            self.title
+        ));
+        cx.notify();
+    }
+
+    fn clear_trim_in(&mut self, cx: &mut Context<Self>) {
+        self.trim.start = None;
+        self.sync_trim(cx);
+    }
+
+    fn clear_trim_out(&mut self, cx: &mut Context<Self>) {
+        self.trim.end = None;
+        self.sync_trim(cx);
+    }
+
+    fn sync_trim(&mut self, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_ab_loop(
+                if self.loop_enabled && !self.auto_next {
+                    self.trim.start
+                } else {
+                    None
+                },
+                if self.loop_enabled && !self.auto_next {
+                    self.trim.end
+                } else {
+                    None
+                },
+            );
+        }
+        if let Some(cb) = &self.on_trim_changed {
+            cb(self.item_id, self.trim.clone());
+        }
+        cx.notify();
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -664,11 +835,52 @@ impl FullscreenPlayerView {
             return;
         }
 
-        if primary && !alt && !shift && amc_core::normalize_key(&event.keystroke.key) == "a" {
-            self.show_audio_meter = !self.show_audio_meter;
-            cx.notify();
-            cx.stop_propagation();
-            return;
+        if primary && !alt && !shift {
+            match amc_core::normalize_key(&event.keystroke.key).as_str() {
+                "a" => {
+                    self.show_audio_meter = !self.show_audio_meter;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "b" => {
+                    self.step_playlist(-1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "n" => {
+                    self.step_playlist(1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "l" => {
+                    self.loop_queue = !self.loop_queue;
+                    self.notice = Some(if self.loop_queue {
+                        "Loop Queue: On".into()
+                    } else {
+                        "Loop Queue: Off".into()
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if alt && !primary && !shift {
+            match amc_core::normalize_key(&event.keystroke.key).as_str() {
+                "i" => {
+                    self.clear_trim_in(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "o" => {
+                    self.clear_trim_out(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
         if primary || alt {
             return;
@@ -676,6 +888,15 @@ impl FullscreenPlayerView {
         let norm_key = amc_core::normalize_key(&event.keystroke.key);
         match norm_key.as_str() {
             "f" if !shift => window.remove_window(),
+            "a" if !shift => {
+                self.auto_next = !self.auto_next;
+                self.notice = Some(if self.auto_next {
+                    "Auto-Next: On".into()
+                } else {
+                    "Auto-Next: Off".into()
+                });
+                self.sync_trim(cx);
+            }
             "j" if !shift => self.shuttle_jkl(-1, cx),
             "k" if !shift => self.shuttle_jkl(0, cx),
             "l" if !shift => self.shuttle_jkl(1, cx),
@@ -690,10 +911,14 @@ impl FullscreenPlayerView {
                 cx.notify();
             }
             "x" if shift => self.clear_trim(cx),
-            "left" if shift => self.seek_absolute((self.state.position - 5.0).max(0.0), cx),
+            "left" if shift => {
+                let step = 10.0 / self.source_fps.max(1.0);
+                self.seek_absolute((self.state.position - step).max(0.0), cx);
+            }
             "right" if shift => {
+                let step = 10.0 / self.source_fps.max(1.0);
                 let dur = self.state.duration.max(0.0);
-                self.seek_absolute((self.state.position + 5.0).min(dur), cx);
+                self.seek_absolute((self.state.position + step).min(dur), cx);
             }
             "left" => self.step_frame(false, cx),
             "right" => self.step_frame(true, cx),
@@ -735,9 +960,11 @@ impl Render for FullscreenPlayerView {
             1.0
         };
         let has_trim = self.trim.start.is_some() || self.trim.end.is_some();
-        let tc = self
-            .timecode_mode
-            .format_position(self.state.position, self.source_fps);
+        let tc = self.timecode_mode.format_position_with_source(
+            self.state.position,
+            self.source_fps,
+            self.source_timecode.as_deref(),
+        );
         let dur_tc = format_timecode(dur, self.source_fps);
         let play_label = if self.state.paused { "Play" } else { "Pause" };
         let speed_badge = if !self.state.paused
@@ -811,7 +1038,60 @@ impl Render for FullscreenPlayerView {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(format!("{:.2} fps", self.source_fps)),
-                            ),
+                            )
+                            .when(self.playlist.len() > 1, |el| {
+                                let idx_label =
+                                    format!("{}/{}", self.playlist_index + 1, self.playlist.len());
+                                let auto_btn = Button::new("fs-auto-next")
+                                    .xsmall()
+                                    .label("Auto-Next [A]");
+                                let auto_btn = if self.auto_next {
+                                    auto_btn.primary()
+                                } else {
+                                    auto_btn.ghost()
+                                };
+                                let loop_q_btn = Button::new("fs-loop-queue")
+                                    .xsmall()
+                                    .label("Loop Queue");
+                                let loop_q_btn = if self.loop_queue {
+                                    loop_q_btn.primary()
+                                } else {
+                                    loop_q_btn.ghost()
+                                };
+                                el.child(
+                                    Button::new("fs-prev-clip")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("◀ Prev")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_playlist(-1, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0x93c5fd))
+                                        .child(idx_label),
+                                )
+                                .child(
+                                    Button::new("fs-next-clip")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Next ▶")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_playlist(1, cx);
+                                        })),
+                                )
+                                .child(auto_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.auto_next = !this.auto_next;
+                                    this.sync_trim(cx);
+                                })))
+                                .child(loop_q_btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.loop_queue = !this.loop_queue;
+                                    cx.notify();
+                                })))
+                            }),
                     )
                     .child(
                         div()
@@ -860,9 +1140,10 @@ impl Render for FullscreenPlayerView {
                             ),
                     ),
             )
-            // Full Video Canvas
+            // Full Video Canvas (single-click toggles Play/Pause, double-click closes fullscreen)
             .child(
                 div()
+                    .id("fs-video-canvas")
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -871,6 +1152,17 @@ impl Render for FullscreenPlayerView {
                     .items_center()
                     .justify_center()
                     .bg(rgb(0x050608))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            if ev.click_count >= 2 {
+                                window.remove_window();
+                            } else {
+                                this.toggle_pause(cx);
+                            }
+                        }),
+                    )
                     .when_some(self.current_frame.clone(), |el, frame| {
                         el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                     })
@@ -1219,6 +1511,18 @@ impl Render for FullscreenPlayerView {
                                     .items_center()
                                     .gap_1()
                                     .child(
+                                        Button::new("fs-skip-back")
+                                            .ghost()
+                                            .small()
+                                            .label("−10s")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.seek_absolute(
+                                                    (this.state.position - 10.0).max(0.0),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("fs-j")
                                             .ghost()
                                             .small()
@@ -1261,6 +1565,19 @@ impl Render for FullscreenPlayerView {
                                             .label("▶▶ L")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.shuttle_jkl(1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("fs-skip-fwd")
+                                            .ghost()
+                                            .small()
+                                            .label("+10s")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let dur = this.state.duration.max(0.0);
+                                                this.seek_absolute(
+                                                    (this.state.position + 10.0).min(dur),
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
@@ -1396,6 +1713,9 @@ impl Render for FullscreenPlayerView {
 
 impl Drop for FullscreenPlayerView {
     fn drop(&mut self) {
+        if let Some(cb) = &self.on_position_sync {
+            cb(self.item_id, self.state.position.max(0.0));
+        }
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {

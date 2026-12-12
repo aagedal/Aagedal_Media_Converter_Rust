@@ -29,10 +29,42 @@ impl SubtitleMode {
     }
 }
 
+/// Vertical alignment for burned-in subtitles (ASS `Alignment`: `2` = bottom-center, `8` = top-center).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubtitleBurnPosition {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl SubtitleBurnPosition {
+    pub const ALL: &'static [Self] = &[Self::Bottom, Self::Top];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Top => "Top",
+        }
+    }
+
+    pub fn ass_alignment(self) -> u8 {
+        match self {
+            Self::Bottom => 2,
+            Self::Top => 8,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleBurnStyle {
     pub font_size: u16,
     pub margin_v: u16,
+    /// Render a translucent dark opaque box behind burned-in captions (`BorderStyle=3`).
+    #[serde(default)]
+    pub background_box: bool,
+    /// Caption vertical anchor (`Bottom` or `Top`).
+    #[serde(default)]
+    pub position: SubtitleBurnPosition,
 }
 
 impl Default for SubtitleBurnStyle {
@@ -40,6 +72,8 @@ impl Default for SubtitleBurnStyle {
         Self {
             font_size: 24,
             margin_v: 24,
+            background_box: false,
+            position: SubtitleBurnPosition::Bottom,
         }
     }
 }
@@ -51,6 +85,10 @@ pub struct SubtitleAttachment {
     pub language: String,
     #[serde(default)]
     pub burn_style: SubtitleBurnStyle,
+    /// When `Some(idx)`, targets embedded text subtitle stream `0:s:{idx}` of the source video
+    /// instead of an external subtitle file (ported from Swift `MediaAdjustmentsView.swift`).
+    #[serde(default)]
+    pub embedded_stream_index: Option<usize>,
 }
 
 impl SubtitleAttachment {
@@ -60,10 +98,29 @@ impl SubtitleAttachment {
             mode: SubtitleMode::SoftMux,
             language: "eng".to_string(),
             burn_style: SubtitleBurnStyle::default(),
+            embedded_stream_index: None,
         }
     }
 
+    /// Creates a burn-in subtitle attachment targeting an embedded text subtitle stream `0:s:{idx}`.
+    pub fn from_embedded_stream(stream_index: usize, language: Option<&str>) -> Self {
+        Self {
+            path: PathBuf::new(),
+            mode: SubtitleMode::BurnIn,
+            language: language.unwrap_or("eng").to_string(),
+            burn_style: SubtitleBurnStyle::default(),
+            embedded_stream_index: Some(stream_index),
+        }
+    }
+
+    pub fn is_embedded(&self) -> bool {
+        self.embedded_stream_index.is_some()
+    }
+
     pub fn file_name(&self) -> String {
+        if let Some(idx) = self.embedded_stream_index {
+            return format!("Embedded Track #{} ({})", idx + 1, self.language);
+        }
         self.path
             .file_name()
             .and_then(|n| n.to_str())
@@ -72,14 +129,15 @@ impl SubtitleAttachment {
     }
 
     pub fn short_badge(&self) -> String {
-        format!("Sub ({})", self.mode.short_label())
+        if let Some(idx) = self.embedded_stream_index {
+            format!("Sub #{} ({})", idx + 1, self.mode.short_label())
+        } else {
+            format!("Sub ({})", self.mode.short_label())
+        }
     }
 
-    /// Escapes a subtitle file path for FFmpeg's single-quoted `subtitles='...'` libass filter syntax.
-    /// Level 1 (filtergraph parser) treats single quotes as verbatim except `'` itself (`'\\\''` emits `\'`);
-    /// Level 2 (`av_opt_set_from_string`) unescapes `\\`, `\:`, and `\'`.
-    pub fn ffmpeg_burn_filter(&self) -> String {
-        let raw = self.path.to_string_lossy();
+    fn escape_filter_path(path: &Path) -> String {
+        let raw = path.to_string_lossy();
         let mut escaped = String::with_capacity(raw.len() + 8);
         for ch in raw.chars() {
             match ch {
@@ -89,11 +147,45 @@ impl SubtitleAttachment {
                 _ => escaped.push(ch),
             }
         }
-        format!(
-            "subtitles='{escaped}':force_style='FontSize={},MarginV={}'",
-            self.burn_style.font_size.clamp(10, 96),
-            self.burn_style.margin_v.clamp(0, 200),
-        )
+        escaped
+    }
+
+    fn force_style_string(&self) -> String {
+        let mut parts = vec![
+            format!("FontSize={}", self.burn_style.font_size.clamp(10, 96)),
+            format!("MarginV={}", self.burn_style.margin_v.clamp(0, 200)),
+        ];
+        if self.burn_style.position != SubtitleBurnPosition::Bottom {
+            parts.push(format!(
+                "Alignment={}",
+                self.burn_style.position.ass_alignment()
+            ));
+        }
+        if self.burn_style.background_box {
+            parts.push("BorderStyle=3".into());
+            parts.push("BackColour=&H80000000&".into());
+            parts.push("Outline=1".into());
+        }
+        parts.join(",")
+    }
+
+    /// Escapes a subtitle file path for FFmpeg's single-quoted `subtitles='...'` libass filter syntax.
+    pub fn ffmpeg_burn_filter(&self) -> String {
+        self.ffmpeg_burn_filter_for_input(None)
+    }
+
+    /// Builds the `subtitles='...'` burn-in filter, using `source_input` + `:si=N` when burning in
+    /// an embedded text subtitle stream.
+    pub fn ffmpeg_burn_filter_for_input(&self, source_input: Option<&Path>) -> String {
+        let style = self.force_style_string();
+        if let Some(si) = self.embedded_stream_index {
+            let target = source_input.unwrap_or(&self.path);
+            let escaped = Self::escape_filter_path(target);
+            format!("subtitles='{escaped}':si={si}:force_style='{style}'")
+        } else {
+            let escaped = Self::escape_filter_path(&self.path);
+            format!("subtitles='{escaped}':force_style='{style}'")
+        }
     }
 
     /// Returns the appropriate soft-subtitle codec for the target container extension.
