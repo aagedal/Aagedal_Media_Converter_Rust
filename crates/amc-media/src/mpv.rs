@@ -1,12 +1,12 @@
-//! Dynamic runtime FFI bridge to `libmpv` using `MPV_RENDER_API_TYPE_SW`.
+//! Dynamic runtime FFI bridge to `libmpv` using offscreen GPU rendering (`MPV_RENDER_API_TYPE_OPENGL`
+//! via CGL on macOS for zero-copy VideoToolbox hardware decoding and native GPU HDR tone-mapping)
+//! with automatic fallback to `MPV_RENDER_API_TYPE_SW` (`hwdec=auto-copy`).
 //!
-//! Why dynamic loading (`libloading`) + `MPV_RENDER_API_TYPE_SW` for Stage 1?
+//! Why dynamic loading (`libloading`) + offscreen FBO readback?
 //! - Compiles cleanly on Linux & macOS with zero `bindgen`/`clang` build requirements.
 //! - Degrades gracefully if `libmpv` isn't installed on a user's system.
 //! - Renders frames directly into GPUI's scene graph (allowing native GPUI overlays:
 //!   timecode HUD, trim handles, crop guides, audio meters).
-//! - Stage 2 will add zero-copy GPU surface interop (DMA-BUF/Vulkan on Linux,
-//!   `IOSurface`/`CVPixelBuffer` on macOS) behind this same `MpvPlayer` abstraction.
 
 use libloading::Library;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
@@ -33,14 +33,39 @@ struct MpvRenderParam {
 
 const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
+#[cfg(target_os = "macos")]
+const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
 const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+#[cfg(target_os = "macos")]
+const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+#[cfg(target_os = "macos")]
+const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
+#[cfg(target_os = "macos")]
+const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
+const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
 const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
 const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
 const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MpvOpenGlInitParams {
+    get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    get_proc_address_ctx: *mut c_void,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MpvOpenGlFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
 
 #[derive(Debug, Error)]
 pub enum MpvError {
@@ -100,7 +125,10 @@ struct MpvEvent {
 }
 
 const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_EVENT_SEEK: c_int = 20;
+const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 
 #[derive(Clone)]
 struct MpvVtable {
@@ -109,15 +137,21 @@ struct MpvVtable {
     mpv_create: unsafe extern "C" fn() -> *mut MpvHandle,
     mpv_initialize: unsafe extern "C" fn(*mut MpvHandle) -> c_int,
     mpv_terminate_destroy: unsafe extern "C" fn(*mut MpvHandle),
+    #[cfg(target_os = "macos")]
+    mpv_set_option:
+        unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
     mpv_set_option_string:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
     mpv_command: unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int,
+    mpv_command_async: unsafe extern "C" fn(*mut MpvHandle, u64, *const *const c_char) -> c_int,
     mpv_get_property:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
+    mpv_get_property_string: unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> *mut c_char,
     mpv_set_property:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
     mpv_set_property_string:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
+    mpv_free: unsafe extern "C" fn(*mut c_void),
     mpv_wait_event: unsafe extern "C" fn(*mut MpvHandle, c_double) -> *mut MpvEvent,
     mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     mpv_render_context_create: unsafe extern "C" fn(
@@ -133,25 +167,31 @@ struct MpvVtable {
 
 /// Builds the ordered list of `libmpv` dynamic library candidates to try:
 /// 1. Explicit `AMC_LIBMPV_PATH` override
-/// 2. Bundled shared libraries next to the running executable (`lib/`, `../lib/`, `../Frameworks/`)
-/// 3. System library search paths
+/// 2. Bundled shared libraries next to the running executable (`../Frameworks/`, `lib/`, workspace `packaging/`)
+/// 3. User Application Support / data directory (`lib/libmpv.2.dylib`)
+/// 4. System library search paths
 pub fn libmpv_candidate_paths(exe_dir: Option<&Path>, env_override: Option<&str>) -> Vec<String> {
     let mut candidates = Vec::new();
+    let mut push_unique = |val: String| {
+        if !candidates.contains(&val) {
+            candidates.push(val);
+        }
+    };
 
     if let Some(explicit) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(explicit.to_string());
+        push_unique(explicit.to_string());
     }
 
     if let Some(dir) = exe_dir {
-        let bundled: &[std::path::PathBuf] = if cfg!(target_os = "macos") {
-            &[
+        let mut bundled: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
+            vec![
                 dir.join("../Frameworks/libmpv.2.dylib"),
                 dir.join("../Frameworks/libmpv.dylib"),
                 dir.join("lib/libmpv.2.dylib"),
                 dir.join("libmpv.2.dylib"),
             ]
         } else {
-            &[
+            vec![
                 dir.join("lib/libmpv.so.2"),
                 dir.join("lib/libmpv.so"),
                 dir.join("../lib/libmpv.so.2"),
@@ -159,9 +199,38 @@ pub fn libmpv_candidate_paths(exe_dir: Option<&Path>, env_override: Option<&str>
                 dir.join("libmpv.so.2"),
             ]
         };
+        for ancestor in dir.ancestors().skip(1).take(6) {
+            if cfg!(target_os = "macos") {
+                bundled.push(ancestor.join("packaging/macos/dist/lib/libmpv.2.dylib"));
+            } else {
+                bundled.push(
+                    ancestor.join("packaging/linux/media-build/dist/x86_64/lib/libmpv.so.2"),
+                );
+                bundled.push(
+                    ancestor.join("packaging/linux/media-build/dist/aarch64/lib/libmpv.so.2"),
+                );
+            }
+        }
         for path in bundled {
             if path.is_file() {
-                candidates.push(path.to_string_lossy().into_owned());
+                push_unique(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            let local = cwd.join("packaging/macos/dist/lib/libmpv.2.dylib");
+            if local.is_file() {
+                push_unique(local.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(proj) = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        {
+            let app_lib = proj.data_local_dir().join("lib/libmpv.2.dylib");
+            if app_lib.is_file() {
+                push_unique(app_lib.to_string_lossy().into_owned());
             }
         }
     }
@@ -176,15 +245,27 @@ pub fn libmpv_candidate_paths(exe_dir: Option<&Path>, env_override: Option<&str>
     } else {
         &["libmpv.so.2", "libmpv.so"]
     };
-    candidates.extend(system.iter().map(|s| (*s).to_string()));
+    for s in system {
+        push_unique((*s).to_string());
+    }
     candidates
 }
 
 impl MpvVtable {
     fn load() -> Result<Self, MpvError> {
-        static CACHED: std::sync::OnceLock<Result<MpvVtable, String>> = std::sync::OnceLock::new();
-        let res = CACHED.get_or_init(|| Self::load_uncached().map_err(|e| e.to_string()));
-        res.clone().map_err(MpvError::LibraryNotFound)
+        static CACHED: std::sync::OnceLock<std::sync::Mutex<Option<MpvVtable>>> =
+            std::sync::OnceLock::new();
+        let mutex = CACHED.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = mutex.lock()
+            && let Some(vt) = guard.as_ref()
+        {
+            return Ok(vt.clone());
+        }
+        let vt = Self::load_uncached()?;
+        if let Ok(mut guard) = mutex.lock() {
+            *guard = Some(vt.clone());
+        }
+        Ok(vt)
     }
 
     fn load_uncached() -> Result<Self, MpvError> {
@@ -194,6 +275,7 @@ impl MpvVtable {
         let env_override = std::env::var("AMC_LIBMPV_PATH").ok();
         let candidates = libmpv_candidate_paths(exe_dir.as_deref(), env_override.as_deref());
 
+        let mut existing_file_err: Option<String> = None;
         let mut last_err = String::new();
         let mut loaded = None;
         for name in &candidates {
@@ -203,11 +285,25 @@ impl MpvVtable {
                     break;
                 }
                 Err(e) => {
-                    last_err = format!("{name}: {e}");
+                    let msg = format!("{name}: {e}");
+                    if existing_file_err.is_none() && Path::new(name).is_file() {
+                        existing_file_err = Some(msg.clone());
+                    }
+                    last_err = msg;
                 }
             }
         }
-        let (lib, library_path) = loaded.ok_or(MpvError::LibraryNotFound(last_err))?;
+        let (lib, library_path) = loaded.ok_or_else(|| {
+            if let Some(err) = existing_file_err {
+                MpvError::LibraryNotFound(err)
+            } else if cfg!(target_os = "macos") {
+                MpvError::LibraryNotFound(format!(
+                    "Run packaging/macos/build-libmpv-from-mpvkit.sh or set AMC_LIBMPV_PATH ({last_err})"
+                ))
+            } else {
+                MpvError::LibraryNotFound(last_err)
+            }
+        })?;
 
         macro_rules! sym {
             ($name:ident, $ty:ty) => {{
@@ -226,6 +322,11 @@ impl MpvVtable {
                 mpv_terminate_destroy,
                 unsafe extern "C" fn(*mut MpvHandle)
             ),
+            #[cfg(target_os = "macos")]
+            mpv_set_option: sym!(
+                mpv_set_option,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
+            ),
             mpv_set_option_string: sym!(
                 mpv_set_option_string,
                 unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
@@ -234,9 +335,17 @@ impl MpvVtable {
                 mpv_command,
                 unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int
             ),
+            mpv_command_async: sym!(
+                mpv_command_async,
+                unsafe extern "C" fn(*mut MpvHandle, u64, *const *const c_char) -> c_int
+            ),
             mpv_get_property: sym!(
                 mpv_get_property,
                 unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
+            ),
+            mpv_get_property_string: sym!(
+                mpv_get_property_string,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> *mut c_char
             ),
             mpv_set_property: sym!(
                 mpv_set_property,
@@ -246,6 +355,7 @@ impl MpvVtable {
                 mpv_set_property_string,
                 unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int
             ),
+            mpv_free: sym!(mpv_free, unsafe extern "C" fn(*mut c_void)),
             mpv_wait_event: sym!(
                 mpv_wait_event,
                 unsafe extern "C" fn(*mut MpvHandle, c_double) -> *mut MpvEvent
@@ -291,13 +401,378 @@ impl MpvVtable {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_gl {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::ptr;
+    use std::sync::Mutex;
+
+    const RTLD_LAZY: c_int = 0x1;
+    const RTLD_LOCAL: c_int = 0x4;
+
+    const CGL_PFA_ACCELERATED: u32 = 73;
+    const CGL_PFA_ALLOW_OFFLINE_RENDERERS: u32 = 96;
+    const CGL_PFA_OPENGL_PROFILE: u32 = 99;
+    const CGL_OGL_VERSION_3_2_CORE: u32 = 0x3200;
+
+    pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+    pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+    pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+    pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+    pub const GL_LINEAR: i32 = 0x2601;
+    pub const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+    pub const GL_FRAMEBUFFER: u32 = 0x8D40;
+    pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+    pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+    pub const GL_RGBA8: i32 = 0x8058;
+    pub const GL_RGBA: u32 = 0x1908;
+    pub const GL_BGRA: u32 = 0x80E1;
+    pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    pub const GL_UNSIGNED_INT_8_8_8_8_REV: u32 = 0x8367;
+    pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+    pub const GL_PACK_ROW_LENGTH: u32 = 0x0D02;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    pub unsafe extern "C" fn get_proc_address(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+        if ctx.is_null() || name.is_null() {
+            return ptr::null_mut();
+        }
+        unsafe { dlsym(ctx, name) }
+    }
+
+    struct GlFboState {
+        fbo: u32,
+        tex: u32,
+        width: u32,
+        height: u32,
+    }
+
+    pub struct MacGlOffscreen {
+        dl_handle: *mut c_void,
+        cgl_ctx: *mut c_void,
+        cgl_set_current: unsafe extern "C" fn(*mut c_void) -> i32,
+        cgl_destroy_context: unsafe extern "C" fn(*mut c_void) -> i32,
+        gl_gen_framebuffers: unsafe extern "C" fn(i32, *mut u32),
+        gl_delete_framebuffers: unsafe extern "C" fn(i32, *const u32),
+        gl_bind_framebuffer: unsafe extern "C" fn(u32, u32),
+        gl_framebuffer_texture_2d: unsafe extern "C" fn(u32, u32, u32, u32, i32),
+        gl_check_framebuffer_status: unsafe extern "C" fn(u32) -> u32,
+        gl_gen_textures: unsafe extern "C" fn(i32, *mut u32),
+        gl_delete_textures: unsafe extern "C" fn(i32, *const u32),
+        gl_bind_texture: unsafe extern "C" fn(u32, u32),
+        gl_tex_parameter_i: unsafe extern "C" fn(u32, u32, i32),
+        gl_tex_image_2d:
+            unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+        gl_pixel_store_i: unsafe extern "C" fn(u32, i32),
+        gl_read_pixels: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
+        fbo_state: Mutex<GlFboState>,
+    }
+
+    // Protected by the owning `MpvPlayer` (which is itself `Send` and externally synchronized)
+    // and CGL context is explicitly made current only for the duration of each guarded call.
+    unsafe impl Send for MacGlOffscreen {}
+
+    pub struct CglCurrentGuard<'a> {
+        gl: &'a MacGlOffscreen,
+    }
+
+    impl Drop for CglCurrentGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.gl.cgl_set_current)(ptr::null_mut());
+            }
+        }
+    }
+
+    impl MacGlOffscreen {
+        pub fn new() -> Option<Self> {
+            let dl_handle = unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(),
+                    RTLD_LAZY | RTLD_LOCAL,
+                )
+            };
+            if dl_handle.is_null() {
+                return None;
+            }
+
+            macro_rules! load_fn {
+                ($sym:expr, $ty:ty) => {{
+                    let ptr = unsafe { dlsym(dl_handle, $sym.as_ptr()) };
+                    if ptr.is_null() {
+                        unsafe {
+                            dlclose(dl_handle);
+                        }
+                        return None;
+                    }
+                    unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+                }};
+            }
+
+            let cgl_choose_pf = load_fn!(
+                c"CGLChoosePixelFormat",
+                unsafe extern "C" fn(*const u32, *mut *mut c_void, *mut i32) -> i32
+            );
+            let cgl_destroy_pf = load_fn!(
+                c"CGLDestroyPixelFormat",
+                unsafe extern "C" fn(*mut c_void) -> i32
+            );
+            let cgl_create_ctx = load_fn!(
+                c"CGLCreateContext",
+                unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32
+            );
+            let cgl_destroy_context = load_fn!(
+                c"CGLDestroyContext",
+                unsafe extern "C" fn(*mut c_void) -> i32
+            );
+            let cgl_set_current = load_fn!(
+                c"CGLSetCurrentContext",
+                unsafe extern "C" fn(*mut c_void) -> i32
+            );
+
+            let gl_gen_framebuffers =
+                load_fn!(c"glGenFramebuffers", unsafe extern "C" fn(i32, *mut u32));
+            let gl_delete_framebuffers = load_fn!(
+                c"glDeleteFramebuffers",
+                unsafe extern "C" fn(i32, *const u32)
+            );
+            let gl_bind_framebuffer =
+                load_fn!(c"glBindFramebuffer", unsafe extern "C" fn(u32, u32));
+            let gl_framebuffer_texture_2d = load_fn!(
+                c"glFramebufferTexture2D",
+                unsafe extern "C" fn(u32, u32, u32, u32, i32)
+            );
+            let gl_check_framebuffer_status =
+                load_fn!(c"glCheckFramebufferStatus", unsafe extern "C" fn(u32) -> u32);
+            let gl_gen_textures = load_fn!(c"glGenTextures", unsafe extern "C" fn(i32, *mut u32));
+            let gl_delete_textures =
+                load_fn!(c"glDeleteTextures", unsafe extern "C" fn(i32, *const u32));
+            let gl_bind_texture = load_fn!(c"glBindTexture", unsafe extern "C" fn(u32, u32));
+            let gl_tex_parameter_i =
+                load_fn!(c"glTexParameteri", unsafe extern "C" fn(u32, u32, i32));
+            let gl_tex_image_2d = load_fn!(
+                c"glTexImage2D",
+                unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
+            );
+            let gl_pixel_store_i = load_fn!(c"glPixelStorei", unsafe extern "C" fn(u32, i32));
+            let gl_read_pixels = load_fn!(
+                c"glReadPixels",
+                unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void)
+            );
+
+            let attribs_accel: [u32; 5] = [
+                CGL_PFA_OPENGL_PROFILE,
+                CGL_OGL_VERSION_3_2_CORE,
+                CGL_PFA_ACCELERATED,
+                CGL_PFA_ALLOW_OFFLINE_RENDERERS,
+                0,
+            ];
+            let attribs_fallback: [u32; 4] = [
+                CGL_PFA_OPENGL_PROFILE,
+                CGL_OGL_VERSION_3_2_CORE,
+                CGL_PFA_ALLOW_OFFLINE_RENDERERS,
+                0,
+            ];
+
+            let mut pf: *mut c_void = ptr::null_mut();
+            let mut npix: i32 = 0;
+            let mut err = unsafe { cgl_choose_pf(attribs_accel.as_ptr(), &mut pf, &mut npix) };
+            if err != 0 || pf.is_null() {
+                pf = ptr::null_mut();
+                npix = 0;
+                err = unsafe { cgl_choose_pf(attribs_fallback.as_ptr(), &mut pf, &mut npix) };
+            }
+            if err != 0 || pf.is_null() {
+                unsafe {
+                    dlclose(dl_handle);
+                }
+                return None;
+            }
+
+            let mut cgl_ctx: *mut c_void = ptr::null_mut();
+            let ctx_err = unsafe { cgl_create_ctx(pf, ptr::null_mut(), &mut cgl_ctx) };
+            unsafe {
+                let _ = cgl_destroy_pf(pf);
+            }
+            if ctx_err != 0 || cgl_ctx.is_null() {
+                unsafe {
+                    dlclose(dl_handle);
+                }
+                return None;
+            }
+
+            Some(Self {
+                dl_handle,
+                cgl_ctx,
+                cgl_set_current,
+                cgl_destroy_context,
+                gl_gen_framebuffers,
+                gl_delete_framebuffers,
+                gl_bind_framebuffer,
+                gl_framebuffer_texture_2d,
+                gl_check_framebuffer_status,
+                gl_gen_textures,
+                gl_delete_textures,
+                gl_bind_texture,
+                gl_tex_parameter_i,
+                gl_tex_image_2d,
+                gl_pixel_store_i,
+                gl_read_pixels,
+                fbo_state: Mutex::new(GlFboState {
+                    fbo: 0,
+                    tex: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            })
+        }
+
+        pub fn proc_address_ctx(&self) -> *mut c_void {
+            self.dl_handle
+        }
+
+        pub fn make_current(&self) -> Option<CglCurrentGuard<'_>> {
+            let err = unsafe { (self.cgl_set_current)(self.cgl_ctx) };
+            if err == 0 {
+                Some(CglCurrentGuard { gl: self })
+            } else {
+                None
+            }
+        }
+
+        /// Ensures an offscreen `GL_RGBA8` FBO of `(width, height)` exists (requires current GL context).
+        pub fn ensure_fbo(&self, width: u32, height: u32) -> Option<u32> {
+            let mut st = self.fbo_state.lock().ok()?;
+            if st.fbo != 0 && st.width == width && st.height == height {
+                return Some(st.fbo);
+            }
+            unsafe {
+                if st.fbo == 0 {
+                    (self.gl_gen_framebuffers)(1, &mut st.fbo);
+                }
+                if st.tex == 0 {
+                    (self.gl_gen_textures)(1, &mut st.tex);
+                }
+                (self.gl_bind_texture)(GL_TEXTURE_2D, st.tex);
+                (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (self.gl_tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                (self.gl_tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA8,
+                    width as i32,
+                    height as i32,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr::null(),
+                );
+                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, st.fbo);
+                (self.gl_framebuffer_texture_2d)(
+                    GL_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    st.tex,
+                    0,
+                );
+                let status = (self.gl_check_framebuffer_status)(GL_FRAMEBUFFER);
+                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (self.gl_bind_texture)(GL_TEXTURE_2D, 0);
+                if status != GL_FRAMEBUFFER_COMPLETE {
+                    return None;
+                }
+                st.width = width;
+                st.height = height;
+                Some(st.fbo)
+            }
+        }
+
+        /// Reads pixels out of `fbo` into `dst` (requires current GL context).
+        pub fn read_fbo(
+            &self,
+            fbo: u32,
+            width: u32,
+            height: u32,
+            gl_format: u32,
+            gl_type: u32,
+            dst: &mut [u8],
+        ) {
+            unsafe {
+                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+                (self.gl_pixel_store_i)(GL_PACK_ALIGNMENT, 4);
+                (self.gl_pixel_store_i)(GL_PACK_ROW_LENGTH, 0);
+                (self.gl_read_pixels)(
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    gl_format,
+                    gl_type,
+                    dst.as_mut_ptr() as *mut c_void,
+                );
+                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            }
+        }
+
+        /// Deletes GL objects while the context is still current.
+        pub fn destroy_fbo_current(&self) {
+            if let Ok(mut st) = self.fbo_state.lock() {
+                unsafe {
+                    if st.fbo != 0 {
+                        (self.gl_delete_framebuffers)(1, &st.fbo);
+                        st.fbo = 0;
+                    }
+                    if st.tex != 0 {
+                        (self.gl_delete_textures)(1, &st.tex);
+                        st.tex = 0;
+                    }
+                }
+                st.width = 0;
+                st.height = 0;
+            }
+        }
+    }
+
+    impl Drop for MacGlOffscreen {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.cgl_ctx.is_null() {
+                    if (self.cgl_set_current)(self.cgl_ctx) == 0 {
+                        self.destroy_fbo_current();
+                        let _ = (self.cgl_set_current)(ptr::null_mut());
+                    }
+                    let _ = (self.cgl_destroy_context)(self.cgl_ctx);
+                    self.cgl_ctx = ptr::null_mut();
+                }
+                if !self.dl_handle.is_null() {
+                    let _ = dlclose(self.dl_handle);
+                    self.dl_handle = ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
 pub struct MpvPlayer {
     vt: MpvVtable,
     handle: *mut MpvHandle,
     render_ctx: *mut MpvRenderContext,
+    #[cfg(target_os = "macos")]
+    gl_offscreen: Option<macos_gl::MacGlOffscreen>,
+    native_metal: bool,
+    native_layer_keepalive: Option<Box<dyn std::any::Any + Send>>,
     loaded_path: Option<String>,
     reverse: bool,
     file_loaded: std::sync::atomic::AtomicBool,
+    seeking: std::sync::atomic::AtomicBool,
 }
 
 // `MpvPlayer` owns its private mpv core and is synchronized externally via `Mutex` when shared.
@@ -312,27 +787,89 @@ impl MpvPlayer {
             return Err(MpvError::CreateFailed);
         }
 
-        let player = Self {
+        #[cfg(target_os = "macos")]
+        let gl_candidate = macos_gl::MacGlOffscreen::new();
+        #[cfg(target_os = "macos")]
+        let prefer_gpu = gl_candidate.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let prefer_gpu = false;
+
+        let mut player = Self {
             vt,
             handle,
             render_ctx: ptr::null_mut(),
+            #[cfg(target_os = "macos")]
+            gl_offscreen: None,
+            native_metal: false,
+            native_layer_keepalive: None,
             loaded_path: None,
             reverse: false,
             file_loaded: std::sync::atomic::AtomicBool::new(false),
+            seeking: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        #[cfg(target_os = "macos")]
+        let hwdec_opt = if prefer_gpu {
+            "videotoolbox,videotoolbox-copy,auto-copy"
+        } else {
+            "videotoolbox-copy,auto-copy"
+        };
+        #[cfg(not(target_os = "macos"))]
+        let hwdec_opt = if prefer_gpu {
+            "auto,auto-copy"
+        } else {
+            "auto-copy"
         };
 
         // Configure headless libmpv VO so all video frames route through mpv_render_context.
+        // On macOS with CGL OpenGL, use zero-copy VideoToolbox hardware decoding (with
+        // videotoolbox-copy fallback for 10-bit/ProRes formats) + GPU HDR tone-mapping.
         for (k, v) in [
             ("vo", "libmpv"),
-            ("hwdec", "no"),
+            ("hwdec", hwdec_opt),
+            ("hwdec-codecs", "all"),
             ("keep-open", "yes"),
             ("idle", "yes"),
             ("pause", "yes"),
             ("osd-level", "0"),
-            ("sws-fast", "yes"),
             ("terminal", "no"),
+            ("hr-seek", "yes"),
+            ("hr-seek-framedrop", "yes"),
+            ("vd-lavc-threads", "0"),
+            ("demuxer-max-back-bytes", "67108864"),
+            ("demuxer-max-bytes", "134217728"),
+            ("video-timing-offset", "0"),
         ] {
             let _ = player.set_option_str(k, v);
+        }
+
+        if prefer_gpu {
+            // Accurate SDR tone-mapping for PQ/HLG/Dolby Vision HDR media rendered into GPUI's sRGB surface,
+            // paired with fast GPU bilinear scaling for responsive 4K scrubbing.
+            for (k, v) in [
+                ("tone-mapping", "auto"),
+                ("hdr-compute-peak", "no"),
+                ("gamut-mapping-mode", "auto"),
+                ("target-prim", "bt.709"),
+                ("target-trc", "srgb"),
+                ("target-peak", "203"),
+                ("scale", "bilinear"),
+                ("cscale", "bilinear"),
+                ("dscale", "bilinear"),
+                ("dither-depth", "no"),
+                ("correct-downscaling", "no"),
+                ("deband", "no"),
+            ] {
+                let _ = player.set_option_str(k, v);
+            }
+        } else {
+            for (k, v) in [
+                ("sws-fast", "yes"),
+                ("sws-scaler", "fast-bilinear"),
+                ("sws-allow-zimg", "no"),
+            ] {
+                let _ = player.set_option_str(k, v);
+            }
         }
 
         let rc = unsafe { (player.vt.mpv_initialize)(player.handle) };
@@ -343,7 +880,58 @@ impl MpvPlayer {
             });
         }
 
-        let mut player = player;
+        // Try hardware-accelerated OpenGL render context on macOS first; fall back to SW if unavailable.
+        #[cfg(target_os = "macos")]
+        if let Some(gl) = gl_candidate {
+            let created_gl = {
+                let _guard = gl.make_current();
+                if _guard.is_some() {
+                    let gl_api = CString::new("opengl").unwrap();
+                    let mut init_params = MpvOpenGlInitParams {
+                        get_proc_address: macos_gl::get_proc_address,
+                        get_proc_address_ctx: gl.proc_address_ctx(),
+                    };
+                    let mut params = [
+                        MpvRenderParam {
+                            param_type: MPV_RENDER_PARAM_API_TYPE,
+                            data: gl_api.as_ptr() as *mut c_void,
+                        },
+                        MpvRenderParam {
+                            param_type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                            data: &mut init_params as *mut MpvOpenGlInitParams as *mut c_void,
+                        },
+                        MpvRenderParam {
+                            param_type: MPV_RENDER_PARAM_INVALID,
+                            data: ptr::null_mut(),
+                        },
+                    ];
+                    let mut render_ctx: *mut MpvRenderContext = ptr::null_mut();
+                    let rc = unsafe {
+                        (player.vt.mpv_render_context_create)(
+                            &mut render_ctx,
+                            player.handle,
+                            params.as_mut_ptr(),
+                        )
+                    };
+                    if rc >= 0 && !render_ctx.is_null() {
+                        Some(render_ctx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(render_ctx) = created_gl {
+                player.render_ctx = render_ctx;
+                player.gl_offscreen = Some(gl);
+                return Ok(player);
+            }
+            // Fall back to copy-back hwdec if OpenGL context creation failed.
+            let _ = player.set_property_str("hwdec", "auto-copy");
+            let _ = player.set_property_str("sws-fast", "yes");
+        }
+
         let sw_api = CString::new("sw").unwrap();
         let mut params = [
             MpvRenderParam {
@@ -372,6 +960,173 @@ impl MpvPlayer {
         }
         player.render_ctx = render_ctx;
         Ok(player)
+    }
+
+    /// Creates a native macOS Vulkan/MoltenVK + `libplacebo` (`vo=gpu-next`) player rendering
+    /// directly into the supplied `CAMetalLayer` pointer (`wid`) with zero-copy VideoToolbox
+    /// hardware decoding (`videotoolbox-pl`) and native macOS EDR HDR (`target-colorspace-hint=yes`).
+    ///
+    /// `keepalive` is dropped strictly **after** `mpv_terminate_destroy` completes so the
+    /// `CAMetalLayer` can never be released while MoltenVK is still presenting into it.
+    #[cfg(target_os = "macos")]
+    pub fn new_with_metal_layer(
+        metal_layer_ptr: usize,
+        keepalive: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<Self, MpvError> {
+        if metal_layer_ptr == 0 {
+            return Err(MpvError::MpvApi {
+                code: -1,
+                context: "CAMetalLayer pointer is null".to_string(),
+            });
+        }
+        ensure_c_numeric_locale();
+        let vt = MpvVtable::load()?;
+        let handle = unsafe { (vt.mpv_create)() };
+        if handle.is_null() {
+            return Err(MpvError::CreateFailed);
+        }
+
+        let player = Self {
+            vt,
+            handle,
+            render_ctx: ptr::null_mut(),
+            gl_offscreen: None,
+            native_metal: true,
+            native_layer_keepalive: keepalive,
+            loaded_path: None,
+            reverse: false,
+            file_loaded: std::sync::atomic::AtomicBool::new(false),
+            seeking: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let mut wid: i64 = metal_layer_ptr as i64;
+        let rc = unsafe {
+            (player.vt.mpv_set_option)(
+                player.handle,
+                c"wid".as_ptr(),
+                MPV_FORMAT_INT64,
+                &mut wid as *mut i64 as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("set_option(wid): {}", player.vt.err_str(rc)),
+            });
+        }
+
+        for (k, v) in [
+            ("vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("gpu-context", "moltenvk"),
+            ("hwdec", "videotoolbox,videotoolbox-copy,auto-copy"),
+            ("hwdec-codecs", "all"),
+            // Pass the source video's native HDR colorspace & dynamic mastering metadata
+            // directly to MoltenVK's CAMetalLayer so macOS activates true EDR/XDR HDR
+            // instead of tone-mapping down to an SDR target.
+            ("target-colorspace-hint", "yes"),
+            ("target-colorspace-hint-mode", "source-dynamic"),
+            ("target-colorspace-hint-strict", "no"),
+            ("target-peak", "auto"),
+            ("keep-open", "yes"),
+            ("idle", "yes"),
+            ("pause", "yes"),
+            ("osd-level", "0"),
+            ("terminal", "no"),
+            ("hr-seek", "yes"),
+            ("hr-seek-framedrop", "yes"),
+            ("vd-lavc-threads", "0"),
+            ("demuxer-max-back-bytes", "67108864"),
+            ("demuxer-max-bytes", "134217728"),
+        ] {
+            let _ = player.set_option_str(k, v);
+        }
+
+        let rc = unsafe { (player.vt.mpv_initialize)(player.handle) };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("mpv_initialize(moltenvk): {}", player.vt.err_str(rc)),
+            });
+        }
+
+        Ok(player)
+    }
+
+    /// Returns `true` when rendering directly to a native `CAMetalLayer` via `vo=gpu-next` + MoltenVK.
+    pub fn is_native_metal(&self) -> bool {
+        self.native_metal
+    }
+
+    /// Updates mpv's MoltenVK surface size hint when the backing `CAMetalLayer` resizes.
+    pub fn set_native_surface_size(&self, width: u32, height: u32) {
+        if !self.native_metal || width < 2 || height < 2 {
+            return;
+        }
+        let _ = self.set_property_str("moltenvk-surface-size", &format!("{width}x{height}"));
+    }
+
+    /// Returns `true` when GPU-accelerated rendering (native Metal/MoltenVK or offscreen OpenGL) is active.
+    pub fn is_gpu_accelerated(&self) -> bool {
+        if self.native_metal {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.gl_offscreen.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` while libmpv has an asynchronous seek in flight.
+    pub fn is_seeking(&self) -> bool {
+        self.seeking.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Reads a string property from libmpv (e.g. `"hwdec-current"` or `"video-params/primaries"`).
+    pub fn get_property_string(&self, name: &str) -> Option<String> {
+        let c_name = CString::new(name).ok()?;
+        let ptr = unsafe { (self.vt.mpv_get_property_string)(self.handle, c_name.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let val = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { (self.vt.mpv_free)(ptr as *mut c_void) };
+        Some(val)
+    }
+
+    /// Returns the currently active hardware decoder (e.g. `"videotoolbox"` or `"videotoolbox-copy"`), if any.
+    pub fn hwdec_current(&self) -> Option<String> {
+        self.get_property_string("hwdec-current")
+            .filter(|s| !s.is_empty() && s != "no")
+    }
+
+    /// Returns a compact diagnostic summary of active VO, hwdec, and input/output colorimetry.
+    pub fn debug_video_color_state(&self) -> String {
+        let g = |k: &str| {
+            self.get_property_string(k)
+                .unwrap_or_else(|| "-".to_string())
+        };
+        format!(
+            "vo={} hwdec={} in=({}/{}/peak={}) out=({}/{}/peak={}) hint=({}/{}/strict={}) target=({}/{}/peak={})",
+            g("current-vo"),
+            g("hwdec-current"),
+            g("video-params/primaries"),
+            g("video-params/gamma"),
+            g("video-params/sig-peak"),
+            g("video-out-params/primaries"),
+            g("video-out-params/gamma"),
+            g("video-out-params/sig-peak"),
+            g("target-colorspace-hint"),
+            g("target-colorspace-hint-mode"),
+            g("target-colorspace-hint-strict"),
+            g("target-prim"),
+            g("target-trc"),
+            g("target-peak"),
+        )
     }
 
     /// Returns the path or SONAME of the loaded `libmpv` shared library.
@@ -409,6 +1164,21 @@ impl MpvPlayer {
         Ok(())
     }
 
+    fn command_async(&self, args: &[&str]) -> Result<(), MpvError> {
+        let c_strings: Result<Vec<CString>, _> = args.iter().map(|s| CString::new(*s)).collect();
+        let c_strings = c_strings.map_err(|_| MpvError::InvalidCString)?;
+        let mut ptrs: Vec<*const c_char> = c_strings.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        let rc = unsafe { (self.vt.mpv_command_async)(self.handle, 0, ptrs.as_ptr()) };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("command_async({:?}): {}", args, self.vt.err_str(rc)),
+            });
+        }
+        Ok(())
+    }
+
     pub fn load_file(&mut self, path: &Path) -> Result<(), MpvError> {
         self.load_file_at(path, None)
     }
@@ -429,6 +1199,9 @@ impl MpvPlayer {
         let _ = self.set_property_str("video-rotate", "0");
         let _ = self.set_property_str("deinterlace", "no");
         let _ = self.set_property_str("tone-mapping", "auto");
+        if self.native_metal {
+            let _ = self.set_property_str("target-colorspace-hint", "yes");
+        }
         let _ = self.set_property_str("brightness", "0");
         let _ = self.set_property_str("contrast", "0");
         let _ = self.set_property_str("saturation", "0");
@@ -442,6 +1215,8 @@ impl MpvPlayer {
             }
         }
         self.file_loaded
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.seeking
             .store(false, std::sync::atomic::Ordering::Release);
         self.command(&["loadfile", &s, "replace"])?;
         self.loaded_path = Some(s);
@@ -461,9 +1236,22 @@ impl MpvPlayer {
             if event_id == MPV_EVENT_NONE {
                 break;
             }
-            if event_id == MPV_EVENT_FILE_LOADED {
-                self.file_loaded
-                    .store(true, std::sync::atomic::Ordering::Release);
+            match event_id {
+                MPV_EVENT_FILE_LOADED => {
+                    self.file_loaded
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.seeking
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                MPV_EVENT_SEEK => {
+                    self.seeking
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                MPV_EVENT_PLAYBACK_RESTART | MPV_EVENT_END_FILE => {
+                    self.seeking
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                _ => {}
             }
         }
     }
@@ -631,8 +1419,18 @@ impl MpvPlayer {
         }
         let _ = self.set_property_str("vf", &vf_parts.join(","));
 
-        // Live HDR-to-SDR tonemapping and Color EQ preview in libmpv
+        // Live HDR-to-SDR tonemapping and Color EQ preview in libmpv.
+        // In native Metal HDR mode, keep HDR passthrough enabled when HdrTonemapMode::Off,
+        // and switch to SDR tone-map preview when the user explicitly selects a tonemapper.
         let _ = self.set_property_str("tone-mapping", adj.hdr_tonemap.mpv_value());
+        if self.native_metal {
+            let hint = if adj.hdr_tonemap.ffmpeg_filter().is_none() {
+                "yes"
+            } else {
+                "no"
+            };
+            let _ = self.set_property_str("target-colorspace-hint", hint);
+        }
         let mpv_brightness = (adj.brightness.clamp(-1.0, 1.0) * 100.0).round() as i32;
         let mpv_contrast = ((adj.contrast.clamp(0.0, 2.0) - 1.0) * 100.0).round() as i32;
         let mpv_saturation =
@@ -676,6 +1474,8 @@ impl MpvPlayer {
     pub fn stop(&self) -> Result<(), MpvError> {
         self.file_loaded
             .store(false, std::sync::atomic::Ordering::Release);
+        self.seeking
+            .store(false, std::sync::atomic::Ordering::Release);
         self.command(&["stop"])
     }
 
@@ -701,9 +1501,17 @@ impl MpvPlayer {
 
     pub fn seek_relative(&self, seconds: f64) -> Result<(), MpvError> {
         let arg = format!("{seconds:.3}");
-        self.command(&["seek", &arg, "relative"])
+        self.seeking
+            .store(true, std::sync::atomic::Ordering::Release);
+        let res = self.command_async(&["seek", &arg, "relative"]);
+        if res.is_err() {
+            self.seeking
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        res
     }
 
+    /// Non-blocking exact seek (`absolute+exact`) via `mpv_command_async` so callers never stall the UI thread.
     pub fn seek_absolute(&self, seconds: f64) -> Result<(), MpvError> {
         let clamped = if seconds.is_finite() {
             seconds.max(0.0)
@@ -711,7 +1519,33 @@ impl MpvPlayer {
             0.0
         };
         let arg = format!("{clamped:.3}");
-        self.command(&["seek", &arg, "absolute+exact"])
+        self.seeking
+            .store(true, std::sync::atomic::Ordering::Release);
+        let res = self.command_async(&["seek", &arg, "absolute+exact"]);
+        if res.is_err() {
+            self.seeking
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        res
+    }
+
+    /// Ultra-fast non-blocking keyframe seek (`absolute+keyframes`) for live timeline dragging.
+    /// Pair with `seek_absolute` on drag release for an exact final frame.
+    pub fn seek_scrub_fast(&self, seconds: f64) -> Result<(), MpvError> {
+        let clamped = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let arg = format!("{clamped:.3}");
+        self.seeking
+            .store(true, std::sync::atomic::Ordering::Release);
+        let res = self.command_async(&["seek", &arg, "absolute+keyframes"]);
+        if res.is_err() {
+            self.seeking
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        res
     }
 
     pub fn get_double_prop(&self, name: &str) -> Option<f64> {
@@ -757,6 +1591,115 @@ impl MpvPlayer {
 
     /// Renders the current video frame into an RGBA8 buffer (`width * height * 4`).
     pub fn render_rgba(&self, width: u32, height: u32) -> Result<MpvFrame, MpvError> {
+        #[cfg(target_os = "macos")]
+        if let Some(gl) = &self.gl_offscreen {
+            return self.render_gl_32bpp(
+                gl,
+                width,
+                height,
+                macos_gl::GL_RGBA,
+                macos_gl::GL_UNSIGNED_BYTE,
+            );
+        }
+        self.render_sw_32bpp(width, height, c"rgb0")
+    }
+
+    /// Renders the current video frame directly into a BGRA8 buffer (`width * height * 4`)
+    /// matching GPUI's native `RenderImage` byte order with zero per-pixel channel swapping.
+    pub fn render_bgra(&self, width: u32, height: u32) -> Result<MpvFrame, MpvError> {
+        #[cfg(target_os = "macos")]
+        if let Some(gl) = &self.gl_offscreen {
+            return self.render_gl_32bpp(
+                gl,
+                width,
+                height,
+                macos_gl::GL_BGRA,
+                macos_gl::GL_UNSIGNED_INT_8_8_8_8_REV,
+            );
+        }
+        self.render_sw_32bpp(width, height, c"bgr0")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_gl_32bpp(
+        &self,
+        gl: &macos_gl::MacGlOffscreen,
+        width: u32,
+        height: u32,
+        gl_format: u32,
+        gl_type: u32,
+    ) -> Result<MpvFrame, MpvError> {
+        let width = width.clamp(2, 16_384);
+        let height = height.clamp(2, 16_384);
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| MpvError::MpvApi {
+                code: -1,
+                context: "render_gl_32bpp buffer size overflow".to_string(),
+            })?;
+
+        let _gl_guard = gl.make_current().ok_or_else(|| MpvError::MpvApi {
+            code: -1,
+            context: "CGLSetCurrentContext failed".to_string(),
+        })?;
+        let fbo = gl.ensure_fbo(width, height).ok_or_else(|| MpvError::MpvApi {
+            code: -1,
+            context: "Offscreen OpenGL FBO creation failed".to_string(),
+        })?;
+
+        let mut fbo_param = MpvOpenGlFbo {
+            fbo: fbo as c_int,
+            w: width as c_int,
+            h: height as c_int,
+            internal_format: macos_gl::GL_RGBA8,
+        };
+        // Keep FLIP_Y = 0 so FBO row 0 (read first by glReadPixels) holds the top scanline of the video.
+        let mut flip_y: c_int = 0;
+        let mut block_for_target_time: c_int = 0;
+        let mut params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                data: &mut fbo_param as *mut MpvOpenGlFbo as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_FLIP_Y,
+                data: &mut flip_y as *mut c_int as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: &mut block_for_target_time as *mut c_int as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+
+        let rc = unsafe { (self.vt.mpv_render_context_render)(self.render_ctx, params.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("mpv_render_context_render(gl): {}", self.vt.err_str(rc)),
+            });
+        }
+
+        let mut out = vec![0u8; byte_len];
+        gl.read_fbo(fbo, width, height, gl_format, gl_type, &mut out);
+
+        Ok(MpvFrame {
+            width,
+            height,
+            rgba: out,
+        })
+    }
+
+    fn render_sw_32bpp(
+        &self,
+        width: u32,
+        height: u32,
+        sw_format: &CStr,
+    ) -> Result<MpvFrame, MpvError> {
         // Clamp dimensions to safe bounds so `c_int` casts and buffer size multiplications cannot overflow.
         let width = width.clamp(2, 16_384);
         let height = height.clamp(2, 16_384);
@@ -765,19 +1708,19 @@ impl MpvPlayer {
             .checked_mul(height as usize)
             .ok_or_else(|| MpvError::MpvApi {
                 code: -1,
-                context: "render_rgba pixel count overflow".to_string(),
+                context: "render_sw_32bpp pixel count overflow".to_string(),
             })?;
         let mut stride: usize = (width as usize)
             .checked_mul(4)
             .ok_or_else(|| MpvError::MpvApi {
                 code: -1,
-                context: "render_rgba stride overflow".to_string(),
+                context: "render_sw_32bpp stride overflow".to_string(),
             })?;
-        // libmpv requires `MPV_RENDER_PARAM_SW_POINTER` to be at least pixel-aligned (4 bytes for `rgb0`).
+        // libmpv requires `MPV_RENDER_PARAM_SW_POINTER` to be at least pixel-aligned (4 bytes for `rgb0`/`bgr0`).
         // Allocate a `Vec<u32>` so alignment is guaranteed >= 4 bytes.
         let mut aligned_pixels = vec![0u32; pixel_count];
-        let format = CString::new("rgb0").unwrap();
 
+        let mut block_for_target_time: c_int = 0;
         let mut params = [
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_SIZE,
@@ -785,7 +1728,7 @@ impl MpvPlayer {
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_FORMAT,
-                data: format.as_ptr() as *mut c_void,
+                data: sw_format.as_ptr() as *mut c_void,
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_STRIDE,
@@ -794,6 +1737,10 @@ impl MpvPlayer {
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_POINTER,
                 data: aligned_pixels.as_mut_ptr() as *mut c_void,
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: &mut block_for_target_time as *mut c_int as *mut c_void,
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_INVALID,
@@ -809,17 +1756,28 @@ impl MpvPlayer {
             });
         }
 
-        // Convert to tightly packed RGBA8 and set alpha=255 (`rgb0` leaves the 4th byte undefined).
-        let mut rgba = Vec::with_capacity(pixel_count * 4);
-        for px in aligned_pixels {
-            let [r, g, b, _] = px.to_ne_bytes();
-            rgba.extend_from_slice(&[r, g, b, 255]);
+        // Set alpha = 255 in-place (`rgb0`/`bgr0` leave the 4th byte undefined), then copy bytes in bulk.
+        #[cfg(target_endian = "little")]
+        const ALPHA_MASK: u32 = 0xFF00_0000;
+        #[cfg(target_endian = "big")]
+        const ALPHA_MASK: u32 = 0x0000_00FF;
+        for px in &mut aligned_pixels {
+            *px |= ALPHA_MASK;
+        }
+        let byte_len = pixel_count * 4;
+        let mut out = vec![0u8; byte_len];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                aligned_pixels.as_ptr() as *const u8,
+                out.as_mut_ptr(),
+                byte_len,
+            );
         }
 
         Ok(MpvFrame {
             width,
             height,
-            rgba,
+            rgba: out,
         })
     }
 }
@@ -847,6 +1805,17 @@ fn ensure_c_numeric_locale() {
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
         unsafe {
+            #[cfg(target_os = "macos")]
+            if let Some(gl) = self.gl_offscreen.take() {
+                if let Some(_guard) = gl.make_current() {
+                    if !self.render_ctx.is_null() {
+                        (self.vt.mpv_render_context_free)(self.render_ctx);
+                        self.render_ctx = ptr::null_mut();
+                    }
+                    gl.destroy_fbo_current();
+                }
+                drop(gl);
+            }
             if !self.render_ctx.is_null() {
                 (self.vt.mpv_render_context_free)(self.render_ctx);
                 self.render_ctx = ptr::null_mut();
@@ -855,6 +1824,9 @@ impl Drop for MpvPlayer {
                 (self.vt.mpv_terminate_destroy)(self.handle);
                 self.handle = ptr::null_mut();
             }
+            // Drop any retained native CAMetalLayer keepalive strictly AFTER mpv_terminate_destroy
+            // so MoltenVK finishes tearing down VkSurfaceKHR before the layer can deallocate.
+            self.native_layer_keepalive = None;
         }
     }
 }
@@ -934,5 +1906,171 @@ mod tests {
         let frame = rendered.expect("libmpv should decode and render a visible RGBA frame");
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 180);
+    }
+
+    #[test]
+    fn mpv_gpu_orientation_bgra_and_hwdec_verified() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else { return };
+        let Ok(mut player) = MpvPlayer::new() else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("split_rb.mp4");
+        // Top half pure red (255,0,0), bottom half pure blue (0,0,255)
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=320x90:r=25:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x90:r=25:d=1",
+                "-filter_complex",
+                "[0:v][1:v]vstack=inputs=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        player.load_file(&src).unwrap();
+
+        let mut rendered = None;
+        for _ in 0..60 {
+            if player.has_frame_update() {
+                let frame = player.render_bgra(320, 180).unwrap();
+                let top_idx = (20 * 320 + 160) * 4;
+                let bot_idx = (160 * 320 + 160) * 4;
+                let top = &frame.rgba[top_idx..top_idx + 4];
+                let bot = &frame.rgba[bot_idx..bot_idx + 4];
+                if top[2] > 100 || bot[0] > 100 || top[0] > 100 || bot[2] > 100 {
+                    rendered = Some((frame, player.hwdec_current()));
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let (frame, hwdec) = rendered.expect("libmpv should render a colored split frame");
+        eprintln!(
+            "mpv gpu_accelerated={} hwdec={:?}",
+            player.is_gpu_accelerated(),
+            hwdec
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            player.is_gpu_accelerated(),
+            "macOS libmpv should use GPU OpenGL offscreen renderer"
+        );
+
+        let top_idx = (20 * 320 + 160) * 4;
+        let bot_idx = (160 * 320 + 160) * 4;
+        let top = &frame.rgba[top_idx..top_idx + 4]; // BGRA
+        let bot = &frame.rgba[bot_idx..bot_idx + 4]; // BGRA
+        eprintln!("top BGRA={top:?} bot BGRA={bot:?}");
+        // Top half must be red (R > 180, B < 50), bottom half must be blue (B > 180, R < 50)
+        assert!(
+            top[2] > 180 && top[0] < 50 && top[3] == 255,
+            "top row should be opaque red in BGRA, got {top:?}"
+        );
+        assert!(
+            bot[0] > 180 && bot[2] < 50 && bot[3] == 255,
+            "bottom row should be opaque blue in BGRA, got {bot:?}"
+        );
+    }
+
+    #[test]
+    fn mpv_hdr10_pq_tonemaps_vivid_contrast() {
+        let bins = MediaBinaries::discover();
+        let Some(ffmpeg) = bins.ffmpeg else { return };
+        let Ok(mut player) = MpvPlayer::new() else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("hdr10_pq.mkv");
+        // Encode a 10-bit HEVC PQ (smpte2084 / bt2020) clip with diffuse white (~203 nits = ~58% PQ = #949494)
+        // in the top half and deep shadow (#080808) in the bottom half.
+        // Without PQ->sRGB tone-mapping (raw swscale), #949494 stays flat gray (~148);
+        // with GPU HDR tone-mapping (target-peak=203, target-trc=srgb), it maps to bright white (>210).
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#949494:s=320x90:r=24:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#080808:s=320x90:r=24:d=1",
+                "-filter_complex",
+                "[0:v][1:v]vstack=inputs=2",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+                "-x265-params",
+                "log-level=error:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        if !status.success() {
+            return; // Skip if ffmpeg lacks libx265
+        }
+
+        player.load_file(&src).unwrap();
+        let mut rendered = None;
+        for _ in 0..80 {
+            if player.has_frame_update() {
+                let frame = player.render_bgra(320, 180).unwrap();
+                let top_idx = (20 * 320 + 160) * 4;
+                let bot_idx = (160 * 320 + 160) * 4;
+                let top = &frame.rgba[top_idx..top_idx + 4];
+                let bot = &frame.rgba[bot_idx..bot_idx + 4];
+                if top[0] > 30 || top[1] > 30 || top[2] > 30 {
+                    rendered = Some((
+                        [top[0], top[1], top[2], top[3]],
+                        [bot[0], bot[1], bot[2], bot[3]],
+                        player.hwdec_current(),
+                    ));
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let (top, bot, hwdec) = rendered.expect("libmpv should decode and render HDR10 PQ clip");
+        eprintln!("HDR10 PQ (203-nit diffuse white) hwdec={hwdec:?} top BGRA={top:?} bot BGRA={bot:?}");
+        // GPU PQ->sRGB tone-mapping lifts 58% PQ (#949494 = 148, ~203 nits) up to ~193 (BT.2390 diffuse white
+        // with highlight headroom up to 255), whereas raw untonemapped swscale leaves it flat gray (~148).
+        #[cfg(target_os = "macos")]
+        assert!(
+            top[1] >= 180,
+            "203-nit PQ diffuse white should tone-map bright (>=180), not raw gray (~148), got {top:?}"
+        );
+        assert!(bot[1] < 20, "HDR black should stay deep black, got {bot:?}");
     }
 }

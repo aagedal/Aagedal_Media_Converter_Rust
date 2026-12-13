@@ -3,8 +3,8 @@ use crate::icons::{AmcIcon, icon};
 use crate::mpv_preview::alpha_checkerboard_image;
 use amc_core::{
     ChannelDownmix, ConversionStatus, ExportPreset, FileNameProcessingSettings, FollowUpStatus,
-    PresetOptions, QueueItem, QueueItemId, SubtitleConversionMethod, TimecodeMode, format_bytes,
-    format_duration, is_bitmap_subtitle_codec,
+    PresetOptions, QueueItem, QueueItemId, QueueQuickFileKind, SubtitleConversionMethod,
+    TimecodeMode, format_bytes, format_duration, is_bitmap_subtitle_codec,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -106,6 +106,51 @@ pub fn render_draggable_file_chip(
     label: String,
     thumbnail: Option<Arc<RenderImage>>,
 ) -> impl IntoElement {
+    render_draggable_file_chip_with_warning(id, path, label, thumbnail, false)
+}
+
+fn render_draggable_file_chip_with_warning(
+    id: impl Into<ElementId>,
+    path: PathBuf,
+    label: String,
+    thumbnail: Option<Arc<RenderImage>>,
+    is_partial: bool,
+) -> impl IntoElement {
+    let tip_label = if is_partial {
+        format!("Partial file — download did not finish cleanly. Drag {label} to inspect or drop into editor.")
+    } else {
+        format!("Drag {label} into Finder, NLE, or browser")
+    };
+    let chip_tint = if is_partial {
+        design::chip::AMBER
+    } else {
+        design::chip::BLUE
+    };
+    let hover_bg = if is_partial {
+        design::c_rgba(0xf59e0b36)
+    } else {
+        design::c_rgba(0x3b82f636)
+    };
+    let hover_border = if is_partial {
+        rgb(0xfbbf24)
+    } else {
+        design::ring::SELECTED
+    };
+    let icon_color = if is_partial {
+        rgb(0xfcd34d)
+    } else {
+        rgb(0x93c5fd)
+    };
+    let text_color = if is_partial {
+        rgb(0xfde68a)
+    } else {
+        rgb(0xbfdbfe)
+    };
+    let chip_text = if is_partial {
+        "Drag Partial"
+    } else {
+        "Drag File"
+    };
     let payload = DraggedOutputFile {
         path,
         label,
@@ -114,31 +159,30 @@ pub fn render_draggable_file_chip(
     div()
         .id(id.into())
         .px_2()
-        .py(px(3.0))
+        .h(px(24.0))
         .rounded(design::radius::SM)
-        .bg(design::chip::BLUE.bg)
+        .bg(chip_tint.bg)
         .border(design::HAIRLINE)
-        .border_color(design::chip::BLUE.border)
-        .hover(|s| {
-            s.bg(design::c_rgba(0x3b82f636))
-                .border_color(design::ring::SELECTED)
-        })
+        .border_color(chip_tint.border)
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .cursor_grab()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(0xbfdbfe))
+        .text_color(text_color)
         .flex()
         .items_center()
-        .gap_1()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_drag(payload, |drag, _, _, cx| {
+        .gap(px(4.0))
+        .tooltip(design::tooltip(tip_label))
+        .on_drag(payload, move |drag, _, _, cx| {
             let label = drag.label.clone();
             let thumb = drag.thumbnail.clone();
             cx.new(|_| DraggedFileGhost {
                 label,
-                subtitle: "Drop into file manager or editor",
+                subtitle: if is_partial {
+                    "Partial file (download incomplete)"
+                } else {
+                    "Drop into file manager or editor"
+                },
                 thumbnail: thumb,
             })
         })
@@ -150,7 +194,14 @@ pub fn render_draggable_file_chip(
                 )]))
             })
         })
-        .child("⠿ Drag File")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(|_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(icon(AmcIcon::GripVertical, 12.0, icon_color))
+        .child(chip_text)
 }
 
 pub struct QueueCardCallbacks {
@@ -293,8 +344,41 @@ pub fn render_queue_card(
     let status_badge = design::status::badge(item.status);
     let (badge_bg, badge_border, badge_fg) = (status_badge.bg, status_badge.border, status_badge.fg);
 
+    let is_partial_download = item.is_partial_download();
+    let is_incomplete_download =
+        !item.is_downloading() && item.download.as_ref().is_some_and(|d| !d.is_completed);
+
     let mut info_parts = Vec::new();
-    if let Some(meta) = &item.metadata {
+    if item.status == ConversionStatus::Downloading {
+        if let Some(meta) = &item.metadata {
+            if let Some(dur) = meta.duration {
+                info_parts.push(format_duration(dur));
+            } else {
+                info_parts.push("--:--".to_string());
+            }
+            if let Some(size) = meta.size_bytes {
+                info_parts.push(format_bytes(size));
+            } else {
+                info_parts.push("0 KB".to_string());
+            }
+        } else {
+            info_parts.push("--:--".to_string());
+            info_parts.push("0 KB".to_string());
+        }
+    } else if is_partial_download {
+        info_parts.push("Partial file on disk".to_string());
+        if let Ok(md) = std::fs::metadata(&item.source_path)
+            && md.is_file()
+        {
+            info_parts.push(format_bytes(md.len()));
+        }
+    } else if is_incomplete_download {
+        info_parts.push(if item.status == ConversionStatus::Cancelled {
+            "Download cancelled".to_string()
+        } else {
+            "Download did not complete".to_string()
+        });
+    } else if let Some(meta) = &item.metadata {
         if let Some(dur) = meta.duration {
             info_parts.push(format_duration(dur));
         }
@@ -453,7 +537,9 @@ pub fn render_queue_card(
 
     let progress_pct = match item.status {
         ConversionStatus::Done => 100.0,
-        ConversionStatus::Converting => (item.progress * 100.0).clamp(0.0, 100.0) as f32,
+        ConversionStatus::Converting | ConversionStatus::Downloading => {
+            (item.progress * 100.0).clamp(0.0, 100.0) as f32
+        }
         _ => 0.0,
     };
 
@@ -474,7 +560,7 @@ pub fn render_queue_card(
     let on_pick_waveform_bg = callbacks.on_pick_waveform_bg;
     let on_start_inline_comment = callbacks.on_start_inline_comment;
     let on_start_inline_rename = callbacks.on_start_inline_rename;
-    let on_error_details = callbacks.on_error_details;
+    let on_error_details = Rc::new(callbacks.on_error_details);
     let on_toggle_mute = callbacks.on_toggle_mute;
     let on_transcribe = callbacks.on_transcribe;
     let on_analytics = callbacks.on_analytics;
@@ -484,7 +570,8 @@ pub fn render_queue_card(
     let on_copy_path = callbacks.on_copy_path;
     let on_reorder = callbacks.on_reorder;
     let on_toggle_date_tag = callbacks.on_toggle_date_tag;
-    let on_cancel_item = callbacks.on_cancel_item;
+    let on_cancel_item = Rc::new(callbacks.on_cancel_item);
+    let on_cancel_download = on_cancel_item.clone();
     let on_cancel_subtitle = callbacks.on_cancel_subtitle;
     let on_reencode_output = callbacks.on_reencode_output;
     let on_reset = callbacks.on_reset;
@@ -519,27 +606,98 @@ pub fn render_queue_card(
         || meta_badge.is_some()
         || item.custom_output_stem.is_some();
 
-    let done_output = if item.status == ConversionStatus::Done {
-        item.output_path.clone()
+    let is_downloading = item.status == ConversionStatus::Downloading;
+    let is_scheduled_download = item.is_scheduled_download();
+    let is_downloaded_source = item.is_downloaded_source();
+    let has_any_error = item.has_any_error();
+    let quick_action_file = item.quick_action_file_path();
+    let shareable_path = quick_action_file.as_ref().map(|(p, _)| p.clone());
+    let shareable_kind = quick_action_file.as_ref().map(|(_, k)| *k);
+    let shareable_is_encoded = shareable_kind == Some(QueueQuickFileKind::Encoded);
+    let shareable_is_partial = shareable_kind == Some(QueueQuickFileKind::PartialDownload);
+    let shareable_name = quick_action_file
+        .as_ref()
+        .map(|(p, kind)| {
+            if *kind == QueueQuickFileKind::Encoded {
+                out_name.clone()
+            } else {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| source_name.clone())
+            }
+        })
+        .unwrap_or_else(|| out_name.clone());
+
+    let download_detail_text = if is_downloading {
+        item.download.as_ref().map(|dl| {
+            if let Some(ts) = dl.scheduled_at_utc {
+                let now = amc_core::now_utc_secs();
+                let rem = ts.saturating_sub(now);
+                let countdown = if rem == 0 {
+                    "starting…".to_string()
+                } else {
+                    let h = rem / 3600;
+                    let m = (rem % 3600) / 60;
+                    let s = rem % 60;
+                    if h > 0 {
+                        format!("in {h}h {m:02}m {s:02}s")
+                    } else if m > 0 {
+                        format!("in {m}m {s:02}s")
+                    } else {
+                        format!("in {s}s")
+                    }
+                };
+                format!("Scheduled {countdown}")
+            } else {
+                let pct_part = format!("{:.0}%", (dl.progress * 100.0).clamp(0.0, 100.0));
+                let mut detail = match (&dl.speed, &dl.eta) {
+                    (Some(sp), Some(eta)) => format!("{pct_part} ({sp} · {eta})"),
+                    (Some(sp), None) => format!("{pct_part} ({sp})"),
+                    (None, Some(eta)) => format!("{pct_part} ({eta})"),
+                    (None, None) => {
+                        if dl.progress > 0.001 {
+                            pct_part
+                        } else if !dl.stage.is_empty() {
+                            dl.stage.clone()
+                        } else {
+                            "0%".to_string()
+                        }
+                    }
+                };
+                if let Some(eng) = &dl.engine_label {
+                    detail.push_str(&format!(" · {eng}"));
+                }
+                detail
+            }
+        })
     } else {
         None
     };
+
+    let has_thumbnail = thumbnail.is_some();
     let card_drag_payload = DraggedQueueCard {
         id,
-        label: if done_output.is_some() {
-            out_name.clone()
+        label: if shareable_path.is_some() {
+            shareable_name.clone()
         } else {
             source_name.clone()
         },
-        output_path: done_output.clone(),
+        output_path: shareable_path.clone(),
         thumbnail: thumbnail.clone(),
     };
     let chip_thumb = thumbnail.clone();
-    let chip_out_name = out_name.clone();
+    let chip_share_name = shareable_name.clone();
 
     if compact {
         let status_dot = design::status::dot(item.status);
-        let compact_status = if item.status == ConversionStatus::Converting {
+        let compact_status = if item.status == ConversionStatus::Downloading {
+            if is_scheduled_download {
+                "Scheduled".to_string()
+            } else {
+                format!("DL {:.0}%", item.progress * 100.0)
+            }
+        } else if item.status == ConversionStatus::Converting {
             format!("{:.0}%", item.progress * 100.0)
         } else if item.status == ConversionStatus::Failed {
             "Failed".to_string()
@@ -680,16 +838,22 @@ pub fn render_queue_card(
                     .items_center()
                     .gap_1()
                     .flex_shrink_0()
-                    .when(item.status == ConversionStatus::Converting, |el| {
-                        el.child(
-                            div()
-                                .w(px(72.0))
-                                .child(
-                                    Progress::new(SharedString::from(format!("prog-{id}")))
-                                        .value(progress_pct),
-                                ),
-                        )
-                    })
+                    .when(
+                        matches!(
+                            item.status,
+                            ConversionStatus::Converting | ConversionStatus::Downloading
+                        ),
+                        |el| {
+                            el.child(
+                                div()
+                                    .w(px(72.0))
+                                    .child(
+                                        Progress::new(SharedString::from(format!("prog-{id}")))
+                                            .value(progress_pct),
+                                    ),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .px_2()
@@ -703,6 +867,45 @@ pub fn render_queue_card(
                             .text_color(badge_fg)
                             .child(compact_status),
                     )
+                    .when(has_any_error, |el| {
+                        let on_err_compact = on_error_details.clone();
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("q-err-warn-compact-{id}")))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(design::radius::PILL)
+                                .bg(design::chip::AMBER.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::chip::AMBER.border)
+                                .hover(|s| s.bg(design::c_rgba(0xf59e0b38)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_err_compact(id, window, cx);
+                                })
+                                .tooltip(design::tooltip("Click to view error details"))
+                                .child(icon(AmcIcon::AlertTriangle, 12.0, rgb(0xfbbf24))),
+                        )
+                    })
+                    .when(is_partial_download, |el| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(design::radius::PILL)
+                                .bg(design::chip::AMBER.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::chip::AMBER.border)
+                                .text_xs()
+                                .text_color(design::chip::AMBER.fg)
+                                .child("Partial"),
+                        )
+                    })
                     .when(
                         item.status == ConversionStatus::Waiting && !is_queue_converting,
                         |el| {
@@ -718,56 +921,86 @@ pub fn render_queue_card(
                             )
                         },
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("preview-{id}")))
-                            .ghost()
-                            .xsmall()
-                            .label("Preview")
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                on_preview(id, window, cx);
-                            }),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("info-{id}")))
-                            .ghost()
-                            .xsmall()
-                            .label("Info")
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                on_metadata(id, window, cx);
-                            }),
-                    )
-                    .when_some(done_output, |el, out_path| {
-                        el.child(render_draggable_file_chip(
+                    .when(!is_downloading, |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("preview-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Preview")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_preview(id, window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("info-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Info")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_metadata(id, window, cx);
+                                }),
+                        )
+                    })
+                    .when_some(shareable_path, |el, share_path| {
+                        let kind_txt = match shareable_kind {
+                            Some(QueueQuickFileKind::Encoded) => "encoded",
+                            Some(QueueQuickFileKind::PartialDownload) => "partial downloaded",
+                            _ => "downloaded",
+                        };
+                        el.child(render_draggable_file_chip_with_warning(
                             SharedString::from(format!("drag-out-{id}")),
-                            out_path,
-                            chip_out_name.clone(),
+                            share_path,
+                            chip_share_name.clone(),
                             chip_thumb.clone(),
+                            shareable_is_partial,
                         ))
                         .child(
                             Button::new(SharedString::from(format!("reveal-{id}")))
                                 .outline()
                                 .xsmall()
-                                .label("Open")
+                                .label(if shareable_is_partial {
+                                    "Show Partial"
+                                } else {
+                                    "Show"
+                                })
+                                .tooltip(format!("Show {kind_txt} file in Finder"))
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     on_reveal(id, window, cx);
                                 }),
                         )
-                    })
-                    .when(item.status == ConversionStatus::Converting, |el| {
-                        el.child(
-                            Button::new(SharedString::from(format!("cancel-item-{id}")))
+                        .child(
+                            Button::new(SharedString::from(format!("copy-path-{id}")))
                                 .ghost()
                                 .xsmall()
-                                .label("Stop")
+                                .label("Copy")
+                                .tooltip(format!("Copy {kind_txt} file path"))
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
-                                    on_cancel_item(id, window, cx);
+                                    on_copy_path(id, window, cx);
                                 }),
                         )
                     })
+                    .when(
+                        matches!(
+                            item.status,
+                            ConversionStatus::Converting | ConversionStatus::Downloading
+                        ),
+                        |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("cancel-item-{id}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Stop")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        on_cancel_item(id, window, cx);
+                                    }),
+                            )
+                        },
+                    )
                     .when(item.status.is_terminal(), |el| {
                         el.child(
                             Button::new(SharedString::from(format!("reset-{id}")))
@@ -809,6 +1042,13 @@ pub fn render_queue_card(
     };
 
     let status_pill_text = match item.status {
+        ConversionStatus::Downloading => {
+            if is_scheduled_download {
+                "SCHEDULED".to_string()
+            } else {
+                "DOWNLOADING".to_string()
+            }
+        }
         ConversionStatus::Waiting => "WAITING".to_string(),
         ConversionStatus::Converting => {
             if let (Some(cur), Some(total)) =
@@ -824,7 +1064,15 @@ pub fn render_queue_card(
         ConversionStatus::Cancelled => "CANCELLED".to_string(),
     };
     let status_pill_icon = match item.status {
+        ConversionStatus::Downloading => {
+            if is_scheduled_download {
+                AmcIcon::Clock
+            } else {
+                AmcIcon::DownloadCircle
+            }
+        }
         ConversionStatus::Done => AmcIcon::Check,
+        ConversionStatus::Failed => AmcIcon::AlertTriangle,
         _ => AmcIcon::Clock,
     };
 
@@ -837,8 +1085,7 @@ pub fn render_queue_card(
     };
 
     let on_preview_thumb = on_preview.clone();
-    let show_progress_row =
-        item.status == ConversionStatus::Converting || item.error_message.is_some();
+    let show_progress_row = item.status == ConversionStatus::Converting;
     let can_encode_now = item.status == ConversionStatus::Waiting && !is_queue_converting;
     let can_override_preset = item.status != ConversionStatus::Converting && !is_queue_converting;
     let has_preset_override = item.preset_override.is_some();
@@ -931,8 +1178,20 @@ pub fn render_queue_card(
                 .when_some(thumbnail, |el, thumb| {
                     el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
                 })
-                .when(!item.metadata_loaded, |el| {
-                    el.child(icon(AmcIcon::FilmStack, 26.0, design::c_rgb(0x52525b)))
+                .when(!has_thumbnail && !item.metadata_loaded, |el| {
+                    el.child(icon(
+                        if is_downloading {
+                            AmcIcon::DownloadCircle
+                        } else {
+                            AmcIcon::FilmStack
+                        },
+                        26.0,
+                        if is_downloading {
+                            design::c_rgb(0xc084fc)
+                        } else {
+                            design::c_rgb(0x52525b)
+                        },
+                    ))
                 })
                 // Top-left: Mute audio toggle circle
                 // Top-left: State-aware Audio Routing badge (Swift VideoFileCellView+Thumbnail.swift)
@@ -1108,33 +1367,35 @@ pub fn render_queue_card(
                             .child(tc_label),
                     )
                 })
-                // Center: Quick Play in Fullscreen Player button
-                .child(
-                    div()
-                        .id(SharedString::from(format!("q-play-center-{id}")))
-                        .absolute()
-                        .w(px(34.0))
-                        .h(px(34.0))
-                        .rounded(design::radius::PILL)
-                        .bg(design::c_rgba(0x09090ba8))
-                        .border(design::HAIRLINE)
-                        .border_color(design::ring::STRONG)
-                        .hover(|s| {
-                            s.bg(design::c_rgba(0x2563ebe6))
-                                .border_color(rgb(0x93c5fd))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_fullscreen_play(id, window, cx);
-                        })
-                        .tooltip(design::tooltip("Play in Fullscreen Player"))
-                        .child(icon(AmcIcon::PlaySolid, 14.0, rgb(0xffffff))),
-                )
+                // Center: Quick Play in Fullscreen Player button (hidden while downloading)
+                .when(!is_downloading, |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("q-play-center-{id}")))
+                            .absolute()
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .rounded(design::radius::PILL)
+                            .bg(design::c_rgba(0x09090ba8))
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::STRONG)
+                            .hover(|s| {
+                                s.bg(design::c_rgba(0x2563ebe6))
+                                    .border_color(rgb(0x93c5fd))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_fullscreen_play(id, window, cx);
+                            })
+                            .tooltip(design::tooltip("Play in Fullscreen Player"))
+                            .child(icon(AmcIcon::PlaySolid, 14.0, rgb(0xffffff))),
+                    )
+                })
                 // Bottom-left: Trim / Preview scissors badge (shows trimmed duration when active)
                 .child(
                     div()
@@ -1351,6 +1612,82 @@ pub fn render_queue_card(
                                         .child(status_pill_text),
                                 ),
                         )
+                        .when(has_any_error, |el| {
+                            let on_err_btn = on_error_details.clone();
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("q-err-warn-{id}")))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(design::radius::PILL)
+                                    .bg(design::chip::AMBER.bg)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::chip::AMBER.border)
+                                    .hover(|s| {
+                                        s.bg(design::c_rgba(0xf59e0b38))
+                                            .border_color(rgb(0xfbbf24))
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        on_err_btn(id, window, cx);
+                                    })
+                                    .tooltip(design::tooltip("Click to expand error details"))
+                                    .child(icon(AmcIcon::AlertTriangle, 12.0, rgb(0xfbbf24)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xfde68a))
+                                            .child("Error"),
+                                    ),
+                            )
+                        })
+                        .when_some(download_detail_text, |el, dl_txt| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xd8b4fe))
+                                    .child(dl_txt),
+                            )
+                        })
+                        .when(
+                            is_downloaded_source && item.status != ConversionStatus::Done,
+                            |el| el.child(chip_pill(design::chip::PURPLE, "Downloaded".to_string())),
+                        )
+                        .when(is_partial_download, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("q-partial-dl-{id}")))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded(design::radius::PILL)
+                                    .bg(design::chip::AMBER.bg)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::chip::AMBER.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .tooltip(design::tooltip(
+                                        "Download did not finish cleanly, but a partial file was saved on disk.",
+                                    ))
+                                    .child(icon(AmcIcon::AlertTriangle, 11.0, rgb(0xfcd34d)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(design::chip::AMBER.fg)
+                                            .child("Partial file"),
+                                    ),
+                            )
+                        })
                         .when(is_interlaced, |el| {
                             el.child(chip_pill(design::chip::AMBER, "Interlaced".to_string()))
                         })
@@ -2013,54 +2350,136 @@ pub fn render_queue_card(
                                             },
                                         )),
                                 )
-                                // Completed output utilities (Drag File, Reveal, Copy, Re-encode)
-                                .when_some(done_output, |el, out_path| {
+                                // Downloaded, Partial, & Encoded file shortcuts (Show, Copy Path, Drag File, Re-encode)
+                                .when_some(shareable_path, |el, share_path| {
+                                    let kind_txt = match shareable_kind {
+                                        Some(QueueQuickFileKind::Encoded) => "encoded",
+                                        Some(QueueQuickFileKind::PartialDownload) => {
+                                            "partial downloaded"
+                                        }
+                                        _ => "downloaded",
+                                    };
+                                    let btn_bg = if shareable_is_partial {
+                                        design::chip::AMBER.bg
+                                    } else {
+                                        design::surface::SUBSURFACE
+                                    };
+                                    let btn_border = if shareable_is_partial {
+                                        design::chip::AMBER.border
+                                    } else {
+                                        design::ring::DEFAULT
+                                    };
+                                    let btn_icon_color = if shareable_is_partial {
+                                        rgb(0xfcd34d)
+                                    } else {
+                                        rgb(0xd4d4d8)
+                                    };
+                                    let btn_text_color = if shareable_is_partial {
+                                        rgb(0xfde68a)
+                                    } else {
+                                        rgb(0xe4e4e7)
+                                    };
                                     el.child(v_sep())
-                                        .child(render_draggable_file_chip(
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("reveal-{id}")))
+                                                .px_2()
+                                                .h(px(24.0))
+                                                .rounded(design::radius::SM)
+                                                .bg(btn_bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(btn_border)
+                                                .hover(|s| {
+                                                    s.bg(design::surface::CAPSULE_HOVER)
+                                                        .border_color(design::ring::STRONG)
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_reveal(id, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(format!(
+                                                    "Show {kind_txt} file in Finder"
+                                                )))
+                                                .child(icon(AmcIcon::Folder, 12.0, btn_icon_color))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(btn_text_color)
+                                                        .child(if shareable_is_partial {
+                                                            "Show Partial"
+                                                        } else {
+                                                            "Show"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("copy-path-{id}")))
+                                                .px_2()
+                                                .h(px(24.0))
+                                                .rounded(design::radius::SM)
+                                                .bg(btn_bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(btn_border)
+                                                .hover(|s| {
+                                                    s.bg(design::surface::CAPSULE_HOVER)
+                                                        .border_color(design::ring::STRONG)
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_copy_path(id, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(format!(
+                                                    "Copy {kind_txt} file path to clipboard"
+                                                )))
+                                                .child(icon(AmcIcon::Copy, 12.0, btn_icon_color))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(btn_text_color)
+                                                        .child("Copy Path"),
+                                                ),
+                                        )
+                                        .child(render_draggable_file_chip_with_warning(
                                             SharedString::from(format!("drag-out-{id}")),
-                                            out_path,
-                                            chip_out_name.clone(),
+                                            share_path,
+                                            chip_share_name.clone(),
                                             chip_thumb.clone(),
+                                            shareable_is_partial,
                                         ))
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "reveal-{id}"
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Reveal")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_reveal(id, window, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "copy-path-{id}"
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Copy")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_copy_path(id, window, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "reencode-{id}"
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Re-encode")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_reencode_output(id, window, cx);
-                                            }),
-                                        )
+                                        .when(shareable_is_encoded, |row| {
+                                            row.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "reencode-{id}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Re-encode")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_reencode_output(id, window, cx);
+                                                }),
+                                            )
+                                        })
                                 }),
                         )
-                        // Far-right vertical divider + optional Reset + red circular Remove button
+                        // Far-right vertical divider + optional Stop (while downloading) / Reset + red circular Remove button
                         .when(item.status != ConversionStatus::Converting, |el| {
                             el.child(
                                 div()
@@ -2068,6 +2487,42 @@ pub fn render_queue_card(
                                     .items_center()
                                     .gap_1()
                                     .child(v_sep())
+                                    .when(is_downloading, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "stop-download-{id}"
+                                                )))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(design::radius::PILL)
+                                                .bg(design::c_rgba(0xf59e0b22))
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::c_rgba(0xf59e0b55))
+                                                .hover(|s| s.bg(design::c_rgba(0xf59e0b44)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_cancel_download(id, window, cx);
+                                                })
+                                                .tooltip(design::tooltip(if is_scheduled_download {
+                                                    "Cancel scheduled download"
+                                                } else {
+                                                    "Stop download"
+                                                }))
+                                                .child(icon(
+                                                    AmcIcon::StopCircle,
+                                                    15.0,
+                                                    rgb(0xf59e0b),
+                                                )),
+                                        )
+                                    })
                                     .when(item.status.is_terminal(), |row| {
                                         row.child(
                                             div()
@@ -2119,7 +2574,30 @@ pub fn render_queue_card(
                             )
                         }),
                 )
-                .when(show_comment_field && preset_supports_comments, |el| {
+                .when(is_downloading, |el| {
+                    let frac = (item.progress as f32).clamp(0.0, 1.0);
+                    el.child(
+                        div()
+                            .w_full()
+                            .pt(px(2.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.0))
+                                    .rounded(design::radius::PILL)
+                                    .bg(design::c_rgba(0xa855f724))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(frac.max(if is_scheduled_download { 0.0 } else { 0.015 })))
+                                            .rounded(design::radius::PILL)
+                                            .bg(rgb(0xa855f7)),
+                                    ),
+                            ),
+                    )
+                })
+                .when(show_comment_field && preset_supports_comments && !is_downloading, |el| {
                     el.child({
                         // Row 5: SwiftUI-style inline metadata comment field (Tab cycles between clips)
                         let existing_comment = item

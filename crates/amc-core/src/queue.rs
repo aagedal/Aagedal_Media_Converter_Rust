@@ -17,10 +17,22 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// Classification of the primary shareable file on a queue card (Show / Copy Path / Drag File).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueQuickFileKind {
+    /// Completed encoded output file (`ConversionStatus::Done`).
+    Encoded,
+    /// Completed downloaded source file.
+    Downloaded,
+    /// Incomplete partial file left on disk after a failed or cancelled download.
+    PartialDownload,
+}
+
 pub type QueueItemId = Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConversionStatus {
+    Downloading,
     Waiting,
     Converting,
     Done,
@@ -31,6 +43,7 @@ pub enum ConversionStatus {
 impl ConversionStatus {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Downloading => "Downloading",
             Self::Waiting => "Waiting",
             Self::Converting => "Encoding",
             Self::Done => "Done",
@@ -42,6 +55,36 @@ impl ConversionStatus {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Failed | Self::Cancelled)
     }
+}
+
+/// Tracks an active, scheduled, or completed web download backed by a main-queue placeholder card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueDownloadState {
+    pub job_id: Uuid,
+    pub url: String,
+    pub display_title: String,
+    #[serde(default)]
+    pub engine_label: Option<String>,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub speed: Option<String>,
+    #[serde(default)]
+    pub eta: Option<String>,
+    #[serde(default)]
+    pub scheduled_at_utc: Option<u64>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub requested_section: Option<crate::downloads::DownloadSection>,
+    #[serde(default)]
+    pub section_padding_secs: f64,
+    #[serde(default)]
+    pub audio_only: bool,
+    #[serde(default)]
+    pub is_completed: bool,
 }
 
 /// Lifecycle state for an automatic post-conversion follow-up task (quality analytics,
@@ -99,6 +142,8 @@ pub struct QueueItem {
     pub image_sequence: Option<ImageSequenceImport>,
     /// Optional source URL retained when a clip was downloaded via `yt-dlp` / `yt-dlp-rs`.
     pub source_url: Option<String>,
+    /// Live or completed web download metadata when this queue card represents a yt-dlp download.
+    pub download: Option<QueueDownloadState>,
     pub metadata: Option<MediaMetadata>,
     pub output_metadata: Option<MediaMetadata>,
     pub metadata_loaded: bool,
@@ -157,6 +202,7 @@ impl QueueItem {
             subtitle: None,
             image_sequence: None,
             source_url: None,
+            download: None,
             metadata: None,
             output_metadata: None,
             metadata_loaded: false,
@@ -181,7 +227,99 @@ impl QueueItem {
         }
     }
 
+    /// Creates a main-queue placeholder card representing an active or scheduled web download.
+    pub fn new_download_placeholder(download: QueueDownloadState, download_dir: &Path) -> Self {
+        let placeholder_name: String = download
+            .display_title
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let file_stub = if placeholder_name.is_empty() {
+            format!("download_{}", download.job_id.simple())
+        } else {
+            placeholder_name
+        };
+        let mut item = Self::new(download_dir.join(file_stub));
+        item.status = ConversionStatus::Downloading;
+        item.progress = download.progress;
+        item.source_url = Some(download.url.clone());
+        item.download = Some(download);
+        item
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.status == ConversionStatus::Downloading
+    }
+
+    pub fn is_scheduled_download(&self) -> bool {
+        self.status == ConversionStatus::Downloading
+            && self
+                .download
+                .as_ref()
+                .is_some_and(|d| d.scheduled_at_utc.is_some())
+    }
+
+    pub fn is_downloaded_source(&self) -> bool {
+        if self.is_downloading() || !self.source_path.exists() {
+            return false;
+        }
+        match &self.download {
+            Some(dl) => dl.is_completed,
+            None => self.source_url.is_some(),
+        }
+    }
+
+    pub fn is_partial_download(&self) -> bool {
+        matches!(
+            self.status,
+            ConversionStatus::Failed | ConversionStatus::Cancelled
+        ) && self.download.as_ref().is_some_and(|d| !d.is_completed)
+            && self.source_path.exists()
+    }
+
+    pub fn has_any_error(&self) -> bool {
+        self.error_message.is_some()
+            || matches!(self.subtitle_status, FollowUpStatus::Failed(_))
+            || matches!(self.upload_status, FollowUpStatus::Failed(_))
+            || matches!(self.analytics_status, FollowUpStatus::Failed(_))
+    }
+
+    /// Returns `(path, kind)` for the primary shareable file on this queue card:
+    /// the encoded output once `Done`, the downloaded source once a download completes,
+    /// or the partial file left on disk if a download failed/cancelled mid-way.
+    pub fn quick_action_file_path(&self) -> Option<(PathBuf, QueueQuickFileKind)> {
+        if self.status == ConversionStatus::Done
+            && let Some(out) = &self.output_path
+        {
+            return Some((out.clone(), QueueQuickFileKind::Encoded));
+        }
+        if self.is_downloaded_source() {
+            return Some((self.source_path.clone(), QueueQuickFileKind::Downloaded));
+        }
+        if self.is_partial_download() {
+            return Some((
+                self.source_path.clone(),
+                QueueQuickFileKind::PartialDownload,
+            ));
+        }
+        None
+    }
+
     pub fn file_name(&self) -> String {
+        if self.status == ConversionStatus::Downloading
+            && let Some(dl) = &self.download
+            && !dl.display_title.trim().is_empty()
+        {
+            return dl.display_title.clone();
+        }
         self.source_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -323,7 +461,9 @@ impl QueueState {
             .filter(|item| {
                 !matches!(
                     item.status,
-                    ConversionStatus::Cancelled | ConversionStatus::Failed
+                    ConversionStatus::Downloading
+                        | ConversionStatus::Cancelled
+                        | ConversionStatus::Failed
                 )
             })
             .collect();
@@ -356,7 +496,9 @@ impl QueueState {
         for item in items {
             if matches!(
                 item.status,
-                ConversionStatus::Cancelled | ConversionStatus::Failed
+                ConversionStatus::Downloading
+                    | ConversionStatus::Cancelled
+                    | ConversionStatus::Failed
             ) {
                 continue;
             }
@@ -419,9 +561,7 @@ impl QueueState {
     }
 
     pub fn has_resettable(items: &[QueueItem]) -> bool {
-        items
-            .iter()
-            .any(|item| item.status != ConversionStatus::Waiting)
+        items.iter().any(|item| item.status.is_terminal())
     }
 
     pub fn cancel_active_and_waiting(items: &mut [QueueItem]) {
@@ -536,5 +676,70 @@ mod tests {
             false,
         );
         assert_eq!(out, dir.path().join("clip_h264_3.mp4"));
+    }
+
+    #[test]
+    fn download_placeholder_and_quick_action_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dl_state = QueueDownloadState {
+            job_id: Uuid::new_v4(),
+            url: "https://example.com/watch?v=1".into(),
+            display_title: "Vikinger vs. nazister".into(),
+            engine_label: Some("yt-dlp".into()),
+            stage: "Downloading 1%".into(),
+            progress: 0.01,
+            speed: Some("472.17KiB/s".into()),
+            eta: None,
+            scheduled_at_utc: None,
+            thumbnail_url: None,
+            requested_section: None,
+            section_padding_secs: 0.0,
+            audio_only: false,
+            is_completed: false,
+        };
+        let mut item = QueueItem::new_download_placeholder(dl_state, dir.path());
+        assert!(item.is_downloading());
+        assert_eq!(item.file_name(), "Vikinger vs. nazister");
+        assert!(item.quick_action_file_path().is_none());
+        // Downloading placeholder is not picked up by conversion queue runner or resettable check.
+        assert_eq!(QueueState::next_waiting_id(&[item.clone()]), None);
+        assert!(!QueueState::has_resettable(&[item.clone()]));
+
+        // Simulate failed download leaving a partial file on disk -> classified as PartialDownload.
+        let downloaded = dir.path().join("Vikinger.mp4");
+        std::fs::write(&downloaded, b"partial-video").unwrap();
+        item.source_path = downloaded.clone();
+        item.status = ConversionStatus::Failed;
+        item.error_message = Some("Postprocessing failed".into());
+        assert!(!item.is_downloaded_source());
+        assert!(item.is_partial_download());
+        assert!(item.has_any_error());
+        assert_eq!(
+            item.quick_action_file_path(),
+            Some((downloaded.clone(), QueueQuickFileKind::PartialDownload))
+        );
+
+        // Simulate clean download completion on disk -> quick_action_file_path points to downloaded source.
+        item.status = ConversionStatus::Waiting;
+        item.error_message = None;
+        if let Some(dl) = item.download.as_mut() {
+            dl.is_completed = true;
+        }
+        assert!(item.is_downloaded_source());
+        assert!(!item.is_partial_download());
+        assert_eq!(
+            item.quick_action_file_path(),
+            Some((downloaded, QueueQuickFileKind::Downloaded))
+        );
+
+        // Simulate encoding completion -> quick_action_file_path switches to encoded output.
+        let encoded = dir.path().join("Vikinger_loop.mp4");
+        std::fs::write(&encoded, b"encoded").unwrap();
+        item.output_path = Some(encoded.clone());
+        item.status = ConversionStatus::Done;
+        assert_eq!(
+            item.quick_action_file_path(),
+            Some((encoded, QueueQuickFileKind::Encoded))
+        );
     }
 }

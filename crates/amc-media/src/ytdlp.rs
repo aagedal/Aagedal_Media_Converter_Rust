@@ -87,6 +87,9 @@ pub struct YtDlpInspectResult {
     pub release_timestamp_utc: Option<u64>,
     pub is_playlist: bool,
     pub entries: Vec<YtDlpPlaylistEntry>,
+    /// Remote thumbnail URL reported by `yt-dlp` (if available).
+    #[serde(default)]
+    pub thumbnail: Option<String>,
     /// Ordered `<= 720p` direct HTTP/HLS preview stream candidates extracted from `formats`.
     #[serde(default)]
     pub preview_streams: Vec<YtDlpPreviewStream>,
@@ -176,6 +179,22 @@ pub fn parse_ytdlp_inspect_json(
     }
 
     let is_playlist = v.get("_type").and_then(Value::as_str) == Some("playlist") || !entries.is_empty();
+    let thumbnail = v
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(str::to_string)
+        .or_else(|| {
+            v.get("thumbnails")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .rev()
+                        .filter_map(|t| t.get("url").and_then(Value::as_str))
+                        .find(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        .map(str::to_string)
+                })
+        });
     let preview_streams = if is_playlist {
         Vec::new()
     } else {
@@ -192,6 +211,7 @@ pub fn parse_ytdlp_inspect_json(
         release_timestamp_utc,
         is_playlist,
         entries,
+        thumbnail,
         preview_streams,
     })
 }
@@ -256,6 +276,35 @@ pub struct YtDlpProgress {
     pub speed: Option<String>,
     pub eta: Option<String>,
     pub stage: String,
+    pub filename: Option<String>,
+    pub engine: Option<YtDlpEngine>,
+}
+
+/// Fetches a remote thumbnail image (`http://` or `https://`, capped at 5 MiB) via `curl`.
+pub fn fetch_remote_thumbnail_bytes(url: &str) -> Option<Vec<u8>> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return None;
+    }
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            "5242880",
+            "--",
+            trimmed,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if output.status.success() && !output.stdout.is_empty() {
+        Some(output.stdout)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Error)]
@@ -437,12 +486,29 @@ pub fn build_ytdlp_args_with_options(
 /// Parses a single stdout line from `yt-dlp --newline --progress`.
 pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtDlpProgress> {
     let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("[Merger] Merging formats into ") {
+        let cleaned = rest.trim().trim_matches('"');
+        let fname = Path::new(cleaned)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        return Some(YtDlpProgress {
+            fraction: 0.99,
+            speed: None,
+            eta: None,
+            stage: "Merging streams...".to_string(),
+            filename: fname,
+            engine: None,
+        });
+    }
     if trimmed.starts_with("[Merger]") {
         return Some(YtDlpProgress {
             fraction: 0.99,
             speed: None,
             eta: None,
             stage: "Merging streams...".to_string(),
+            filename: None,
+            engine: None,
         });
     }
     if trimmed.starts_with("[ExtractAudio]") {
@@ -451,6 +517,23 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtDlpProgress> {
             speed: None,
             eta: None,
             stage: "Extracting audio...".to_string(),
+            filename: None,
+            engine: None,
+        });
+    }
+    if let Some(dest) = trimmed.strip_prefix("[download] Destination:") {
+        let cleaned = dest.trim();
+        let fname = Path::new(cleaned)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        return Some(YtDlpProgress {
+            fraction: 0.0,
+            speed: None,
+            eta: None,
+            stage: "Starting download...".to_string(),
+            filename: fname,
+            engine: None,
         });
     }
     if !trimmed.starts_with("[download]") {
@@ -482,6 +565,8 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtDlpProgress> {
         speed,
         eta,
         stage: format!("Downloading {:.1}%", fraction * 100.0),
+        filename: None,
+        engine: None,
     })
 }
 
@@ -968,6 +1053,10 @@ where
         && let Some(rs_bin) = ytdlp_rs_path
     {
         let preexisting = snapshot_download_dir(download_dir);
+        let mut rs_progress = |mut prog: YtDlpProgress| {
+            prog.engine = Some(YtDlpEngine::YtDlpRs);
+            on_progress(prog);
+        };
         match run_download_with_options_inner(
             rs_bin,
             ffmpeg_path,
@@ -978,7 +1067,7 @@ where
             options,
             allow_private_network,
             Arc::clone(&cancel),
-            &mut on_progress,
+            &mut rs_progress,
         ) {
             Ok(path) => return Ok((path, YtDlpEngine::YtDlpRs)),
             Err(YtDlpError::Cancelled) => {
@@ -1008,6 +1097,10 @@ where
         YtDlpEngine::YtDlpRs
     };
     let preexisting = snapshot_download_dir(download_dir);
+    let mut fallback_progress = |mut prog: YtDlpProgress| {
+        prog.engine = Some(engine);
+        on_progress(prog);
+    };
     let path = match run_download_with_options_inner(
         bin,
         ffmpeg_path,
@@ -1018,7 +1111,7 @@ where
         options,
         allow_private_network,
         cancel,
-        on_progress,
+        &mut fallback_progress,
     ) {
         Ok(path) => path,
         Err(err) => {
@@ -1043,9 +1136,13 @@ mod tests {
         assert_eq!(p.speed.as_deref(), Some("3.21MiB/s"));
         assert_eq!(p.eta.as_deref(), Some("ETA 00:04"));
 
-        let m = parse_ytdlp_progress_line("[Merger] Merging formats into \"clip.mp4\"").unwrap();
+        let m = parse_ytdlp_progress_line("[Merger] Merging formats into \"/tmp/clip.mp4\"").unwrap();
         assert!((m.fraction - 0.99).abs() < 1e-4);
         assert_eq!(m.stage, "Merging streams...");
+        assert_eq!(m.filename.as_deref(), Some("clip.mp4"));
+
+        let d = parse_ytdlp_progress_line("[download] Destination: /tmp/Vikinger.f13156.mp4").unwrap();
+        assert_eq!(d.filename.as_deref(), Some("Vikinger.f13156.mp4"));
     }
 
     #[test]
@@ -1097,7 +1194,8 @@ mod tests {
             "width": 3840,
             "height": 2160,
             "live_status": "is_upcoming",
-            "release_timestamp": 1790000000
+            "release_timestamp": 1790000000,
+            "thumbnail": "https://img.example.com/thumb.webp"
         }"#;
         let parsed = parse_ytdlp_inspect_json("https://youtube.com/watch?v=abc", single).unwrap();
         assert!(!parsed.is_playlist);
@@ -1105,6 +1203,10 @@ mod tests {
         assert_eq!(parsed.resolution.as_deref(), Some("3840x2160"));
         assert!(parsed.is_upcoming_or_live());
         assert_eq!(parsed.release_timestamp_utc, Some(1790000000));
+        assert_eq!(
+            parsed.thumbnail.as_deref(),
+            Some("https://img.example.com/thumb.webp")
+        );
 
         let playlist = r#"{
             "_type": "playlist",
