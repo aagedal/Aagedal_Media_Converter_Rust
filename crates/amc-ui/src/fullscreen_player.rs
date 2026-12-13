@@ -81,6 +81,7 @@ pub struct FullscreenPlayerView {
     open_track_menu: Option<FullscreenTrackMenu>,
     controls_visible: bool,
     controls_pinned: bool,
+    cursor_hide_zone_active: bool,
     last_activity_at: Instant,
     volume_dragging: bool,
     volume_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -188,6 +189,7 @@ impl FullscreenPlayerView {
             open_track_menu: None,
             controls_visible: true,
             controls_pinned: false,
+            cursor_hide_zone_active: false,
             last_activity_at: Instant::now(),
             volume_dragging: false,
             volume_slider_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -1287,7 +1289,8 @@ impl Render for FullscreenPlayerView {
         let bounds_click = self.timeline_bounds.clone();
         let vol_bounds_paint = self.volume_slider_bounds.clone();
         let vol_bounds_click = self.volume_slider_bounds.clone();
-        let bars_shown = self.controls_visible || self.controls_pinned || self.state.paused;
+        let bars_shown = !self.cursor_hide_zone_active
+            && (self.controls_visible || self.controls_pinned || self.state.paused);
         let live_meter = if self.show_audio_meter {
             self.audio_meter.as_ref().map(|meter| {
                 let sample = if !self.state.paused {
@@ -1659,7 +1662,46 @@ impl Render for FullscreenPlayerView {
                                 .text_color(rgb(0x111216))
                                 .child(badge),
                         )
-                    }),
+                    })
+                    // Trailing-edge 60px Cursor-Hide Zone (Swift FullscreenCursorHideZone parity)
+                    .child(
+                        div()
+                            .id("fs-cursor-hide-zone")
+                            .absolute()
+                            .top_12()
+                            .bottom_12()
+                            .right_0()
+                            .w(px(60.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(bars_shown && !self.controls_pinned, |el| {
+                                el.rounded_l(design::radius::MD)
+                                    .border_l(design::HAIRLINE)
+                                    .border_t(design::HAIRLINE)
+                                    .border_b(design::HAIRLINE)
+                                    .border_color(rgba(0xffffff22))
+                                    .bg(rgba(0x00000028))
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(rgba(0xffffff55))
+                                            .child("Hide\nHUD"),
+                                    )
+                            })
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.cursor_hide_zone_active != *hovered {
+                                    this.cursor_hide_zone_active = *hovered;
+                                    if !*hovered {
+                                        this.controls_visible = true;
+                                        this.last_activity_at = Instant::now();
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             )
             // Bottom Transport + Waveform/Filmstrip Timeline Deck (auto-hides during playback)
             .when(bars_shown, |root| root.child(

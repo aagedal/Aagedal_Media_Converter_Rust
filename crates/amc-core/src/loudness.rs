@@ -135,6 +135,15 @@ impl LoudnessConfig {
         format!("loudnorm=I={i:.1}:LRA={lra:.1}:TP={tp:.1}")
     }
 
+    /// Single-pass `loudnorm` filter clause with explicit `aresample` restoration so FFmpeg's
+    /// internal 192 kHz oversampling does not inflate output audio sample rates.
+    pub fn to_single_pass_filter_with_sr(&self, sample_rate: Option<u32>) -> String {
+        let sr = sample_rate
+            .filter(|r| (8_000..=192_000).contains(r))
+            .unwrap_or(48_000);
+        format!("{},aresample={sr}", self.to_single_pass_filter())
+    }
+
     /// Pass 1 analysis-only `loudnorm` filter clause that emits JSON statistics to stderr.
     pub fn to_measure_filter(&self) -> String {
         let (i, lra, tp) = self.effective_targets();
@@ -156,6 +165,19 @@ impl LoudnessConfig {
             measured.input_thresh,
             measured.target_offset,
         )
+    }
+
+    /// Pass 2 linear `loudnorm` filter clause with explicit `aresample` restoration to prevent
+    /// FFmpeg's internal 192 kHz sample-rate inflation.
+    pub fn to_two_pass_filter_with_sr(
+        &self,
+        measured: &LoudnessMeasurement,
+        sample_rate: Option<u32>,
+    ) -> String {
+        let sr = sample_rate
+            .filter(|r| (8_000..=192_000).contains(r))
+            .unwrap_or(48_000);
+        format!("{},aresample={sr}", self.to_two_pass_filter(measured))
     }
 
     pub fn short_badge(&self) -> Option<String> {

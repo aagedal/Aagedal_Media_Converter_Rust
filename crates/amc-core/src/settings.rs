@@ -1076,8 +1076,58 @@ pub struct AppSettings {
     /// UTC unix timestamp of the most recent successful settings sync.
     #[serde(default)]
     pub settings_last_synced_utc: Option<u64>,
+    /// Automatically check GitHub Releases for newer versions on launch.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Frequency for automatic update checks.
+    #[serde(default)]
+    pub update_check_frequency: UpdateCheckFrequency,
+    /// UTC unix timestamp of the last automatic update check.
+    #[serde(default)]
+    pub last_update_check_utc: Option<u64>,
+    /// Persisted collapsed section titles in Metadata Viewer (`metadataWindowCollapsedSections`).
+    #[serde(default)]
+    pub metadata_collapsed_sections: Vec<String>,
+    /// Master toggle enabling local MCP agent access (`AgentAccessSettingsView`).
+    #[serde(default = "default_true")]
+    pub mcp_enabled: bool,
+    /// Approved source folders allowlist for local MCP agents.
+    #[serde(default)]
+    pub mcp_approved_folders: Vec<PathBuf>,
+    /// Use logarithmic dB vertical scale for the Trim Player waveform overlay.
+    #[serde(default)]
+    pub trim_waveform_log_scale: bool,
     #[serde(default)]
     pub shortcuts: ShortcutMap,
+}
+
+/// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateCheckFrequency {
+    Daily,
+    #[default]
+    Weekly,
+    Monthly,
+}
+
+impl UpdateCheckFrequency {
+    pub const ALL: &'static [Self] = &[Self::Daily, Self::Weekly, Self::Monthly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+        }
+    }
+
+    pub fn interval_secs(self) -> u64 {
+        match self {
+            Self::Daily => 86_400,
+            Self::Weekly => 7 * 86_400,
+            Self::Monthly => 30 * 86_400,
+        }
+    }
 }
 
 fn default_fullscreen_volume() -> f64 {
@@ -1237,14 +1287,31 @@ impl Default for AppSettings {
             fullscreen_player_volume: default_fullscreen_volume(),
             fullscreen_player_muted: false,
             settings_last_synced_utc: None,
+            auto_check_updates: true,
+            update_check_frequency: UpdateCheckFrequency::Weekly,
+            last_update_check_utc: None,
+            metadata_collapsed_sections: Vec::new(),
+            mcp_enabled: true,
+            mcp_approved_folders: Vec::new(),
+            trim_waveform_log_scale: false,
             shortcuts: ShortcutMap::default(),
         }
     }
 }
 
 impl AppSettings {
-    /// Returns whether `preset` should be shown in the main preset picker.
+    /// Returns whether `preset` should be shown in the main preset picker, honoring both
+    /// `hidden_presets` and `CustomPresetSlot::active` for custom slots.
     pub fn is_preset_visible(&self, preset: ExportPreset) -> bool {
+        if let Some(idx) = preset.custom_slot_index()
+            && self
+                .preset_options
+                .custom_slots
+                .get(idx)
+                .is_some_and(|slot| !slot.active)
+        {
+            return false;
+        }
         !self.hidden_presets.contains(&preset)
     }
 

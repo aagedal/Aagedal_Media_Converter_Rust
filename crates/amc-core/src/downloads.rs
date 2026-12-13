@@ -199,6 +199,12 @@ pub struct DownloadRequestOptions {
     pub auto_encode: bool,
     #[serde(default)]
     pub auto_upload: bool,
+    /// Optional Deno binary path forwarded to `yt-dlp --js-runtimes deno:<path>`.
+    #[serde(default)]
+    pub deno_path: Option<PathBuf>,
+    /// Write live/growing download files in place (`--no-part`) for immediate previewing.
+    #[serde(default)]
+    pub growing_file_recording: bool,
 }
 
 /// Single persisted yt-dlp download history record (matching Swift `DownloadHistoryService.swift`).

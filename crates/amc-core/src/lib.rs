@@ -190,9 +190,10 @@ pub use upload::{
 };
 pub use preset::{
     AnimatedStillFormat, AnimatedStillOptions, AudioBitrate, AudioOnlyFormat, Av1Tune,
-    CineFormProfile, CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel,
-    CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile, EncodingSpeed,
-    ExportPreset, HardwareAccel, MxfWrapperMode, PresetOptions, ProResProfile, ProxyCodec,
+    AvcIntraAudioChannels, AvcIntraClass, CineFormProfile, CineFormQuality, CodecAudioFormat,
+    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CustomPresetSlot, DnxHrContainer,
+    DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel, MxfWrapperMode, PresetOptions,
+    ProResProfile, ProxyCodec,
     ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit, Vp9BitDepth,
     Vp9Container, Vp9Speed, WavBitDepth, WaveformColor, WaveformResolution, WaveformStyle,
     XdcamAudioChannels, XdcamFormat, parse_preset_name, parse_shell_args,
@@ -207,8 +208,8 @@ pub use settings::{
     AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat, CommentSettings,
     McpClientKind, OutputDestinationSettings, OutputSubfolderMode, PackageMetadataSettings,
     PlayerTimecodeDisplayMode, PostConversionSettings, PreviewCacheCleanupPolicy,
-    SettingsSyncOutcome, YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality,
-    atomic_write_string, default_capture_dir,
+    SettingsSyncOutcome, UpdateCheckFrequency, YtDlpCookieSource, YtDlpFilenameRestrictionMode,
+    YtDlpQuality, atomic_write_string, default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,

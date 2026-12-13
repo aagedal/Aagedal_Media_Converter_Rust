@@ -1,17 +1,19 @@
 use crate::design;
 use crate::mpv_preview::{
     TimecodeDisplayMode, mpv_frame_to_render_image, png_bytes_to_render_image,
+    render_stereo_audio_meter,
 };
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
-    EncodingGroupId, ExportPreset, KeyframeIndex, MergeClip, MergeCompatibility, MergeMode,
-    MergePlan, MergeResolution, MergeTransition, PresetOptions, QueueItemId, StitchingTimeline,
-    TimelineEditHistory, TimelineMarker, TrimPlan, analyze_conformance,
-    check_stream_copy_compatibility, format_duration, format_timecode,
+    AudioMeterTrack, EncodingGroupId, ExportPreset, KeyframeIndex, METER_FLOOR_DB,
+    MergeClip, MergeCompatibility, MergeMode, MergePlan, MergeResolution, MergeTransition,
+    PresetOptions, QueueItemId, StitchingTimeline, TimelineEditHistory, TimelineMarker, TrimPlan,
+    analyze_conformance, check_stream_copy_compatibility, format_duration, format_timecode,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer, extract_filmstrip_png,
-    extract_waveform_png, probe_file, probe_keyframes, run_conformance_merge,
+    CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
+    extract_audio_meter_track_with_channels, extract_filmstrip_png,
+    extract_waveform_png_with_scale, probe_file, probe_keyframes, run_conformance_merge,
     run_merge_with_options,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -157,6 +159,14 @@ pub struct MergeView {
     marker_label_input: Entity<InputState>,
     range_in: Option<f64>,
     range_out: Option<f64>,
+    range_tool_active: bool,
+    range_drag_anchor: Option<f64>,
+    waveform_gain_scale: f32,
+    show_cut_info: bool,
+    show_audio_meter: bool,
+    clip_audio_meters: HashMap<PathBuf, AudioMeterTrack>,
+    peak_hold_l_db: f32,
+    peak_hold_r_db: f32,
     track_visuals: TrackVisualStyle,
     clip_filmstrips: HashMap<PathBuf, Arc<RenderImage>>,
     clip_waveforms: HashMap<PathBuf, Arc<RenderImage>>,
@@ -275,6 +285,14 @@ impl MergeView {
             marker_label_input,
             range_in: None,
             range_out: None,
+            range_tool_active: false,
+            range_drag_anchor: None,
+            waveform_gain_scale: 1.0,
+            show_cut_info: false,
+            show_audio_meter: true,
+            clip_audio_meters: HashMap::new(),
+            peak_hold_l_db: METER_FLOOR_DB,
+            peak_hold_r_db: METER_FLOOR_DB,
             track_visuals: TrackVisualStyle::StripAndWave,
             clip_filmstrips: HashMap::new(),
             clip_waveforms: HashMap::new(),
@@ -504,12 +522,20 @@ impl MergeView {
             if has_audio {
                 let ff_wave = ffmpeg.clone();
                 let path_wave_bg = path.clone();
-                let path_wave_key = path;
+                let path_wave_key = path.clone();
+                let wave_gain = self.waveform_gain_scale;
                 cx.spawn(async move |this, cx| {
                     let wave = cx
                         .background_executor()
                         .spawn(async move {
-                            extract_waveform_png(&ff_wave, &path_wave_bg, 360, 44)
+                            extract_waveform_png_with_scale(
+                                &ff_wave,
+                                &path_wave_bg,
+                                360,
+                                44,
+                                false,
+                                wave_gain,
+                            )
                                 .ok()
                                 .and_then(|png| png_bytes_to_render_image(&png))
                         })
@@ -522,8 +548,73 @@ impl MergeView {
                     }
                 })
                 .detach();
+
+                // Extract per-clip source stereo dBFS audio meter track for live playback VU meter
+                let ff_meter = ffmpeg.clone();
+                let path_meter_bg = path.clone();
+                let path_meter_key = path;
+                cx.spawn(async move |this, cx| {
+                    let track = cx
+                        .background_executor()
+                        .spawn(async move {
+                            extract_audio_meter_track_with_channels(
+                                &ff_meter,
+                                &path_meter_bg,
+                                Some(2),
+                                30,
+                            )
+                            .ok()
+                        })
+                        .await;
+                    if let Some(meter) = track {
+                        let _ = this.update(cx, |view, cx| {
+                            view.clip_audio_meters.insert(path_meter_key, meter);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
         }
+    }
+
+    fn cycle_waveform_gain_scale(&mut self, cx: &mut Context<Self>) {
+        self.waveform_gain_scale = match self.waveform_gain_scale as u32 {
+            1 => 2.0,
+            2 => 4.0,
+            4 => 8.0,
+            8 => 16.0,
+            _ => 1.0,
+        };
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            cx.notify();
+            return;
+        };
+        self.clip_waveforms.clear();
+        let gain = self.waveform_gain_scale;
+        let unique_paths: HashSet<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+        for path in unique_paths {
+            let ff = ffmpeg.clone();
+            let p_bg = path.clone();
+            cx.spawn(async move |this, cx| {
+                let wave = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_waveform_png_with_scale(&ff, &p_bg, 360, 44, false, gain)
+                            .ok()
+                            .and_then(|png| png_bytes_to_render_image(&png))
+                    })
+                    .await;
+                if let Some(img) = wave {
+                    let _ = this.update(cx, |view, cx| {
+                        view.clip_waveforms.insert(path, img);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     /// Updates probed metadata in place for any clip matching `path` without resetting timeline edits,
@@ -1575,11 +1666,30 @@ impl MergeView {
             cx.stop_propagation();
             return;
         }
+        if mods.alt && !mods.control && !mods.platform && key.eq_ignore_ascii_case("x") {
+            self.range_in = None;
+            self.range_out = None;
+            self.range_drag_anchor = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if mods.control || mods.platform || mods.alt {
             return;
         }
         let frame_step = 1.0 / self.sequence_fps().max(1.0);
         match key {
+            "escape" if self.range_in.is_some() || self.range_out.is_some() || self.range_tool_active => {
+                self.range_in = None;
+                self.range_out = None;
+                self.range_drag_anchor = None;
+                self.range_tool_active = false;
+                cx.notify();
+            }
+            "r" => {
+                self.range_tool_active = !self.range_tool_active;
+                cx.notify();
+            }
             "space" | "k" => self.toggle_play(cx),
             "j" => self.shuttle(-1, cx),
             "l" if !mods.shift => self.shuttle(1, cx),
@@ -1637,6 +1747,8 @@ impl Render for MergeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
+        let theme_border = cx.theme().border;
+        let theme_mono = cx.theme().mono_font_family.clone();
 
         let total_dur = self.total_duration();
         let raw_sum: f64 = StitchingTimeline::total_duration(&self.clips).max(0.01);
@@ -2463,6 +2575,64 @@ impl Render for MergeView {
                                                                 })),
                                                         )
                                                     })
+                                                    .child({
+                                                        let b = Button::new("tl-range-tool")
+                                                            .xsmall()
+                                                            .label("Range [R]")
+                                                            .tooltip("Toggle Range Selection Tool (or Cmd/Ctrl+Drag across timeline; Alt+X clears)");
+                                                        let b = if self.range_tool_active {
+                                                            b.primary()
+                                                        } else {
+                                                            b.ghost()
+                                                        };
+                                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                                            this.range_tool_active = !this.range_tool_active;
+                                                            cx.notify();
+                                                        }))
+                                                    })
+                                                    .child(
+                                                        Button::new("tl-wave-scale")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(format!(
+                                                                "Wave {}×",
+                                                                self.waveform_gain_scale as u32
+                                                            ))
+                                                            .tooltip("Amplify timeline waveform visual height (1×–16×, does not affect audio gain)")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_waveform_gain_scale(cx);
+                                                            })),
+                                                    )
+                                                    .child({
+                                                        let b = Button::new("tl-vu-toggle")
+                                                            .xsmall()
+                                                            .label("VU")
+                                                            .tooltip("Toggle live source stereo dBFS audio meter");
+                                                        let b = if self.show_audio_meter {
+                                                            b.primary()
+                                                        } else {
+                                                            b.ghost()
+                                                        };
+                                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_audio_meter = !this.show_audio_meter;
+                                                            cx.notify();
+                                                        }))
+                                                    })
+                                                    .child({
+                                                        let b = Button::new("tl-cut-info")
+                                                            .xsmall()
+                                                            .label("ⓘ")
+                                                            .tooltip("Show Stream Copy keyframe cut-accuracy details for active clip");
+                                                        let b = if self.show_cut_info {
+                                                            b.primary()
+                                                        } else {
+                                                            b.ghost()
+                                                        };
+                                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_cut_info = !this.show_cut_info;
+                                                            cx.notify();
+                                                        }))
+                                                    })
                                                     .child(
                                                         Button::new("tl-zoom-out")
                                                             .ghost()
@@ -2495,6 +2665,80 @@ impl Render for MergeView {
                                                     ),
                                             ),
                                     )
+                                    // Live Source Audio Meter panel (Swift SourceAudioMeterPanel parity)
+                                    .when(self.show_audio_meter, |el| {
+                                        let active_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
+                                        let sample = active_loc
+                                            .and_then(|loc| {
+                                                let clip = self.clips.get(loc.clip_index)?;
+                                                let meter = self.clip_audio_meters.get(&clip.path)?;
+                                                meter.sample_at(loc.source_time)
+                                            })
+                                            .unwrap_or_default();
+                                        let hold_l = if self.is_playing {
+                                            sample.left_peak_db.max(self.peak_hold_l_db)
+                                        } else {
+                                            sample.left_peak_db
+                                        };
+                                        let hold_r = if self.is_playing {
+                                            sample.right_peak_db.max(self.peak_hold_r_db)
+                                        } else {
+                                            sample.right_peak_db
+                                        };
+                                        el.child(render_stereo_audio_meter(
+                                            sample,
+                                            hold_l,
+                                            hold_r,
+                                            theme_mono.clone(),
+                                            theme_border,
+                                            theme_muted,
+                                        ))
+                                    })
+                                    // Stream Copy Keyframe Cut-Accuracy Info panel (Swift TimelineInfoPopover parity)
+                                    .when(self.show_cut_info, |el| {
+                                        let active_clip = self
+                                            .selected_clip_id
+                                            .and_then(|id| self.clips.iter().find(|c| c.id == id))
+                                            .or_else(|| self.clips.first());
+                                        let info_text = if let Some(clip) = active_clip {
+                                            let req_start = clip.trim.start.unwrap_or(0.0);
+                                            let req_end = clip.trim.end.or(clip.source_duration).unwrap_or(0.0);
+                                            let kf_detail = if let Some(kf) = self.clip_keyframes.get(&clip.path) {
+                                                let seek_kf = kf.floor_at_or_before(req_start).unwrap_or(0.0);
+                                                let delta = (req_start - seek_kf).max(0.0);
+                                                format!(
+                                                    "Nearest KF seek: {} (Δ {:.2}s earlier) · {} keyframes",
+                                                    format_timecode(seek_kf, clip.fps.unwrap_or(seq_fps)),
+                                                    delta,
+                                                    kf.len()
+                                                )
+                                            } else {
+                                                "Keyframes not scanned yet (click Scan KF)".to_string()
+                                            };
+                                            format!(
+                                                "{}  •  Start: {}  •  End: {}  •  {kf_detail}",
+                                                clip.file_name(),
+                                                format_timecode(req_start, clip.fps.unwrap_or(seq_fps)),
+                                                format_timecode(req_end, clip.fps.unwrap_or(seq_fps)),
+                                            )
+                                        } else {
+                                            "Add clips to inspect Stream Copy keyframe cut accuracy.".to_string()
+                                        };
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded(design::radius::MD)
+                                                .bg(design::banner::INFO.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::banner::INFO.border)
+                                                .text_xs()
+                                                .font_family(theme_mono.clone())
+                                                .text_color(design::banner::INFO.fg)
+                                                .child(info_text),
+                                        )
+                                    })
                                     // Horizontally scrollable timeline viewport
                                     .child(
                                         div()
@@ -2506,7 +2750,8 @@ impl Render for MergeView {
                                             .border(design::HAIRLINE)
                                             .border_color(design::ring::SUBTLE)
                                             .shadow(design::shadow::well_inset())
-                                            .child(
+                                            .child({
+                                                let bounds_for_move = bounds_for_click.clone();
                                                 div()
                                                     .id("tl-track-surface")
                                                     .w(if self.timeline_zoom > 1.01 {
@@ -2529,7 +2774,44 @@ impl Render for MergeView {
                                                             let rel_x = f32::from(ev.position.x - bounds.origin.x);
                                                             let frac = (rel_x / width).clamp(0.0, 1.0) as f64;
                                                             let total = StitchingTimeline::total_duration(&this.clips);
-                                                            this.seek_sequence(frac * total, this.is_playing, cx);
+                                                            let t = frac * total;
+                                                            if this.range_tool_active || ev.modifiers.control || ev.modifiers.platform {
+                                                                this.range_drag_anchor = Some(t);
+                                                                this.range_in = Some(t);
+                                                                this.range_out = Some(t);
+                                                                cx.notify();
+                                                            } else {
+                                                                this.seek_sequence(t, this.is_playing, cx);
+                                                            }
+                                                        }),
+                                                    )
+                                                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                                        if let Some(anchor) = this.range_drag_anchor {
+                                                            let bounds = bounds_for_move.get();
+                                                            let width = f32::from(bounds.size.width).max(1.0);
+                                                            let rel_x = f32::from(ev.position.x - bounds.origin.x);
+                                                            let frac = (rel_x / width).clamp(0.0, 1.0) as f64;
+                                                            let total = StitchingTimeline::total_duration(&this.clips);
+                                                            let cur = frac * total;
+                                                            this.range_in = Some(anchor.min(cur));
+                                                            this.range_out = Some(anchor.max(cur));
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            if this.range_drag_anchor.take().is_some() {
+                                                                cx.notify();
+                                                            }
+                                                        }),
+                                                    )
+                                                    .on_mouse_up_out(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            if this.range_drag_anchor.take().is_some() {
+                                                                cx.notify();
+                                                            }
                                                         }),
                                                     )
                                                     // Bounds observer canvas
@@ -2812,8 +3094,8 @@ impl Render for MergeView {
                                                                 .w(px(2.0))
                                                                 .bg(rgb(0xef4444)),
                                                         )
-                                                    }),
-                                            ),
+                                                    })
+                                            }),
                                     )
                                     // Interactive Markers strip (click to jump, × to delete)
                                     .when(!self.markers.is_empty(), |el| {

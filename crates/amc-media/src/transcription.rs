@@ -628,11 +628,39 @@ where
     }
 
     // Publish normalized SRT atomically with ownership tracking so external/user-edited SRTs are preserved.
+    // Route through `SubtitleCueBuilder` so reading-speed CPS minimum durations, non-overlapping
+    // cue gaps, bottom-heavy 2-line balancing, and `config.speaker_style` are honored.
     let max_line_len = config.max_line_length.clamp(16, 120);
-    let srt_content = if !segments.is_empty() {
-        format_srt_wrapped(&segments, Some(&config.language), max_line_len)
+    let (srt_content, vtt_content) = if !segments.is_empty() {
+        let all_text: String = segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = amc_core::TranscriptScript::detect(Some(&config.language), &all_text);
+        let words = amc_core::words_from_segments(&segments);
+        let builder = amc_core::SubtitleCueBuilder {
+            max_line_length: max_line_len,
+            script,
+            speaker_style: config.speaker_style,
+            ..Default::default()
+        };
+        let cues = builder.build_cues(&words);
+        if !cues.is_empty() {
+            let srt = amc_core::SubtitleCueBuilder::format_cues_srt(&cues);
+            let vtt = amc_core::SubtitleCueBuilder::format_cues_vtt(&cues);
+            (srt, vtt)
+        } else {
+            (
+                format_srt_wrapped(&segments, Some(&config.language), max_line_len),
+                format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
+            )
+        }
     } else {
-        raw_srt
+        (
+            raw_srt,
+            format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
+        )
     };
     let mut srt_ledger = SubtitleSrtOwnershipLedger::load_default();
     let srt_path = srt_ledger.publish_srt(
@@ -647,10 +675,7 @@ where
         TranscriptFormat::Srt => srt_path.clone(),
         TranscriptFormat::Vtt => {
             let p = output_dir.join(format!("{stem}.vtt"));
-            amc_core::atomic_write_string(
-                &p,
-                &format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
-            )?;
+            amc_core::atomic_write_string(&p, &vtt_content)?;
             p
         }
         TranscriptFormat::Txt => {

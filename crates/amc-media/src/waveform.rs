@@ -31,7 +31,28 @@ pub fn extract_waveform_png(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, WaveformError> {
-    extract_waveform_png_for_channel(ffmpeg_path, input, None, width, height)
+    extract_waveform_png_for_channel_scaled(ffmpeg_path, input, None, width, height, false, 1.0)
+}
+
+/// Renders a waveform PNG with optional logarithmic dB scaling (`scale=log`) and visual height
+/// amplification (`gain_scale`, e.g. `1.0`..=`16.0` for quiet waveforms without modifying audio).
+pub fn extract_waveform_png_with_scale(
+    ffmpeg_path: &Path,
+    input: &Path,
+    width: u32,
+    height: u32,
+    log_scale: bool,
+    gain_scale: f32,
+) -> Result<Vec<u8>, WaveformError> {
+    extract_waveform_png_for_channel_scaled(
+        ffmpeg_path,
+        input,
+        None,
+        width,
+        height,
+        log_scale,
+        gain_scale,
+    )
 }
 
 /// Renders a waveform PNG either from a mono mixdown (`channel = None`) or from a single
@@ -44,13 +65,42 @@ pub fn extract_waveform_png_for_channel(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, WaveformError> {
+    extract_waveform_png_for_channel_scaled(
+        ffmpeg_path,
+        input,
+        channel_index,
+        width,
+        height,
+        false,
+        1.0,
+    )
+}
+
+pub fn extract_waveform_png_for_channel_scaled(
+    ffmpeg_path: &Path,
+    input: &Path,
+    channel_index: Option<u32>,
+    width: u32,
+    height: u32,
+    log_scale: bool,
+    gain_scale: f32,
+) -> Result<Vec<u8>, WaveformError> {
     let w = width.clamp(120, 2048);
     let h = height.clamp(24, 512);
     let channel_stage = match channel_index {
         Some(ch) => format!("pan=mono|c0=c{ch}"),
         None => "aformat=channel_layouts=mono".to_string(),
     };
-    let filter = format!("{channel_stage},showwavespic=s={w}x{h}:colors=0x38bdf8:scale=sqrt");
+    let gain_clamped = gain_scale.clamp(0.25, 16.0);
+    let gain_stage = if (gain_clamped - 1.0).abs() > 0.01 {
+        format!(",volume={gain_clamped:.2}")
+    } else {
+        String::new()
+    };
+    let scale_mode = if log_scale { "log" } else { "sqrt" };
+    let filter = format!(
+        "{channel_stage}{gain_stage},showwavespic=s={w}x{h}:colors=0x38bdf8:scale={scale_mode}"
+    );
 
     let output = Command::new(ffmpeg_path)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])

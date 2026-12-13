@@ -70,6 +70,7 @@ pub struct HistoryView {
     /// Selected indices in Last Session (`(is_group, idx)` — all existing selected by default).
     session_deselected_items: BTreeSet<usize>,
     session_deselected_groups: BTreeSet<usize>,
+    session_deselected_group_items: BTreeSet<(usize, usize)>,
     stats_period: StatisticsPeriod,
     stats_device_filter: Option<String>,
     search_query: String,
@@ -113,6 +114,7 @@ impl HistoryView {
             relinked_paths: BTreeMap::new(),
             session_deselected_items: BTreeSet::new(),
             session_deselected_groups: BTreeSet::new(),
+            session_deselected_group_items: BTreeSet::new(),
             stats_period: StatisticsPeriod::AllTime,
             stats_device_filter: None,
             search_query: String::new(),
@@ -149,6 +151,7 @@ impl HistoryView {
         self.last_session = last_session;
         self.session_deselected_items.clear();
         self.session_deselected_groups.clear();
+        self.session_deselected_group_items.clear();
         cx.notify();
     }
 
@@ -1539,12 +1542,14 @@ impl HistoryView {
             .groups
             .iter()
             .enumerate()
-            .filter(|(i, _)| !self.session_deselected_groups.contains(i))
-            .filter_map(|(_, g)| {
+            .filter(|(gi, _)| !self.session_deselected_groups.contains(gi))
+            .filter_map(|(gi, g)| {
                 let items: Vec<SavedQueueItem> = g
                     .items
                     .iter()
-                    .filter_map(|it| {
+                    .enumerate()
+                    .filter(|(ci, _)| !self.session_deselected_group_items.contains(&(gi, *ci)))
+                    .filter_map(|(_, it)| {
                         let mut cloned = it.clone();
                         cloned.source_path = self.resolve_path(&cloned.source_path);
                         cloned.source_path.exists().then_some(cloned)
@@ -1630,6 +1635,7 @@ impl HistoryView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.session_deselected_items.clear();
                                         this.session_deselected_groups.clear();
+                                        this.session_deselected_group_items.clear();
                                         cx.notify();
                                     })),
                             )
@@ -1755,6 +1761,8 @@ impl HistoryView {
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("Clip")
                                 .to_string();
+                            let child_checked = is_checked
+                                && !self.session_deselected_group_items.contains(&(gi, ci));
                             div()
                                 .pl_6()
                                 .flex()
@@ -1764,17 +1772,41 @@ impl HistoryView {
                                 .text_xs()
                                 .child(
                                     div()
-                                        .text_color(if exists {
-                                            rgb(0xd4d4d8)
-                                        } else {
-                                            rgb(0xf87171)
-                                        })
-                                        .truncate()
-                                        .child(if exists {
-                                            name
-                                        } else {
-                                            format!("{name} (missing)")
-                                        }),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            Button::new(("sess-grp-item-chk", gi * 1000 + ci))
+                                                .xsmall()
+                                                .ghost()
+                                                .disabled(!is_checked)
+                                                .label(if child_checked { "☑" } else { "☐" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this
+                                                        .session_deselected_group_items
+                                                        .remove(&(gi, ci))
+                                                    {
+                                                        this.session_deselected_group_items
+                                                            .insert((gi, ci));
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(if exists {
+                                                    rgb(0xd4d4d8)
+                                                } else {
+                                                    rgb(0xf87171)
+                                                })
+                                                .truncate()
+                                                .child(if exists {
+                                                    name
+                                                } else {
+                                                    format!("{name} (missing)")
+                                                }),
+                                        ),
                                 )
                                 .when(!exists, |el| {
                                     el.child(

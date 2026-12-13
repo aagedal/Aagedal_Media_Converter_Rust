@@ -165,16 +165,16 @@ pub struct QueueCardCallbacks {
     pub on_audio_routing: QueueCardAction,
     pub on_inspector: QueueCardAction,
     pub on_open_metadata_popover: QueueCardAction,
-    pub on_open_ocr_picker: QueueCardAction,
+    pub on_open_ocr_picker: QueueCardSelectAction,
     pub on_toggle_waveform_video: QueueCardAction,
     pub on_pick_waveform_bg: QueueCardAction,
     pub on_start_inline_comment: QueueCardAction,
     pub on_start_inline_rename: QueueCardAction,
     pub on_error_details: QueueCardAction,
     pub on_toggle_mute: QueueCardAction,
-    pub on_transcribe: QueueCardAction,
-    pub on_analytics: QueueCardAction,
-    pub on_upload: QueueCardAction,
+    pub on_transcribe: QueueCardSelectAction,
+    pub on_analytics: QueueCardSelectAction,
+    pub on_upload: QueueCardSelectAction,
     pub on_metadata: QueueCardAction,
     pub on_reveal: QueueCardAction,
     pub on_copy_path: QueueCardAction,
@@ -1696,11 +1696,13 @@ pub fn render_queue_card(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(move |_, window, cx| {
+                                        .on_click(move |ev, window, cx| {
                                             cx.stop_propagation();
-                                            on_transcribe(id, window, cx);
+                                            on_transcribe(id, ev.modifiers(), window, cx);
                                         })
-                                        .tooltip(design::tooltip("Subtitles & Whisper transcription"))
+                                        .tooltip(design::tooltip(
+                                            "Subtitles & Whisper (Alt+Click: run SRT now • Shift+Cmd/Ctrl+Click: Settings)",
+                                        ))
                                         .child(icon(
                                             AmcIcon::Subtitles,
                                             15.0,
@@ -1722,10 +1724,10 @@ pub fn render_queue_card(
                                             .when(ocr_on, |b| b.primary())
                                             .when(!ocr_on, |b| b.outline())
                                             .label(if ocr_on { "✓ OCR" } else { "OCR" })
-                                            .tooltip("Pick bitmap subtitle track (PGS/VOBSUB) for Tesseract OCR")
-                                            .on_click(move |_, window, cx| {
+                                            .tooltip("Bitmap OCR (Alt+Click: run SRT now • Shift+Cmd/Ctrl+Click: Settings)")
+                                            .on_click(move |ev, window, cx| {
                                                 cx.stop_propagation();
-                                                on_open_ocr_picker(id, window, cx);
+                                                on_open_ocr_picker(id, ev.modifiers(), window, cx);
                                             }),
                                     )
                                 })
@@ -1790,11 +1792,13 @@ pub fn render_queue_card(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(move |_, window, cx| {
+                                        .on_click(move |ev, window, cx| {
                                             cx.stop_propagation();
-                                            on_analytics(id, window, cx);
+                                            on_analytics(id, ev.modifiers(), window, cx);
                                         })
-                                        .tooltip(design::tooltip("Audio & video quality analytics"))
+                                        .tooltip(design::tooltip(
+                                            "Audio & video quality analytics (Shift+Cmd/Ctrl+Click: Settings)",
+                                        ))
                                         .child(icon(
                                             AmcIcon::BarChart,
                                             15.0,
@@ -1820,15 +1824,21 @@ pub fn render_queue_card(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(move |_, window, cx| {
+                                        .on_click(move |ev, window, cx| {
                                             cx.stop_propagation();
-                                            on_upload(id, window, cx);
+                                            on_upload(id, ev.modifiers(), window, cx);
                                         })
-                                        .tooltip(design::tooltip("Cloud upload (rclone)"))
+                                        .tooltip(design::tooltip(if item.upload_source_file {
+                                            "Upload original source file (Alt+Click: toggle source • Shift+Cmd/Ctrl+Click: Settings)"
+                                        } else {
+                                            "Cloud upload (Alt+Click: upload source file • Shift+Cmd/Ctrl+Click: Settings)"
+                                        }))
                                         .child(icon(
                                             AmcIcon::CloudUpload,
                                             15.0,
-                                            if item.auto_upload {
+                                            if item.upload_source_file {
+                                                rgb(0xfb923c)
+                                            } else if item.auto_upload {
                                                 rgb(0x22d3ee)
                                             } else {
                                                 rgb(0xa1a1aa)

@@ -8,7 +8,8 @@ use crate::filename::{
     DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings, render_filename_stem_full,
 };
 use crate::loudness::{LoudnessConfig, LoudnessMeasurement};
-use crate::metadata_edit::{MetadataEdits, TimecodeMode};
+use crate::metadata::MediaMetadata;
+use crate::metadata_edit::{MetadataEdits, TimecodeMode, offset_timecode_by_seconds};
 use crate::mxf_broadcast::StreamCopyEndCut;
 use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
@@ -110,6 +111,10 @@ pub struct CommandExtras<'a> {
     pub stream_copy_end_cut: Option<StreamCopyEndCut>,
     /// Probed source subtitle stream codecs (used to skip bitmap subs when encoding `mov_text`/`webvtt`).
     pub source_subtitle_codecs: Vec<String>,
+    /// Optional probed source metadata for auto-deinterlacing, untagged SDR color-matrix protection,
+    /// undecodable audio stream filtering, broadcast mono PCM splitting, `loudnorm` sample-rate
+    /// preservation, and trimmed source timecode offsetting.
+    pub source_metadata: Option<&'a MediaMetadata>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -228,6 +233,7 @@ impl FfmpegCommandBuilder {
                 source_fps: None,
                 stream_copy_end_cut: None,
                 source_subtitle_codecs: Vec::new(),
+                source_metadata: None,
             },
             source_dimensions,
             source_duration,
@@ -455,7 +461,7 @@ impl FfmpegCommandBuilder {
         }
 
         // Inject crop clause into the video filter graph when applicable
-        if preset.supports_video_filters()
+        if preset.supports_crop(options)
             && let Some(crop_rect) = crop
             && let Some(crop_filter) = crop_rect.to_ffmpeg_filter(source_dimensions)
         {
@@ -470,6 +476,14 @@ impl FfmpegCommandBuilder {
             for vf_clause in adj.transform_video_filters() {
                 Self::insert_video_transform_filter(&mut args, &vf_clause);
             }
+        }
+
+        // Auto-deinterlace interlaced sources when preset uses video filters and no deinterlacer is present
+        if preset.supports_video_filters()
+            && let Some(meta) = extras.source_metadata
+            && meta.primary_video().and_then(|v| v.is_interlaced) == Some(true)
+        {
+            Self::apply_auto_deinterlace(&mut args);
         }
 
         // Inject hard subtitle burn-in filter into `-vf` on the upright source timeline.
@@ -562,12 +576,20 @@ impl FfmpegCommandBuilder {
             }
         } else if let Some(routing) = audio_routing
             && routing.is_custom()
-            && !matches!(
-                preset,
-                ExportPreset::VideoLoop | ExportPreset::AnimatedStill | ExportPreset::WaveformVideo
-            )
+            && preset.supports_audio_routing(options)
         {
             Self::apply_audio_routing(&mut args, preset, routing, options);
+        } else if matches!(preset, ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422)
+            && let Some(meta) = extras.source_metadata
+        {
+            let target_ch = match preset {
+                ExportPreset::TvAvcIntra => options.avc_intra_audio_channels.count() as usize,
+                ExportPreset::XdcamHd422 => options.xdcam_audio_channels.count() as usize,
+                _ => 8,
+            };
+            Self::apply_broadcast_mono_pcm_split(&mut args, meta, effective_duration, target_ch);
+        } else if let Some(meta) = extras.source_metadata {
+            Self::filter_unsupported_audio_streams(&mut args, meta);
         }
 
         // Apply per-item audio adjustments (offset, speed atempo, gain, fade in/out)
@@ -599,9 +621,13 @@ impl FfmpegCommandBuilder {
             )
             && !args.iter().any(|a| a == "-an")
         {
+            let source_sr = extras
+                .source_metadata
+                .and_then(|m| m.audio_streams.iter().find(|a| a.is_decodable()))
+                .and_then(|a| a.sample_rate);
             let filter_str = match loudness_measurement {
-                Some(m) if loud.two_pass => loud.to_two_pass_filter(m),
-                _ => loud.to_single_pass_filter(),
+                Some(m) if loud.two_pass => loud.to_two_pass_filter_with_sr(m, source_sr),
+                _ => loud.to_single_pass_filter_with_sr(source_sr),
             };
             Self::inject_audio_filter(&mut args, &filter_str, options);
         }
@@ -609,24 +635,65 @@ impl FfmpegCommandBuilder {
         // Metadata handling + custom tags / timecode override
         let strip_meta = !options.preserve_metadata
             || metadata_edits.is_some_and(|e| e.strip_existing_metadata);
+        let output_ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if strip_meta {
-            args.push("-map_metadata".into());
-            args.push("-1".into());
+            args.extend([
+                "-map_metadata".into(),
+                "-1".into(),
+                "-map_chapters".into(),
+                "-1".into(),
+                "-fflags".into(),
+                "+bitexact".into(),
+                "-metadata:s:v:0".into(),
+                "encoder=".into(),
+                "-metadata:s:a:0".into(),
+                "encoder=".into(),
+            ]);
         } else {
             args.push("-map_metadata".into());
             args.push("0".into());
+            if matches!(output_ext.as_str(), "mov" | "mp4" | "m4v" | "m4a") {
+                Self::ensure_movflag(&mut args, "+use_metadata_tags");
+            }
         }
+        let tc_mode = metadata_edits
+            .map(|e| e.effective_timecode_mode())
+            .unwrap_or(TimecodeMode::PreserveSource);
         if let Some(edits) = metadata_edits {
             edits.append_ffmpeg_args(&mut args);
-            if edits.effective_timecode_mode() == TimecodeMode::Disable {
-                let ext = output
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if matches!(ext.as_str(), "mov" | "mp4" | "m4v") {
-                    args.extend(["-write_tmcd".into(), "0".into()]);
-                }
+            if tc_mode == TimecodeMode::Disable
+                && matches!(output_ext.as_str(), "mov" | "mp4" | "m4v")
+            {
+                args.extend(["-write_tmcd".into(), "0".into()]);
+            }
+        }
+        // Offset preserved source timecode when trimming starts after 0s (Swift TimecodeMetadataPlan).
+        if tc_mode == TimecodeMode::PreserveSource
+            && !strip_meta
+            && let Some(start) = trim.start
+            && start > 0.0005
+            && let Some(src_tc) = extras
+                .source_metadata
+                .and_then(|m| m.timecode.as_deref())
+                .map(str::trim)
+                .filter(|tc| !tc.is_empty())
+        {
+            let fps = extras
+                .source_fps
+                .or_else(|| {
+                    extras
+                        .source_metadata
+                        .and_then(|m| m.primary_video())
+                        .and_then(|v| v.frame_rate.as_ref())
+                        .map(|f| f.as_f64())
+                })
+                .unwrap_or(25.0);
+            if let Some(shifted_tc) = offset_timecode_by_seconds(src_tc, start, fps) {
+                args.extend(["-timecode".into(), shifted_tc]);
             }
         }
         if let Some(comment) = extras
@@ -711,6 +778,11 @@ impl FfmpegCommandBuilder {
                     args.extend(attach_plan.arguments());
                 }
             }
+        }
+
+        // Protect untagged SDR YUV sources from BT.601<->BT.709 matrix shifts when scaling across SD/HD.
+        if let Some(meta) = extras.source_metadata {
+            Self::apply_untagged_sdr_color_plan(&mut args, preset, options, meta, input);
         }
 
         args.push(output.to_string_lossy().into_owned());
@@ -1056,6 +1128,364 @@ impl FfmpegCommandBuilder {
             args.push("-vf".into());
             args.push(crop_filter.to_string());
         }
+    }
+
+    /// Merges a flag like `+use_metadata_tags` into an existing `-movflags` argument, or appends
+    /// `-movflags <flag>` if none exists yet.
+    fn ensure_movflag(args: &mut Vec<String>, flag: &str) {
+        let bare = flag.trim_start_matches('+');
+        if let Some(pos) = args.iter().position(|a| a == "-movflags")
+            && pos + 1 < args.len()
+        {
+            if !args[pos + 1].contains(bare) {
+                args[pos + 1].push_str(flag);
+            }
+        } else {
+            args.extend(["-movflags".into(), flag.into()]);
+        }
+    }
+
+    /// Auto-injects `bwdif=mode=send_field:parity=auto:deint=all` at the start of `-vf` for
+    /// interlaced sources unless a deinterlace filter (`bwdif`/`yadif`) is already present.
+    fn apply_auto_deinterlace(args: &mut Vec<String>) {
+        const BWDIF: &str = "bwdif=mode=send_field:parity=auto:deint=all";
+        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+            && vf_idx + 1 < args.len()
+        {
+            let existing = &args[vf_idx + 1];
+            let has_deint = existing.split(',').any(|stage| {
+                let name = stage
+                    .trim()
+                    .split(['=', '@'])
+                    .next()
+                    .unwrap_or("");
+                name == "bwdif" || name == "yadif"
+            });
+            if !has_deint {
+                args[vf_idx + 1] = format!("{BWDIF},{existing}");
+            }
+        } else {
+            args.extend(["-vf".into(), BWDIF.into()]);
+        }
+    }
+
+    /// Replaces generic `-map 0:a?` / `-map 0:a` with explicit decodable stream indices when the
+    /// source contains unsupported audio codecs (e.g. Apple `apac` spatial audio).
+    fn filter_unsupported_audio_streams(args: &mut Vec<String>, meta: &MediaMetadata) {
+        if meta.audio_streams.is_empty() || meta.audio_streams.iter().all(|s| s.is_decodable()) {
+            return;
+        }
+        let mut audio_map_indices = Vec::new();
+        for i in 0..args.len().saturating_sub(1) {
+            if args[i] == "-map" && (args[i + 1] == "0:a?" || args[i + 1] == "0:a") {
+                audio_map_indices.push(i);
+            }
+        }
+        if audio_map_indices.is_empty() {
+            return;
+        }
+        let decodable_positions: Vec<usize> = meta
+            .audio_streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_decodable())
+            .map(|(idx, _)| idx)
+            .collect();
+
+        for &idx in audio_map_indices.iter().rev() {
+            args.drain(idx..=idx + 1);
+            if !decodable_positions.is_empty() {
+                let mut insert_at = idx;
+                for &pos in &decodable_positions {
+                    args.insert(insert_at, "-map".into());
+                    args.insert(insert_at + 1, format!("0:a:{pos}"));
+                    insert_at += 2;
+                }
+            }
+        }
+
+        if decodable_positions.is_empty() {
+            let mut j = 0;
+            while j < args.len() {
+                if matches!(args[j].as_str(), "-c:a" | "-b:a" | "-ar" | "-ac")
+                    && j + 1 < args.len()
+                {
+                    args.drain(j..=j + 1);
+                    continue;
+                }
+                j += 1;
+            }
+            if !args.iter().any(|a| a == "-an") {
+                args.push("-an".into());
+            }
+        }
+    }
+
+    /// Splits decodable source audio streams into `target_channels` discrete 48 kHz mono PCM
+    /// streams for SMPTE OP1a/RDD9 broadcast MXF presets (`TvAvcIntra`, `XdcamHd422`), padding
+    /// missing channels with silence via `volume=0` (or `aevalsrc=0` when audio-less).
+    fn apply_broadcast_mono_pcm_split(
+        args: &mut Vec<String>,
+        meta: &MediaMetadata,
+        duration: Option<f64>,
+        target_channels: usize,
+    ) {
+        if target_channels == 0 || args.iter().any(|a| a == "-filter_complex") {
+            return;
+        }
+        // Remove generic audio map and `-ac` so each mono stream is mapped individually.
+        let mut i = 0;
+        while i < args.len() {
+            if i + 1 < args.len()
+                && ((args[i] == "-map" && (args[i + 1] == "0:a?" || args[i + 1] == "0:a"))
+                    || args[i] == "-ac")
+            {
+                args.drain(i..=i + 1);
+                continue;
+            }
+            i += 1;
+        }
+
+        let decodable: Vec<(usize, usize)> = meta
+            .audio_streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_decodable())
+            .map(|(pos, s)| (pos, s.channels.unwrap_or(2).max(1) as usize))
+            .collect();
+
+        let mut filter_parts = Vec::new();
+        let mut maps = Vec::new();
+
+        if decodable.is_empty() {
+            let dur_str = duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| format!("{:.3}", d + 1.0))
+                .unwrap_or_else(|| "3600".to_string());
+            filter_parts.push(format!("aevalsrc=0:c=mono:s=48000:d={dur_str}[silentsrc]"));
+            if target_channels == 1 {
+                maps.extend(["-map".into(), "[silentsrc]".into()]);
+            } else {
+                let labels: String = (0..target_channels)
+                    .map(|idx| format!("[silent{idx}]"))
+                    .collect();
+                filter_parts.push(format!("[silentsrc]asplit={target_channels}{labels}"));
+                for idx in 0..target_channels {
+                    maps.extend(["-map".into(), format!("[silent{idx}]")]);
+                }
+            }
+            args.extend(["-filter_complex".into(), filter_parts.join(";")]);
+            args.extend(maps);
+            if !args.iter().any(|a| a == "-shortest") {
+                args.push("-shortest".into());
+            }
+            return;
+        }
+
+        let mut mono_labels = Vec::new();
+        for (audio_pos, ch_count) in &decodable {
+            if mono_labels.len() >= target_channels {
+                break;
+            }
+            if *ch_count == 1 {
+                let out = format!("mono{}", mono_labels.len());
+                filter_parts.push(format!(
+                    "[0:a:{audio_pos}]aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono[{out}]"
+                ));
+                mono_labels.push(out);
+            } else {
+                let take = (*ch_count).min(target_channels - mono_labels.len());
+                let split_labels: Vec<String> = (0..take)
+                    .map(|c| format!("s{audio_pos}c{c}"))
+                    .collect();
+                if take == 1 {
+                    let out = format!("mono{}", mono_labels.len());
+                    filter_parts.push(format!(
+                        "[0:a:{audio_pos}]pan=mono|c0=c0,aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono[{out}]"
+                    ));
+                    mono_labels.push(out);
+                } else {
+                    let joined: String = split_labels.iter().map(|l| format!("[{l}]")).collect();
+                    filter_parts.push(format!("[0:a:{audio_pos}]asplit={take}{joined}"));
+                    for (c, lbl) in split_labels.iter().enumerate() {
+                        let out = format!("mono{}", mono_labels.len());
+                        filter_parts.push(format!(
+                            "[{lbl}]pan=mono|c0=c{c},aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono[{out}]"
+                        ));
+                        mono_labels.push(out);
+                    }
+                }
+            }
+        }
+
+        if mono_labels.len() < target_channels && !mono_labels.is_empty() {
+            let needed = target_channels - mono_labels.len();
+            let first = mono_labels[0].clone();
+            let dup_main = format!("{first}_keep");
+            let dup_sil = format!("{first}_silsrc");
+            filter_parts.push(format!("[{first}]asplit=2[{dup_main}][{dup_sil}]"));
+            mono_labels[0] = dup_main;
+            if needed == 1 {
+                let out = format!("mono{}", mono_labels.len());
+                filter_parts.push(format!("[{dup_sil}]volume=0[{out}]"));
+                mono_labels.push(out);
+            } else {
+                let mut sil_outs = Vec::new();
+                for _ in 0..needed {
+                    let out = format!("mono{}", mono_labels.len());
+                    sil_outs.push(out.clone());
+                    mono_labels.push(out);
+                }
+                let joined: String = sil_outs.iter().map(|l| format!("[{l}]")).collect();
+                filter_parts.push(format!("[{dup_sil}]volume=0,asplit={needed}{joined}"));
+            }
+        }
+
+        for lbl in mono_labels.iter().take(target_channels) {
+            maps.extend(["-map".into(), format!("[{lbl}]")]);
+        }
+        args.extend(["-filter_complex".into(), filter_parts.join(";")]);
+        args.extend(maps);
+    }
+
+    /// Protects untagged SDR YUV sources from BT.601<->BT.709 color shifts when a preset scales
+    /// across the SD/HD boundary (Swift `UntaggedColorPlan`).
+    fn apply_untagged_sdr_color_plan(
+        args: &mut Vec<String>,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        meta: &MediaMetadata,
+        input: &Path,
+    ) {
+        if matches!(
+            preset,
+            ExportPreset::Dcp
+                | ExportPreset::Imf
+                | ExportPreset::StreamCopy
+                | ExportPreset::ImageSequence
+                | ExportPreset::AnimatedStill
+                | ExportPreset::AudioOnly
+                | ExportPreset::Av2
+                | ExportPreset::WaveformVideo
+        ) {
+            return;
+        }
+        let Some(video) = meta.primary_video() else {
+            return;
+        };
+        let cs_untagged = video
+            .color_space
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("unknown") || s.eq_ignore_ascii_case("unspecified"));
+        if !cs_untagged {
+            return;
+        }
+        // Skip HDR / wide-gamut sources
+        let is_hdr_trc = video.color_transfer.as_deref().is_some_and(|t| {
+            !matches!(
+                t.to_ascii_lowercase().as_str(),
+                "bt709" | "smpte170m" | "bt470bg" | "bt470m" | "gamma22" | "gamma28" | "bt601"
+                    | "iec61966-2-1" | "unknown" | "unspecified"
+            )
+        });
+        let is_wide_primaries = video.color_primaries.as_deref().is_some_and(|p| {
+            matches!(
+                p.to_ascii_lowercase().as_str(),
+                "bt2020" | "smpte431" | "smpte432"
+            )
+        });
+        if is_hdr_trc || is_wide_primaries {
+            return;
+        }
+        // Only apply to YUV sources
+        let is_rgb = video.pixel_format.as_deref().is_some_and(|pf| {
+            let l = pf.to_ascii_lowercase();
+            l.starts_with("rgb") || l.starts_with("bgr") || l.starts_with("gbr") || l.starts_with("argb") || l.starts_with("abgr") || l.starts_with("gray")
+        });
+        if is_rgb {
+            return;
+        }
+        if args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-colorspace" | "-color_primaries" | "-color_trc" | "-color_range"
+                    | "-colorspace:v" | "-color_primaries:v" | "-color_trc:v" | "-s"
+            )
+        }) {
+            return;
+        }
+
+        let (Some(src_w), Some(src_h)) = (video.width, video.height) else {
+            return;
+        };
+        let src_is_hd = src_w >= 1280 || src_h > 576;
+
+        // Predict whether output dimensions cross the SD/HD threshold
+        let target_dims: Option<(u32, u32)> = match preset {
+            ExportPreset::TvHevc | ExportPreset::TvAvcIntra => options.tv_resolution.dimensions(),
+            ExportPreset::XdcamHd422 => Some(options.xdcam_format.dimensions()),
+            ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1 | ExportPreset::Vp9 => {
+                options.resolution_limit.max_short_edge().map(|short_e| {
+                    let scale = (short_e as f64 / src_w.min(src_h).max(1) as f64).min(1.0);
+                    (
+                        ((src_w as f64 * scale).round() as u32).max(2),
+                        ((src_h as f64 * scale).round() as u32).max(2),
+                    )
+                })
+            }
+            ExportPreset::Proxy => options.proxy_resolution.max_short_edge().map(|short_e| {
+                let scale = (short_e as f64 / src_w.min(src_h).max(1) as f64).min(1.0);
+                (
+                    ((src_w as f64 * scale).round() as u32).max(2),
+                    ((src_h as f64 * scale).round() as u32).max(2),
+                )
+            }),
+            _ => None,
+        };
+        let Some((out_w, out_h)) = target_dims else {
+            return;
+        };
+        let out_is_hd = out_w >= 1280 || out_h > 576;
+        if src_is_hd == out_is_hd {
+            return;
+        }
+
+        let input_str = input.to_string_lossy();
+        let Some(input_idx) = args
+            .windows(2)
+            .position(|w| w[0] == "-i" && w[1] == input_str.as_ref())
+        else {
+            return;
+        };
+
+        let in_opts: Vec<String> = if src_is_hd {
+            vec![
+                "-colorspace".into(),
+                "bt709".into(),
+                "-color_primaries".into(),
+                "bt709".into(),
+                "-color_trc".into(),
+                "bt709".into(),
+            ]
+        } else {
+            let std_name = if src_h == 576 { "bt470bg" } else { "smpte170m" };
+            vec![
+                "-colorspace".into(),
+                std_name.into(),
+                "-color_primaries".into(),
+                std_name.into(),
+                "-color_trc".into(),
+                "bt709".into(),
+            ]
+        };
+        args.extend([
+            "-colorspace".into(),
+            "bt709".into(),
+            "-color_trc".into(),
+            "bt709".into(),
+        ]);
+        args.splice(input_idx..input_idx, in_opts);
     }
 
     fn append_audio_args(
@@ -1509,17 +1939,21 @@ impl FfmpegCommandBuilder {
             ExportPreset::TvAvcIntra => {
                 let (w, h) = options.tv_resolution.dimensions().unwrap_or((1920, 1080));
                 let vf = Self::desqueeze_forced_16x9(w, h);
+                let cls = options.avc_intra_class;
                 args.extend([
                     "-pix_fmt".into(),
                     "yuv422p10le".into(),
                     "-c:v".into(),
                     "libx264".into(),
                     "-x264opts".into(),
-                    "avcintra-class=100:colorprim=bt709:transfer=bt709:colormatrix=bt709:force-cfr=1".into(),
+                    format!(
+                        "avcintra-class={}:colorprim=bt709:transfer=bt709:colormatrix=bt709:force-cfr=1",
+                        cls.class_number()
+                    ),
                     "-coder".into(),
                     "0".into(),
                     "-b:v".into(),
-                    "100M".into(),
+                    cls.bitrate().into(),
                     "-g".into(),
                     "1".into(),
                     "-bf".into(),
@@ -2814,7 +3248,11 @@ mod tests {
         )
         .unwrap();
         assert!(cmd_mp4a.args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
-        assert!(cmd_mp4a.args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+        assert!(cmd_mp4a.args.windows(2).any(|w| {
+            w[0] == "-movflags"
+                && w[1].contains("+faststart")
+                && w[1].contains("+use_metadata_tags")
+        }));
 
         // AV1 SVT-AV1 tune, film-grain, fast-decode
         let opts_av1 = PresetOptions {
@@ -2844,5 +3282,194 @@ mod tests {
         assert!(svt_params.contains("tune=2"));
         assert!(svt_params.contains("film-grain=12"));
         assert!(svt_params.contains("fast-decode=1"));
+    }
+
+    #[test]
+    fn broadcast_mono_split_deinterlace_untagged_color_apac_loudnorm_sr_and_trimmed_tc() {
+        use crate::metadata::{AudioStream, FrameRate, VideoStream};
+        use crate::preset::{AvcIntraAudioChannels, AvcIntraClass};
+
+        let meta = MediaMetadata {
+            duration: Some(30.0),
+            timecode: Some("01:00:00:00".into()),
+            video_streams: vec![VideoStream {
+                width: Some(720),
+                height: Some(576),
+                pixel_format: Some("yuv420p".into()),
+                frame_rate: Some(FrameRate {
+                    numerator: 25,
+                    denominator: 1,
+                }),
+                is_interlaced: Some(true),
+                ..Default::default()
+            }],
+            audio_streams: vec![
+                AudioStream {
+                    codec: Some("aac".into()),
+                    channels: Some(2),
+                    sample_rate: Some(44_100),
+                    ..Default::default()
+                },
+                AudioStream {
+                    codec: Some("apac".into()),
+                    channels: Some(4),
+                    sample_rate: Some(48_000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. AVC-Intra 50 + 4-ch mono PCM split + auto-deinterlace + untagged SD->HD color plan + trimmed TC offset
+        let opts_avc = PresetOptions {
+            avc_intra_class: AvcIntraClass::Class50,
+            avc_intra_audio_channels: AvcIntraAudioChannels::Ch4,
+            ..Default::default()
+        };
+        let trim = TrimPlan {
+            start: Some(10.0),
+            end: Some(20.0),
+        };
+        let cmd_avc = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/sd_interlaced.mov"),
+            Path::new("/out/broadcast.mxf"),
+            ExportPreset::TvAvcIntra,
+            &opts_avc,
+            &trim,
+            &CommandExtras {
+                source_metadata: Some(&meta),
+                ..Default::default()
+            },
+            Some((720, 576)),
+            Some(30.0),
+        )
+        .unwrap();
+        assert!(cmd_avc.args.iter().any(|a| a.contains("avcintra-class=50")));
+        assert!(cmd_avc.args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "50M"));
+        let fc = cmd_avc
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-filter_complex")
+            .map(|w| w[1].as_str())
+            .expect("mono split filter_complex");
+        assert!(fc.contains("pan=mono|c0=c0"));
+        assert!(fc.contains("pan=mono|c0=c1"));
+        assert!(fc.contains("volume=0"));
+        assert_eq!(
+            cmd_avc
+                .args
+                .windows(2)
+                .filter(|w| w[0] == "-map" && w[1].starts_with("[mono"))
+                .count(),
+            4
+        );
+        let vf = cmd_avc
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-vf")
+            .map(|w| w[1].as_str())
+            .expect("-vf present");
+        assert!(vf.starts_with("bwdif=mode=send_field:parity=auto:deint=all,"));
+        // Untagged SD (576p) -> HD (1080p) adds bt470bg input hint before -i and bt709 output tag
+        let in_idx = cmd_avc.args.iter().position(|a| a == "-i").unwrap();
+        let cs_in = cmd_avc
+            .args
+            .windows(2)
+            .position(|w| w[0] == "-colorspace" && w[1] == "bt470bg")
+            .expect("SD bt470bg input hint");
+        assert!(cs_in < in_idx);
+        assert!(cmd_avc
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-colorspace" && w[1] == "bt709"));
+        // Trimmed source timecode shifted +10s @ 25fps => 01:00:10:00
+        assert!(cmd_avc
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-timecode" && w[1] == "01:00:10:00"));
+
+        // 2. APAC filtering + loudnorm sample-rate preservation (44100 Hz)
+        let opts_h264 = PresetOptions {
+            loudness: LoudnessConfig::for_target(crate::loudness::LoudnessTarget::EbuR128),
+            ..Default::default()
+        };
+        let cmd_h264 = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/spatial.mov"),
+            Path::new("/out/web.mp4"),
+            ExportPreset::H264,
+            &opts_h264,
+            &TrimPlan::default(),
+            &CommandExtras {
+                loudness: Some(&opts_h264.loudness),
+                source_metadata: Some(&meta),
+                ..Default::default()
+            },
+            Some((720, 576)),
+            Some(30.0),
+        )
+        .unwrap();
+        assert!(cmd_h264.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:a:0"));
+        assert!(!cmd_h264.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:a:1"));
+        let af = cmd_h264
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-af")
+            .map(|w| w[1].as_str())
+            .expect("-af loudnorm");
+        assert!(af.contains("loudnorm="));
+        assert!(af.contains(",aresample=44100"));
+
+        // 3. Custom preset slot apply_crop & apply_audio_routing gating
+        let mut opts_custom = PresetOptions::default();
+        opts_custom.custom_slots[0].apply_crop = false;
+        opts_custom.custom_slots[0].apply_audio_routing = false;
+        let crop = CropRect {
+            x: 0.1,
+            y: 0.1,
+            width: 0.8,
+            height: 0.8,
+            preset: None,
+        };
+        let routing = AudioRoutingConfig {
+            mute_all: true,
+            ..Default::default()
+        };
+        let cmd_custom_off = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::Custom1,
+            &opts_custom,
+            &TrimPlan::default(),
+            &CommandExtras {
+                crop: Some(&crop),
+                audio_routing: Some(&routing),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(!cmd_custom_off.args.iter().any(|a| a.contains("crop=")));
+        assert!(!cmd_custom_off.args.iter().any(|a| a == "-an"));
+
+        opts_custom.custom_slots[0].apply_crop = true;
+        opts_custom.custom_slots[0].apply_audio_routing = true;
+        let cmd_custom_on = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::Custom1,
+            &opts_custom,
+            &TrimPlan::default(),
+            &CommandExtras {
+                crop: Some(&crop),
+                audio_routing: Some(&routing),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(cmd_custom_on.args.iter().any(|a| a.contains("crop=")));
+        assert!(cmd_custom_on.args.iter().any(|a| a == "-an"));
     }
 }
