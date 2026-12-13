@@ -2,6 +2,40 @@ use crate::alignment::AlignedWord;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// All 30 Whisper transcription languages supported in SwiftUI `WhisperLanguage`.
+pub const WHISPER_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("en", "English"),
+    ("nb", "Norwegian"),
+    ("sv", "Swedish"),
+    ("da", "Danish"),
+    ("fi", "Finnish"),
+    ("de", "German"),
+    ("fr", "French"),
+    ("es", "Spanish"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("ru", "Russian"),
+    ("uk", "Ukrainian"),
+    ("cs", "Czech"),
+    ("sk", "Slovak"),
+    ("hu", "Hungarian"),
+    ("ro", "Romanian"),
+    ("el", "Greek"),
+    ("tr", "Turkish"),
+    ("ar", "Arabic"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("zh", "Chinese"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("vi", "Vietnamese"),
+    ("th", "Thai"),
+    ("id", "Indonesian"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WhisperModel {
     Tiny,
@@ -11,6 +45,22 @@ pub enum WhisperModel {
     Medium,
     LargeV3,
     LargeV3Turbo,
+    /// NbAiLab Norwegian Whisper Tiny (`nb-whisper-tiny`)
+    NbTiny,
+    /// NbAiLab Norwegian Whisper Small (`nb-whisper-small`)
+    NbSmall,
+    /// NbAiLab Norwegian Whisper Medium (`nb-whisper-medium`)
+    NbMedium,
+    /// NbAiLab Norwegian Whisper Large (`nb-whisper-large`)
+    NbLarge,
+    /// KBLab Swedish Whisper Base (`kb-whisper-base`)
+    SvBase,
+    /// KBLab Swedish Whisper Small (`kb-whisper-small`)
+    SvSmall,
+    /// KBLab Swedish Whisper Medium (`kb-whisper-medium`)
+    SvMedium,
+    /// KBLab Swedish Whisper Large (`kb-whisper-large`)
+    SvLarge,
 }
 
 impl WhisperModel {
@@ -21,6 +71,34 @@ impl WhisperModel {
         Self::Medium,
         Self::LargeV3,
         Self::LargeV3Turbo,
+        Self::NbTiny,
+        Self::NbSmall,
+        Self::NbMedium,
+        Self::NbLarge,
+        Self::SvBase,
+        Self::SvSmall,
+        Self::SvMedium,
+        Self::SvLarge,
+    ];
+
+    pub const STANDARD: &'static [Self] = &[
+        Self::Tiny,
+        Self::Base,
+        Self::Small,
+        Self::Medium,
+        Self::LargeV3,
+        Self::LargeV3Turbo,
+    ];
+
+    pub const REGIONAL: &'static [Self] = &[
+        Self::NbTiny,
+        Self::NbSmall,
+        Self::NbMedium,
+        Self::NbLarge,
+        Self::SvBase,
+        Self::SvSmall,
+        Self::SvMedium,
+        Self::SvLarge,
     ];
 
     pub fn label(self) -> &'static str {
@@ -31,6 +109,14 @@ impl WhisperModel {
             Self::Medium => "Medium",
             Self::LargeV3 => "Large v3",
             Self::LargeV3Turbo => "Large v3 Turbo",
+            Self::NbTiny => "NB-Whisper Tiny (NO)",
+            Self::NbSmall => "NB-Whisper Small (NO)",
+            Self::NbMedium => "NB-Whisper Medium (NO)",
+            Self::NbLarge => "NB-Whisper Large (NO)",
+            Self::SvBase => "KB-Whisper Base (SV)",
+            Self::SvSmall => "KB-Whisper Small (SV)",
+            Self::SvMedium => "KB-Whisper Medium (SV)",
+            Self::SvLarge => "KB-Whisper Large (SV)",
         }
     }
 
@@ -42,6 +128,14 @@ impl WhisperModel {
             Self::Medium => "ggml-medium.bin",
             Self::LargeV3 => "ggml-large-v3.bin",
             Self::LargeV3Turbo => "ggml-large-v3-turbo.bin",
+            Self::NbTiny => "ggml-nb-whisper-tiny.bin",
+            Self::NbSmall => "ggml-nb-whisper-small.bin",
+            Self::NbMedium => "ggml-nb-whisper-medium.bin",
+            Self::NbLarge => "ggml-nb-whisper-large.bin",
+            Self::SvBase => "ggml-kb-whisper-base.bin",
+            Self::SvSmall => "ggml-kb-whisper-small.bin",
+            Self::SvMedium => "ggml-kb-whisper-medium.bin",
+            Self::SvLarge => "ggml-kb-whisper-large.bin",
         }
     }
 
@@ -53,6 +147,26 @@ impl WhisperModel {
             Self::Medium => "medium",
             Self::LargeV3 => "large-v3",
             Self::LargeV3Turbo => "turbo",
+            Self::NbTiny => "nb-tiny",
+            Self::NbSmall => "nb-small",
+            Self::NbMedium => "nb-medium",
+            Self::NbLarge => "nb-large",
+            Self::SvBase => "sv-base",
+            Self::SvSmall => "sv-small",
+            Self::SvMedium => "sv-medium",
+            Self::SvLarge => "sv-large",
+        }
+    }
+
+    /// Approximate disk download size and RAM footprint label (Swift `WhisperModels.swift`).
+    pub fn size_and_ram_label(self) -> &'static str {
+        match self {
+            Self::Tiny | Self::NbTiny => "~75 MB · ~390 MB RAM",
+            Self::Base | Self::SvBase => "~142 MB · ~500 MB RAM",
+            Self::Small | Self::NbSmall | Self::SvSmall => "~466 MB · ~1.0 GB RAM",
+            Self::Medium | Self::NbMedium | Self::SvMedium => "~1.5 GB · ~2.6 GB RAM",
+            Self::LargeV3Turbo => "~1.6 GB · ~2.8 GB RAM",
+            Self::LargeV3 | Self::NbLarge | Self::SvLarge => "~3.0 GB · ~4.7 GB RAM",
         }
     }
 }
@@ -122,6 +236,12 @@ pub struct WhisperConfig {
     /// Optional 0-based audio track index (`0:a:<n>`) for multi-track media. `None` uses default audio track.
     #[serde(default)]
     pub audio_stream_index: Option<usize>,
+    /// Comma-separated custom names, jargon, or proper nouns passed as Whisper initial prompt (`--prompt`).
+    #[serde(default)]
+    pub vocabulary: String,
+    /// Use faster 20 s chunking / single-beam decoding (Swift `fasterTranscription`).
+    #[serde(default)]
+    pub faster_transcription: bool,
 }
 
 fn default_max_line_length() -> usize {
@@ -162,6 +282,8 @@ impl Default for WhisperConfig {
             speaker_style: SubtitleSpeakerStyle::Off,
             max_line_length: 42,
             audio_stream_index: None,
+            vocabulary: String::new(),
+            faster_transcription: false,
         }
     }
 }
@@ -1181,6 +1303,15 @@ pub fn build_whisper_cpp_args_with_vad(
     if config.translate_to_english {
         args.push("-tr".into());
     }
+    if config.faster_transcription {
+        args.push("-bo".into());
+        args.push("1".into());
+    }
+    let vocab = config.vocabulary.trim();
+    if !vocab.is_empty() {
+        args.push("--prompt".into());
+        args.push(vocab.to_string());
+    }
     if config.vad_enabled
         && let Some(vad) = vad_model_path
     {
@@ -1245,6 +1376,9 @@ pub fn build_ffmpeg_whisper_filter_with_vad(
     let mut flt = format!("whisper=model='{model}':language={lang}:destination='{dest}':format=srt");
     if config.translate_to_english {
         flt.push_str(":translate=1");
+    }
+    if config.faster_transcription {
+        flt.push_str(":queue=20");
     }
     if config.vad_enabled
         && let Some(vad) = vad_model_path

@@ -5,8 +5,9 @@ use crate::mpv_preview::{
 };
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments,
-    PlaybackLoudnessSnapshot, QueueItemId, ScreenshotSettings, ShortcutCommand, ShortcutMap,
-    ShortcutScope, TrimPlan, format_duration, format_timecode,
+    PlaybackLoudnessSnapshot, PlayerTimecodeDisplayMode, QueueItemId, ScreenshotSettings,
+    ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, format_duration, format_timecode,
+    parse_timecode_jump,
 };
 use amc_media::{
     MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot,
@@ -25,6 +26,7 @@ use std::time::Duration;
 
 pub type TrimSyncCallback = Arc<dyn Fn(QueueItemId, TrimPlan) + Send + Sync>;
 pub type PositionSyncCallback = Arc<dyn Fn(QueueItemId, f64) + Send + Sync>;
+pub type VolumeSyncCallback = Arc<dyn Fn(f64, bool) + Send + Sync>;
 
 /// Lightweight playlist entry for stepping through queue/group clips inside Fullscreen Player
 /// (ported from Swift `FullscreenPlayerView.swift`).
@@ -88,6 +90,10 @@ pub struct FullscreenPlayerView {
     show_hud: bool,
     on_trim_changed: Option<TrimSyncCallback>,
     on_position_sync: Option<PositionSyncCallback>,
+    on_volume_sync: Option<VolumeSyncCallback>,
+    tc_jump_active: bool,
+    tc_jump_buffer: String,
+    precision_scrub_anchor: Option<(f64, f64)>,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     _power_guard: Option<PowerAssertionGuard>,
     _poll_task: Option<Task<()>>,
@@ -183,6 +189,10 @@ impl FullscreenPlayerView {
             show_hud: true,
             on_trim_changed,
             on_position_sync: None,
+            on_volume_sync: None,
+            tc_jump_active: false,
+            tc_jump_buffer: String::new(),
+            precision_scrub_anchor: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             _power_guard: Some(PowerAssertionGuard::acquire("Fullscreen video playback")),
             _poll_task: None,
@@ -393,6 +403,44 @@ impl FullscreenPlayerView {
         cx.notify();
     }
 
+    fn set_slow_shuttle(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            let _ = guard.set_reverse(reverse);
+            let _ = guard.set_speed(0.5);
+            let _ = guard.set_paused(false);
+            self.state = guard.state();
+        }
+        self.notice = Some(if reverse {
+            "Shuttle −0.5×".into()
+        } else {
+            "Shuttle +0.5×".into()
+        });
+        cx.notify();
+    }
+
+    pub fn set_initial_preferences(
+        &mut self,
+        tc_mode: PlayerTimecodeDisplayMode,
+        volume_pct: f64,
+        muted: bool,
+        on_volume_sync: Option<VolumeSyncCallback>,
+        cx: &mut Context<Self>,
+    ) {
+        self.timecode_mode = TimecodeDisplayMode::from_setting(tc_mode);
+        self.volume_pct = volume_pct.clamp(0.0, 150.0);
+        self.muted = muted;
+        self.on_volume_sync = on_volume_sync;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_volume(self.volume_pct);
+            let _ = guard.set_muted(self.muted);
+        }
+        cx.notify();
+    }
+
     fn step_frame(&mut self, forward: bool, cx: &mut Context<Self>) {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
@@ -484,6 +532,7 @@ impl FullscreenPlayerView {
     fn finish_timeline_drag(&mut self, cx: &mut Context<Self>) {
         let mode = self.timeline_drag;
         self.timeline_drag = TimelineDragMode::None;
+        self.precision_scrub_anchor = None;
         if matches!(mode, TimelineDragMode::TrimIn | TimelineDragMode::TrimOut) {
             let trim = self.trim.clone();
             self.apply_trim(trim, cx);
@@ -614,6 +663,9 @@ impl FullscreenPlayerView {
         {
             let _ = guard.set_muted(self.muted);
         }
+        if let Some(cb) = &self.on_volume_sync {
+            cb(self.volume_pct, self.muted);
+        }
         self.notice = Some(if self.muted {
             "Audio Muted".into()
         } else {
@@ -632,6 +684,9 @@ impl FullscreenPlayerView {
         {
             let _ = guard.set_muted(self.muted);
             let _ = guard.set_volume(self.volume_pct);
+        }
+        if let Some(cb) = &self.on_volume_sync {
+            cb(self.volume_pct, self.muted);
         }
         self.notice = Some(format!("Volume {:.0}%", self.volume_pct));
         cx.notify();
@@ -834,6 +889,82 @@ impl FullscreenPlayerView {
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
 
+        // Direct timecode jump input mode (Swift parity: type digits/+/-/:/;/., Enter to jump, Esc to cancel)
+        if self.tc_jump_active {
+            let norm = amc_core::normalize_key(&event.keystroke.key);
+            match norm.as_str() {
+                "escape" => {
+                    self.tc_jump_active = false;
+                    self.tc_jump_buffer.clear();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    let query = self.tc_jump_buffer.trim().to_string();
+                    self.tc_jump_active = false;
+                    self.tc_jump_buffer.clear();
+                    if !query.is_empty() {
+                        if let Some(target) = parse_timecode_jump(
+                            &query,
+                            self.state.position,
+                            self.state.duration.max(0.0),
+                            self.source_fps,
+                            self.source_timecode.as_deref(),
+                        ) {
+                            self.seek_absolute(target, cx);
+                            self.notice = Some(format!("Jumped to {}", format_timecode(target, self.source_fps)));
+                        } else {
+                            self.notice = Some(format!("Invalid timecode: {query}"));
+                            cx.notify();
+                        }
+                    } else {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    self.tc_jump_buffer.pop();
+                    if self.tc_jump_buffer.is_empty() {
+                        self.tc_jump_active = false;
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {
+                    if let Some(ch) = event.keystroke.key_char.as_deref() {
+                        let valid = ch.chars().all(|c| {
+                            c.is_ascii_digit()
+                                || matches!(c, ':' | ';' | '.' | '+' | '-' | 'f' | 'F')
+                        });
+                        if valid && !ch.is_empty() {
+                            self.tc_jump_buffer.push_str(ch);
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !primary
+            && !alt
+            && let Some(ch) = event.keystroke.key_char.as_deref()
+            && ch.len() == 1
+            && let Some(c) = ch.chars().next()
+            && (c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ':' | ';'))
+        {
+            self.tc_jump_active = true;
+            self.tc_jump_buffer.clear();
+            self.tc_jump_buffer.push(c);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         if let Some(cmd) = self.shortcuts.resolve(
             ShortcutScope::Fullscreen,
             &event.keystroke.key,
@@ -875,12 +1006,16 @@ impl FullscreenPlayerView {
                     return;
                 }
                 "l" => {
-                    self.loop_queue = !self.loop_queue;
-                    self.notice = Some(if self.loop_queue {
-                        "Loop Queue: On".into()
+                    if !self.auto_next {
+                        self.notice = Some("Enable Auto-Next [A] to Loop Queue".into());
                     } else {
-                        "Loop Queue: Off".into()
-                    });
+                        self.loop_queue = !self.loop_queue;
+                        self.notice = Some(if self.loop_queue {
+                            "Loop Queue: On".into()
+                        } else {
+                            "Loop Queue: Off".into()
+                        });
+                    }
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -897,6 +1032,11 @@ impl FullscreenPlayerView {
                 }
                 "o" => {
                     self.clear_trim_out(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "l" => {
+                    self.set_slow_shuttle(false, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -918,7 +1058,13 @@ impl FullscreenPlayerView {
                 });
                 self.sync_trim(cx);
             }
+            "g" if !shift => {
+                self.tc_jump_active = true;
+                self.tc_jump_buffer.clear();
+                cx.notify();
+            }
             "j" if !shift => self.shuttle_jkl(-1, cx),
+            "j" if shift => self.set_slow_shuttle(true, cx),
             "k" if !shift => self.shuttle_jkl(0, cx),
             "l" if !shift => self.shuttle_jkl(1, cx),
             "l" if shift => self.toggle_loop(cx),
@@ -932,6 +1078,15 @@ impl FullscreenPlayerView {
                 cx.notify();
             }
             "x" if shift => self.clear_trim(cx),
+            "up" if !shift => {
+                let step = 10.0 / self.source_fps.max(1.0);
+                let dur = self.state.duration.max(0.0);
+                self.seek_absolute((self.state.position + step).min(dur), cx);
+            }
+            "down" if !shift => {
+                let step = 10.0 / self.source_fps.max(1.0);
+                self.seek_absolute((self.state.position - step).max(0.0), cx);
+            }
             "left" if shift => {
                 let step = 10.0 / self.source_fps.max(1.0);
                 self.seek_absolute((self.state.position - step).max(0.0), cx);
@@ -1106,12 +1261,17 @@ impl Render for FullscreenPlayerView {
                                 )
                                 .child(auto_btn.on_click(cx.listener(|this, _, _, cx| {
                                     this.auto_next = !this.auto_next;
+                                    if !this.auto_next {
+                                        this.loop_queue = false;
+                                    }
                                     this.sync_trim(cx);
                                 })))
-                                .child(loop_q_btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.loop_queue = !this.loop_queue;
-                                    cx.notify();
-                                })))
+                                .when(self.auto_next, |row| {
+                                    row.child(loop_q_btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.loop_queue = !this.loop_queue;
+                                        cx.notify();
+                                    })))
+                                })
                             }),
                     )
                     .child(
@@ -1282,6 +1442,50 @@ impl Render for FullscreenPlayerView {
                                 ),
                         )
                     })
+                    // Floating timecode jump prompt overlay (Swift parity)
+                    .when(self.tc_jump_active, |el| {
+                        let buf_display = if self.tc_jump_buffer.is_empty() {
+                            "Type timecode, ±sec, or f<frame>…".to_string()
+                        } else {
+                            self.tc_jump_buffer.clone()
+                        };
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_4()
+                                .left_1_2()
+                                .px_4()
+                                .py_2()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::MEDIA_OVERLAY)
+                                .border_2()
+                                .border_color(rgb(0x38bdf8))
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x38bdf8))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("JUMP TO:"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(rgb(0xf8fafc))
+                                        .child(buf_display),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("[Enter / Esc]"),
+                                ),
+                        )
+                    })
                     // Floating JKL speed badge stays visible even when HUD is hidden (Swift parity)
                     .when_some(speed_badge, |el, badge| {
                         el.child(
@@ -1340,7 +1544,13 @@ impl Render for FullscreenPlayerView {
                                             - f32::from(bounds.origin.x))
                                         .clamp(0.0, w);
                                         let frac = (rel_x / w) as f64;
-                                        this.update_timeline_drag(frac, cx);
+                                        if ev.modifiers.alt {
+                                            this.precision_scrub_anchor =
+                                                Some((frac, this.state.position.max(0.0)));
+                                        } else {
+                                            this.precision_scrub_anchor = None;
+                                            this.update_timeline_drag(frac, cx);
+                                        }
                                     }
                                 }),
                             )
@@ -1357,6 +1567,20 @@ impl Render for FullscreenPlayerView {
                                 let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
                                     .clamp(0.0, w);
                                 let frac = (rel_x / w) as f64;
+                                if ev.modifiers.alt && this.timeline_drag == TimelineDragMode::Scrub {
+                                    let dur = this.state.duration.max(0.0);
+                                    if dur > 0.0 {
+                                        let (anchor_frac, anchor_time) = *this
+                                            .precision_scrub_anchor
+                                            .get_or_insert((frac, this.state.position.max(0.0)));
+                                        let delta_secs = (frac - anchor_frac) * dur * 0.1;
+                                        let target = (anchor_time + delta_secs).clamp(0.0, dur);
+                                        this.seek_absolute(target, cx);
+                                        return;
+                                    }
+                                } else {
+                                    this.precision_scrub_anchor = None;
+                                }
                                 this.update_timeline_drag(frac, cx);
                             }))
                             .on_mouse_up(

@@ -1311,6 +1311,16 @@ impl FfmpegCommandBuilder {
                     options.speed.svtav1_preset().to_string(),
                     "-pix_fmt".into(),
                     "yuv420p10le".into(),
+                ]);
+                let mut svt_params = vec![format!("tune={}", options.av1_tune.svtav1_value())];
+                if options.av1_film_grain > 0 {
+                    svt_params.push(format!("film-grain={}", options.av1_film_grain.min(50)));
+                }
+                if options.av1_fast_decode {
+                    svt_params.push("fast-decode=1".into());
+                }
+                args.extend(["-svtav1-params".into(), svt_params.join(":")]);
+                args.extend([
                     "-vf".into(),
                     Self::desqueeze_filter(options.resolution_limit.max_short_edge()),
                     "-map".into(),
@@ -1673,17 +1683,24 @@ impl FfmpegCommandBuilder {
                 args.push("-vn".into());
                 match options.audio_only_format {
                     AudioOnlyFormat::Wav => {
-                        args.extend(["-c:a".into(), "pcm_s24le".into()]);
+                        args.extend([
+                            "-c:a".into(),
+                            options.audio_only_wav_bit_depth.ffmpeg_codec().into(),
+                            "-rf64".into(),
+                            "auto".into(),
+                        ]);
                     }
                     AudioOnlyFormat::Flac => {
                         args.extend(["-c:a".into(), "flac".into()]);
                     }
-                    AudioOnlyFormat::Aac => {
+                    AudioOnlyFormat::Aac | AudioOnlyFormat::Mp4Aac => {
                         args.extend([
                             "-c:a".into(),
                             "aac".into(),
                             "-b:a".into(),
                             options.audio_bitrate.ffmpeg_value().into(),
+                            "-movflags".into(),
+                            "+faststart".into(),
                         ]);
                     }
                     AudioOnlyFormat::Mp3 => {
@@ -2756,5 +2773,76 @@ mod tests {
         };
         let formatted = cs.format_comment(Some("Master"), true, "2026-12-12").unwrap();
         assert!(formatted.contains("12 Dec 2026"));
+    }
+
+    #[test]
+    fn builds_wav_bit_depth_mp4_aac_and_svtav1_params() {
+        // WAV 32-bit float with RF64 auto
+        let opts_wav = PresetOptions {
+            audio_only_format: AudioOnlyFormat::Wav,
+            audio_only_wav_bit_depth: crate::preset::WavBitDepth::Float32,
+            ..Default::default()
+        };
+        let cmd_wav = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.wav"),
+            ExportPreset::AudioOnly,
+            &opts_wav,
+            &TrimPlan::default(),
+            &CommandExtras::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(cmd_wav.args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "pcm_f32le"));
+        assert!(cmd_wav.args.windows(2).any(|w| w[0] == "-rf64" && w[1] == "auto"));
+
+        // MP4 Audio (AAC) with faststart
+        let opts_mp4a = PresetOptions {
+            audio_only_format: AudioOnlyFormat::Mp4Aac,
+            ..Default::default()
+        };
+        let cmd_mp4a = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::AudioOnly,
+            &opts_mp4a,
+            &TrimPlan::default(),
+            &CommandExtras::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(cmd_mp4a.args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
+        assert!(cmd_mp4a.args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+
+        // AV1 SVT-AV1 tune, film-grain, fast-decode
+        let opts_av1 = PresetOptions {
+            hardware_accel: HardwareAccel::Software,
+            av1_tune: crate::preset::Av1Tune::Ssim,
+            av1_film_grain: 12,
+            av1_fast_decode: true,
+            ..Default::default()
+        };
+        let cmd_av1 = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mkv"),
+            ExportPreset::Av1,
+            &opts_av1,
+            &TrimPlan::default(),
+            &CommandExtras::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let svt_params = cmd_av1
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-svtav1-params")
+            .map(|w| w[1].as_str())
+            .expect("-svtav1-params emitted");
+        assert!(svt_params.contains("tune=2"));
+        assert!(svt_params.contains("film-grain=12"));
+        assert!(svt_params.contains("fast-decode=1"));
     }
 }

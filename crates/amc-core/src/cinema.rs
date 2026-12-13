@@ -11,6 +11,11 @@ pub enum ImageSequenceFormat {
     Webp,
     Exr,
     Dpx,
+    Bmp,
+    Tga,
+    Sgi,
+    Jxl,
+    J2k,
 }
 
 impl ImageSequenceFormat {
@@ -21,6 +26,11 @@ impl ImageSequenceFormat {
         Self::Webp,
         Self::Exr,
         Self::Dpx,
+        Self::Bmp,
+        Self::Tga,
+        Self::Sgi,
+        Self::Jxl,
+        Self::J2k,
     ];
 
     pub fn label(self) -> &'static str {
@@ -31,6 +41,11 @@ impl ImageSequenceFormat {
             Self::Webp => "WebP",
             Self::Exr => "OpenEXR",
             Self::Dpx => "DPX (10-bit)",
+            Self::Bmp => "BMP",
+            Self::Tga => "TGA (Targa)",
+            Self::Sgi => "SGI",
+            Self::Jxl => "JPEG XL",
+            Self::J2k => "JPEG 2000",
         }
     }
 
@@ -42,13 +57,27 @@ impl ImageSequenceFormat {
             Self::Webp => "webp",
             Self::Exr => "exr",
             Self::Dpx => "dpx",
+            Self::Bmp => "bmp",
+            Self::Tga => "tga",
+            Self::Sgi => "sgi",
+            Self::Jxl => "jxl",
+            Self::J2k => "jp2",
         }
     }
 
     pub fn ffmpeg_codec_args(self) -> Vec<String> {
+        self.ffmpeg_codec_args_with_quality(2)
+    }
+
+    pub fn ffmpeg_codec_args_with_quality(self, jpeg_q: u8) -> Vec<String> {
         match self {
             Self::Png => vec!["-c:v".into(), "png".into()],
-            Self::Jpeg => vec!["-c:v".into(), "mjpeg".into(), "-q:v".into(), "2".into()],
+            Self::Jpeg => vec![
+                "-c:v".into(),
+                "mjpeg".into(),
+                "-q:v".into(),
+                jpeg_q.clamp(1, 31).to_string(),
+            ],
             Self::Tiff => vec![
                 "-c:v".into(),
                 "tiff".into(),
@@ -63,33 +92,63 @@ impl ImageSequenceFormat {
                 "-pix_fmt".into(),
                 "gbrp10be".into(),
             ],
+            Self::Bmp => vec!["-c:v".into(), "bmp".into()],
+            Self::Tga => vec!["-c:v".into(), "targa".into()],
+            Self::Sgi => vec!["-c:v".into(), "sgi".into()],
+            Self::Jxl => vec!["-c:v".into(), "libjxl".into()],
+            Self::J2k => vec!["-c:v".into(), "libopenjpeg".into()],
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageSequenceImport {
     pub pattern_path: PathBuf,
     pub start_number: u32,
+    #[serde(default)]
+    pub end_number: u32,
     pub frame_count: usize,
     pub fps: u32,
+    /// Optional fractional frame rate (e.g. `23.976`, `29.97`, `59.94`). Falls back to `fps` when `None`.
+    #[serde(default)]
+    pub fps_exact: Option<f64>,
+    #[serde(default)]
+    pub has_gaps: bool,
+    #[serde(default)]
+    pub total_size_bytes: u64,
+    #[serde(default)]
+    pub associated_audio_path: Option<PathBuf>,
     pub extension: String,
 }
 
 impl ImageSequenceImport {
+    pub fn effective_fps(&self) -> f64 {
+        self.fps_exact
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or_else(|| self.fps.max(1) as f64)
+    }
+
     pub fn estimated_duration(&self) -> f64 {
-        if self.fps == 0 {
-            return 1.0;
-        }
-        (self.frame_count as f64 / self.fps as f64).max(0.1)
+        let fps = self.effective_fps();
+        (self.frame_count as f64 / fps).max(0.1)
     }
 
     pub fn short_badge(&self) -> String {
-        format!("Seq {}f @ {}fps", self.frame_count, self.fps)
+        let fps = self.effective_fps();
+        let fps_str = if (fps - fps.round()).abs() < 0.01 {
+            format!("{}", fps.round() as u32)
+        } else {
+            format!("{fps:.3}")
+        };
+        let gap = if self.has_gaps { " ⚠gaps" } else { "" };
+        format!("Seq {}f @ {fps_str}fps{gap}", self.frame_count)
     }
 }
 
-const IMAGE_SEQ_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff", "webp", "exr", "dpx"];
+const IMAGE_SEQ_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "tif", "tiff", "webp", "exr", "dpx", "bmp", "tga", "sgi", "jxl", "jp2",
+    "j2k", "j2c",
+];
 
 /// Detects a numbered image sequence from any frame inside its directory (e.g. `shot_0001.png`).
 pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport> {
@@ -114,12 +173,20 @@ pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport>
     let dir = sample_frame.parent()?;
 
     let mut numbers: Vec<u32> = Vec::new();
+    let mut total_size_bytes = 0u64;
+    let mut associated_audio_path: Option<PathBuf> = None;
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(e) = path.extension().and_then(|s| s.to_str()) else {
             continue;
         };
+        let e_lc = e.to_ascii_lowercase();
+        if matches!(e_lc.as_str(), "wav" | "aif" | "aiff" | "flac" | "m4a" | "mp3")
+            && associated_audio_path.is_none()
+        {
+            associated_audio_path = Some(path.clone());
+        }
         if !e.eq_ignore_ascii_case(&ext) {
             continue;
         }
@@ -132,6 +199,8 @@ pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport>
             && let Ok(n) = rest.parse::<u32>()
         {
             numbers.push(n);
+            total_size_bytes = total_size_bytes
+                .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
         }
     }
 
@@ -140,7 +209,10 @@ pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport>
     }
     numbers.sort_unstable();
     let start_number = numbers[0];
+    let end_number = *numbers.last().unwrap_or(&start_number);
     let frame_count = numbers.len();
+    let expected_span = (end_number as u64).saturating_sub(start_number as u64) + 1;
+    let has_gaps = expected_span != frame_count as u64;
     let pattern_name = if pad_width > 1 {
         format!("{prefix}%0{pad_width}d.{ext}")
     } else {
@@ -150,8 +222,13 @@ pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport>
     Some(ImageSequenceImport {
         pattern_path: dir.join(pattern_name),
         start_number,
+        end_number,
         frame_count,
         fps: 24,
+        fps_exact: Some(24.0),
+        has_gaps,
+        total_size_bytes,
+        associated_audio_path,
         extension: ext,
     })
 }
@@ -1206,5 +1283,29 @@ mod tests {
         });
         assert!(imf_xml.contains("<ContentKind>episode</ContentKind>"));
         assert!(imf_xml.contains("<r1:RFC5646SpokenLanguage>fr</r1:RFC5646SpokenLanguage>"));
+    }
+
+    #[test]
+    fn expanded_image_sequence_formats_and_gap_detection() {
+        assert_eq!(ImageSequenceFormat::ALL.len(), 11);
+        assert_eq!(ImageSequenceFormat::Jxl.extension(), "jxl");
+        assert_eq!(ImageSequenceFormat::J2k.extension(), "jp2");
+        assert_eq!(ImageSequenceFormat::Tga.extension(), "tga");
+        assert_eq!(
+            ImageSequenceFormat::Jpeg.ffmpeg_codec_args_with_quality(5),
+            vec!["-c:v", "mjpeg", "-q:v", "5"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot_0001.png"), b"a").unwrap();
+        std::fs::write(dir.path().join("shot_0002.png"), b"bb").unwrap();
+        // Skip shot_0003.png to create a gap
+        std::fs::write(dir.path().join("shot_0004.png"), b"ccc").unwrap();
+        let seq = detect_image_sequence(&dir.path().join("shot_0001.png")).unwrap();
+        assert_eq!(seq.frame_count, 3);
+        assert_eq!(seq.start_number, 1);
+        assert_eq!(seq.end_number, 4);
+        assert!(seq.has_gaps);
+        assert_eq!(seq.total_size_bytes, 6);
     }
 }

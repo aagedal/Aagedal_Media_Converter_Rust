@@ -1,8 +1,9 @@
 use crate::design;
 use crate::icons::{AmcIcon, icon};
 use amc_core::{
-    ConversionStatus, ExportPreset, FileNameProcessingSettings, FollowUpStatus, PresetOptions,
-    QueueItem, QueueItemId, TimecodeMode, format_bytes, format_duration,
+    ChannelDownmix, ConversionStatus, ExportPreset, FileNameProcessingSettings, FollowUpStatus,
+    PresetOptions, QueueItem, QueueItemId, SubtitleConversionMethod, TimecodeMode, format_bytes,
+    format_duration, is_bitmap_subtitle_codec,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -160,6 +161,10 @@ pub struct QueueCardCallbacks {
     pub on_timecode: QueueCardAction,
     pub on_audio_routing: QueueCardAction,
     pub on_inspector: QueueCardAction,
+    pub on_open_metadata_popover: QueueCardAction,
+    pub on_open_ocr_picker: QueueCardAction,
+    pub on_toggle_waveform_video: QueueCardAction,
+    pub on_pick_waveform_bg: QueueCardAction,
     pub on_start_inline_comment: QueueCardAction,
     pub on_start_inline_rename: QueueCardAction,
     pub on_error_details: QueueCardAction,
@@ -195,6 +200,7 @@ pub fn render_queue_card(
     overwrite: bool,
     compact: bool,
     show_date_tag_button: bool,
+    show_comment_field: bool,
     callbacks: QueueCardCallbacks,
     cx: &App,
 ) -> impl IntoElement {
@@ -415,8 +421,13 @@ pub fn render_queue_card(
     let on_preview = std::rc::Rc::new(callbacks.on_preview);
     let on_fullscreen_play = callbacks.on_fullscreen_play;
     let on_timecode = callbacks.on_timecode;
-    let on_audio_routing = callbacks.on_audio_routing;
+    let on_audio_routing = std::rc::Rc::new(callbacks.on_audio_routing);
+    let on_audio_routing_thumb = on_audio_routing.clone();
     let on_inspector = callbacks.on_inspector;
+    let on_open_metadata_popover = callbacks.on_open_metadata_popover;
+    let on_open_ocr_picker = callbacks.on_open_ocr_picker;
+    let on_toggle_waveform_video = callbacks.on_toggle_waveform_video;
+    let on_pick_waveform_bg = callbacks.on_pick_waveform_bg;
     let on_start_inline_comment = callbacks.on_start_inline_comment;
     let on_start_inline_rename = callbacks.on_start_inline_rename;
     let on_error_details = callbacks.on_error_details;
@@ -435,6 +446,26 @@ pub fn render_queue_card(
     let on_remove = callbacks.on_remove;
 
     let is_muted = item.audio_routing.as_ref().is_some_and(|r| r.mute_all);
+    let has_bitmap_subtitles = item.metadata.as_ref().is_some_and(|m| {
+        m.subtitle_streams
+            .iter()
+            .any(|s| s.codec.as_deref().is_some_and(is_bitmap_subtitle_codec))
+    });
+    let max_audio_channels = item
+        .metadata
+        .as_ref()
+        .and_then(|m| m.audio_streams.iter().filter_map(|a| a.channels).max())
+        .unwrap_or(0);
+    let is_downmix_stereo = item.audio_routing.as_ref().is_some_and(|r| {
+        r.mixdown_to_stereo
+            || r.tracks
+                .iter()
+                .any(|t| t.downmix == ChannelDownmix::Stereo && t.enabled)
+    });
+    let has_custom_audio_routing = item
+        .audio_routing
+        .as_ref()
+        .is_some_and(|r| r.is_custom());
     let has_audio_override = audio_badge.is_some();
     let has_sub_badge = sub_badge.is_some();
     let has_trim_or_crop = trim_badge.is_some() || crop_badge.is_some();
@@ -842,55 +873,106 @@ pub fn render_queue_card(
                     el.child(icon(AmcIcon::FilmStack, 26.0, design::c_rgb(0x52525b)))
                 })
                 // Top-left: Mute audio toggle circle
-                .child(
+                // Top-left: State-aware Audio Routing badge (Swift VideoFileCellView+Thumbnail.swift)
+                // Click opens Audio Routing; Shift-click toggles Mute directly.
+                .child({
+                    let (aud_bg, aud_border, aud_fg, aud_label, aud_tip) = if is_muted {
+                        (
+                            design::c_rgba(0x7f1d1dd9),
+                            design::ring::DANGER,
+                            rgb(0xfca5a5),
+                            Some("Muted".to_string()),
+                            "Audio muted — Click for Audio Routing, Shift+Click to unmute".to_string(),
+                        )
+                    } else if is_downmix_stereo {
+                        (
+                            design::c_rgba(0x14532dd9),
+                            design::chip::GREEN.border,
+                            rgb(0x86efac),
+                            Some("→2ch".to_string()),
+                            "Downmixing to stereo — Click for Audio Routing, Shift+Click to mute".to_string(),
+                        )
+                    } else if max_audio_channels > 2 {
+                        let ch_lbl = if max_audio_channels == 6 {
+                            "5.1".to_string()
+                        } else if max_audio_channels == 8 {
+                            "7.1".to_string()
+                        } else {
+                            format!("{max_audio_channels}ch")
+                        };
+                        (
+                            design::c_rgba(0x92400ed9),
+                            design::chip::AMBER.border,
+                            rgb(0xfde68a),
+                            Some(ch_lbl),
+                            format!(
+                                "Surround audio ({max_audio_channels}ch) — Click for Audio Routing, Shift+Click to mute"
+                            ),
+                        )
+                    } else if has_custom_audio_routing {
+                        (
+                            design::c_rgba(0x1e3a8ad9),
+                            design::chip::BLUE.border,
+                            rgb(0x93c5fd),
+                            Some("Mix".to_string()),
+                            "Custom audio routing active — Click to edit, Shift+Click to mute".to_string(),
+                        )
+                    } else {
+                        (
+                            design::surface::MEDIA_OVERLAY,
+                            design::ring::DEFAULT,
+                            rgb(0xd4d4d8),
+                            None,
+                            "Audio Routing (Shift+Click to mute)".to_string(),
+                        )
+                    };
                     div()
                         .id(SharedString::from(format!("q-mute-{id}")))
                         .absolute()
                         .top(px(6.0))
                         .left(px(6.0))
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .h(px(24.0))
+                        .when(aud_label.is_some(), |el| el.px(px(6.0)))
+                        .when(aud_label.is_none(), |el| el.w(px(26.0)))
                         .rounded(design::radius::PILL)
-                        .bg(if is_muted {
-                            design::c_rgba(0x7f1d1dd9)
-                        } else {
-                            design::surface::MEDIA_OVERLAY
-                        })
+                        .bg(aud_bg)
                         .border(design::HAIRLINE)
-                        .border_color(if is_muted {
-                            design::ring::DANGER
-                        } else {
-                            design::ring::DEFAULT
-                        })
-                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                        .border_color(aud_border)
+                        .hover(|s| s.border_color(design::ring::SELECTED))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .gap(px(4.0))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |ev: &ClickEvent, window, cx| {
                             cx.stop_propagation();
-                            on_toggle_mute(id, window, cx);
+                            if ev.modifiers().shift {
+                                on_toggle_mute(id, window, cx);
+                            } else {
+                                on_audio_routing_thumb(id, window, cx);
+                            }
                         })
-                        .tooltip(design::tooltip(if is_muted {
-                            "Unmute audio (Ctrl+M)"
-                        } else {
-                            "Mute audio (Ctrl+M)"
-                        }))
+                        .tooltip(design::tooltip(aud_tip))
                         .child(icon(
                             if is_muted {
                                 AmcIcon::VolumeOff
                             } else {
                                 AmcIcon::VolumeOn
                             },
-                            13.0,
-                            if is_muted {
-                                rgb(0xfca5a5)
-                            } else {
-                                rgb(0xd4d4d8)
-                            },
-                        )),
-                )
+                            12.0,
+                            aud_fg,
+                        ))
+                        .when_some(aud_label, |el, lbl| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(aud_fg)
+                                    .child(lbl),
+                            )
+                        })
+                })
                 // Top-right: Timecode badge (SRC / MAN / NO TC) opening Timecode Configuration
                 .when(has_video, |el| {
                     let (tc_label, tc_bg, tc_border, tc_fg, tc_tip) = match tc_mode {
@@ -1237,7 +1319,7 @@ pub fn render_queue_card(
                         .when_some(sub_badge, |el, label| {
                             el.child(chip_pill(design::chip::BLUE, label))
                         })
-                        .when_some(meta_badge, |el, label| {
+                        .when_some(meta_badge.clone(), |el, label| {
                             el.child(chip_pill(design::chip::TEAL, label))
                         })
                         .when_some(package_meta_badge.clone(), |el, label| {
@@ -1576,6 +1658,70 @@ pub fn render_queue_card(
                                             },
                                         )),
                                 )
+                                // Dedicated Bitmap Subtitle OCR button (auto-shown when source has PGS/VOBSUB)
+                                .when(has_bitmap_subtitles, |el| {
+                                    let ocr_on = item.auto_transcribe
+                                        && item.subtitle_method
+                                            == SubtitleConversionMethod::BitmapOcr;
+                                    el.child(
+                                        Button::new(SharedString::from(format!("q-ocr-btn-{id}")))
+                                            .xsmall()
+                                            .when(ocr_on, |b| b.primary())
+                                            .when(!ocr_on, |b| b.outline())
+                                            .label(if ocr_on { "✓ OCR" } else { "OCR" })
+                                            .tooltip("Pick bitmap subtitle track (PGS/VOBSUB) for Tesseract OCR")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_open_ocr_picker(id, window, cx);
+                                            }),
+                                    )
+                                })
+                                // Per-item Audio-Only Waveform Video toggle & custom Background Image picker
+                                .when(!has_video, |el| {
+                                    let wf_on = item.waveform_video_enabled;
+                                    let has_bg = item.waveform_background_image.is_some();
+                                    el.child(
+                                        Button::new(SharedString::from(format!("q-wf-toggle-{id}")))
+                                            .xsmall()
+                                            .when(wf_on, |b| b.primary())
+                                            .when(!wf_on, |b| b.outline())
+                                            .label(if wf_on { "✓ Wave" } else { "Wave" })
+                                            .tooltip("Render waveform video for this audio-only file")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_waveform_video(id, window, cx);
+                                            }),
+                                    )
+                                    .when(wf_on, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "q-wf-bg-{id}"
+                                            )))
+                                            .xsmall()
+                                            .when(has_bg, |b| b.primary())
+                                            .when(!has_bg, |b| b.ghost())
+                                            .label(if has_bg { "BG ✓" } else { "BG…" })
+                                            .tooltip("Choose background image for waveform video")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_pick_waveform_bg(id, window, cx);
+                                            }),
+                                        )
+                                    })
+                                })
+                                // Tabbed Metadata Editor Popover trigger
+                                .child(
+                                    Button::new(SharedString::from(format!("q-meta-pop-{id}")))
+                                        .xsmall()
+                                        .when(meta_badge.is_some(), |b| b.primary())
+                                        .when(meta_badge.is_none(), |b| b.ghost())
+                                        .label("Tags")
+                                        .tooltip("Open tabbed metadata editor (Comment, Description, Title, Artist)")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_open_metadata_popover(id, window, cx);
+                                        }),
+                                )
                                 // Analytics
                                 .child(
                                     div()
@@ -1819,85 +1965,87 @@ pub fn render_queue_card(
                             )
                         }),
                 )
-                .child({
-                    // Row 5: SwiftUI-style inline metadata comment field (Tab cycles between clips)
-                    let existing_comment = item
-                        .comment
-                        .as_deref()
-                        .or_else(|| {
-                            item.metadata_edits
-                                .as_ref()
-                                .and_then(|m| m.comment.as_deref())
-                        })
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if let Some(comment_input) = inline_comment_input {
-                        div()
-                            .id(SharedString::from(format!("inline-comment-edit-{id}")))
-                            .w_full()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(Input::new(comment_input).xsmall())
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id(SharedString::from(format!("inline-comment-btn-{id}")))
-                            .w_full()
-                            .px_2()
-                            .py(px(3.0))
-                            .rounded(design::radius::SM)
-                            .bg(design::surface::SUBSURFACE)
-                            .border(design::HAIRLINE)
-                            .border_color(if existing_comment.is_some() {
-                                design::ring::DEFAULT
-                            } else {
-                                design::ring::SUBTLE
+                .when(show_comment_field, |el| {
+                    el.child({
+                        // Row 5: SwiftUI-style inline metadata comment field (Tab cycles between clips)
+                        let existing_comment = item
+                            .comment
+                            .as_deref()
+                            .or_else(|| {
+                                item.metadata_edits
+                                    .as_ref()
+                                    .and_then(|m| m.comment.as_deref())
                             })
-                            .hover(|s| {
-                                s.bg(design::surface::CAPSULE)
-                                    .border_color(design::ring::STRONG)
-                            })
-                            .cursor_text()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                on_start_inline_comment(id, window, cx);
-                            })
-                            .tooltip(design::tooltip(
-                                "Click to edit metadata comment inline (Tab cycles clips)",
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(if existing_comment.is_some() {
-                                        theme.foreground
-                                    } else {
-                                        Hsla::from(design::c_rgb(0x6e6e78))
-                                    })
-                                    .truncate()
-                                    .child(
-                                        existing_comment
-                                            .unwrap_or_else(|| "Add comment…".to_string()),
-                                    ),
-                            )
-                            .when(is_selected, |el| {
-                                el.child(
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Some(comment_input) = inline_comment_input {
+                            div()
+                                .id(SharedString::from(format!("inline-comment-edit-{id}")))
+                                .w_full()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(Input::new(comment_input).xsmall())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(SharedString::from(format!("inline-comment-btn-{id}")))
+                                .w_full()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(design::radius::SM)
+                                .bg(design::surface::SUBSURFACE)
+                                .border(design::HAIRLINE)
+                                .border_color(if existing_comment.is_some() {
+                                    design::ring::DEFAULT
+                                } else {
+                                    design::ring::SUBTLE
+                                })
+                                .hover(|s| {
+                                    s.bg(design::surface::CAPSULE)
+                                        .border_color(design::ring::STRONG)
+                                })
+                                .cursor_text()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_start_inline_comment(id, window, cx);
+                                })
+                                .tooltip(design::tooltip(
+                                    "Click to edit metadata comment inline (Tab cycles clips)",
+                                ))
+                                .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
-                                        .text_color(design::c_rgb(0x6e6e78))
-                                        .flex_shrink_0()
-                                        .child("Tab"),
+                                        .text_color(if existing_comment.is_some() {
+                                            theme.foreground
+                                        } else {
+                                            Hsla::from(design::c_rgb(0x6e6e78))
+                                        })
+                                        .truncate()
+                                        .child(
+                                            existing_comment
+                                                .unwrap_or_else(|| "Add comment…".to_string()),
+                                        ),
                                 )
-                            })
-                            .into_any_element()
-                    }
+                                .when(is_selected, |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(design::c_rgb(0x6e6e78))
+                                            .flex_shrink_0()
+                                            .child("Tab"),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    })
                 }),
         )
 }

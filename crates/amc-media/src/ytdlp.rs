@@ -25,6 +25,45 @@ pub fn ytdlp_rs_failure_memory() -> &'static YtDlpEngineFailureMemory {
 
 const FILEPATH_MARKER: &str = "AMC_FILEPATH:";
 
+/// Reason a playlist entry cannot be downloaded (ported from Swift `YTDLPPlaylistEntry.Unavailability`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistEntryUnavailability {
+    Private,
+    Deleted,
+    MembersOnly,
+    PremiumOnly,
+    NeedsAuth,
+}
+
+impl PlaylistEntryUnavailability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Private => "Private",
+            Self::Deleted => "Deleted",
+            Self::MembersOnly => "Members Only",
+            Self::PremiumOnly => "Premium",
+            Self::NeedsAuth => "Sign-in Required",
+        }
+    }
+
+    pub fn detect(title: &str, availability: Option<&str>) -> Option<Self> {
+        let title_lc = title.trim().to_ascii_lowercase();
+        if title_lc == "[private video]" || title_lc.contains("private video") {
+            return Some(Self::Private);
+        }
+        if title_lc == "[deleted video]" || title_lc.contains("deleted video") {
+            return Some(Self::Deleted);
+        }
+        match availability.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("private") => Some(Self::Private),
+            Some("subscriber_only" | "members_only") => Some(Self::MembersOnly),
+            Some("premium_only") => Some(Self::PremiumOnly),
+            Some("needs_auth") => Some(Self::NeedsAuth),
+            _ => None,
+        }
+    }
+}
+
 /// Single playlist item returned by `yt-dlp --dump-single-json --flat-playlist`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct YtDlpPlaylistEntry {
@@ -32,6 +71,8 @@ pub struct YtDlpPlaylistEntry {
     pub url: String,
     pub duration_secs: Option<f64>,
     pub uploader: Option<String>,
+    #[serde(default)]
+    pub unavailability: Option<PlaylistEntryUnavailability>,
 }
 
 /// Preview metadata for a URL (single clip, live/upcoming stream, or playlist) before downloading.
@@ -118,6 +159,8 @@ pub fn parse_ytdlp_inspect_json(
                 .and_then(Value::as_str)
                 .unwrap_or(&url)
                 .to_string();
+            let availability = item.get("availability").and_then(Value::as_str);
+            let unavailability = PlaylistEntryUnavailability::detect(&item_title, availability);
             entries.push(YtDlpPlaylistEntry {
                 title: item_title,
                 url,
@@ -127,6 +170,7 @@ pub fn parse_ytdlp_inspect_json(
                     .or_else(|| item.get("channel"))
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                unavailability,
             });
         }
     }
@@ -346,6 +390,22 @@ pub fn build_ytdlp_args_with_options(
         cookie_source,
         ffmpeg_path,
     );
+    // Replace default `--restrict-filenames` with the configured `filename_restriction` flag.
+    if let Some(pos) = args.iter().position(|a| a == "--restrict-filenames") {
+        match options.filename_restriction.ytdlp_flag() {
+            Some(flag) => args[pos] = flag.to_string(),
+            None => {
+                args.remove(pos);
+            }
+        }
+    }
+    // Apply optional browser cookie profile (`browser:profile`).
+    if let Some(profile_arg) = cookie_source.ytdlp_arg_with_profile(options.cookie_profile.as_deref())
+        && let Some(pos) = args.iter().position(|a| a == "--cookies-from-browser")
+        && pos + 1 < args.len()
+    {
+        args[pos + 1] = profile_arg;
+    }
     // Insert modifiers right before the `"--", url` tail.
     let insert_at = args.len().saturating_sub(2);
     let mut extra: Vec<String> = Vec::new();
@@ -355,6 +415,9 @@ pub fn build_ytdlp_args_with_options(
     }
     if options.live_from_start {
         extra.push("--live-from-start".into());
+    }
+    if options.force_overwrite {
+        extra.push("--force-overwrites".into());
     }
     if !extra.is_empty() {
         args.splice(insert_at..insert_at, extra);
@@ -980,6 +1043,7 @@ mod tests {
                 end_secs: Some(95.5),
             }),
             live_from_start: true,
+            ..Default::default()
         };
         let sec_args = build_ytdlp_args_with_options(
             "https://example.com/watch?v=1",
@@ -1032,5 +1096,49 @@ mod tests {
         assert_eq!(pl.entries.len(), 2);
         assert_eq!(pl.entries[0].url, "https://www.youtube.com/watch?v=vid1");
         assert_eq!(pl.entries[1].url, "https://vimeo.com/123");
+        assert!(pl.entries[0].unavailability.is_none());
+
+        // Playlist unavailability detection + extended yt-dlp args (cookie profile, filename restriction, force overwrite)
+        let unavail_pl = r#"{
+            "_type": "playlist",
+            "title": "Mixed",
+            "entries": [
+                { "title": "[Private video]", "url": "p1" },
+                { "title": "[Deleted video]", "url": "d1" },
+                { "title": "Members Stream", "url": "m1", "availability": "subscriber_only" }
+            ]
+        }"#;
+        let parsed_u =
+            parse_ytdlp_inspect_json("https://youtube.com/playlist?list=2", unavail_pl).unwrap();
+        assert_eq!(
+            parsed_u.entries[0].unavailability,
+            Some(PlaylistEntryUnavailability::Private)
+        );
+        assert_eq!(
+            parsed_u.entries[1].unavailability,
+            Some(PlaylistEntryUnavailability::Deleted)
+        );
+        assert_eq!(
+            parsed_u.entries[2].unavailability,
+            Some(PlaylistEntryUnavailability::MembersOnly)
+        );
+
+        let ext_opts = DownloadRequestOptions {
+            force_overwrite: true,
+            filename_restriction: amc_core::YtDlpFilenameRestrictionMode::AsciiOnly,
+            cookie_profile: Some("Profile 2".into()),
+            ..Default::default()
+        };
+        let ext_args = build_ytdlp_args_with_options(
+            "https://example.com/watch?v=2",
+            Path::new("/tmp/dl"),
+            YtDlpQuality::Best,
+            YtDlpCookieSource::Chrome,
+            None,
+            &ext_opts,
+        );
+        assert!(ext_args.contains(&"--force-overwrites".to_string()));
+        assert!(ext_args.contains(&"--restrict-filenames".to_string()));
+        assert!(ext_args.contains(&"chrome:Profile 2".to_string()));
     }
 }

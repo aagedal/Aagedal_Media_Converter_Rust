@@ -12,7 +12,7 @@ use crate::loudness::LoudnessConfig;
 use crate::metadata::MediaMetadata;
 use crate::metadata_edit::MetadataEdits;
 use crate::preset::{ExportPreset, PresetOptions};
-use crate::subtitles::SubtitleAttachment;
+use crate::subtitles::{SubtitleAttachment, SubtitleConversionMethod};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -102,8 +102,10 @@ pub struct QueueItem {
     pub error_message: Option<String>,
     /// Automatically run quality analytics comparing source and encoded output after conversion.
     pub auto_analytics: bool,
-    /// Automatically transcribe encoded output with Whisper after conversion.
+    /// Automatically transcribe encoded output with Whisper (or OCR) after conversion.
     pub auto_transcribe: bool,
+    /// Post-conversion subtitle generation method (`Whisper` or `BitmapOcr`).
+    pub subtitle_method: SubtitleConversionMethod,
     /// Embed generated SRT subtitles into the encoded output container (`mov_text`/`subrip`).
     pub embed_subtitles: bool,
     /// Automatically upload encoded output via rclone after conversion (overrides global toggle when true).
@@ -114,6 +116,10 @@ pub struct QueueItem {
     pub selected_audio_stream_index: Option<usize>,
     /// Optional preferred bitmap subtitle stream index for OCR (selected via TrackPickerSheet).
     pub selected_bitmap_subtitle_stream_index: Option<usize>,
+    /// Per-item waveform video toggle for audio-only files (Swift `waveformVideoEnabled`).
+    pub waveform_video_enabled: bool,
+    /// Per-item custom background image for audio-only waveform video rendering.
+    pub waveform_background_image: Option<PathBuf>,
     pub analytics_status: FollowUpStatus,
     pub subtitle_status: FollowUpStatus,
     pub upload_status: FollowUpStatus,
@@ -151,11 +157,14 @@ impl QueueItem {
             error_message: None,
             auto_analytics: false,
             auto_transcribe: false,
+            subtitle_method: SubtitleConversionMethod::Whisper,
             embed_subtitles: false,
             auto_upload: false,
             upload_source_file: false,
             selected_audio_stream_index: None,
             selected_bitmap_subtitle_stream_index: None,
+            waveform_video_enabled: false,
+            waveform_background_image: None,
             analytics_status: FollowUpStatus::Idle,
             subtitle_status: FollowUpStatus::Idle,
             upload_status: FollowUpStatus::Idle,

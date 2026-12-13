@@ -26,9 +26,9 @@ pub mod ytdlp;
 
 pub use analytics::{
     AnalyticsError, QualityMetricsSelection, analyze_audio_peaks, analyze_audio_phase,
-    analyze_bitrate, analyze_loudness, detect_silence, detect_video_events, ffmpeg_supports_filter,
-    measure_ssimulacra2_frames, measure_video_quality, measure_video_quality_extended,
-    measure_video_quality_with_selection,
+    analyze_bitrate, analyze_bitrate_stream, analyze_loudness, detect_silence, detect_video_events,
+    detect_video_events_with_options, ffmpeg_supports_filter, measure_ssimulacra2_frames,
+    measure_video_quality, measure_video_quality_extended, measure_video_quality_with_selection,
 };
 pub use av2::{
     Av2RecoveryStore, Av2RunError, extract_av2_audio_tracks, read_system_memory_snapshot,
@@ -51,7 +51,10 @@ pub use capture::{
     parse_hyprctl_monitors_json, parse_pactl_sources, parse_slurp_region, pick_region_interactive,
     take_screenshot_to_file,
 };
-pub use cinema::{run_dcp_package, run_image_sequence_export, run_imf_package};
+pub use cinema::{
+    run_dcp_package, run_image_sequence_export, run_image_sequence_export_with_options,
+    run_imf_package,
+};
 pub use converter::{
     CancelFlag, ConversionError, ConversionEvent, probe_stream_copy_clean_end_cut, run_conversion,
 };
@@ -79,7 +82,8 @@ pub use screenshot::{
 };
 pub use subtitle_ocr::{
     SubtitleOcrError, SubtitleOcrProgress, SubtitleOcrResult, encode_frame_for_ocr_png,
-    list_bitmap_subtitle_tracks, list_tesseract_languages, run_bitmap_subtitle_ocr,
+    find_tesseract_tessdata_dir, list_bitmap_subtitle_tracks, list_tesseract_languages,
+    run_bitmap_subtitle_ocr,
 };
 pub use system::{
     CompletedOutputLedger, CompletedOutputMarker, GrowingRecordingRegistry, PowerAssertionGuard,
@@ -96,8 +100,9 @@ pub use transcription::{
     subtitle_embed_codec_for_video,
 };
 pub use upload::{
-    RcloneProgress, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
-    parse_rclone_stats_line, run_rclone_upload, run_rclone_upload_with_sidecars,
+    RcloneProgress, UploadError, build_profile_rclone_env, import_filezilla_server_to_rclone,
+    list_rclone_remotes, parse_rclone_stats_line, run_rclone_upload,
+    run_rclone_upload_with_sidecars, test_rclone_connection,
 };
 pub use watch_folder::{
     LedgerEntry, OutputCleanupReport, PendingWatchFile, WatchFolderScanner, WatchPollOptions,
@@ -113,10 +118,11 @@ pub use waveform::{
     render_native_waveform_av2, render_native_waveform_video,
 };
 pub use ytdlp::{
-    YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress, build_ytdlp_args,
-    build_ytdlp_args_with_cookies, build_ytdlp_args_with_options, cleanup_failed_ytdlp_leftovers,
-    inspect_ytdlp_url, inspect_ytdlp_url_routed, inspect_ytdlp_url_routed_with_policy,
-    parse_ytdlp_inspect_json, parse_ytdlp_progress_line, run_download, run_download_routed,
-    run_download_routed_with_options, run_download_routed_with_policy, run_download_with_cookies,
+    PlaylistEntryUnavailability, YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress,
+    build_ytdlp_args, build_ytdlp_args_with_cookies, build_ytdlp_args_with_options,
+    cleanup_failed_ytdlp_leftovers, inspect_ytdlp_url, inspect_ytdlp_url_routed,
+    inspect_ytdlp_url_routed_with_policy, parse_ytdlp_inspect_json, parse_ytdlp_progress_line,
+    run_download, run_download_routed, run_download_routed_with_options,
+    run_download_routed_with_policy, run_download_with_cookies,
     run_download_with_options, snapshot_download_dir, ytdlp_rs_failure_memory,
 };
