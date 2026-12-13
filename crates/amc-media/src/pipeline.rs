@@ -184,7 +184,7 @@ pub fn apply_post_encode_mxf_processing<F>(
     clip_title: Option<&str>,
     cancel: CancelFlag,
     on_progress: F,
-) -> Result<Option<String>, crate::bmx::BmxError>
+) -> Result<MxfPostProcessResult, crate::bmx::BmxError>
 where
     F: FnMut(f64),
 {
@@ -204,8 +204,16 @@ where
     )
 }
 
+/// Outcome of broadcast MXF post-processing, including the final output path (which changes to
+/// `<stem>.avid_opatom/` for Avid OP-Atom rewraps) and any non-fatal warning.
+#[derive(Debug, Clone)]
+pub struct MxfPostProcessResult {
+    pub output_path: PathBuf,
+    pub warning: Option<String>,
+}
+
 /// Same as [`apply_post_encode_mxf_processing`], additionally applying optional per-channel-count
-/// default MCA labels (e.g. from `AppSettings::avc_intra_mca_defaults`).
+/// default MCA labels from `AppSettings.avc_intra_mca_defaults` and returning the final output path.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_post_encode_mxf_processing_with_mca_defaults<F>(
     ffmpeg_path: Option<&Path>,
@@ -220,22 +228,27 @@ pub fn apply_post_encode_mxf_processing_with_mca_defaults<F>(
     clip_title: Option<&str>,
     cancel: CancelFlag,
     on_progress: F,
-) -> Result<Option<String>, crate::bmx::BmxError>
+) -> Result<MxfPostProcessResult, crate::bmx::BmxError>
 where
     F: FnMut(f64),
 {
+    let unchanged = || MxfPostProcessResult {
+        output_path: output_path.to_path_buf(),
+        warning: None,
+    };
     let is_mxf = output_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mxf"));
     if !is_mxf || !output_path.is_file() {
-        return Ok(None);
+        return Ok(unchanged());
     }
 
     // 1. XDCAM HD422 MPEG-2 open-GOP temporal reference renumbering + MXF IndexTable offsets
     if preset == ExportPreset::XdcamHd422 {
         let _ = renumber_mxf_mpeg2_first_gop(output_path);
-        if let Some(ffmpeg) = ffmpeg_path
+        if !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(ffmpeg) = ffmpeg_path
             && let Ok(out) = Command::new(ffmpeg)
                 .args([
                     "-hide_banner",
@@ -262,10 +275,16 @@ where
 
     // 2. BBC `bmxtranswrap` broadcast rewrap (OP1a / RDD9 / AS-11 / Avid) with optional MCA labels
     let Some(bmx_type) = options.mxf_wrapper.bmx_type_for_preset(preset) else {
-        return Ok(None);
+        return Ok(unchanged());
     };
     let Some(bmx_bin) = bmxtranswrap_path else {
-        return Ok(None);
+        return Ok(MxfPostProcessResult {
+            output_path: output_path.to_path_buf(),
+            warning: Some(format!(
+                "bmxtranswrap not found; kept FFmpeg OP1a MXF instead of {} rewrap",
+                bmx_type
+            )),
+        });
     };
 
     let validated_tc = timecode_override
@@ -300,10 +319,13 @@ where
         cancel.clone(),
         &mut on_progress,
     ) {
-        Ok(_) => Ok(None),
+        Ok(final_path) => Ok(MxfPostProcessResult {
+            output_path: final_path,
+            warning: None,
+        }),
         Err(crate::bmx::BmxError::Cancelled) => Err(crate::bmx::BmxError::Cancelled),
         Err(first_err) if mca_labels.is_some() => {
-            rewrap_mxf_in_place_with_mca(
+            let final_path = rewrap_mxf_in_place_with_mca(
                 bmx_bin,
                 output_path,
                 bmx_type,
@@ -313,9 +335,12 @@ where
                 cancel,
                 &mut on_progress,
             )?;
-            Ok(Some(format!(
-                "BMX rewrap succeeded without MCA labels ({first_err})"
-            )))
+            Ok(MxfPostProcessResult {
+                output_path: final_path,
+                warning: Some(format!(
+                    "BMX rewrap succeeded without MCA labels ({first_err})"
+                )),
+            })
         }
         Err(err) => Err(err),
     }

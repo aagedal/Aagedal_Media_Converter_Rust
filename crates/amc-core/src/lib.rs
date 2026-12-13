@@ -39,7 +39,8 @@ pub mod waveform_render;
 pub mod ytdlp_router;
 
 pub use adjustments::{
-    MediaAdjustments, ReplacementAudioMode, VideoRotation, chained_atempo_filters,
+    HdrTonemapAlgorithm, MediaAdjustments, ReplacementAudioMode, TargetFrameRate, VideoRotation,
+    chained_atempo_filters,
 };
 pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
 pub use analytics::{

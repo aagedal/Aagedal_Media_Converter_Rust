@@ -379,9 +379,14 @@ where
         conformed_clips[clip_idx] = updated;
     }
 
+    let sc_mode = if plan.transition.duration_secs() > 0.0 {
+        MergeMode::Reencode
+    } else {
+        MergeMode::StreamCopy
+    };
     let sc_plan = MergePlan {
         clips: conformed_clips,
-        mode: MergeMode::StreamCopy,
+        mode: sc_mode,
         resolution: plan.resolution,
         transition: plan.transition,
         fps: plan.fps,
@@ -389,19 +394,28 @@ where
         preset: plan.preset,
     };
 
+    // Defer stitch marker export until after the merge so we export using the ORIGINAL `plan`
+    // (preserving source clip filenames and trim-in timecodes instead of temp `conformed_000.mp4`).
+    let mut inner_opts = run_opts.clone();
+    inner_opts.export_stitch_markers = false;
+
     run_merge_with_options(
         ffmpeg_path,
         bmxtranswrap_path,
         &sc_plan,
         options,
-        run_opts,
-        cancel,
+        &inner_opts,
+        cancel.clone(),
         |mut p| {
             p.fraction = (0.85 + p.fraction * 0.15).clamp(0.85, 1.0);
             p.out_time_secs = p.fraction * total_dur;
             on_progress(p);
         },
     )?;
+
+    if run_opts.export_stitch_markers {
+        let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
+    }
 
     Ok(non_conforming.len())
 }
@@ -581,7 +595,33 @@ where
     {
         cmd.arg("-y").arg(start_tc.trim());
     }
-    if let Some(nrt_path) = &sony_nrt_sidecar {
+    let patched_nrt_temp: Option<tempfile::NamedTempFile> = if let Some(nrt_path) = &sony_nrt_sidecar
+        && let Ok(raw_xml) = std::fs::read_to_string(nrt_path)
+    {
+        let fps = plan
+            .clips
+            .first()
+            .and_then(|c| c.fps)
+            .filter(|f| *f > 0.0)
+            .unwrap_or(25.0);
+        let merged_frames = (total_dur * fps).round().max(1.0) as u64;
+        let updated = update_sony_nrt_xml_for_merge(&raw_xml, merged_frames);
+        tempfile::Builder::new()
+            .prefix("amc_nrt_")
+            .suffix(".xml")
+            .tempfile()
+            .ok()
+            .and_then(|mut f| {
+                f.write_all(updated.as_bytes()).ok()?;
+                f.flush().ok()?;
+                Some(f)
+            })
+    } else {
+        None
+    };
+    if let Some(tmp_xml) = &patched_nrt_temp {
+        cmd.arg("--embed-xml").arg(tmp_xml.path());
+    } else if let Some(nrt_path) = &sony_nrt_sidecar {
         cmd.arg("--embed-xml").arg(nrt_path);
     }
     for seg in &segment_paths {

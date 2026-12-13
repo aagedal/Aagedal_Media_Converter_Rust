@@ -17,6 +17,12 @@ pub fn probe_keyframes(
     ffprobe_path: &Path,
     input: &Path,
 ) -> Result<KeyframeIndex, KeyframeProbeError> {
+    if let Some(cached) = crate::system::read_preview_cache_bytes("keyframes", input, "v0", "json")
+        && let Ok(index) = serde_json::from_slice::<KeyframeIndex>(&cached)
+    {
+        return Ok(index);
+    }
+
     let output = Command::new(ffprobe_path)
         .args([
             "-v",
@@ -61,6 +67,12 @@ pub fn probe_keyframes(
         if fallback.status.success() {
             index = parse_keyframe_timestamps(&String::from_utf8_lossy(&fallback.stdout));
         }
+    }
+
+    if !index.is_empty()
+        && let Ok(bytes) = serde_json::to_vec(&index)
+    {
+        crate::system::write_preview_cache_bytes("keyframes", input, "v0", "json", &bytes);
     }
 
     Ok(index)

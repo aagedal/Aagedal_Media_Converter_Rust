@@ -661,17 +661,42 @@ where
     let raw_srt = std::fs::read_to_string(&staged_srt)?;
     let mut segments = parse_srt(&raw_srt);
 
-    // Optional post-transcription wav2vec2 CTC forced alignment for word-level timestamps
+    // Optional post-transcription wav2vec2 CTC forced alignment for word-level timestamps.
+    // Reuse the trimmed 16 kHz WAV when available (or extract it for trimmed af_whisper runs)
+    // so alignment operates on the exact same trimmed audio slice as Whisper.
     let mut wav2vec2_aligned_words = 0usize;
     if config.wav2vec2_enabled
         && !segments.is_empty()
         && let Some(w2v_dir) = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref())
     {
+        let staged_wav = stage_dir.path().join("whisper_input.wav");
+        let (align_input, align_stream_idx) = if staged_wav.is_file() {
+            (staged_wav.as_path(), None)
+        } else if config.trim_start.is_some() || config.trim_end.is_some() {
+            if extract_whisper_wav_track_trimmed(
+                ffmpeg_path,
+                input,
+                &staged_wav,
+                config.audio_stream_index,
+                config.trim_start,
+                config.trim_end,
+                cancel.clone(),
+            )
+            .is_ok()
+                && staged_wav.is_file()
+            {
+                (staged_wav.as_path(), None)
+            } else {
+                (input, config.audio_stream_index)
+            }
+        } else {
+            (input, config.audio_stream_index)
+        };
         match crate::wav2vec2::align_segments_with_wav2vec2_track(
             ffmpeg_path,
             &w2v_dir,
-            input,
-            config.audio_stream_index,
+            align_input,
+            align_stream_idx,
             &mut segments,
             cancel.clone(),
             |frac, stage| {

@@ -256,6 +256,19 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
                     "tv".to_string()
                 }
             }),
+            pixel_aspect_ratio: v
+                .pixel_aspect_ratio
+                .as_deref()
+                .and_then(amc_core::Ratio::parse),
+            field_order: v.field_order,
+            is_interlaced: v.is_interlaced,
+            hdr: (v.mastering_display.is_some() || v.content_light_level.is_some()).then(|| {
+                amc_core::HdrInfo {
+                    mastering_display: v.mastering_display,
+                    content_light_level: v.content_light_level,
+                    dolby_vision: None,
+                }
+            }),
             rotation: v.rotation,
             ..Default::default()
         });

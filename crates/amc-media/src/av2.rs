@@ -65,12 +65,83 @@ pub fn read_system_memory_snapshot() -> Av2MemorySnapshot {
         return snap;
     }
 
-    // Portable conservative fallback (16 GiB physical, 8 GiB available) when `/proc/meminfo` is absent.
+    #[cfg(target_os = "macos")]
+    if let Some(snap) = read_macos_memory_snapshot() {
+        return snap;
+    }
+
+    // Portable conservative fallback (16 GiB physical, 8 GiB available).
     Av2MemorySnapshot {
         physical_bytes: 16 * 1024 * 1024 * 1024,
         available_bytes: 8 * 1024 * 1024 * 1024,
         pressure: Av2MemoryPressure::Normal,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_memory_snapshot() -> Option<Av2MemorySnapshot> {
+    let phys_out = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let physical_bytes: u64 = String::from_utf8_lossy(&phys_out.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    if physical_bytes == 0 {
+        return None;
+    }
+    let available_bytes = Command::new("vm_stat")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|out| parse_macos_vm_stat_available(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(physical_bytes / 2)
+        .min(physical_bytes);
+    let ratio = available_bytes as f64 / physical_bytes as f64;
+    let pressure = if ratio < 0.12 {
+        Av2MemoryPressure::Critical
+    } else if ratio < 0.25 {
+        Av2MemoryPressure::Warning
+    } else {
+        Av2MemoryPressure::Normal
+    };
+    Some(Av2MemorySnapshot {
+        physical_bytes,
+        available_bytes,
+        pressure,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_vm_stat_available(text: &str) -> Option<u64> {
+    let mut page_size: u64 = 16_384;
+    let mut free_pages: u64 = 0;
+    for line in text.lines() {
+        if let Some(pos) = line.find("page size of ") {
+            let tail = &line[pos + "page size of ".len()..];
+            if let Some(num_str) = tail.split_whitespace().next()
+                && let Ok(sz) = num_str.parse::<u64>()
+                && sz > 0
+            {
+                page_size = sz;
+            }
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key_lc = key.trim().to_ascii_lowercase();
+        if matches!(
+            key_lc.as_str(),
+            "pages free" | "pages inactive" | "pages speculative" | "pages purgeable"
+        ) && let Ok(n) = val.trim().trim_end_matches('.').parse::<u64>()
+        {
+            free_pages = free_pages.saturating_add(n);
+        }
+    }
+    (free_pages > 0).then(|| free_pages.saturating_mul(page_size))
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,15 +1117,9 @@ where
             ..Default::default()
         });
         let resolved_bits = settings.bit_depth.resolve(geometry.bit_depth);
-        let video_track = MatroskaVideoTrack::av2(out_w, out_h, fps_num, fps_den, None).with_color(
-            amc_core::MatroskaColorMetadata {
-                bits_per_channel: Some(resolved_bits),
-                matrix_coefficients: Some(1),
-                transfer_characteristics: Some(1),
-                primaries: Some(1),
-                range: Some(1),
-            },
-        );
+        let color_meta = resolve_av2_matroska_color(input, resolved_bits);
+        let video_track =
+            MatroskaVideoTrack::av2(out_w, out_h, fps_num, fps_den, None).with_color(color_meta);
         if let Err(err) = write_matroska_from_ivf(
             output,
             &video_track,
@@ -1078,6 +1143,54 @@ where
         ..Default::default()
     });
     Ok(())
+}
+
+fn resolve_av2_matroska_color(input: &Path, bits_per_channel: u32) -> amc_core::MatroskaColorMetadata {
+    let mut meta = amc_core::MatroskaColorMetadata {
+        bits_per_channel: Some(bits_per_channel),
+        matrix_coefficients: Some(1),
+        transfer_characteristics: Some(1),
+        primaries: Some(1),
+        range: Some(1),
+    };
+    if let Ok(native) = amc_metadata::probe_path(input)
+        && let Some(v) = native.video_tracks.first()
+    {
+        if let Some(p) = v.color_primaries.as_deref() {
+            meta.primaries = Some(match p.to_ascii_lowercase().as_str() {
+                "bt2020" => 9,
+                "smpte431" => 11,
+                "smpte432" | "display-p3" => 12,
+                "bt470bg" => 5,
+                "smpte170m" => 6,
+                _ => 1,
+            });
+        }
+        if let Some(t) = v.color_transfer.as_deref() {
+            meta.transfer_characteristics = Some(match t.to_ascii_lowercase().as_str() {
+                "smpte2084" | "pq" => 16,
+                "arib-std-b67" | "hlg" => 18,
+                "iec61966-2-1" | "srgb" => 13,
+                "bt2020-10" => 14,
+                "bt2020-12" => 15,
+                "smpte170m" => 6,
+                _ => 1,
+            });
+        }
+        if let Some(m) = v.color_matrix.as_deref() {
+            meta.matrix_coefficients = Some(match m.to_ascii_lowercase().as_str() {
+                "bt2020nc" | "bt2020" => 9,
+                "bt2020c" => 10,
+                "bt470bg" => 5,
+                "smpte170m" => 6,
+                _ => 1,
+            });
+        }
+        if let Some(full) = v.full_range {
+            meta.range = Some(if full { 2 } else { 1 });
+        }
+    }
+    meta
 }
 
 #[cfg(test)]

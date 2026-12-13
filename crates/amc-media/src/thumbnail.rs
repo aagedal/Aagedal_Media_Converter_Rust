@@ -25,6 +25,14 @@ pub fn extract_thumbnail_png(
         .map(|d| (d * 0.15).min(10.0))
         .unwrap_or(0.0);
 
+    let cache_params = format!("{max_width}x{max_height}@{seek:.1}");
+    if let Some(cached) =
+        crate::system::read_preview_cache_bytes("thumb", input, &cache_params, "png")
+        && cached.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        return Ok(cached);
+    }
+
     let scale_filter = format!(
         "scale={max_width}:{max_height}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
     );
@@ -58,6 +66,7 @@ pub fn extract_thumbnail_png(
 
     let bytes = run_once(seek)?;
     if !bytes.is_empty() {
+        crate::system::write_preview_cache_bytes("thumb", input, &cache_params, "png", &bytes);
         return Ok(bytes);
     }
 
@@ -65,6 +74,13 @@ pub fn extract_thumbnail_png(
     if seek > 0.05 {
         let fallback = run_once(0.0)?;
         if !fallback.is_empty() {
+            crate::system::write_preview_cache_bytes(
+                "thumb",
+                input,
+                &cache_params,
+                "png",
+                &fallback,
+            );
             return Ok(fallback);
         }
     }

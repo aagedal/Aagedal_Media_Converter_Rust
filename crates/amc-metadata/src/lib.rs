@@ -116,6 +116,9 @@ pub fn probe_path(path: &Path) -> Result<ParsedMetadata> {
                 parsed.video_tracks = mp4.video_tracks;
                 parsed.audio_tracks = mp4.audio_tracks;
                 parsed.subtitle_tracks = mp4.subtitle_tracks;
+                if mp4.start_timecode.is_some() {
+                    parsed.start_timecode = mp4.start_timecode;
+                }
                 parsed.tags = mp4.tags;
                 if let Some(cam) = mp4.camera {
                     camera.merge_from(&cam);

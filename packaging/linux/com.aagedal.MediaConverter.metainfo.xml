@@ -17,4 +17,11 @@
   </description>
   <launchable type="desktop-id">aagedal-media-converter.desktop</launchable>
   <url type="homepage">https://github.com/aagedal/Aagedal-Media-Converter</url>
+  <developer id="com.aagedal">
+    <name>Truls Aagedal</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="5.0.0-alpha.1" date="2026-12-13" />
+  </releases>
 </component>

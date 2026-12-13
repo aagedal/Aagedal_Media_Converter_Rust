@@ -805,14 +805,16 @@ impl FullscreenPlayerView {
         self
     }
 
-    /// Seeks playback to an initial handoff playhead position (e.g. from the embedded Preview player).
+    /// Seeks playback to an initial handoff playhead position (e.g. from the embedded Preview player),
+    /// using `load_file_at` so libmpv starts at the exact timestamp without an async `loadfile` seek race.
     pub fn with_initial_position(mut self, start_secs: Option<f64>) -> Self {
         if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 0.05) {
             self.state.position = secs;
             if let Some(player) = &self.player
-                && let Ok(guard) = player.lock()
+                && let Ok(mut guard) = player.lock()
             {
-                let _ = guard.seek_absolute(secs);
+                let _ = guard.load_file_at(&self.path, Some(secs));
+                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
             }
         }
         self
@@ -1301,12 +1303,12 @@ impl FullscreenPlayerView {
                 cx.notify();
             }
             "x" if shift => self.clear_trim(cx),
-            "up" if !shift => {
+            "up" if shift => {
                 let step = 10.0 / self.source_fps.max(1.0);
                 let dur = self.state.duration.max(0.0);
                 self.seek_absolute((self.state.position + step).min(dur), cx);
             }
-            "down" if !shift => {
+            "down" if shift => {
                 let step = 10.0 / self.source_fps.max(1.0);
                 self.seek_absolute((self.state.position - step).max(0.0), cx);
             }

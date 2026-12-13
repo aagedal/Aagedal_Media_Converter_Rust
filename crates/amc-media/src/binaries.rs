@@ -284,19 +284,20 @@ pub fn resolve_silero_vad_model(user_override: Option<&Path>) -> Option<PathBuf>
 /// `AMC_MCP_PATH`, sibling to the current executable, workspace `target/{release,debug}`, or `PATH`.
 pub fn resolve_mcp_server_binary() -> Option<PathBuf> {
     const BIN_NAME: &str = "aagedal-media-converter-mcp";
+    let bin_file = format!("{BIN_NAME}{}", std::env::consts::EXE_SUFFIX);
     if let Some(found) = resolve_binary(BIN_NAME, "AMC_MCP_PATH", None) {
         return Some(found);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let direct = dir.join(BIN_NAME);
+            let direct = dir.join(&bin_file);
             if direct.is_file() {
                 return Some(direct);
             }
         }
         for ancestor in exe.ancestors() {
             for profile in ["release", "debug"] {
-                let cand = ancestor.join("target").join(profile).join(BIN_NAME);
+                let cand = ancestor.join("target").join(profile).join(&bin_file);
                 if cand.is_file() {
                     return Some(cand);
                 }
@@ -320,12 +321,21 @@ fn resolve_binary(name: &str, env_var: &str, user_override: Option<&Path>) -> Op
         }
     }
 
+    let bin_file = if !std::env::consts::EXE_SUFFIX.is_empty()
+        && !name.ends_with(std::env::consts::EXE_SUFFIX)
+    {
+        format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    } else {
+        name.to_string()
+    };
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for candidate in [
-                dir.join("bin").join(name),
-                dir.join(name),
-                dir.join("..").join("bin").join(name),
+                dir.join("bin").join(&bin_file),
+                dir.join(&bin_file),
+                dir.join("..").join("bin").join(&bin_file),
+                dir.join("..").join("Resources").join("bin").join(&bin_file),
             ] {
                 if candidate.is_file() {
                     return Some(candidate);
@@ -333,7 +343,7 @@ fn resolve_binary(name: &str, env_var: &str, user_override: Option<&Path>) -> Op
             }
         }
         if let Some(dist) = dev_media_build_dist_dir(&exe) {
-            let candidate = dist.join("bin").join(name);
+            let candidate = dist.join("bin").join(&bin_file);
             if candidate.is_file() {
                 return Some(candidate);
             }

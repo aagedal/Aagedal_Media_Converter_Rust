@@ -73,10 +73,10 @@ pub use merge::{
 };
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use pipeline::{
-    apply_post_encode_mxf_processing, apply_post_encode_mxf_processing_with_mca_defaults,
-    build_mxf_mca_labels_for_output, build_mxf_mca_labels_for_output_with_defaults,
-    effective_output_target, preset_is_directory_output, preset_supports_two_pass_loudness,
-    probe_with_native_fallback,
+    MxfPostProcessResult, apply_post_encode_mxf_processing,
+    apply_post_encode_mxf_processing_with_mca_defaults, build_mxf_mca_labels_for_output,
+    build_mxf_mca_labels_for_output_with_defaults, effective_output_target,
+    preset_is_directory_output, preset_supports_two_pass_loudness, probe_with_native_fallback,
 };
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,

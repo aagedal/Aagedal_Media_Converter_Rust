@@ -162,6 +162,7 @@ pub struct MergeView {
     range_out: Option<f64>,
     range_tool_active: bool,
     range_drag_anchor: Option<f64>,
+    scrub_dragging: bool,
     waveform_gain_scale: f32,
     show_cut_info: bool,
     show_audio_meter: bool,
@@ -288,6 +289,7 @@ impl MergeView {
             range_out: None,
             range_tool_active: false,
             range_drag_anchor: None,
+            scrub_dragging: false,
             waveform_gain_scale: 1.0,
             show_cut_info: false,
             show_audio_meter: true,
@@ -1728,8 +1730,14 @@ impl MergeView {
         cx.notify();
     }
 
+    pub fn focus_view(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.output_stem_input.focus_handle(cx).is_focused(window) {
+        if self.output_stem_input.focus_handle(cx).is_focused(window)
+            || self.marker_label_input.focus_handle(cx).is_focused(window)
+        {
             return;
         }
         let key_norm = amc_core::normalize_key(event.keystroke.key.as_str());
@@ -2907,7 +2915,8 @@ impl Render for MergeView {
                                                     .cursor_pointer()
                                                     .on_mouse_down(
                                                         MouseButton::Left,
-                                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                                            this.focus_handle.focus(window, cx);
                                                             let bounds = bounds_for_click.get();
                                                             let width = f32::from(bounds.size.width).max(1.0);
                                                             let rel_x = f32::from(ev.position.x - bounds.origin.x);
@@ -2920,6 +2929,7 @@ impl Render for MergeView {
                                                                 this.range_out = Some(t);
                                                                 cx.notify();
                                                             } else {
+                                                                this.scrub_dragging = true;
                                                                 this.seek_sequence(t, this.is_playing, cx);
                                                             }
                                                         }),
@@ -2935,12 +2945,21 @@ impl Render for MergeView {
                                                             this.range_in = Some(anchor.min(cur));
                                                             this.range_out = Some(anchor.max(cur));
                                                             cx.notify();
+                                                        } else if this.scrub_dragging {
+                                                            let bounds = bounds_for_move.get();
+                                                            let width = f32::from(bounds.size.width).max(1.0);
+                                                            let rel_x = f32::from(ev.position.x - bounds.origin.x);
+                                                            let frac = (rel_x / width).clamp(0.0, 1.0) as f64;
+                                                            let total = StitchingTimeline::total_duration(&this.clips);
+                                                            this.seek_sequence(frac * total, false, cx);
                                                         }
                                                     }))
                                                     .on_mouse_up(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            if this.range_drag_anchor.take().is_some() {
+                                                            let changed = this.range_drag_anchor.take().is_some()
+                                                                || std::mem::take(&mut this.scrub_dragging);
+                                                            if changed {
                                                                 cx.notify();
                                                             }
                                                         }),
@@ -2948,7 +2967,9 @@ impl Render for MergeView {
                                                     .on_mouse_up_out(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            if this.range_drag_anchor.take().is_some() {
+                                                            let changed = this.range_drag_anchor.take().is_some()
+                                                                || std::mem::take(&mut this.scrub_dragging);
+                                                            if changed {
                                                                 cx.notify();
                                                             }
                                                         }),

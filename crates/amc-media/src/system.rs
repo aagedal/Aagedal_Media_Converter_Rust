@@ -182,14 +182,15 @@ pub fn check_conversion_preflight(
     Ok(())
 }
 
-/// Moves a file or directory to the user's OS Trash (XDG Trash on Linux, `~/.Trash` on macOS),
-/// falling back to `std::fs::remove_file` only if moving to Trash is unavailable.
+/// Moves a file or directory to the user's OS Trash (XDG Trash on Linux, `~/.Trash` / Finder on macOS).
+/// Never silently deletes files across volumes (`EXDEV`) on macOS.
 pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
     {
+        let mut rename_err: Option<std::io::Error> = None;
         if let Ok(home) = std::env::var("HOME") {
             let trash_dir = std::path::PathBuf::from(home).join(".Trash");
             if trash_dir.is_dir()
@@ -203,10 +204,43 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
                         .unwrap_or(0);
                     dest = trash_dir.join(format!("{ts}_{name}"));
                 }
-                if std::fs::rename(path, &dest).is_ok() {
-                    return Ok(());
+                match std::fs::rename(path, &dest) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => rename_err = Some(e),
                 }
             }
+        }
+        // Handle external drives / secondary APFS volumes (EXDEV = 18 on macOS) via Finder Trash.
+        if let Ok(status) = Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"Finder\" to delete (POSIX file (item 1 of argv) as alias)",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+            && !path.exists()
+        {
+            return Ok(());
+        }
+        if let Some(err) = rename_err
+            && err.raw_os_error() == Some(18)
+        {
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "Refusing to permanently delete '{}' after cross-volume Trash move failed",
+                    path.display()
+                ),
+            ));
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -240,6 +274,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
                 && std::fs::create_dir_all(&info_dir).is_ok()
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
             {
+                let orig = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
                 let mut dest_name = name.to_string();
                 let mut dest = files_dir.join(&dest_name);
                 if dest.exists() {
@@ -251,10 +286,10 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
                     dest = files_dir.join(&dest_name);
                 }
                 if std::fs::rename(path, &dest).is_ok() {
-                    let orig = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    let encoded_path = percent_encode_trash_path(&orig.to_string_lossy());
+                    let deletion_date = format_utc_trash_timestamp();
                     let info_content = format!(
-                        "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n",
-                        orig.display()
+                        "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
                     );
                     let _ = std::fs::write(
                         info_dir.join(format!("{dest_name}.trashinfo")),
@@ -270,6 +305,44 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
     } else {
         std::fs::remove_file(path)
     }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn percent_encode_trash_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn format_utc_trash_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Civil date from Unix epoch days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
 }
 
 // ============================================================================
@@ -435,6 +508,65 @@ pub fn preview_cache_dir() -> PathBuf {
         return dirs.cache_dir().join("previews");
     }
     std::env::temp_dir().join("aagedal-media-converter-previews")
+}
+
+/// Computes a content-addressed cache file path inside [`preview_cache_dir()`] keyed by the
+/// input file's canonical path, byte length, modification timestamp, artifact `kind`, and `params`.
+pub fn preview_cache_artifact_path(
+    kind: &str,
+    input: &Path,
+    params: &str,
+    ext: &str,
+) -> Option<PathBuf> {
+    let meta = std::fs::metadata(input).ok()?;
+    let size = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canon = std::fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
+    let key_material = format!("{kind}|{}|{size}|{mtime_nanos}|{params}", canon.display());
+    let hash = amc_core::sha256_hex(key_material.as_bytes());
+    Some(preview_cache_dir().join(format!("{kind}_{}.{ext}", &hash[..24])))
+}
+
+/// Reads a cached preview artifact if present and non-empty.
+pub fn read_preview_cache_bytes(
+    kind: &str,
+    input: &Path,
+    params: &str,
+    ext: &str,
+) -> Option<Vec<u8>> {
+    let path = preview_cache_artifact_path(kind, input, params, ext)?;
+    let bytes = std::fs::read(&path).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// Atomically writes a preview artifact into [`preview_cache_dir()`] (best-effort; never fails caller).
+pub fn write_preview_cache_bytes(
+    kind: &str,
+    input: &Path,
+    params: &str,
+    ext: &str,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let Some(path) = preview_cache_artifact_path(kind, input, params, ext) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let tmp = path.with_extension(format!("{ext}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// Measures total disk usage in bytes under `dir` (recursively, never following symlinks).

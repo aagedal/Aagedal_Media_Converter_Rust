@@ -23,6 +23,14 @@ pub fn extract_filmstrip_png(
     let count = frame_count.clamp(2, 16);
     let dur = duration_secs.filter(|d| d.is_finite() && *d > 0.2).unwrap_or(5.0);
 
+    let cache_params = format!("{count}x{tile_w}x{tile_h}@{dur:.1}");
+    if let Some(cached) =
+        crate::system::read_preview_cache_bytes("filmstrip", input, &cache_params, "png")
+        && cached.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        return Ok(cached);
+    }
+
     // Rational `fps={count}/{dur}` spans the full timeline even for multi-hour clips.
     let vf = format!(
         "fps={count}/{dur:.3},scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={tile_w}:{tile_h},tile={count}x1"
@@ -54,6 +62,13 @@ pub fn extract_filmstrip_png(
         .output()?;
 
     if output.status.success() && output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+        crate::system::write_preview_cache_bytes(
+            "filmstrip",
+            input,
+            &cache_params,
+            "png",
+            &output.stdout,
+        );
         return Ok(output.stdout);
     }
 
@@ -78,5 +93,12 @@ pub fn extract_filmstrip_png(
     if !fallback.status.success() || !fallback.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(FilmstripError::EmptyOutput);
     }
+    crate::system::write_preview_cache_bytes(
+        "filmstrip",
+        input,
+        &cache_params,
+        "png",
+        &fallback.stdout,
+    );
     Ok(fallback.stdout)
 }

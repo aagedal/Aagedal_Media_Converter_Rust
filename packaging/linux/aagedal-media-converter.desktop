@@ -7,5 +7,5 @@ Exec=aagedal-media-converter %F
 Icon=aagedal-media-converter
 Terminal=false
 Categories=AudioVideo;AudioVideoEditing;Video;
-MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;audio/mpeg;audio/flac;audio/wav;audio/aac;audio/ogg;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;video/x-msvideo;application/mxf;video/mp2t;video/mpeg;video/x-m4v;audio/mpeg;audio/flac;audio/wav;audio/aac;audio/mp4;audio/x-aiff;audio/ogg;audio/opus;
 StartupWMClass=aagedal-media-converter

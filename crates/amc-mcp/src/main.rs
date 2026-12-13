@@ -4,22 +4,24 @@ use amc_core::{
     AppSettings, Av2SourceGeometry, Av2TrimPlan, CardGroupingMode, CodecContainer,
     CodecQualityLevel, CommandExtras, CropAspectPreset, CropRect, DcpConfig,
     DownloadRequestOptions, DownloadSection, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome,
-    ExportPreset, FfmpegCommandBuilder, HardwareAccel, ImfConfig, LoudnessConfig, LoudnessTarget,
-    MarkerExportFormat, MatroskaMetadata, McaInputStream, MediaAdjustments, MergeClip, MergeMode,
-    MergePlan, MergeResolution, MergeTransition, MetadataEdits, MxfWrapperMode,
-    NativeWaveformRenderConfig, OutputDestinationSettings, OutputSubfolderMode, PresetOptions,
-    ProResProfile, RcloneConfig, Rgb, ScreenshotAlphaHandling, ScreenshotFormat,
-    ScreenshotSettings, SubtitleAttachment, SubtitleMode, SubtitleOcrConfig, TimelineMarker,
-    TranscriptFormat, TrimPlan, VideoRotation, Vp9Container, WaveformColor, WaveformStyle,
-    WhisperConfig, WhisperModel, YtDlpQuality, assign_speaker_segments_to_words,
-    build_mca_labels_file, export_timeline_markers, local_history_device_identity, now_utc_secs,
-    parse_diarization_auto, parse_imf_package, parse_ivf_header_file, propose_card_groups,
-    renumber_mxf_mpeg2_first_gop, resolve_output_path_with_processing, scan_ivf_frame_records,
-    suggest_non_silent_trim, validate_dcp_directory,
+    ExportPreset, FfmpegCommandBuilder, HardwareAccel, HdrTonemapAlgorithm, ImfConfig,
+    LoudnessConfig, LoudnessTarget, MarkerExportFormat, MatroskaMetadata, McaInputStream,
+    MediaAdjustments, MergeClip, MergeMode, MergePlan, MergeResolution, MergeTransition,
+    MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, OutputDestinationSettings,
+    OutputSubfolderMode, PresetOptions, ProResProfile, RcloneConfig, Rgb, ScreenshotAlphaHandling,
+    ScreenshotFormat, ScreenshotSettings, SubtitleAttachment, SubtitleMode, SubtitleOcrConfig,
+    TargetFrameRate, TimelineMarker, TranscriptFormat, TrimPlan, VideoRotation, Vp9Container,
+    WaveformColor, WaveformStyle, WhisperConfig, WhisperModel, YtDlpQuality,
+    assign_speaker_segments_to_words, build_mca_labels_file, export_timeline_markers,
+    local_history_device_identity, now_utc_secs, parse_diarization_auto, parse_imf_package,
+    parse_ivf_header_file, propose_card_groups, renumber_mxf_mpeg2_first_gop,
+    render_metadata_sidecar, resolve_output_path_with_processing, scan_ivf_frame_records,
+    sidecar_path_for, suggest_non_silent_trim, validate_dcp_directory,
 };
 use amc_media::{
     CancelFlag, CompletedOutputLedger, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
-    analyze_audio_phase, analyze_bitrate, analyze_loudness, capture_frame_screenshot,
+    analyze_audio_phase, analyze_bitrate, analyze_loudness,
+    apply_post_encode_mxf_processing_with_mca_defaults, capture_frame_screenshot,
     check_conversion_preflight, cleanup_old_outputs_with_ledger, detect_silence,
     detect_video_events, embed_subtitle_into_video, ffmpeg_supports_whisper,
     find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url_routed_with_policy,
@@ -27,10 +29,11 @@ use amc_media::{
     measure_video_quality_with_selection, probe_card_entries, probe_ffmpeg_capabilities,
     probe_file, probe_file_native, probe_file_with_bmx, probe_keyframes,
     probe_stream_copy_clean_end_cut, render_native_waveform_video, rewrap_mxf_in_place,
-    rewrap_mxf_in_place_with_mca, run_av2_conversion, run_bitmap_subtitle_ocr,
-    run_conformance_merge, run_conversion, run_dcp_package, run_download_routed_with_policy,
-    run_image_sequence_export, run_imf_package, run_merge_with_bmx,
-    run_rclone_upload_with_sidecars, run_transcription, scan_camera_card, transwrap_mxf,
+    run_av2_conversion,
+    run_bitmap_subtitle_ocr, run_conformance_merge, run_conversion, run_dcp_package,
+    run_download_routed_with_policy, run_image_sequence_export, run_imf_package,
+    run_merge_with_bmx, run_rclone_upload_with_sidecars, run_transcription, scan_camera_card,
+    transwrap_mxf,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -132,8 +135,8 @@ fn prune_finished_mcp_jobs(jobs: &mut HashMap<Uuid, McpJobRecord>) {
 
 fn main() {
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let mut active_handlers: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -149,8 +152,10 @@ fn main() {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {err}") }
                 });
-                let _ = writeln!(out, "{resp}");
-                let _ = out.flush();
+                if let Ok(mut out) = stdout.lock() {
+                    let _ = writeln!(out, "{resp}");
+                    let _ = out.flush();
+                }
                 continue;
             }
         };
@@ -160,10 +165,37 @@ fn main() {
         let settings = AppSettings::load();
         let binaries = MediaBinaries::discover_from_settings(&settings);
 
-        if let Some(resp) = handle_request(&req, &settings, &binaries) {
+        // Dispatch potentially long-running `tools/call` requests on worker threads so
+        // `ping`, `get_job`, `list_jobs`, and `cancel_job` stay responsive during long waits.
+        let is_blocking_tool = req.get("method").and_then(Value::as_str) == Some("tools/call")
+            && !matches!(
+                req.get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str),
+                Some("get_job" | "list_jobs" | "cancel_job" | "get_app_status" | "get_settings")
+            );
+        if is_blocking_tool {
+            active_handlers.retain(|h| !h.is_finished());
+            let stdout_w = stdout.clone();
+            active_handlers.push(std::thread::spawn(move || {
+                if let Some(resp) = handle_request(&req, &settings, &binaries)
+                    && let Ok(mut out) = stdout_w.lock()
+                {
+                    let _ = writeln!(out, "{resp}");
+                    let _ = out.flush();
+                }
+            }));
+        } else if let Some(resp) = handle_request(&req, &settings, &binaries)
+            && let Ok(mut out) = stdout.lock()
+        {
             let _ = writeln!(out, "{resp}");
             let _ = out.flush();
         }
+    }
+
+    // Wait for any in-flight tool responses before cancelling remaining background jobs on EOF.
+    for handle in active_handlers {
+        let _ = handle.join();
     }
 
     // Cancel and reap any active background jobs on stdin EOF so no orphaned FFmpeg/AVM/BMX
@@ -1079,32 +1111,57 @@ fn tool_definitions() -> Value {
     ])
 }
 
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(comp.as_os_str());
+            }
+        }
+    }
+    out
+}
+
 fn normalize_policy_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    let cleaned = lexical_clean_path(path);
+    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
         return canon;
     }
-    // Canonicalize the nearest existing ancestor and re-attach remaining components
-    // so non-existent output paths and symlinked parents resolve consistently.
+    // Canonicalize the nearest existing ancestor and re-attach remaining normal components
+    // so non-existent output paths and symlinked parents resolve safely without `..` escapes.
     let mut tail = Vec::new();
-    let mut cur = path;
+    let mut cur = cleaned.as_path();
     loop {
         if let Ok(canon) = std::fs::canonicalize(cur) {
             let mut joined = canon;
             for part in tail.into_iter().rev() {
                 joined.push(part);
             }
-            return joined;
+            return lexical_clean_path(&joined);
         }
         let Some(name) = cur.file_name() else {
             break;
         };
         tail.push(name.to_os_string());
         match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
             _ => break,
         }
     }
-    path.to_path_buf()
+    cleaned
 }
 
 fn enforce_mcp_approved_folders(
@@ -1141,6 +1198,11 @@ fn enforce_mcp_approved_folders(
         "srt_path",
         "subtitle_path",
         "replacement_audio_path",
+        "lut_path",
+        "diarization_path",
+        "model_path",
+        "wav2vec2_model_dir",
+        "model_dir",
         "folder",
         // Write targets are also enforced against approved roots + output/download dirs
         "output_dir",
@@ -1368,6 +1430,25 @@ fn parse_media_adjustments(args: &Value) -> Result<Option<MediaAdjustments>, Str
             Some("mix") => amc_core::ReplacementAudioMode::Mix,
             _ => amc_core::ReplacementAudioMode::Replace,
         },
+        hdr_tonemap: match args.get("hdr_tonemap").and_then(Value::as_str) {
+            Some(raw) => HdrTonemapAlgorithm::parse_key(raw)
+                .ok_or_else(|| format!("Unknown hdr_tonemap `{raw}` (expected off, hable, mobius, reinhard, bt2390)"))?,
+            None => HdrTonemapAlgorithm::Off,
+        },
+        lut_path: args
+            .get("lut_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
+        brightness: args.get("brightness").and_then(Value::as_f64).unwrap_or(0.0),
+        contrast: args.get("contrast").and_then(Value::as_f64).unwrap_or(1.0),
+        saturation: args.get("saturation").and_then(Value::as_f64).unwrap_or(1.0),
+        gamma: args.get("gamma").and_then(Value::as_f64).unwrap_or(1.0),
+        target_fps: match args.get("target_fps").and_then(Value::as_str) {
+            Some(raw) => TargetFrameRate::parse_key(raw)
+                .ok_or_else(|| format!("Unknown target_fps `{raw}` (expected source, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60)"))?,
+            None => TargetFrameRate::Source,
+        },
     };
     Ok(adj.is_active().then_some(adj))
 }
@@ -1422,6 +1503,11 @@ fn build_mcp_mca_labels(
     }
 }
 
+fn mcp_record_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn record_mcp_completed_output(
     input_path: &Path,
     output_path: &Path,
@@ -1429,6 +1515,7 @@ fn record_mcp_completed_output(
     media_duration_secs: Option<f64>,
     encode_duration_secs: f64,
 ) {
+    let _guard = mcp_record_lock().lock().ok();
     if output_path.is_file() {
         let ledger_path = CompletedOutputLedger::default_path();
         let mut ledger = CompletedOutputLedger::load_from(&ledger_path);
@@ -2066,10 +2153,7 @@ fn dispatch_tool(
             {
                 let _ = renumber_mxf_mpeg2_first_gop(&final_output);
             }
-            if is_mxf
-                && let Some(clip_type) = options.mxf_wrapper.bmx_type_for_preset(preset)
-                && let Some(bmx_exe) = binaries.bmxtranswrap.as_deref()
-            {
+            if is_mxf {
                 let bmx_strict = options.mxf_wrapper != MxfWrapperMode::AutoBmx;
                 let tc = meta_edits_opt
                     .as_ref()
@@ -2077,50 +2161,46 @@ fn dispatch_tool(
                 let clip_name = meta_edits_opt
                     .as_ref()
                     .and_then(|e| e.title.as_deref());
-                let mca_labels = build_mcp_mca_labels(preset, meta.as_ref());
-                let bmx_res = if let Some(mca) = mca_labels.as_deref() {
-                    match rewrap_mxf_in_place_with_mca(
-                        bmx_exe,
-                        &final_output,
-                        clip_type,
-                        tc,
-                        clip_name,
-                        Some(mca),
-                        cancel.clone(),
-                        |_| {},
-                    ) {
-                        Ok(p) => Ok(p),
-                        Err(amc_media::BmxError::Cancelled) => {
-                            Err(amc_media::BmxError::Cancelled)
+                match apply_post_encode_mxf_processing_with_mca_defaults(
+                    Some(ffmpeg),
+                    binaries.bmxtranswrap.as_deref(),
+                    preset,
+                    &options,
+                    &final_output,
+                    meta.as_ref(),
+                    None,
+                    Some(&settings.avc_intra_mca_defaults),
+                    tc,
+                    clip_name,
+                    cancel,
+                    |_| {},
+                ) {
+                    Ok(mxf_out) => {
+                        final_output = mxf_out.output_path;
+                        if let Some(w) = mxf_out.warning {
+                            warnings.push(w);
                         }
-                        Err(_) => rewrap_mxf_in_place(
-                            bmx_exe,
-                            &final_output,
-                            clip_type,
-                            tc,
-                            clip_name,
-                            cancel,
-                            |_| {},
-                        ),
                     }
-                } else {
-                    rewrap_mxf_in_place(
-                        bmx_exe,
-                        &final_output,
-                        clip_type,
-                        tc,
-                        clip_name,
-                        cancel,
-                        |_| {},
-                    )
-                };
-                match bmx_res {
-                    Ok(rewrapped) => final_output = rewrapped,
                     Err(err) if bmx_strict => return Err(err.to_string()),
                     Err(err) => warnings.push(format!(
-                        "bmxtranswrap ({clip_type}) failed ({err}); kept FFmpeg MXF output."
+                        "Broadcast MXF post-processing failed ({err}); kept FFmpeg MXF output."
                     )),
                 }
+            }
+            if settings.post_conversion.generate_metadata_sidecar {
+                let sc_path = sidecar_path_for(
+                    &final_output,
+                    settings.post_conversion.sidecar_format,
+                );
+                let content = render_metadata_sidecar(
+                    &input_path,
+                    &final_output,
+                    &preset.resolved_display_name(&options),
+                    meta.as_ref(),
+                    meta_edits_opt.as_ref().and_then(|e| e.comment.as_deref()),
+                    settings.post_conversion.sidecar_format,
+                );
+                let _ = std::fs::write(sc_path, content);
             }
             record_mcp_completed_output(
                 &input_path,
@@ -3572,8 +3652,20 @@ fn dispatch_tool(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let pkg_meta = settings.package_metadata.clone();
+            let mca_defaults = settings.avc_intra_mca_defaults.clone();
+            let gen_sidecar = settings.post_conversion.generate_metadata_sidecar;
+            let sidecar_fmt = settings.post_conversion.sidecar_format;
             std::thread::spawn(move || {
                 let job_started = std::time::Instant::now();
+                if job_cancel.load(Ordering::Acquire) {
+                    if let Ok(mut guard) = mcp_jobs().lock()
+                        && let Some(rec) = guard.get_mut(&job_id)
+                    {
+                        rec.state = McpJobState::Cancelled;
+                        rec.finished_at_utc = Some(now_utc_secs());
+                    }
+                    return;
+                }
                 if let Ok(mut guard) = mcp_jobs().lock()
                     && let Some(rec) = guard.get_mut(&job_id)
                     && rec.state == McpJobState::Queued
@@ -3590,18 +3682,11 @@ fn dispatch_tool(
                         rec.eta = p.eta_label();
                     }
                 };
-                let run_res: Result<PathBuf, String> = match preset {
+                let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<PathBuf, String> {
+                match preset {
                     ExportPreset::Av2 => {
                         let Some(avm) = avmenc_bin.as_deref() else {
-                            let err = "avmenc binary not found (install AVM or set path in Settings → Tools)".to_string();
-                            if let Ok(mut guard) = mcp_jobs().lock()
-                                && let Some(rec) = guard.get_mut(&job_id)
-                            {
-                                rec.state = McpJobState::Failed;
-                                rec.error = Some(err);
-                                rec.finished_at_utc = Some(now_utc_secs());
-                            }
-                            return;
+                            return Err("avmenc binary not found (install AVM or set path in Settings → Tools)".to_string());
                         };
                         let pv = meta.as_ref().and_then(|m| m.primary_video());
                         let (w, h) = dims.unwrap_or((1920, 1080));
@@ -3833,6 +3918,15 @@ fn dispatch_tool(
                                     .and_then(|v| v.frame_rate.as_ref())
                                     .map(|f| f.as_f64()),
                                 stream_copy_end_cut,
+                                source_subtitle_codecs: meta
+                                    .as_ref()
+                                    .map(|m| {
+                                        m.subtitle_streams
+                                            .iter()
+                                            .filter_map(|s| s.codec.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
                                 source_metadata: meta.as_ref(),
                                 ..Default::default()
                             },
@@ -3848,7 +3942,7 @@ fn dispatch_tool(
                                 update_progress,
                             ) {
                                 Ok(()) => {
-                                    let final_out = output_path;
+                                    let mut final_out = output_path;
                                     let is_mxf = final_out
                                         .extension()
                                         .and_then(|e| e.to_str())
@@ -3859,55 +3953,35 @@ fn dispatch_tool(
                                     {
                                         let _ = renumber_mxf_mpeg2_first_gop(&final_out);
                                     }
-                                    if is_mxf
-                                        && let Some(clip_type) =
-                                            options.mxf_wrapper.bmx_type_for_preset(preset)
-                                        && let Some(bmx_exe) = bmx_bin.as_deref()
-                                    {
+                                    if is_mxf {
                                         let tc = meta_edits_opt
                                             .as_ref()
                                             .and_then(|e| e.timecode_override.as_deref());
                                         let clip_name = meta_edits_opt
                                             .as_ref()
                                             .and_then(|e| e.title.as_deref());
-                                        let bmx_res = if let Some(mca) = mca_labels_opt.as_deref() {
-                                            match rewrap_mxf_in_place_with_mca(
-                                                bmx_exe,
-                                                &final_out,
-                                                clip_type,
-                                                tc,
-                                                clip_name,
-                                                Some(mca),
-                                                job_cancel.clone(),
-                                                |_| {},
-                                            ) {
-                                                Ok(p) => Ok(p),
-                                                Err(amc_media::BmxError::Cancelled) => {
-                                                    Err(amc_media::BmxError::Cancelled)
+                                        let _ = &mca_labels_opt;
+                                        match apply_post_encode_mxf_processing_with_mca_defaults(
+                                            Some(&ffmpeg),
+                                            bmx_bin.as_deref(),
+                                            preset,
+                                            &options,
+                                            &final_out,
+                                            meta.as_ref(),
+                                            None,
+                                            Some(&mca_defaults),
+                                            tc,
+                                            clip_name,
+                                            job_cancel.clone(),
+                                            |_| {},
+                                        ) {
+                                            Ok(mxf_out) => {
+                                                final_out = mxf_out.output_path;
+                                                if let Some(w) = mxf_out.warning {
+                                                    warnings.push(w);
                                                 }
-                                                Err(_) => rewrap_mxf_in_place(
-                                                    bmx_exe,
-                                                    &final_out,
-                                                    clip_type,
-                                                    tc,
-                                                    clip_name,
-                                                    job_cancel.clone(),
-                                                    |_| {},
-                                                ),
+                                                Ok(final_out)
                                             }
-                                        } else {
-                                            rewrap_mxf_in_place(
-                                                bmx_exe,
-                                                &final_out,
-                                                clip_type,
-                                                tc,
-                                                clip_name,
-                                                job_cancel.clone(),
-                                                |_| {},
-                                            )
-                                        };
-                                        match bmx_res {
-                                            Ok(p) => Ok(p),
                                             Err(amc_media::BmxError::Cancelled) => {
                                                 Err("__CANCELLED__".into())
                                             }
@@ -3919,7 +3993,7 @@ fn dispatch_tool(
                                             }
                                             Err(err) => {
                                                 warnings.push(format!(
-                                                    "bmxtranswrap failed ({err}); kept FFmpeg MXF."
+                                                    "Broadcast MXF post-processing failed ({err}); kept FFmpeg MXF."
                                                 ));
                                                 Ok(final_out)
                                             }
@@ -3936,9 +4010,35 @@ fn dispatch_tool(
                         }
                         }
                     }
+                }
+                }));
+                let run_res: Result<PathBuf, String> = match body {
+                    Ok(res) => res,
+                    Err(_) => Err("Internal worker panic during conversion job".into()),
                 };
 
-                if let Ok(ref final_path) = run_res {
+                let was_cancelling = mcp_jobs()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&job_id).map(|r| r.state == McpJobState::Cancelling))
+                    .unwrap_or(false)
+                    || job_cancel.load(Ordering::Acquire);
+
+                if !was_cancelling
+                    && let Ok(ref final_path) = run_res
+                {
+                    if gen_sidecar {
+                        let sc_path = sidecar_path_for(final_path, sidecar_fmt);
+                        let content = render_metadata_sidecar(
+                            &input_path,
+                            final_path,
+                            &preset_display,
+                            meta.as_ref(),
+                            comment.as_deref(),
+                            sidecar_fmt,
+                        );
+                        let _ = std::fs::write(sc_path, content);
+                    }
                     record_mcp_completed_output(
                         &input_path,
                         final_path,
@@ -5149,5 +5249,59 @@ mod tests {
                 .unwrap()
                 .contains("Access denied")
         );
+
+        // 5. Path traversal via non-existent subdir + `..` must NEVER escape approved folders
+        let traversal = allowed_dir
+            .path()
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join(forbidden_dir.path().file_name().unwrap())
+            .join("secret.mp4");
+        let traversal_blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_conversion",
+                    "arguments": {
+                        "input": traversal.to_string_lossy(),
+                        "preset": "h264"
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(traversal_blocked["result"]["isError"], true);
+        assert!(
+            traversal_blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Access denied")
+        );
+
+        // 6. Side-channel path keys (`diarization_path`, `lut_path`) are also policy-checked
+        let lut_blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_conversion",
+                    "arguments": {
+                        "input": allowed_file.to_string_lossy(),
+                        "lut_path": forbidden_file.to_string_lossy(),
+                        "preset": "h264"
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(lut_blocked["result"]["isError"], true);
     }
 }

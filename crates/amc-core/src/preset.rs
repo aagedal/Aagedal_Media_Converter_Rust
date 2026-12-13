@@ -433,6 +433,8 @@ pub enum HardwareAccel {
     VideoToolbox,
     Vaapi,
     Nvenc,
+    Qsv,
+    Amf,
 }
 
 
@@ -442,9 +444,13 @@ impl HardwareAccel {
         {
             &[Self::Software, Self::VideoToolbox]
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
-            &[Self::Software, Self::Nvenc, Self::Vaapi]
+            &[Self::Software, Self::Nvenc, Self::Qsv, Self::Amf]
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            &[Self::Software, Self::Nvenc, Self::Vaapi, Self::Qsv, Self::Amf]
         }
     }
 
@@ -455,13 +461,20 @@ impl HardwareAccel {
         {
             match self {
                 Self::VideoToolbox | Self::Software => self,
-                Self::Vaapi | Self::Nvenc => Self::Software,
+                Self::Vaapi | Self::Nvenc | Self::Qsv | Self::Amf => Self::Software,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
             match self {
-                Self::Software | Self::Vaapi | Self::Nvenc => self,
+                Self::Software | Self::Nvenc | Self::Qsv | Self::Amf => self,
+                Self::VideoToolbox | Self::Vaapi => Self::Software,
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            match self {
+                Self::Software | Self::Vaapi | Self::Nvenc | Self::Qsv | Self::Amf => self,
                 Self::VideoToolbox => Self::Software,
             }
         }
@@ -473,6 +486,8 @@ impl HardwareAccel {
             Self::VideoToolbox => "VideoToolbox",
             Self::Vaapi => "VA-API",
             Self::Nvenc => "NVENC",
+            Self::Qsv => "Intel QSV",
+            Self::Amf => "AMD AMF",
         }
     }
 }
@@ -589,6 +604,16 @@ impl CodecQualityLevel {
             Self::Compact => 38,
         }
     }
+
+    /// Constant-quality `-q:v` value for Apple VideoToolbox (`1..=100`, higher = better).
+    pub fn videotoolbox_qv(self) -> u8 {
+        match self {
+            Self::High => 75,
+            Self::Good => 65,
+            Self::Balanced => 55,
+            Self::Compact => 45,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -614,6 +639,30 @@ impl EncodingSpeed {
             Self::Fast => "fast",
             Self::Medium => "medium",
             Self::Slow => "slow",
+        }
+    }
+
+    pub fn nvenc_preset(self) -> &'static str {
+        match self {
+            Self::Fast => "p3",
+            Self::Medium => "p5",
+            Self::Slow => "p7",
+        }
+    }
+
+    pub fn qsv_preset(self) -> &'static str {
+        match self {
+            Self::Fast => "faster",
+            Self::Medium => "medium",
+            Self::Slow => "veryslow",
+        }
+    }
+
+    pub fn amf_quality(self) -> &'static str {
+        match self {
+            Self::Fast => "speed",
+            Self::Medium => "balanced",
+            Self::Slow => "quality",
         }
     }
 

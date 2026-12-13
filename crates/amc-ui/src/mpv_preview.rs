@@ -601,6 +601,7 @@ pub struct MpvPreviewView {
     open_track_menu: Option<PreviewTrackMenu>,
     timeline_drag: TimelineDragMode,
     gain_dragging: bool,
+    load_generation: u64,
     waveform_display_zoom: f32,
     crop_editing: bool,
     crop_drag: Option<(CropDragMode, Point<Pixels>, CropRect)>,
@@ -677,6 +678,7 @@ impl MpvPreviewView {
             open_track_menu: None,
             timeline_drag: TimelineDragMode::None,
             gain_dragging: false,
+            load_generation: 0,
             waveform_display_zoom: 1.0,
             crop_editing: false,
             crop_drag: None,
@@ -747,6 +749,10 @@ impl MpvPreviewView {
         self.capturing_screenshot = false;
         self.last_screenshot_path = Some(path);
         cx.notify();
+    }
+
+    pub fn focus_view(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
     }
 
     pub fn set_waveform_log_scale(&mut self, log_scale: bool, cx: &mut Context<Self>) {
@@ -1057,6 +1063,38 @@ impl MpvPreviewView {
         ffprobe_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.load_item_at(
+            item_id,
+            path,
+            fps,
+            dimensions,
+            duration,
+            trim,
+            crop,
+            ffmpeg_path,
+            ffprobe_path,
+            None,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_item_at(
+        &mut self,
+        item_id: QueueItemId,
+        path: &Path,
+        fps: Option<f64>,
+        dimensions: Option<(u32, u32)>,
+        duration: Option<f64>,
+        trim: TrimPlan,
+        crop: Option<CropRect>,
+        ffmpeg_path: Option<PathBuf>,
+        ffprobe_path: Option<PathBuf>,
+        initial_seek_secs: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
         self.active_item_id = Some(item_id);
         self.loaded_file = Some(path.to_path_buf());
         self.source_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(25.0);
@@ -1072,8 +1110,11 @@ impl MpvPreviewView {
         self.keyframes = KeyframeIndex::default();
         self.peak_hold_l_db = METER_FLOOR_DB;
         self.peak_hold_r_db = METER_FLOOR_DB;
+        let start_pos = initial_seek_secs
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .or(trim.start);
         self.state = MpvState {
-            position: trim.start.unwrap_or(0.0),
+            position: start_pos.unwrap_or(0.0),
             duration: duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
             ..Default::default()
         };
@@ -1081,7 +1122,7 @@ impl MpvPreviewView {
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
-            if let Err(err) = guard.load_file_at(path, trim.start) {
+            if let Err(err) = guard.load_file_at(path, start_pos) {
                 tracing::warn!("libmpv load_file_at failed: {err}");
                 self.init_error = Some(err.to_string());
             } else {
@@ -1094,7 +1135,8 @@ impl MpvPreviewView {
             }
         }
 
-        // Generate filmstrip & audio waveform asynchronously on background threads
+        // Generate filmstrip & audio waveform asynchronously on background threads (generation-guarded
+        // so rapid clip stepping discards stale extractions instead of queuing redundant UI updates).
         if let Some(ffmpeg) = ffmpeg_path {
             let clip_path = path.to_path_buf();
             let ff_strip = ffmpeg.clone();
@@ -1110,7 +1152,7 @@ impl MpvPreviewView {
 
                 if let Some(img) = strip {
                     let _ = this.update(cx, |view, cx| {
-                        if view.active_item_id == Some(item_id) {
+                        if view.load_generation == generation && view.active_item_id == Some(item_id) {
                             view.filmstrip = Some(img);
                             cx.notify();
                         }
@@ -1145,7 +1187,7 @@ impl MpvPreviewView {
 
                 if let Some(img) = wave {
                     let _ = this.update(cx, |view, cx| {
-                        if view.active_item_id == Some(item_id) {
+                        if view.load_generation == generation && view.active_item_id == Some(item_id) {
                             view.waveform = Some(img);
                             cx.notify();
                         }
