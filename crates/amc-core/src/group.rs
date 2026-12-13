@@ -140,6 +140,8 @@ impl EncodingGroup {
         }
         if self.items.iter().any(|i| i.status == ConversionStatus::Converting) {
             ConversionStatus::Converting
+        } else if self.items.iter().any(|i| i.status == ConversionStatus::Downloading) {
+            ConversionStatus::Downloading
         } else if self.items.iter().all(|i| i.status == ConversionStatus::Done) {
             ConversionStatus::Done
         } else if self.items.iter().any(|i| i.status == ConversionStatus::Failed) {

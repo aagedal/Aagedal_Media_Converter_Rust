@@ -1,7 +1,7 @@
 use crate::design;
 use crate::mpv_preview::{
-    TimecodeDisplayMode, TimelineDragMode, alpha_checkerboard_image, mpv_frame_to_render_image,
-    png_bytes_to_render_image, render_stereo_audio_meter,
+    PendingScrubState, TimecodeDisplayMode, TimelineDragMode, alpha_checkerboard_image,
+    mpv_bgra_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
 };
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments,
@@ -90,6 +90,9 @@ pub struct FullscreenPlayerView {
     volume_dragging: bool,
     volume_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
     timeline_drag: TimelineDragMode,
+    pending_scrub: Arc<Mutex<PendingScrubState>>,
+    last_drag_target: Option<f64>,
+    resume_after_drag: bool,
     loop_enabled: bool,
     show_audio_meter: bool,
     timecode_mode: TimecodeDisplayMode,
@@ -200,6 +203,9 @@ impl FullscreenPlayerView {
             volume_dragging: false,
             volume_slider_bounds: Rc::new(Cell::new(Bounds::default())),
             timeline_drag: TimelineDragMode::None,
+            pending_scrub: Arc::new(Mutex::new(PendingScrubState::default())),
+            last_drag_target: None,
+            resume_after_drag: false,
             loop_enabled: true,
             show_audio_meter: true,
             timecode_mode: TimecodeDisplayMode::Smpte,
@@ -370,37 +376,107 @@ impl FullscreenPlayerView {
         let Some(player) = self.player.clone() else {
             return;
         };
+        let pending_scrub = self.pending_scrub.clone();
         let task = cx.spawn(async move |this, cx| {
+            let mut seek_in_flight: Option<Instant> = None;
+            let mut last_paused = false;
             loop {
+                let is_busy = seek_in_flight.is_some()
+                    || pending_scrub
+                        .lock()
+                        .map(|g| g.dragging || g.seek.is_some() || g.set_paused.is_some())
+                        .unwrap_or(false);
+                let sleep_ms = if is_busy {
+                    8
+                } else if !last_paused {
+                    16
+                } else {
+                    33
+                };
                 cx.background_executor()
-                    .timer(Duration::from_millis(33))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
 
                 let p = player.clone();
+                let scrub_bg = pending_scrub.clone();
+                let in_flight_now = seek_in_flight;
                 let tick = cx
                     .background_executor()
                     .spawn(async move {
                         let Ok(guard) = p.lock() else {
                             return None;
                         };
+                        guard.drain_events();
+
+                        let mut next_in_flight = in_flight_now;
+                        if let Some(started) = next_in_flight
+                            && (!guard.is_seeking()
+                                || started.elapsed() >= Duration::from_millis(90))
+                        {
+                            next_in_flight = None;
+                        }
+
+                        let (seek_req, pause_req, is_dragging) = scrub_bg
+                            .lock()
+                            .map(|mut g| {
+                                let dragging = g.dragging;
+                                let pause = g.set_paused.take();
+                                let allow_seek = match g.seek {
+                                    Some((_, true)) => true,
+                                    Some((_, false)) => next_in_flight.is_none(),
+                                    None => false,
+                                };
+                                let seek = if allow_seek { g.seek.take() } else { None };
+                                (seek, pause, dragging)
+                            })
+                            .unwrap_or((None, None, false));
+
+                        if let Some(paused) = pause_req {
+                            let _ = guard.set_paused(paused);
+                        }
+                        if let Some((target, exact)) = seek_req {
+                            let res = if exact {
+                                guard.seek_absolute(target)
+                            } else {
+                                guard.seek_scrub_fast(target)
+                            };
+                            if res.is_ok() {
+                                next_in_flight = Some(Instant::now());
+                            }
+                        }
+
                         let state = guard.state();
+                        let (rw, rh) = if is_dragging { (854, 480) } else { (1280, 720) };
                         let frame = if guard.has_frame_update() {
                             guard
-                                .render_rgba(1280, 720)
+                                .render_bgra(rw, rh)
                                 .ok()
-                                .and_then(mpv_frame_to_render_image)
+                                .and_then(mpv_bgra_frame_to_render_image)
                         } else {
                             None
                         };
-                        Some((state, frame))
+                        if frame.is_some() && !guard.is_seeking() {
+                            next_in_flight = None;
+                        }
+                        Some((state, frame, next_in_flight))
                     })
                     .await;
 
-                let Some((state, frame)) = tick else {
+                let Some((mut state, frame, next_in_flight)) = tick else {
                     break;
                 };
+                seek_in_flight = next_in_flight;
+                last_paused = state.paused;
 
                 let ok = this.update(cx, |view, cx| {
+                    let has_pending_seek = view
+                        .pending_scrub
+                        .lock()
+                        .map(|g| g.seek.is_some())
+                        .unwrap_or(false);
+                    if view.timeline_drag != TimelineDragMode::None || has_pending_seek {
+                        state.position = view.state.position;
+                    }
                     let state_changed = (view.state.position - state.position).abs() > 0.015
                         || view.state.paused != state.paused
                         || (view.state.speed - state.speed).abs() > 0.01
@@ -599,14 +675,22 @@ impl FullscreenPlayerView {
         cx.notify();
     }
 
-    fn seek_absolute(&mut self, secs: f64, cx: &mut Context<Self>) {
-        if let Some(player) = &self.player
-            && let Ok(guard) = player.lock()
-        {
-            let _ = guard.seek_absolute(secs);
-            self.state = guard.state();
+    fn queue_seek(&mut self, secs: f64, exact: bool, cx: &mut Context<Self>) {
+        let clamped = if secs.is_finite() {
+            let max_d = self.state.duration.max(secs).max(0.0);
+            secs.clamp(0.0, max_d)
+        } else {
+            0.0
+        };
+        self.state.position = clamped;
+        if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.seek = Some((clamped, exact));
         }
         cx.notify();
+    }
+
+    fn seek_absolute(&mut self, secs: f64, cx: &mut Context<Self>) {
+        self.queue_seek(secs, true, cx);
     }
 
     fn apply_trim(&mut self, next: TrimPlan, cx: &mut Context<Self>) {
@@ -650,15 +734,29 @@ impl FullscreenPlayerView {
         if dur <= 0.0 {
             return;
         }
+        if !self.state.paused && !self.resume_after_drag {
+            self.resume_after_drag = true;
+            self.state.paused = true;
+            if let Ok(mut pending) = self.pending_scrub.lock() {
+                pending.set_paused = Some(true);
+                pending.dragging = true;
+            }
+        } else if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.dragging = true;
+        }
         let target = rel_frac.clamp(0.0, 1.0) * dur;
         match self.timeline_drag {
             TimelineDragMode::None => {}
-            TimelineDragMode::Scrub => self.seek_absolute(target, cx),
+            TimelineDragMode::Scrub => {
+                self.last_drag_target = Some(target);
+                self.queue_seek(target, false, cx);
+            }
             TimelineDragMode::TrimIn => {
                 let eff_out = self.trim.end.unwrap_or(dur);
                 let new_in = target.clamp(0.0, (eff_out - 0.1).max(0.0));
                 self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.seek_absolute(new_in, cx);
+                self.last_drag_target = Some(new_in);
+                self.queue_seek(new_in, false, cx);
             }
             TimelineDragMode::TrimOut => {
                 let eff_in = self.trim.start.unwrap_or(0.0);
@@ -668,7 +766,8 @@ impl FullscreenPlayerView {
                 } else {
                     Some(new_out)
                 };
-                self.seek_absolute(new_out, cx);
+                self.last_drag_target = Some(new_out);
+                self.queue_seek(new_out, false, cx);
             }
             TimelineDragMode::PaintRange { anchor_secs } => {
                 let (lo, hi) = if target >= anchor_secs {
@@ -678,7 +777,8 @@ impl FullscreenPlayerView {
                 };
                 self.trim.start = if lo <= 0.02 { None } else { Some(lo) };
                 self.trim.end = if hi >= dur - 0.02 { None } else { Some(hi) };
-                self.seek_absolute(target, cx);
+                self.last_drag_target = Some(target);
+                self.queue_seek(target, false, cx);
             }
             TimelineDragMode::SlideWindow {
                 anchor_secs,
@@ -690,7 +790,8 @@ impl FullscreenPlayerView {
                 let new_end = (new_start + span).min(dur);
                 self.trim.start = if new_start <= 0.02 { None } else { Some(new_start) };
                 self.trim.end = if new_end >= dur - 0.02 { None } else { Some(new_end) };
-                self.seek_absolute(new_start, cx);
+                self.last_drag_target = Some(new_start);
+                self.queue_seek(new_start, false, cx);
             }
             TimelineDragMode::SymmetricTrim { center_secs } => {
                 let max_half = center_secs.min(dur - center_secs).max(0.05);
@@ -699,7 +800,8 @@ impl FullscreenPlayerView {
                 let new_out = (center_secs + half).clamp((new_in + 0.1).min(dur), dur);
                 self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
                 self.trim.end = if new_out >= dur - 0.02 { None } else { Some(new_out) };
-                self.seek_absolute(target, cx);
+                self.last_drag_target = Some(target);
+                self.queue_seek(target, false, cx);
             }
         }
     }
@@ -708,6 +810,17 @@ impl FullscreenPlayerView {
         let mode = self.timeline_drag;
         self.timeline_drag = TimelineDragMode::None;
         self.precision_scrub_anchor = None;
+        let final_target = self.last_drag_target.take();
+        let should_resume = std::mem::take(&mut self.resume_after_drag);
+        if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.dragging = false;
+            if let Some(pos) = final_target {
+                pending.seek = Some((pos, true));
+            }
+            if should_resume {
+                pending.set_paused = Some(false);
+            }
+        }
         if matches!(
             mode,
             TimelineDragMode::TrimIn
@@ -718,6 +831,8 @@ impl FullscreenPlayerView {
         ) {
             let trim = self.trim.clone();
             self.apply_trim(trim, cx);
+        } else {
+            cx.notify();
         }
     }
 

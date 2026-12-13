@@ -12,3 +12,5 @@ packaging/linux/media-build/compiled/
 packaging/linux/media-build/dist/
 packaging/linux/media-build/.tools-venv/
 packaging/linux/media-build/.build-progress
+packaging/macos/mpvkit-cache/
+packaging/macos/dist/

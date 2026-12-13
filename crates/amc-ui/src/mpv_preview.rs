@@ -546,6 +546,26 @@ pub(crate) fn render_stereo_audio_meter(
         .into_any_element()
 }
 
+/// Converts a native BGRA8 `MpvFrame` (from `MpvPlayer::render_bgra`) directly into a
+/// GPUI `RenderImage` with zero per-pixel channel swapping.
+pub fn mpv_bgra_frame_to_render_image(frame: MpvFrame) -> Option<Arc<RenderImage>> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let buf = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(buf)])))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PendingScrubState {
+    /// Latest coalesced seek target `(seconds, exact)`.
+    pub(crate) seek: Option<(f64, bool)>,
+    /// Deferred pause/resume command applied on the background render thread (never blocks UI).
+    pub(crate) set_paused: Option<bool>,
+    /// `true` while the user is actively dragging the timeline scrubber or trim handles.
+    pub(crate) dragging: bool,
+}
+
 /// Converts an RGBA8 `MpvFrame` into a GPUI `RenderImage` ready to paint via `img(...)`.
 pub fn mpv_frame_to_render_image(mut frame: MpvFrame) -> Option<Arc<RenderImage>> {
     if frame.width == 0 || frame.height == 0 {
@@ -600,6 +620,9 @@ pub struct MpvPreviewView {
     selected_subtitle_track: Option<usize>,
     open_track_menu: Option<PreviewTrackMenu>,
     timeline_drag: TimelineDragMode,
+    pending_scrub: Arc<Mutex<PendingScrubState>>,
+    last_drag_target: Option<f64>,
+    resume_after_drag: bool,
     gain_dragging: bool,
     load_generation: u64,
     waveform_display_zoom: f32,
@@ -677,6 +700,9 @@ impl MpvPreviewView {
             selected_subtitle_track: None,
             open_track_menu: None,
             timeline_drag: TimelineDragMode::None,
+            pending_scrub: Arc::new(Mutex::new(PendingScrubState::default())),
+            last_drag_target: None,
+            resume_after_drag: false,
             gain_dragging: false,
             load_generation: 0,
             waveform_display_zoom: 1.0,
@@ -1101,6 +1127,14 @@ impl MpvPreviewView {
         self.source_dimensions = dimensions;
         self.trim = trim.clone();
         self.crop = crop;
+        self.timeline_drag = TimelineDragMode::None;
+        self.last_drag_target = None;
+        self.resume_after_drag = false;
+        if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.seek = None;
+            pending.set_paused = None;
+            pending.dragging = false;
+        }
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
@@ -1119,6 +1153,9 @@ impl MpvPreviewView {
             ..Default::default()
         };
 
+        if self.player.is_some() && self._poll_task.is_none() {
+            self.start_render_loop(cx);
+        }
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
@@ -1335,9 +1372,48 @@ impl MpvPreviewView {
         cx.notify();
     }
 
+    fn begin_timeline_drag(&mut self, mode: TimelineDragMode) {
+        if self.timeline_drag == TimelineDragMode::None && !self.state.paused {
+            self.resume_after_drag = true;
+            self.state.paused = true;
+            if let Ok(mut pending) = self.pending_scrub.lock() {
+                pending.set_paused = Some(true);
+                pending.dragging = true;
+            }
+        } else if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.dragging = true;
+        }
+        self.timeline_drag = mode;
+    }
+
+    fn queue_seek(&mut self, secs: f64, exact: bool, cx: &mut Context<Self>) {
+        let clamped = if secs.is_finite() {
+            let max_d = self.state.duration.max(secs).max(0.0);
+            secs.clamp(0.0, max_d)
+        } else {
+            0.0
+        };
+        self.state.position = clamped;
+        if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.seek = Some((clamped, exact));
+        }
+        cx.notify();
+    }
+
     fn finish_timeline_drag(&mut self, cx: &mut Context<Self>) {
         let mode = self.timeline_drag;
         self.timeline_drag = TimelineDragMode::None;
+        let final_target = self.last_drag_target.take();
+        let should_resume = std::mem::take(&mut self.resume_after_drag);
+        if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.dragging = false;
+            if let Some(pos) = final_target {
+                pending.seek = Some((pos, true));
+            }
+            if should_resume {
+                pending.set_paused = Some(false);
+            }
+        }
         if matches!(
             mode,
             TimelineDragMode::TrimIn
@@ -1349,6 +1425,8 @@ impl MpvPreviewView {
         {
             let trim = self.trim.clone();
             self.apply_trim(item_id, trim, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -1361,13 +1439,15 @@ impl MpvPreviewView {
         match self.timeline_drag {
             TimelineDragMode::None => {}
             TimelineDragMode::Scrub => {
-                self.seek_absolute(target, cx);
+                self.last_drag_target = Some(target);
+                self.queue_seek(target, false, cx);
             }
             TimelineDragMode::TrimIn => {
                 let eff_out = self.trim.end.unwrap_or(dur);
                 let new_in = target.clamp(0.0, (eff_out - 0.1).max(0.0));
                 self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
-                self.seek_absolute(new_in, cx);
+                self.last_drag_target = Some(new_in);
+                self.queue_seek(new_in, false, cx);
             }
             TimelineDragMode::TrimOut => {
                 let eff_in = self.trim.start.unwrap_or(0.0);
@@ -1377,7 +1457,8 @@ impl MpvPreviewView {
                 } else {
                     Some(new_out)
                 };
-                self.seek_absolute(new_out, cx);
+                self.last_drag_target = Some(new_out);
+                self.queue_seek(new_out, false, cx);
             }
             TimelineDragMode::PaintRange { anchor_secs } => {
                 let (lo, hi) = if target >= anchor_secs {
@@ -1387,7 +1468,8 @@ impl MpvPreviewView {
                 };
                 self.trim.start = if lo <= 0.02 { None } else { Some(lo) };
                 self.trim.end = if hi >= dur - 0.02 { None } else { Some(hi) };
-                self.seek_absolute(target, cx);
+                self.last_drag_target = Some(target);
+                self.queue_seek(target, false, cx);
             }
             TimelineDragMode::SlideWindow {
                 anchor_secs,
@@ -1408,7 +1490,8 @@ impl MpvPreviewView {
                 } else {
                     Some(new_end)
                 };
-                self.seek_absolute(new_start, cx);
+                self.last_drag_target = Some(new_start);
+                self.queue_seek(new_start, false, cx);
             }
             TimelineDragMode::SymmetricTrim { center_secs } => {
                 let max_half = center_secs.min(dur - center_secs).max(0.05);
@@ -1421,7 +1504,8 @@ impl MpvPreviewView {
                 } else {
                     Some(new_out)
                 };
-                self.seek_absolute(target, cx);
+                self.last_drag_target = Some(target);
+                self.queue_seek(target, false, cx);
             }
         }
     }
@@ -1488,8 +1572,17 @@ impl MpvPreviewView {
             let _ = guard.set_paused(true);
             let _ = guard.stop();
         }
+        self._poll_task = None;
         self.active_item_id = None;
         self.loaded_file = None;
+        self.timeline_drag = TimelineDragMode::None;
+        self.last_drag_target = None;
+        self.resume_after_drag = false;
+        if let Ok(mut pending) = self.pending_scrub.lock() {
+            pending.seek = None;
+            pending.set_paused = None;
+            pending.dragging = false;
+        }
         self.current_frame = None;
         self.filmstrip = None;
         self.waveform = None;
@@ -1552,13 +1645,7 @@ impl MpvPreviewView {
     }
 
     pub fn seek_absolute(&mut self, secs: f64, cx: &mut Context<Self>) {
-        if let Some(player) = &self.player
-            && let Ok(guard) = player.lock()
-        {
-            let _ = guard.seek_absolute(secs);
-            self.state = guard.state();
-        }
-        cx.notify();
+        self.queue_seek(secs, true, cx);
     }
 
     fn set_trim_in(&mut self, cx: &mut Context<Self>) {
@@ -2089,38 +2176,108 @@ impl MpvPreviewView {
         let Some(player) = self.player.clone() else {
             return;
         };
+        let pending_scrub = self.pending_scrub.clone();
 
         let task = cx.spawn(async move |this, cx| {
+            let mut seek_in_flight: Option<std::time::Instant> = None;
+            let mut last_paused = false;
             loop {
+                let is_busy = seek_in_flight.is_some()
+                    || pending_scrub
+                        .lock()
+                        .map(|g| g.dragging || g.seek.is_some() || g.set_paused.is_some())
+                        .unwrap_or(false);
+                let sleep_ms = if is_busy {
+                    8
+                } else if !last_paused {
+                    16
+                } else {
+                    33
+                };
                 cx.background_executor()
-                    .timer(Duration::from_millis(33))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
 
                 let player_bg = player.clone();
+                let scrub_bg = pending_scrub.clone();
+                let in_flight_now = seek_in_flight;
                 let tick = cx
                     .background_executor()
                     .spawn(async move {
                         let Ok(guard) = player_bg.lock() else {
                             return None;
                         };
+                        guard.drain_events();
+
+                        let mut next_in_flight = in_flight_now;
+                        if let Some(started) = next_in_flight
+                            && (!guard.is_seeking()
+                                || started.elapsed() >= Duration::from_millis(90))
+                        {
+                            next_in_flight = None;
+                        }
+
+                        let (seek_req, pause_req, is_dragging) = scrub_bg
+                            .lock()
+                            .map(|mut g| {
+                                let dragging = g.dragging;
+                                let pause = g.set_paused.take();
+                                let allow_seek = match g.seek {
+                                    Some((_, true)) => true, // Final exact settle always runs promptly
+                                    Some((_, false)) => next_in_flight.is_none(),
+                                    None => false,
+                                };
+                                let seek = if allow_seek { g.seek.take() } else { None };
+                                (seek, pause, dragging)
+                            })
+                            .unwrap_or((None, None, false));
+
+                        if let Some(p) = pause_req {
+                            let _ = guard.set_paused(p);
+                        }
+                        if let Some((target, exact)) = seek_req {
+                            let res = if exact {
+                                guard.seek_absolute(target)
+                            } else {
+                                guard.seek_scrub_fast(target)
+                            };
+                            if res.is_ok() {
+                                next_in_flight = Some(std::time::Instant::now());
+                            }
+                        }
+
                         let state = guard.state();
+                        let (rw, rh) = if is_dragging { (640, 360) } else { (854, 480) };
                         let frame = if guard.has_frame_update() {
                             guard
-                                .render_rgba(640, 360)
+                                .render_bgra(rw, rh)
                                 .ok()
-                                .and_then(mpv_frame_to_render_image)
+                                .and_then(mpv_bgra_frame_to_render_image)
                         } else {
                             None
                         };
-                        Some((state, frame))
+                        if frame.is_some() && !guard.is_seeking() {
+                            next_in_flight = None;
+                        }
+                        Some((state, frame, next_in_flight))
                     })
                     .await;
 
-                let Some((state, maybe_frame)) = tick else {
+                let Some((mut state, maybe_frame, next_in_flight)) = tick else {
                     continue;
                 };
+                seek_in_flight = next_in_flight;
+                last_paused = state.paused;
 
                 let updated = this.update(cx, |view, cx| {
+                    let has_pending_seek = view
+                        .pending_scrub
+                        .lock()
+                        .map(|g| g.seek.is_some())
+                        .unwrap_or(false);
+                    if view.timeline_drag != TimelineDragMode::None || has_pending_seek {
+                        state.position = view.state.position;
+                    }
                     let changed = maybe_frame.is_some()
                         || (view.state.position - state.position).abs() > 0.02
                         || view.state.paused != state.paused
@@ -3057,9 +3214,9 @@ impl Render for MpvPreviewView {
                                 let dur = this.state.duration.max(0.0);
                                 let anchor = frac * dur;
                                 if dur > 0.0 && (ev.modifiers.control || ev.modifiers.platform) {
-                                    this.timeline_drag = TimelineDragMode::PaintRange {
+                                    this.begin_timeline_drag(TimelineDragMode::PaintRange {
                                         anchor_secs: anchor,
-                                    };
+                                    });
                                 } else if dur > 0.0
                                     && ev.modifiers.shift
                                     && (this.trim.start.is_some() || this.trim.end.is_some())
@@ -3067,16 +3224,16 @@ impl Render for MpvPreviewView {
                                     let orig_start = this.trim.start.unwrap_or(0.0);
                                     let orig_end = this.trim.end.unwrap_or(dur);
                                     if anchor >= orig_start && anchor <= orig_end {
-                                        this.timeline_drag = TimelineDragMode::SlideWindow {
+                                        this.begin_timeline_drag(TimelineDragMode::SlideWindow {
                                             anchor_secs: anchor,
                                             orig_start,
                                             orig_end,
-                                        };
+                                        });
                                     } else {
-                                        this.timeline_drag = TimelineDragMode::Scrub;
+                                        this.begin_timeline_drag(TimelineDragMode::Scrub);
                                     }
                                 } else {
-                                    this.timeline_drag = TimelineDragMode::Scrub;
+                                    this.begin_timeline_drag(TimelineDragMode::Scrub);
                                 }
                                 this.update_timeline_drag(frac, cx);
                             }
@@ -3339,11 +3496,13 @@ impl Render for MpvPreviewView {
                                         if ev.modifiers.alt && dur > 0.0 {
                                             let s = this.trim.start.unwrap_or(0.0);
                                             let e = this.trim.end.unwrap_or(dur);
-                                            this.timeline_drag = TimelineDragMode::SymmetricTrim {
-                                                center_secs: (s + e) * 0.5,
-                                            };
+                                            this.begin_timeline_drag(
+                                                TimelineDragMode::SymmetricTrim {
+                                                    center_secs: (s + e) * 0.5,
+                                                },
+                                            );
                                         } else {
-                                            this.timeline_drag = TimelineDragMode::TrimIn;
+                                            this.begin_timeline_drag(TimelineDragMode::TrimIn);
                                         }
                                         cx.notify();
                                     }),
@@ -3390,11 +3549,13 @@ impl Render for MpvPreviewView {
                                         if ev.modifiers.alt && dur > 0.0 {
                                             let s = this.trim.start.unwrap_or(0.0);
                                             let e = this.trim.end.unwrap_or(dur);
-                                            this.timeline_drag = TimelineDragMode::SymmetricTrim {
-                                                center_secs: (s + e) * 0.5,
-                                            };
+                                            this.begin_timeline_drag(
+                                                TimelineDragMode::SymmetricTrim {
+                                                    center_secs: (s + e) * 0.5,
+                                                },
+                                            );
                                         } else {
-                                            this.timeline_drag = TimelineDragMode::TrimOut;
+                                            this.begin_timeline_drag(TimelineDragMode::TrimOut);
                                         }
                                         cx.notify();
                                     }),

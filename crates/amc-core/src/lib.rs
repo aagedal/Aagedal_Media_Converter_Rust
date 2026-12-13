@@ -203,7 +203,10 @@ pub use preset::{
     XdcamAudioChannels, XdcamFormat, parse_hex_rgb, parse_preset_name, parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
-pub use queue::{ConversionStatus, FollowUpStatus, QueueItem, QueueItemId, QueueState};
+pub use queue::{
+    ConversionStatus, FollowUpStatus, QueueDownloadState, QueueItem, QueueItemId,
+    QueueQuickFileKind, QueueState,
+};
 pub use screenshot::{
     AudioMeterSample, AudioMeterTrack, METER_FLOOR_DB, ScreenshotAlphaHandling, ScreenshotFormat,
     ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,

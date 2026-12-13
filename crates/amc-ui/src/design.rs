@@ -242,6 +242,11 @@ pub mod status {
 
     pub fn badge(status: ConversionStatus) -> TintStyle {
         match status {
+            ConversionStatus::Downloading => TintStyle {
+                bg: c_rgba(0xa855f724),
+                border: c_rgba(0xc084fc66),
+                fg: c_rgb(0xd8b4fe),
+            },
             ConversionStatus::Waiting => TintStyle {
                 bg: c_rgba(0xffffff0f),
                 border: c_rgba(0xffffff1a),
@@ -272,6 +277,7 @@ pub mod status {
 
     pub fn dot(status: ConversionStatus) -> Rgba {
         match status {
+            ConversionStatus::Downloading => c_rgb(0xc084fc),
             ConversionStatus::Waiting => c_rgb(0x71717a),
             ConversionStatus::Converting => c_rgb(0x60a5fa),
             ConversionStatus::Done => c_rgb(0x4ade80),

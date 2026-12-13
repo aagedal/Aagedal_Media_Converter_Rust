@@ -57,14 +57,59 @@ pub struct DownloadJob {
     pub cancel_flag: CancelFlag,
 }
 
+pub const CLIP_SECTION_PADDING_SECS: f64 = 5.0;
+
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
+    Scheduled {
+        job_id: Uuid,
+        url: String,
+        title: String,
+        scheduled_at_utc: u64,
+        thumbnail_url: Option<String>,
+        requested_section: Option<DownloadSection>,
+        audio_only: bool,
+        auto_encode: bool,
+        auto_upload: bool,
+    },
+    Started {
+        job_id: Uuid,
+        scheduled_id: Option<Uuid>,
+        url: String,
+        title: String,
+        thumbnail_url: Option<String>,
+        requested_section: Option<DownloadSection>,
+        section_padding_secs: f64,
+        audio_only: bool,
+        auto_encode: bool,
+        auto_upload: bool,
+    },
+    Progress {
+        job_id: Uuid,
+        progress: f64,
+        stage: String,
+        speed: Option<String>,
+        eta: Option<String>,
+        filename: Option<String>,
+        engine_label: Option<String>,
+    },
     Completed {
+        job_id: Uuid,
         path: PathBuf,
         url: String,
+        engine_label: String,
+        requested_section: Option<DownloadSection>,
+        section_padding_secs: f64,
         auto_enqueue: bool,
         auto_encode: bool,
         auto_upload: bool,
+    },
+    Failed {
+        job_id: Uuid,
+        error: String,
+    },
+    Cancelled {
+        job_id: Uuid,
     },
     EnqueueFile(PathBuf),
     SettingsChanged {
@@ -270,6 +315,8 @@ impl DownloadView {
         auto_enqueue: bool,
         auto_encode: bool,
         auto_upload: bool,
+        hint_title: Option<String>,
+        hint_thumbnail_url: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let trimmed = url.trim().to_string();
@@ -284,7 +331,7 @@ impl DownloadView {
             self.quality
         };
         let options = DownloadRequestOptions {
-            section,
+            section: section.clone(),
             live_from_start,
             force_overwrite: false,
             filename_restriction: self.filename_restriction,
@@ -295,11 +342,24 @@ impl DownloadView {
             deno_path: self.binaries.deno.clone(),
             growing_file_recording: self.growing_file_recording,
         };
-        let item = ScheduledDownloadItem::with_options(trimmed, quality, delay_secs, options);
+        let item = ScheduledDownloadItem::with_options(trimmed.clone(), quality, delay_secs, options);
+        let sched_id = item.id;
+        let scheduled_at_utc = item.scheduled_at_utc;
         self.scheduled.schedule(item);
         if self.scheduled_storage_warning.is_none() {
             let _ = self.scheduled.save_default();
         }
+        cx.emit(DownloadEvent::Scheduled {
+            job_id: sched_id,
+            url: trimmed.clone(),
+            title: hint_title.unwrap_or(trimmed),
+            scheduled_at_utc,
+            thumbnail_url: hint_thumbnail_url,
+            requested_section: section,
+            audio_only,
+            auto_encode,
+            auto_upload,
+        });
         self.ensure_schedule_timer(cx);
         cx.notify();
         Ok(())
@@ -327,6 +387,8 @@ impl DownloadView {
         auto_enqueue: bool,
         auto_encode: bool,
         auto_upload: bool,
+        hint_title: Option<String>,
+        hint_thumbnail_url: Option<String>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let trimmed = url.trim().to_string();
@@ -362,7 +424,15 @@ impl DownloadView {
             deno_path: self.binaries.deno.clone(),
             growing_file_recording: self.growing_file_recording,
         };
-        if self.start_download_url_with_options(trimmed, quality, options, cx) {
+        if self.start_download_url_with_context(
+            trimmed,
+            quality,
+            options,
+            None,
+            hint_title,
+            hint_thumbnail_url,
+            cx,
+        ) {
             Ok(())
         } else {
             Err(self
@@ -370,6 +440,23 @@ impl DownloadView {
                 .clone()
                 .unwrap_or_else(|| "Could not start download.".to_string()))
         }
+    }
+
+    /// Cancels an active download job or a scheduled download matching `id`.
+    pub fn cancel_job_or_scheduled(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.scheduled.cancel(id) {
+            if self.scheduled_storage_warning.is_none() {
+                let _ = self.scheduled.save_default();
+            }
+            if self.scheduled.is_empty() {
+                self._schedule_task = None;
+                self._schedule_guard = None;
+            }
+            cx.emit(DownloadEvent::Cancelled { job_id: id });
+            cx.notify();
+            return;
+        }
+        self.cancel_job(id, cx);
     }
 
     fn emit_settings(&self, cx: &mut Context<Self>) {
@@ -586,11 +673,42 @@ impl DownloadView {
                 return;
             }
         };
-        let item = ScheduledDownloadItem::with_options(url, self.quality, delay_secs, options);
+        let audio_only = matches!(
+            self.quality,
+            YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+        );
+        let hint_title = self
+            .inspect_result
+            .as_ref()
+            .filter(|i| i.url == url)
+            .map(|i| i.title.clone())
+            .unwrap_or_else(|| url.clone());
+        let hint_thumb = self
+            .inspect_result
+            .as_ref()
+            .filter(|i| i.url == url)
+            .and_then(|i| i.thumbnail.clone());
+        let requested_section = options.section.clone();
+        let auto_encode = options.auto_encode;
+        let auto_upload = options.auto_upload;
+        let item = ScheduledDownloadItem::with_options(url.clone(), self.quality, delay_secs, options);
+        let sched_id = item.id;
+        let scheduled_at_utc = item.scheduled_at_utc;
         self.scheduled.schedule(item);
         if self.scheduled_storage_warning.is_none() {
             let _ = self.scheduled.save_default();
         }
+        cx.emit(DownloadEvent::Scheduled {
+            job_id: sched_id,
+            url,
+            title: hint_title,
+            scheduled_at_utc,
+            thumbnail_url: hint_thumb,
+            requested_section,
+            audio_only,
+            auto_encode,
+            auto_upload,
+        });
         self.url_input.update(cx, |i, cx| {
             i.set_value(String::new(), window, cx);
         });
@@ -625,10 +743,13 @@ impl DownloadView {
                         let _ = view.scheduled.save_default();
                     }
                     for item in due {
-                        view.start_download_url_with_options(
+                        view.start_download_url_with_context(
                             item.url,
                             item.quality,
                             item.options,
+                            Some(item.id),
+                            None,
+                            None,
                             cx,
                         );
                     }
@@ -659,6 +780,7 @@ impl DownloadView {
             self._schedule_task = None;
             self._schedule_guard = None;
         }
+        cx.emit(DownloadEvent::Cancelled { job_id: id });
         cx.notify();
     }
 
@@ -667,6 +789,26 @@ impl DownloadView {
         url: String,
         quality: YtDlpQuality,
         options: DownloadRequestOptions,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (hint_title, hint_thumb) = self
+            .inspect_result
+            .as_ref()
+            .filter(|i| i.url == url)
+            .map(|i| (Some(i.title.clone()), i.thumbnail.clone()))
+            .unwrap_or((None, None));
+        self.start_download_url_with_context(url, quality, options, None, hint_title, hint_thumb, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_download_url_with_context(
+        &mut self,
+        url: String,
+        quality: YtDlpQuality,
+        options: DownloadRequestOptions,
+        scheduled_id: Option<Uuid>,
+        hint_title: Option<String>,
+        hint_thumbnail_url: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
         let url_lower = url.to_ascii_lowercase();
@@ -688,12 +830,32 @@ impl DownloadView {
 
         self.notice = None;
 
+        // Apply 5s padding on each side for clip-section downloads so keyframe cuts cover the
+        // exact requested range; the exact in/out points are then applied as trim points in queue.
+        let requested_section = options.section.clone();
+        let section_padding_secs = if requested_section.is_some() {
+            CLIP_SECTION_PADDING_SECS
+        } else {
+            0.0
+        };
+        let mut effective_options = options.clone();
+        if let Some(sec) = &requested_section {
+            effective_options.section = Some(sec.with_padding(section_padding_secs));
+        }
+
         let job_id = Uuid::new_v4();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cookie_source = self.cookie_source;
         let download_dir = self.download_dir.clone();
         let ffmpeg_path = self.binaries.ffmpeg.clone();
         let ffprobe_path = self.binaries.ffprobe.clone();
+        let audio_only = matches!(
+            quality,
+            YtDlpQuality::AudioMp3 | YtDlpQuality::AudioM4a | YtDlpQuality::AudioOpus
+        );
+        let initial_title = hint_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| url.clone());
 
         self.jobs.insert(
             0,
@@ -701,7 +863,7 @@ impl DownloadView {
                 id: job_id,
                 url: url.clone(),
                 quality,
-                options: options.clone(),
+                options: effective_options.clone(),
                 status: DownloadStatus::Running,
                 progress: 0.0,
                 stage: "Starting download…".to_string(),
@@ -712,12 +874,25 @@ impl DownloadView {
                 cancel_flag: cancel_flag.clone(),
             },
         );
+        cx.emit(DownloadEvent::Started {
+            job_id,
+            scheduled_id,
+            url: url.clone(),
+            title: initial_title,
+            thumbnail_url: hint_thumbnail_url,
+            requested_section: requested_section.clone(),
+            section_padding_secs,
+            audio_only,
+            auto_encode: effective_options.auto_encode,
+            auto_upload: effective_options.auto_upload,
+        });
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let (tx, rx) = mpsc::channel();
             let worker_cancel = cancel_flag.clone();
             let worker_url = url.clone();
+            let worker_options = effective_options.clone();
 
             let worker = cx.background_executor().spawn(async move {
                 run_download_routed_with_policy(
@@ -730,7 +905,7 @@ impl DownloadView {
                     cookie_source,
                     ffmpeg_path.as_deref(),
                     ffprobe_path.as_deref(),
-                    &options,
+                    &worker_options,
                     allow_private,
                     worker_cancel,
                     |prog| {
@@ -746,16 +921,33 @@ impl DownloadView {
                         .timer(Duration::from_millis(120))
                         .await;
                     let mut latest = None;
+                    let mut latest_filename: Option<String> = None;
+                    let mut latest_engine: Option<YtDlpEngine> = None;
                     while let Ok(p) = rx.try_recv() {
+                        if let Some(f) = p.filename.clone() {
+                            latest_filename = Some(f);
+                        }
+                        if let Some(e) = p.engine {
+                            latest_engine = Some(e);
+                        }
                         latest = Some(p);
                     }
                     if let Some(p) = latest {
                         let ok = poll_this.update(cx, |view, cx| {
                             if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
                                 job.progress = p.fraction;
-                                job.stage = p.stage;
-                                job.speed = p.speed;
-                                job.eta = p.eta;
+                                job.stage = p.stage.clone();
+                                job.speed = p.speed.clone();
+                                job.eta = p.eta.clone();
+                                cx.emit(DownloadEvent::Progress {
+                                    job_id,
+                                    progress: p.fraction,
+                                    stage: p.stage,
+                                    speed: p.speed,
+                                    eta: p.eta,
+                                    filename: latest_filename,
+                                    engine_label: latest_engine.map(|e| e.label().to_string()),
+                                });
                                 cx.notify();
                             }
                         });
@@ -771,7 +963,9 @@ impl DownloadView {
 
             let _ = this.update(cx, |view, cx| {
                 let auto = view.auto_enqueue;
-                let mut completed_path = None;
+                let mut completed: Option<(PathBuf, String)> = None;
+                let mut failed_err: Option<String> = None;
+                let mut was_cancelled = false;
                 if let Some(job) = view.jobs.iter_mut().find(|j| j.id == job_id) {
                     match result {
                         Ok((path, engine)) => {
@@ -780,22 +974,25 @@ impl DownloadView {
                             job.stage = format!("Download complete ({})", engine.label());
                             job.eta = None;
                             job.output_path = Some(path.clone());
-                            completed_path = Some(path);
+                            completed = Some((path, engine.label().to_string()));
                         }
                         Err(YtDlpError::Cancelled) => {
                             job.status = DownloadStatus::Cancelled;
                             job.stage = "Cancelled".to_string();
                             job.eta = None;
+                            was_cancelled = true;
                         }
                         Err(err) => {
                             job.status = DownloadStatus::Failed;
                             job.stage = "Failed".to_string();
-                            job.error = Some(err.to_string());
+                            let msg = err.to_string();
+                            job.error = Some(msg.clone());
                             job.eta = None;
+                            failed_err = Some(msg);
                         }
                     }
                 }
-                if let Some(path) = completed_path {
+                if let Some((path, engine_label)) = completed {
                     let title = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -817,12 +1014,20 @@ impl DownloadView {
                         .map(|j| (j.options.auto_encode, j.options.auto_upload))
                         .unwrap_or((view.auto_encode, view.auto_upload));
                     cx.emit(DownloadEvent::Completed {
+                        job_id,
                         path,
                         url,
+                        engine_label,
+                        requested_section,
+                        section_padding_secs,
                         auto_enqueue: auto,
                         auto_encode: job_auto_encode,
                         auto_upload: job_auto_upload,
                     });
+                } else if was_cancelled {
+                    cx.emit(DownloadEvent::Cancelled { job_id });
+                } else if let Some(error) = failed_err {
+                    cx.emit(DownloadEvent::Failed { job_id, error });
                 }
                 view.pump_playlist_queue(cx);
                 cx.notify();

@@ -1034,6 +1034,11 @@ pub fn render_group_card(
                             && child.status != ConversionStatus::Waiting
                         {
                             let (bg, fg, txt) = match child.status {
+                                ConversionStatus::Downloading => (
+                                    rgba(0xa855f733),
+                                    rgb(0xd8b4fe),
+                                    format!("DL {:.0}%", (child.progress * 100.0).clamp(0.0, 100.0)),
+                                ),
                                 ConversionStatus::Converting => (
                                     rgba(0x2563eb33),
                                     rgb(0x93c5fd),

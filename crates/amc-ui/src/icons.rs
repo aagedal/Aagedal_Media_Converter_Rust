@@ -47,6 +47,9 @@ pub enum AmcIcon {
     Camera,
     Timeline,
     Sparkles,
+    Copy,
+    GripVertical,
+    AlertTriangle,
 }
 
 impl AmcIcon {
@@ -92,6 +95,9 @@ impl AmcIcon {
             Self::Camera => "amc/camera.svg",
             Self::Timeline => "amc/timeline.svg",
             Self::Sparkles => "amc/sparkles.svg",
+            Self::Copy => "amc/copy.svg",
+            Self::GripVertical => "amc/grip-vertical.svg",
+            Self::AlertTriangle => "amc/alert-triangle.svg",
         }
     }
 
@@ -137,6 +143,9 @@ impl AmcIcon {
             "amc/camera.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6V4.5A1.5 1.5 0 0 1 9.5 3h5A1.5 1.5 0 0 1 16 4.5V6"/><circle cx="12" cy="13" r="3"/></svg>"##),
             "amc/timeline.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="7" height="5" rx="1"/><rect x="13" y="5" width="8" height="5" rx="1"/><rect x="6" y="14" width="12" height="5" rx="1"/><line x1="11" y1="2.5" x2="11" y2="21.5"/></svg>"##),
             "amc/sparkles.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>"##),
+            "amc/copy.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"##),
+            "amc/grip-vertical.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg>"##),
+            "amc/alert-triangle.svg" => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><circle cx="12" cy="17" r="0.8" fill="currentColor" stroke="none"/></svg>"##),
             _ => None,
         }
     }

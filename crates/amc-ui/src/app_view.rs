@@ -30,7 +30,8 @@ use amc_core::{
     ImageSequenceFormat, ImfConfig, ImfContentKind, ImfItemMetadata, ImfProfile,
     LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MatroskaMetadata, MediaAdjustments,
     MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig,
-    ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueItem, QueueItemId, QueueState,
+    ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueDownloadState, QueueItem, QueueItemId,
+    QueueState,
     ReplacementAudioMode, Rgb, SavedQueueItem, ShortcutCommand, ShortcutScope,
     StreamCopyContainer, SubtitleAttachment, SubtitleBurnPosition, SubtitleConversionMethod,
     SubtitleMode, SubtitleOcrConfig, TargetFrameRate, TimecodeMode, TrimPlan, TvFramerateMode,
@@ -207,7 +208,9 @@ impl QueueFilter {
             Self::All => true,
             Self::Waiting => matches!(
                 status,
-                ConversionStatus::Waiting | ConversionStatus::Converting
+                ConversionStatus::Downloading
+                    | ConversionStatus::Waiting
+                    | ConversionStatus::Converting
             ),
             Self::Done => status == ConversionStatus::Done,
             Self::Failed => matches!(
@@ -326,6 +329,9 @@ pub struct ConverterAppView {
     url_overlay_error: Option<String>,
     url_overlay_inspect: Option<amc_media::YtDlpInspectResult>,
     url_overlay_inspecting: bool,
+    url_overlay_thumbnail: Option<Arc<RenderImage>>,
+    url_overlay_preview_pos: f64,
+    url_overlay_timeline_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     dcp_draft_kind: DcpContentKind,
     imf_draft_kind: ImfContentKind,
     show_about_modal: bool,
@@ -355,6 +361,9 @@ pub struct ConverterAppView {
     watch_ingested_count: usize,
     _watch_task: Option<Task<()>>,
     status_notice: Option<String>,
+    status_notice_tracked: Option<String>,
+    status_notice_gen: u64,
+    _status_notice_task: Option<Task<()>>,
     mpv_preview: Entity<MpvPreviewView>,
     output_name_input: Entity<InputState>,
     group_name_input: Entity<InputState>,
@@ -486,6 +495,19 @@ impl ConverterAppView {
     }
 
     fn cancel_single_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        if let Some(dl_job_id) = self
+            .items
+            .iter()
+            .find(|i| i.id == item_id && i.is_downloading())
+            .and_then(|i| i.download.as_ref().map(|d| d.job_id))
+        {
+            self.download_view.update(cx, |dv, cx| {
+                dv.cancel_job_or_scheduled(dl_job_id, cx);
+            });
+            self.status_notice = Some("Cancelling download…".to_string());
+            cx.notify();
+            return;
+        }
         if let Some((active_id, ref flag)) = self.active_item_cancel_flag
             && active_id == item_id
         {
@@ -2088,16 +2110,223 @@ impl ConverterAppView {
 
         let download_sub = cx.subscribe(&download_view, |this, _, event: &DownloadEvent, cx| {
             match event {
+                DownloadEvent::Scheduled {
+                    job_id,
+                    url,
+                    title,
+                    scheduled_at_utc,
+                    thumbnail_url,
+                    requested_section,
+                    audio_only,
+                    auto_encode: _,
+                    auto_upload,
+                } => {
+                    let dl_state = QueueDownloadState {
+                        job_id: *job_id,
+                        url: url.clone(),
+                        display_title: title.clone(),
+                        engine_label: None,
+                        stage: "Scheduled".to_string(),
+                        progress: 0.0,
+                        speed: None,
+                        eta: None,
+                        scheduled_at_utc: Some(*scheduled_at_utc),
+                        thumbnail_url: thumbnail_url.clone(),
+                        requested_section: requested_section.clone(),
+                        section_padding_secs: if requested_section.is_some() {
+                            crate::download_view::CLIP_SECTION_PADDING_SECS
+                        } else {
+                            0.0
+                        },
+                        audio_only: *audio_only,
+                        is_completed: false,
+                    };
+                    let mut placeholder = QueueItem::new_download_placeholder(
+                        dl_state,
+                        &this.settings.download_dir,
+                    );
+                    this.apply_default_item_flags(&mut placeholder);
+                    if *auto_upload {
+                        placeholder.auto_upload = true;
+                    }
+                    let placeholder_id = placeholder.id;
+                    this.items.push(placeholder);
+                    if let Some(thumb_url) = thumbnail_url.clone() {
+                        this.spawn_remote_thumbnail(placeholder_id, thumb_url, cx);
+                    }
+                    this.status_notice = Some(format!("Scheduled download in queue: {title}"));
+                    cx.notify();
+                }
+                DownloadEvent::Started {
+                    job_id,
+                    scheduled_id,
+                    url,
+                    title,
+                    thumbnail_url,
+                    requested_section,
+                    section_padding_secs,
+                    audio_only,
+                    auto_encode: _,
+                    auto_upload,
+                } => {
+                    // Reuse existing scheduled placeholder if transitioning from scheduled -> active.
+                    let existing_idx = scheduled_id.and_then(|sid| {
+                        this.items.iter().position(|i| {
+                            i.download.as_ref().is_some_and(|d| d.job_id == sid)
+                        })
+                    });
+                    let item_id = if let Some(idx) = existing_idx {
+                        let item = &mut this.items[idx];
+                        item.status = ConversionStatus::Downloading;
+                        item.progress = 0.0;
+                        item.error_message = None;
+                        if *auto_upload {
+                            item.auto_upload = true;
+                        }
+                        if let Some(dl) = item.download.as_mut() {
+                            dl.job_id = *job_id;
+                            dl.scheduled_at_utc = None;
+                            dl.progress = 0.0;
+                            dl.stage = "Starting download…".to_string();
+                            dl.speed = None;
+                            dl.eta = None;
+                            if dl.display_title == dl.url && title != url {
+                                dl.display_title = title.clone();
+                            }
+                            if dl.thumbnail_url.is_none() {
+                                dl.thumbnail_url = thumbnail_url.clone();
+                            }
+                            dl.requested_section = requested_section.clone();
+                            dl.section_padding_secs = *section_padding_secs;
+                            dl.audio_only = *audio_only;
+                        }
+                        item.id
+                    } else {
+                        let dl_state = QueueDownloadState {
+                            job_id: *job_id,
+                            url: url.clone(),
+                            display_title: title.clone(),
+                            engine_label: None,
+                            stage: "Starting download…".to_string(),
+                            progress: 0.0,
+                            speed: None,
+                            eta: None,
+                            scheduled_at_utc: None,
+                            thumbnail_url: thumbnail_url.clone(),
+                            requested_section: requested_section.clone(),
+                            section_padding_secs: *section_padding_secs,
+                            audio_only: *audio_only,
+                            is_completed: false,
+                        };
+                        let mut placeholder = QueueItem::new_download_placeholder(
+                            dl_state,
+                            &this.settings.download_dir,
+                        );
+                        this.apply_default_item_flags(&mut placeholder);
+                        if *auto_upload {
+                            placeholder.auto_upload = true;
+                        }
+                        let id = placeholder.id;
+                        this.items.push(placeholder);
+                        id
+                    };
+
+                    if !this.thumbnails.contains_key(&item_id) {
+                        let reused_overlay_thumb = this
+                            .url_overlay_inspect
+                            .as_ref()
+                            .filter(|i| i.url == *url)
+                            .and_then(|_| this.url_overlay_thumbnail.clone());
+                        if let Some(img) = reused_overlay_thumb {
+                            this.thumbnails.insert(item_id, img);
+                        } else if let Some(thumb_url) = thumbnail_url.clone() {
+                            this.spawn_remote_thumbnail(item_id, thumb_url, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+                DownloadEvent::Progress {
+                    job_id,
+                    progress,
+                    stage,
+                    speed,
+                    eta,
+                    filename,
+                    engine_label,
+                } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        item.progress = *progress;
+                        if let Some(dl) = item.download.as_mut() {
+                            dl.progress = *progress;
+                            dl.stage = stage.clone();
+                            dl.speed = speed.clone();
+                            dl.eta = eta.clone();
+                            if let Some(eng) = engine_label {
+                                dl.engine_label = Some(eng.clone());
+                            }
+                            if let Some(fname) = filename
+                                && !fname.trim().is_empty()
+                            {
+                                dl.display_title = fname.clone();
+                                item.source_path = this.settings.download_dir.join(fname);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
                 DownloadEvent::Completed {
+                    job_id,
                     path,
                     url,
+                    engine_label,
+                    requested_section,
+                    section_padding_secs,
                     auto_enqueue,
                     auto_encode,
                     auto_upload,
                 } => {
-                    if *auto_enqueue {
+                    let existing_id = this
+                        .items
+                        .iter()
+                        .find(|i| i.download.as_ref().is_some_and(|d| d.job_id == *job_id))
+                        .map(|i| i.id);
+
+                    let mut queued_id = None;
+                    if let Some(item_id) = existing_id {
+                        if let Some(item) = this.items.iter_mut().find(|i| i.id == item_id) {
+                            item.source_path = path.clone();
+                            item.source_url = Some(url.clone());
+                            item.status = ConversionStatus::Waiting;
+                            item.progress = 0.0;
+                            item.speed_label = None;
+                            item.eta_label = None;
+                            item.error_message = None;
+                            item.metadata_loaded = false;
+                            if *auto_upload {
+                                item.auto_upload = true;
+                            }
+                            if let Some(sec) = requested_section {
+                                let (trim_s, trim_e) =
+                                    sec.relative_trim_after_padding(*section_padding_secs);
+                                item.trim.start = trim_s;
+                                item.trim.end = trim_e;
+                            }
+                            if let Some(dl) = item.download.as_mut() {
+                                dl.is_completed = true;
+                                dl.progress = 1.0;
+                                dl.stage = format!("Downloaded ({engine_label})");
+                                dl.engine_label = Some(engine_label.clone());
+                                dl.scheduled_at_utc = None;
+                            }
+                            queued_id = Some(item_id);
+                        }
+                        if let Some(id) = queued_id {
+                            this.spawn_probe_and_thumbnail(id, cx);
+                        }
+                    } else if *auto_enqueue {
                         this.enqueue_paths(vec![path.clone()], cx);
-                        let mut queued_id = None;
                         if let Some(item) = this
                             .items
                             .iter_mut()
@@ -2108,20 +2337,60 @@ impl ConverterAppView {
                             if *auto_upload {
                                 item.auto_upload = true;
                             }
+                            if let Some(sec) = requested_section {
+                                let (trim_s, trim_e) =
+                                    sec.relative_trim_after_padding(*section_padding_secs);
+                                item.trim.start = trim_s;
+                                item.trim.end = trim_e;
+                            }
                             queued_id = Some(item.id);
                         }
+                    }
+
+                    if let Some(id) = queued_id {
                         this.persist_last_session();
                         this.status_notice = Some(format!(
-                            "Downloaded and queued: {}",
+                            "Downloaded: {}",
                             path.file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("media file")
                         ));
-                        if *auto_encode
-                            && let Some(id) = queued_id
-                            && !this.is_converting
-                        {
+                        if *auto_encode && !this.is_converting {
                             this.start_single_item_conversion(id, cx);
+                        }
+                        cx.notify();
+                    }
+                }
+                DownloadEvent::Failed { job_id, error } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                    }) {
+                        item.status = ConversionStatus::Failed;
+                        item.progress = 0.0;
+                        item.error_message = Some(error.clone());
+                        if let Some(dl) = item.download.as_mut() {
+                            dl.scheduled_at_utc = None;
+                            dl.stage = "Download failed".to_string();
+                        }
+                        let has_partial = item.is_partial_download();
+                        this.status_notice = Some(if has_partial {
+                            "Download failed (partial file saved) — click the warning icon on the item for details.".to_string()
+                        } else {
+                            "Download failed — click the warning icon on the item for details.".to_string()
+                        });
+                        cx.notify();
+                    }
+                }
+                DownloadEvent::Cancelled { job_id } => {
+                    if let Some(item) = this.items.iter_mut().find(|i| {
+                        i.download.as_ref().is_some_and(|d| d.job_id == *job_id)
+                            && i.status == ConversionStatus::Downloading
+                    }) {
+                        item.status = ConversionStatus::Cancelled;
+                        item.progress = 0.0;
+                        if let Some(dl) = item.download.as_mut() {
+                            dl.scheduled_at_utc = None;
+                            dl.stage = "Cancelled".to_string();
                         }
                         cx.notify();
                     }
@@ -2438,6 +2707,9 @@ impl ConverterAppView {
             url_overlay_error: None,
             url_overlay_inspect: None,
             url_overlay_inspecting: false,
+            url_overlay_thumbnail: None,
+            url_overlay_preview_pos: 0.0,
+            url_overlay_timeline_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             dcp_draft_kind: init_dcp_kind,
             imf_draft_kind: init_imf_kind,
             show_about_modal: false,
@@ -2474,6 +2746,9 @@ impl ConverterAppView {
                     "Recovered {recovered_interrupted} interrupted encode(s) from previous session — view in Encode History."
                 )
             }),
+            status_notice_tracked: None,
+            status_notice_gen: 0,
+            _status_notice_task: None,
             mpv_preview,
             output_name_input,
             group_name_input,
@@ -3000,13 +3275,39 @@ impl ConverterAppView {
     }
 
     fn reveal_output_for_item(&mut self, item_id: QueueItemId, _cx: &mut Context<Self>) {
-        let Some(path) = self
+        let Some((path, _)) = self
             .find_item(item_id)
-            .and_then(|i| i.output_path.clone())
+            .and_then(|i| i.quick_action_file_path())
         else {
             return;
         };
         crate::reveal_path_on_disk(&path);
+    }
+
+    fn spawn_remote_thumbnail(
+        &self,
+        item_id: QueueItemId,
+        thumb_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let img = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = amc_media::fetch_remote_thumbnail_bytes(&thumb_url)?;
+                    png_bytes_to_render_image(&bytes)
+                })
+                .await;
+            if let Some(render_img) = img {
+                let _ = this.update(cx, |view, cx| {
+                    if view.items.iter().any(|i| i.id == item_id) {
+                        view.thumbnails.insert(item_id, render_img);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn spawn_probe_output(&self, item_id: QueueItemId, output_path: PathBuf, cx: &mut Context<Self>) {
@@ -3472,14 +3773,20 @@ impl ConverterAppView {
         if !self.settings.post_conversion.auto_save_session {
             return;
         }
-        if self.items.is_empty() && self.groups.is_empty() {
+        let persistable_items: Vec<QueueItem> = self
+            .items
+            .iter()
+            .filter(|i| !i.is_downloading())
+            .cloned()
+            .collect();
+        if persistable_items.is_empty() && self.groups.is_empty() {
             LastSessionSnapshot::clear_saved();
             self.last_session = None;
             return;
         }
         let snap = LastSessionSnapshot::from_queue_and_groups(
             self.selected_preset,
-            &self.items,
+            &persistable_items,
             &self.groups,
         );
         let _ = snap.save();
@@ -4392,6 +4699,11 @@ impl ConverterAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find_item(id).is_some_and(|i| i.is_downloading()) {
+            self.status_notice = Some("Wait for download to finish before previewing.".into());
+            cx.notify();
+            return;
+        }
         self.select_item(id, window, cx);
         self.active_sheet = Some(ActiveSheet::Preview(id));
         self.show_tools_menu = false;
@@ -4544,6 +4856,11 @@ impl ConverterAppView {
         let Some(item) = self.find_item(item_id) else {
             return;
         };
+        if item.is_downloading() {
+            self.status_notice = Some("Wait for download to finish before playing.".into());
+            cx.notify();
+            return;
+        }
         let path = item.source_path.clone();
         let fps = item
             .metadata
@@ -6696,7 +7013,7 @@ impl ConverterAppView {
 
     fn reset_all_items_with_policy(&mut self, clear_edits: bool, cx: &mut Context<Self>) {
         for item in &mut self.items {
-            if item.status != ConversionStatus::Converting {
+            if item.status.is_terminal() {
                 Self::reset_item_with_policy(item, clear_edits);
             }
         }
@@ -12026,6 +12343,8 @@ impl ConverterAppView {
         self.url_overlay_schedule_delay_secs = None;
         self.url_overlay_inspect = None;
         self.url_overlay_inspecting = false;
+        self.url_overlay_thumbnail = None;
+        self.url_overlay_preview_pos = 0.0;
 
         // Auto-prefill from clipboard if input is currently empty and clipboard holds an HTTP(S) URL.
         let mut auto_probe_url: Option<String> = None;
@@ -12071,6 +12390,8 @@ impl ConverterAppView {
         }
         self.url_overlay_inspecting = true;
         self.url_overlay_inspect = None;
+        self.url_overlay_thumbnail = None;
+        self.url_overlay_preview_pos = 0.0;
         let yt_dlp = self.binaries.yt_dlp.clone();
         let yt_dlp_rs = self.binaries.yt_dlp_rs.clone();
         let prefer_rs = self.settings.prefer_ytdlp_rs;
@@ -12091,6 +12412,7 @@ impl ConverterAppView {
                     )
                 })
                 .await;
+            let mut thumb_to_fetch: Option<String> = None;
             let _ = this.update(cx, |view, cx| {
                 let current = view.url_overlay_input.read(cx).value().trim().to_string();
                 if current != expected_url {
@@ -12098,10 +12420,29 @@ impl ConverterAppView {
                 }
                 view.url_overlay_inspecting = false;
                 if let Ok((info, _engine)) = res {
+                    thumb_to_fetch = info.thumbnail.clone();
                     view.url_overlay_inspect = Some(info);
                 }
                 cx.notify();
             });
+            if let Some(thumb_url) = thumb_to_fetch {
+                let img = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = amc_media::fetch_remote_thumbnail_bytes(&thumb_url)?;
+                        png_bytes_to_render_image(&bytes)
+                    })
+                    .await;
+                if let Some(render_img) = img {
+                    let _ = this.update(cx, |view, cx| {
+                        let current = view.url_overlay_input.read(cx).value().trim().to_string();
+                        if current == expected_url {
+                            view.url_overlay_thumbnail = Some(render_img);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
         })
         .detach();
         cx.notify();
@@ -12172,10 +12513,20 @@ impl ConverterAppView {
         };
         let audio_only = self.url_overlay_audio_only;
         let live_from_start = self.url_overlay_live_from_start;
-        let auto_enqueue = self.url_overlay_auto_enqueue;
+        let auto_enqueue = true;
         let auto_encode = self.url_overlay_auto_encode;
         let auto_upload = self.url_overlay_auto_upload;
         let sched_delay = self.url_overlay_schedule_delay_secs;
+        let hint_title = self
+            .url_overlay_inspect
+            .as_ref()
+            .filter(|i| i.url == url)
+            .map(|i| i.title.clone());
+        let hint_thumb = self
+            .url_overlay_inspect
+            .as_ref()
+            .filter(|i| i.url == url)
+            .and_then(|i| i.thumbnail.clone());
 
         let res = self.download_view.update(cx, |dv, cx| {
             if let Some(delay_secs) = sched_delay {
@@ -12188,6 +12539,8 @@ impl ConverterAppView {
                     auto_enqueue,
                     auto_encode,
                     auto_upload,
+                    hint_title,
+                    hint_thumb,
                     cx,
                 )
             } else {
@@ -12199,6 +12552,8 @@ impl ConverterAppView {
                     auto_enqueue,
                     auto_encode,
                     auto_upload,
+                    hint_title,
+                    hint_thumb,
                     cx,
                 )
             }
@@ -12215,11 +12570,19 @@ impl ConverterAppView {
                     inp.set_value(String::new(), window, cx);
                 });
                 self.url_overlay_error = None;
+                self.url_overlay_inspect = None;
+                self.url_overlay_thumbnail = None;
+                self.url_overlay_preview_pos = 0.0;
                 self.show_url_overlay = false;
-                self.status_notice = Some(format!(
-                    "Started download ({}) — progress visible in Web Downloader.",
-                    if audio_only { "Audio Only" } else { "Video" }
-                ));
+                self.active_page = ActivePage::Queue;
+                self.status_notice = Some(if sched_delay.is_some() {
+                    "Scheduled download added to queue.".to_string()
+                } else {
+                    format!(
+                        "Downloading ({}) in queue…",
+                        if audio_only { "Audio Only" } else { "Video" }
+                    )
+                });
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             }
@@ -15460,11 +15823,17 @@ impl ConverterAppView {
         let source_path = item
             .map(|i| i.source_path.display().to_string())
             .unwrap_or_default();
-        // Aggregate errors across all stages (conversion, subtitle, upload, analytics) matching Swift `QueueFailureDiagnostics`.
+        let is_partial_download = item.is_some_and(|i| i.is_partial_download());
+        // Aggregate errors across all stages (download/conversion, subtitle, upload, analytics) matching Swift `QueueFailureDiagnostics`.
         let mut stage_errors: Vec<String> = Vec::new();
         if let Some(it) = item {
             if let Some(err) = &it.error_message {
-                stage_errors.push(format!("[Conversion] {err}"));
+                let stage_tag = if it.download.as_ref().is_some_and(|d| !d.is_completed) {
+                    "Download"
+                } else {
+                    "Conversion"
+                };
+                stage_errors.push(format!("[{stage_tag}] {err}"));
             }
             if let FollowUpStatus::Failed(msg) = &it.subtitle_status {
                 stage_errors.push(format!("[Subtitles] {msg}"));
@@ -15547,6 +15916,27 @@ impl ConverterAppView {
                                     })),
                             ),
                     )
+                    .when(is_partial_download, |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(design::radius::MD)
+                                .bg(design::banner::WARNING.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::banner::WARNING.border)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(AmcIcon::AlertTriangle, 14.0, rgb(0xfbbf24)))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(design::banner::WARNING.fg)
+                                        .child("A partial file was saved on disk before the download failed. You can inspect it with Show Partial / Drag Partial or retry."),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("err-details-scroll")
@@ -15762,10 +16152,11 @@ impl ConverterAppView {
     }
 
     /// SwiftUI `VideoFileCellView+Actions.swift` & `EncodingGroupHeaderCellView.swift`:
-    /// Floating Quiet right-click context menu anchored at cursor position.
+    /// Floating Quiet right-click context menu anchored at cursor position and kept within window bounds.
     fn render_queue_context_menu(
         &self,
         menu: QueueContextMenu,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let fg = cx.theme().foreground;
@@ -15774,16 +16165,16 @@ impl ConverterAppView {
                 position
             }
         };
-        let x = f32::from(pos.x).clamp(8.0, 760.0);
-        let y = f32::from(pos.y).clamp(8.0, 360.0);
 
         type ContextMenuCallback =
             Box<dyn Fn(&mut ConverterAppView, &mut Window, &mut Context<ConverterAppView>)>;
+        let action_count = std::cell::Cell::new(0usize);
         let menu_row = |id: &'static str,
                         label: String,
                         danger: bool,
                         on_click: ContextMenuCallback|
          -> AnyElement {
+            action_count.set(action_count.get() + 1);
             div()
                 .id(id)
                 .w_full()
@@ -15799,6 +16190,8 @@ impl ConverterAppView {
                 })
                 .cursor_pointer()
                 .text_xs()
+                .whitespace_nowrap()
+                .truncate()
                 .text_color(if danger { Hsla::from(rgb(0xfca5a5)) } else { fg })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.context_menu = None;
@@ -16136,7 +16529,17 @@ impl ConverterAppView {
                             "Remove from Queue".into(),
                             true,
                             Box::new(move |this, window, cx| {
-                                this.items.retain(|i| i.id != id);
+                                if let Some(dl_job_id) = this
+                                .items
+                                .iter()
+                                .find(|i| i.id == id && i.is_downloading())
+                                .and_then(|i| i.download.as_ref().map(|d| d.job_id))
+                            {
+                                this.download_view.update(cx, |dv, cx| {
+                                    dv.cancel_job_or_scheduled(dl_job_id, cx);
+                                });
+                            }
+                            this.items.retain(|i| i.id != id);
                                 this.thumbnails.remove(&id);
                                 this.selected_item_ids.remove(&id);
                                 if this.selected_item_id == Some(id) {
@@ -16270,6 +16673,35 @@ impl ConverterAppView {
             }
         }
 
+        const MARGIN: f32 = 8.0;
+        const MENU_W: f32 = 256.0;
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).max(320.0);
+        let vp_h = f32::from(vp.height).max(240.0);
+        let max_menu_h = (vp_h - MARGIN * 2.0).max(160.0);
+
+        let n_actions = action_count.get();
+        let n_dividers = rows.len().saturating_sub(n_actions);
+        let est_height = 14.0 + (n_actions as f32) * 28.0 + (n_dividers as f32) * 5.0;
+        let effective_h = est_height.min(max_menu_h);
+
+        let raw_x = f32::from(pos.x);
+        let raw_y = f32::from(pos.y);
+        let x = if raw_x + MENU_W <= vp_w - MARGIN {
+            raw_x
+        } else {
+            raw_x - MENU_W
+        }
+        .clamp(MARGIN, (vp_w - MENU_W - MARGIN).max(MARGIN));
+        let y = if raw_y + effective_h <= vp_h - MARGIN {
+            raw_y
+        } else if raw_y - effective_h >= MARGIN {
+            raw_y - effective_h
+        } else {
+            (vp_h - effective_h - MARGIN).max(MARGIN)
+        }
+        .clamp(MARGIN, (vp_h - effective_h - MARGIN).max(MARGIN));
+
         div()
             .id("queue-ctx-backdrop")
             .absolute()
@@ -16290,10 +16722,13 @@ impl ConverterAppView {
             )
             .child(
                 div()
+                    .id("queue-ctx-panel")
                     .absolute()
                     .left(px(x))
                     .top(px(y))
-                    .w(px(236.0))
+                    .w(px(MENU_W))
+                    .max_h(px(max_menu_h))
+                    .overflow_y_scroll()
                     .p_1p5()
                     .rounded(design::radius::LG)
                     .bg(design::surface::POPOVER)
@@ -16740,13 +17175,13 @@ impl ConverterAppView {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(icon(AmcIcon::DownloadCircle, 18.0, rgb(0x2dd4bf)))
+                                    .child(icon(AmcIcon::DownloadCircle, 18.0, rgb(0xd4d4d8)))
                                     .child(
                                         div()
                                             .text_base()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(fg)
-                                            .child("Quick Download URL"),
+                                            .child("Download from URL"),
                                     )
                                     .when(active_dl > 0, |el| {
                                         el.child(
@@ -16754,12 +17189,12 @@ impl ConverterAppView {
                                                 .px_2()
                                                 .py(px(1.0))
                                                 .rounded(design::radius::PILL)
-                                                .bg(design::chip::CYAN.bg)
+                                                .bg(design::chip::PURPLE.bg)
                                                 .border(design::HAIRLINE)
-                                                .border_color(design::chip::CYAN.border)
+                                                .border_color(design::chip::PURPLE.border)
                                                 .text_xs()
-                                                .text_color(design::chip::CYAN.fg)
-                                                .child(format!("{active_dl} active")),
+                                                .text_color(design::chip::PURPLE.fg)
+                                                .child(format!("{active_dl} downloading")),
                                         )
                                     }),
                             )
@@ -16767,7 +17202,7 @@ impl ConverterAppView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         Button::new("url-ov-open-full")
                                             .ghost()
@@ -16791,16 +17226,27 @@ impl ConverterAppView {
                                             })),
                                     )
                                     .child(
-                                        Button::new("url-ov-close")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Esc")
+                                        div()
+                                            .id("url-ov-close")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(design::radius::PILL)
+                                            .bg(design::surface::CAPSULE)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::DEFAULT)
+                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(design::tooltip("Close (Esc)"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.show_url_overlay = false;
                                                 this.url_overlay_error = None;
                                                 this.focus_handle.focus(window, cx);
                                                 cx.notify();
-                                            })),
+                                            }))
+                                            .child(icon(AmcIcon::Close, 12.0, rgb(0xd4d4d8))),
                                     ),
                             ),
                     )
@@ -16959,97 +17405,369 @@ impl ConverterAppView {
                                 }),
                         )
                     })
-                    // Options row: Audio Only · Record from Start · Clip Section · Auto-Enqueue
-                    .child(
+                    // Clip toggle + inline Start/End inputs + preview scrubber (matching original Download from URL)
+                    .child({
+                        let clip_on = self.url_overlay_clip_enabled && !self.url_overlay_live_from_start;
+                        let s_txt = self.url_overlay_clip_start.read(cx).value().to_string();
+                        let e_txt = self.url_overlay_clip_end.read(cx).value().to_string();
+                        let probed_dur = self
+                            .url_overlay_inspect
+                            .as_ref()
+                            .and_then(|i| i.duration_secs)
+                            .filter(|d| d.is_finite() && *d > 0.0);
+                        let parsed_start = DownloadSection::parse_timestamp(&s_txt);
+                        let parsed_end = DownloadSection::parse_timestamp(&e_txt);
+                        let clip_dur_label = if clip_on {
+                            let s = parsed_start.unwrap_or(0.0);
+                            parsed_end.or(probed_dur).and_then(|e| {
+                                (e > s).then(|| format!("({})", format_duration(e - s)))
+                            })
+                        } else {
+                            None
+                        };
                         div()
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap_1p5()
-                            .child({
-                                let on = self.url_overlay_audio_only;
-                                let btn = Button::new("url-ov-audio")
-                                    .xsmall()
-                                    .label("Audio Only");
-                                let btn = if on { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_audio_only = !this.url_overlay_audio_only;
-                                    cx.notify();
-                                }))
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("url-ov-clip")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(design::radius::SM)
+                                    .when(!self.url_overlay_live_from_start, |el| {
+                                        el.cursor_pointer().hover(|s| s.bg(design::surface::CAPSULE))
+                                    })
+                                    .when(self.url_overlay_live_from_start, |el| el.opacity(0.45))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.url_overlay_live_from_start {
+                                            this.url_overlay_clip_enabled =
+                                                !this.url_overlay_clip_enabled;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded(px(4.0))
+                                            .bg(if clip_on {
+                                                rgb(0x2563eb)
+                                            } else {
+                                                design::surface::WELL
+                                            })
+                                            .border(design::HAIRLINE)
+                                            .border_color(if clip_on {
+                                                rgb(0x60a5fa)
+                                            } else {
+                                                design::ring::STRONG
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(clip_on, |el| {
+                                                el.child(icon(AmcIcon::Check, 10.0, rgb(0xffffff)))
+                                            }),
+                                    )
+                                    .child(icon(AmcIcon::Scissors, 13.0, rgb(0xd4d4d8)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child("Clip"),
+                                    ),
+                            )
+                            .when(clip_on, |row| {
+                                row.child(div().text_xs().text_color(muted).child("Start"))
+                                    .child(
+                                        div()
+                                            .w(px(108.0))
+                                            .child(Input::new(&self.url_overlay_clip_start).xsmall()),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child("—"))
+                                    .child(div().text_xs().text_color(muted).child("End"))
+                                    .child(
+                                        div()
+                                            .w(px(108.0))
+                                            .child(Input::new(&self.url_overlay_clip_end).xsmall()),
+                                    )
+                                    .when_some(clip_dur_label, |el, dur_lbl| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(dur_lbl),
+                                        )
+                                    })
                             })
-                            .child({
-                                let on = self.url_overlay_live_from_start;
-                                let btn = Button::new("url-ov-live")
-                                    .xsmall()
-                                    .label("Record from Start");
-                                let btn = if on { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_live_from_start =
-                                        !this.url_overlay_live_from_start;
-                                    if this.url_overlay_live_from_start {
-                                        this.url_overlay_clip_enabled = false;
+                    })
+                    // Clip preview frame + interactive scrubber + 5s padding caption
+                    .when(
+                        self.url_overlay_clip_enabled && !self.url_overlay_live_from_start,
+                        |el| {
+                            let url_txt = self.url_overlay_input.read(cx).value().trim().to_string();
+                            let s_txt = self.url_overlay_clip_start.read(cx).value().to_string();
+                            let e_txt = self.url_overlay_clip_end.read(cx).value().to_string();
+                            let probed_dur = self
+                                .url_overlay_inspect
+                                .as_ref()
+                                .and_then(|i| i.duration_secs)
+                                .filter(|d| d.is_finite() && *d > 0.0);
+                            let parsed_start = DownloadSection::parse_timestamp(&s_txt);
+                            let parsed_end = DownloadSection::parse_timestamp(&e_txt);
+                            let clip_hint: Option<(bool, String)> =
+                                match DownloadSection::from_text_fields(&s_txt, &e_txt) {
+                                    Err(err) => Some((true, err)),
+                                    Ok(Some(sec)) => {
+                                        if let Err(err) = sec.validate(probed_dur) {
+                                            Some((true, err))
+                                        } else if let Some(dur) = probed_dur
+                                            && sec.is_whole_download_likely_faster(
+                                                dur,
+                                                None,
+                                                &url_txt,
+                                                self.url_overlay_audio_only,
+                                            )
+                                        {
+                                            Some((
+                                                false,
+                                                "Tip: downloading the full video may be faster than streaming a large section."
+                                                    .to_string(),
+                                            ))
+                                        } else {
+                                            None
+                                        }
                                     }
-                                    cx.notify();
-                                }))
-                            })
-                            .child({
-                                let on = self.url_overlay_clip_enabled
-                                    && !self.url_overlay_live_from_start;
-                                let btn = Button::new("url-ov-clip")
-                                    .xsmall()
-                                    .disabled(self.url_overlay_live_from_start)
-                                    .label("Clip Section");
-                                let btn = if on { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_clip_enabled = !this.url_overlay_clip_enabled;
-                                    cx.notify();
-                                }))
-                            })
-                            .child({
-                                let on = self.url_overlay_auto_enqueue;
-                                let btn = Button::new("url-ov-autoq")
-                                    .xsmall()
-                                    .label(if on {
-                                        "Auto-Add: On"
-                                    } else {
-                                        "Auto-Add: Off"
-                                    });
-                                let btn = if on { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_auto_enqueue = !this.url_overlay_auto_enqueue;
-                                    cx.notify();
-                                }))
-                            })
-                            .child({
-                                let on = self.url_overlay_auto_encode;
-                                let btn = Button::new("url-ov-autoenc")
-                                    .xsmall()
-                                    .label(if on { "Encode: On" } else { "Encode: Off" });
-                                let btn = if on { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_auto_encode = !this.url_overlay_auto_encode;
-                                    if this.url_overlay_auto_encode {
-                                        this.url_overlay_auto_enqueue = true;
-                                    }
-                                    cx.notify();
-                                }))
-                            })
-                            .child({
-                                let on = self.url_overlay_auto_upload;
-                                let btn = Button::new("url-ov-autoup")
-                                    .xsmall()
-                                    .label(if on { "Upload: On" } else { "Upload: Off" });
-                                let btn = if on { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.url_overlay_auto_upload = !this.url_overlay_auto_upload;
-                                    if this.url_overlay_auto_upload {
-                                        this.url_overlay_auto_enqueue = true;
-                                    }
-                                    cx.notify();
-                                }))
-                            }),
+                                    Ok(None) => None,
+                                };
+                            let thumb_preview = self.url_overlay_thumbnail.clone();
+                            let tl_bounds = self.url_overlay_timeline_bounds.clone();
+                            let tl_bounds_click = tl_bounds.clone();
+                            let playhead_secs = self.url_overlay_preview_pos;
+                            let fmt_ts = |secs: f64| -> String {
+                                let clamped = secs.max(0.0);
+                                let total_cs = (clamped * 100.0).round() as u64;
+                                let cs = total_cs % 100;
+                                let total_s = total_cs / 100;
+                                let s = total_s % 60;
+                                let m = (total_s / 60) % 60;
+                                let h = total_s / 3600;
+                                if h > 0 {
+                                    format!("{h}:{m:02}:{s:02}.{cs:02}")
+                                } else {
+                                    format!("{m}:{s:02}.{cs:02}")
+                                }
+                            };
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .when_some(thumb_preview, |col, thumb| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(160.0))
+                                                .rounded(design::radius::MD)
+                                                .overflow_hidden()
+                                                .bg(rgb(0x000000))
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::ring::SUBTLE)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    img(thumb)
+                                                        .h_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(probed_dur, |col, dur| {
+                                        let in_secs = parsed_start.unwrap_or(0.0).clamp(0.0, dur);
+                                        let out_secs = parsed_end.unwrap_or(dur).clamp(in_secs, dur);
+                                        let in_frac = (in_secs / dur).clamp(0.0, 1.0) as f32;
+                                        let out_frac = (out_secs / dur).clamp(in_frac as f64, 1.0) as f32;
+                                        let pos_frac = (playhead_secs / dur).clamp(0.0, 1.0) as f32;
+                                        let cur_pos = playhead_secs.clamp(0.0, dur);
+                                        col.child(
+                                            div()
+                                                .id("url-ov-timeline")
+                                                .relative()
+                                                .w_full()
+                                                .h(px(18.0))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                        let b = tl_bounds_click.get();
+                                                        let w = f32::from(b.size.width).max(1.0);
+                                                        let x = f32::from(ev.position.x - b.origin.x);
+                                                        let frac = (x / w).clamp(0.0, 1.0) as f64;
+                                                        this.url_overlay_preview_pos = frac * dur;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    canvas(
+                                                        move |bounds, _, _| {
+                                                            tl_bounds.set(bounds);
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                )
+                                                // Full track
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(4.0))
+                                                        .rounded(design::radius::PILL)
+                                                        .bg(design::surface::CAPSULE_HOVER),
+                                                )
+                                                // Selected clip range
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(relative(in_frac))
+                                                        .w(relative((out_frac - in_frac).max(0.005)))
+                                                        .h(px(5.0))
+                                                        .rounded(design::radius::PILL)
+                                                        .bg(rgb(0x3b82f6)),
+                                                )
+                                                // In marker (blue)
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(relative(in_frac))
+                                                        .w(px(3.0))
+                                                        .h(px(14.0))
+                                                        .rounded(px(2.0))
+                                                        .bg(rgb(0x60a5fa)),
+                                                )
+                                                // Out marker (pink/red)
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(relative(out_frac.min(0.992)))
+                                                        .w(px(3.0))
+                                                        .h(px(14.0))
+                                                        .rounded(px(2.0))
+                                                        .bg(rgb(0xf43f5e)),
+                                                )
+                                                // Current scrubber cursor
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(relative(pos_frac.min(0.995)))
+                                                        .w(px(2.0))
+                                                        .h(px(16.0))
+                                                        .rounded(px(1.0))
+                                                        .bg(rgb(0xf4f4f5)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(format!(
+                                                            "⇥ {}   ▸ {} / {}   {} ⇤",
+                                                            fmt_ts(in_secs),
+                                                            fmt_ts(cur_pos),
+                                                            format_duration(dur),
+                                                            fmt_ts(out_secs)
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("url-ov-set-in")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Set In")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        let pos = this
+                                                                            .url_overlay_preview_pos
+                                                                            .clamp(0.0, dur);
+                                                                        let txt = fmt_ts(pos);
+                                                                        this.url_overlay_clip_start
+                                                                            .update(cx, |inp, cx| {
+                                                                                inp.set_value(
+                                                                                    txt, window, cx,
+                                                                                );
+                                                                            });
+                                                                        this.url_overlay_error =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("url-ov-set-out")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Set Out")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        let pos = this
+                                                                            .url_overlay_preview_pos
+                                                                            .clamp(0.0, dur);
+                                                                        let txt = fmt_ts(pos);
+                                                                        this.url_overlay_clip_end
+                                                                            .update(cx, |inp, cx| {
+                                                                                inp.set_value(
+                                                                                    txt, window, cx,
+                                                                                );
+                                                                            });
+                                                                        this.url_overlay_error =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Downloads 5 s extra on each side; the exact in and out points are set as trim points in the queue."),
+                                    )
+                                    .when_some(clip_hint, |col, (is_err, msg)| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_err {
+                                                    design::banner::DANGER.fg
+                                                } else {
+                                                    design::banner::WARNING.fg
+                                                })
+                                                .child(msg),
+                                        )
+                                    }),
+                            )
+                        },
                     )
-                    // Schedule selector row (Now / +15m / +1h / +6h / +24h) + clipboard / URL validation badges
+                    // Schedule selector row + primary Download action button
                     .child({
                         let raw_url = self.url_overlay_input.read(cx).value().trim().to_string();
                         let invalid_url = !raw_url.is_empty()
@@ -17066,6 +17784,7 @@ impl ConverterAppView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .child(icon(AmcIcon::Clock, 13.0, rgb(0xa1a1aa)))
                                     .child(div().text_xs().text_color(muted).child("Schedule:"))
                                     .children(
                                         [
@@ -17095,7 +17814,7 @@ impl ConverterAppView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .when(self.url_overlay_pasted_from_clipboard, |el| {
                                         el.child(
                                             div()
@@ -17105,7 +17824,7 @@ impl ConverterAppView {
                                                 .bg(design::banner::SUCCESS.bg)
                                                 .text_xs()
                                                 .text_color(design::banner::SUCCESS.fg)
-                                                .child("Pasted from clipboard"),
+                                                .child("Pasted"),
                                         )
                                     })
                                     .when(invalid_url, |el| {
@@ -17117,99 +17836,80 @@ impl ConverterAppView {
                                                 .bg(design::banner::DANGER.bg)
                                                 .text_xs()
                                                 .text_color(design::banner::DANGER.fg)
-                                                .child("Invalid URL (expected http:// or https://)"),
+                                                .child("Invalid URL"),
                                         )
-                                    }),
+                                    })
+                                    .child(
+                                        Button::new("url-ov-submit")
+                                            .primary()
+                                            .small()
+                                            .disabled(!has_tool)
+                                            .label(if self.url_overlay_schedule_delay_secs.is_some() {
+                                                "Schedule"
+                                            } else {
+                                                "Download"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_url_overlay(window, cx);
+                                            })),
+                                    ),
                             )
                     })
-                    // Optional Clip Section start/end inputs + live duration validation & speed hint
-                    .when(
-                        self.url_overlay_clip_enabled && !self.url_overlay_live_from_start,
-                        |el| {
-                            let url_txt = self.url_overlay_input.read(cx).value().trim().to_string();
-                            let s_txt = self.url_overlay_clip_start.read(cx).value().to_string();
-                            let e_txt = self.url_overlay_clip_end.read(cx).value().to_string();
-                            let probed_dur = self
-                                .url_overlay_inspect
-                                .as_ref()
-                                .and_then(|i| i.duration_secs);
-                            let clip_hint: Option<(bool, String)> =
-                                match DownloadSection::from_text_fields(&s_txt, &e_txt) {
-                                    Err(err) => Some((true, err)),
-                                    Ok(Some(sec)) => {
-                                        if let Err(err) = sec.validate(probed_dur) {
-                                            Some((true, err))
-                                        } else if let Some(dur) = probed_dur
-                                            && sec.is_whole_download_likely_faster(
-                                                dur,
-                                                None,
-                                                &url_txt,
-                                                self.url_overlay_audio_only,
-                                            )
-                                        {
-                                            Some((
-                                                false,
-                                                "Tip: downloading the full video may be faster than streaming a large section."
-                                                    .to_string(),
-                                            ))
-                                        } else {
-                                            probed_dur.map(|d| {
-                                                (false, format!("Source duration: {}", format_duration(d)))
-                                            })
-                                        }
+                    // Bottom toggle pills: Record from start · Audio only · Encode · Upload
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child({
+                                let on = self.url_overlay_live_from_start;
+                                let btn = Button::new("url-ov-live")
+                                    .xsmall()
+                                    .label("Record from start");
+                                let btn = if on { btn.primary() } else { btn.outline() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_live_from_start =
+                                        !this.url_overlay_live_from_start;
+                                    if this.url_overlay_live_from_start {
+                                        this.url_overlay_clip_enabled = false;
                                     }
-                                    Ok(None) => probed_dur.map(|d| {
-                                        (false, format!("Source duration: {}", format_duration(d)))
-                                    }),
-                                };
-                            el.child(
-                                div()
-                                    .p_2p5()
-                                    .rounded(design::radius::MD)
-                                    .bg(design::surface::WELL)
-                                    .border(design::HAIRLINE)
-                                    .border_color(design::ring::SUBTLE)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_xs().text_color(muted).child("Section:"))
-                                            .child(
-                                                div()
-                                                    .w(px(140.0))
-                                                    .child(Input::new(&self.url_overlay_clip_start).xsmall()),
-                                            )
-                                            .child(div().text_xs().text_color(muted).child("→"))
-                                            .child(
-                                                div()
-                                                    .w(px(140.0))
-                                                    .child(Input::new(&self.url_overlay_clip_end).xsmall()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child("MM:SS or HH:MM:SS"),
-                                            ),
-                                    )
-                                    .when_some(clip_hint, |col, (is_err, msg)| {
-                                        col.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(if is_err {
-                                                    design::banner::DANGER.fg
-                                                } else {
-                                                    design::banner::WARNING.fg
-                                                })
-                                                .child(msg),
-                                        )
-                                    }),
-                            )
-                        },
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.url_overlay_audio_only;
+                                let btn = Button::new("url-ov-audio")
+                                    .xsmall()
+                                    .label("Audio only");
+                                let btn = if on { btn.primary() } else { btn.outline() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_audio_only = !this.url_overlay_audio_only;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.url_overlay_auto_encode;
+                                let btn = Button::new("url-ov-autoenc")
+                                    .xsmall()
+                                    .label("Encode");
+                                let btn = if on { btn.primary() } else { btn.outline() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_auto_encode = !this.url_overlay_auto_encode;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.url_overlay_auto_upload;
+                                let btn = Button::new("url-ov-autoup")
+                                    .xsmall()
+                                    .label("Upload");
+                                let btn = if on { btn.primary() } else { btn.outline() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_auto_upload = !this.url_overlay_auto_upload;
+                                    cx.notify();
+                                }))
+                            }),
                     )
                     .when(!has_tool, |el| {
                         el.child(
@@ -17311,6 +18011,7 @@ impl ConverterAppView {
                                 ),
                         )
                     })
+                    // Footer keyboard hints
                     .child(
                         div()
                             .flex()
@@ -17322,16 +18023,6 @@ impl ConverterAppView {
                                     .text_xs()
                                     .text_color(muted)
                                     .child("Enter Download · ↑/↓ History · Esc Close"),
-                            )
-                            .child(
-                                Button::new("url-ov-submit")
-                                    .primary()
-                                    .small()
-                                    .disabled(!has_tool)
-                                    .label("Download")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_url_overlay(window, cx);
-                                    })),
                             ),
                     ),
             )
@@ -17492,6 +18183,27 @@ impl ConverterAppView {
 
 impl Render for ConverterAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.status_notice != self.status_notice_tracked {
+            self.status_notice_tracked = self.status_notice.clone();
+            self.status_notice_gen = self.status_notice_gen.wrapping_add(1);
+            if self.status_notice.is_some() {
+                let notice_gen = self.status_notice_gen;
+                self._status_notice_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(4))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.status_notice_gen == notice_gen {
+                            view.status_notice = None;
+                            view.status_notice_tracked = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+            } else {
+                self._status_notice_task = None;
+            }
+        }
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
         let has_waiting_groups = self.groups.iter().any(|g| g.has_waiting_work());
@@ -18267,11 +18979,9 @@ impl Render for ConverterAppView {
                     }),
                     on_copy_path: Box::new(move |id, _, cx| {
                         e_copy.update(cx, |this, cx| {
-                            if let Some(path) = this
-                                .items
-                                .iter()
-                                .find(|i| i.id == id)
-                                .and_then(|i| i.output_path.as_ref())
+                            if let Some((path, _)) = this
+                                .find_item(id)
+                                .and_then(|i| i.quick_action_file_path())
                             {
                                 let text = path.display().to_string();
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -18362,6 +19072,16 @@ impl Render for ConverterAppView {
                                 );
                                 cx.notify();
                                 return;
+                            }
+                            if let Some(dl_job_id) = this
+                                .items
+                                .iter()
+                                .find(|i| i.id == id && i.is_downloading())
+                                .and_then(|i| i.download.as_ref().map(|d| d.job_id))
+                            {
+                                this.download_view.update(cx, |dv, cx| {
+                                    dv.cancel_job_or_scheduled(dl_job_id, cx);
+                                });
                             }
                             this.items.retain(|i| i.id != id);
                             this.thumbnails.remove(&id);
@@ -19140,38 +19860,6 @@ impl Render for ConverterAppView {
             )
             // Collapsible Watch Folder Drawer
             .when_some(watch_drawer, |el, drawer| el.child(drawer))
-            // Notice banner (if any)
-            .when_some(self.status_notice.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px_4()
-                        .py_2()
-                        .bg(design::banner::WARNING.bg)
-                        .border_b(design::HAIRLINE)
-                        .border_color(design::banner::WARNING.border)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(design::banner::WARNING.fg)
-                                .child(msg),
-                        )
-                        .child(
-                            Button::new("dismiss-status-notice")
-                                .ghost()
-                                .xsmall()
-                                .label("×")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.status_notice = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
             // Main Split Area (Queue + Inspector | Metadata | Downloads | Settings)
             .child(
                 div()
@@ -19997,6 +20685,81 @@ impl Render for ConverterAppView {
                         ),
                 )
             })
+            // Floating temporary status toast (auto-dismisses after 4s; never shifts queue layout)
+            .when_some(self.status_notice.clone(), |el, msg| {
+                let single_line = msg
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let is_warn = single_line.to_ascii_lowercase().contains("fail")
+                    || single_line.to_ascii_lowercase().contains("error")
+                    || single_line.to_ascii_lowercase().contains("cannot")
+                    || single_line.to_ascii_lowercase().contains("unavailable");
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_12()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(560.0))
+                                .px_3p5()
+                                .py_2()
+                                .rounded(design::radius::PILL)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(if is_warn {
+                                    design::chip::AMBER.border
+                                } else {
+                                    design::ring::STRONG
+                                })
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(is_warn, |row| {
+                                    row.child(icon(AmcIcon::AlertTriangle, 13.0, rgb(0xfbbf24)))
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_warn {
+                                            design::banner::WARNING.fg.into()
+                                        } else {
+                                            theme_fg
+                                        })
+                                        .truncate()
+                                        .child(single_line),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-status-notice")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(design::radius::PILL)
+                                        .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.status_notice = None;
+                                            this.status_notice_tracked = None;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(AmcIcon::Close, 11.0, rgb(0xa1a1aa))),
+                                ),
+                        ),
+                )
+            })
             // Floating Group Created Toast (Swift VideoFileListView GroupCreatedOverlay)
             .when_some(self.group_created_toast.clone(), |el, (gid, gname)| {
                 el.child(
@@ -20048,7 +20811,7 @@ impl Render for ConverterAppView {
                 el.child(self.render_preset_override_popover(target, cx))
             })
             .when_some(self.context_menu, |el, menu| {
-                el.child(self.render_queue_context_menu(menu, cx))
+                el.child(self.render_queue_context_menu(menu, window, cx))
             })
             .when_some(self.confirm_action, |el, action| {
                 el.child(self.render_confirm_modal(action, cx))

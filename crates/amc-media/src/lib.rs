@@ -135,9 +135,9 @@ pub use waveform::{
 pub use ytdlp::{
     PlaylistEntryUnavailability, YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress,
     build_ytdlp_args, build_ytdlp_args_with_cookies, build_ytdlp_args_with_options,
-    cleanup_failed_ytdlp_leftovers, inspect_ytdlp_url, inspect_ytdlp_url_routed,
-    inspect_ytdlp_url_routed_with_policy, parse_ytdlp_inspect_json, parse_ytdlp_progress_line,
-    run_download, run_download_routed, run_download_routed_with_options,
-    run_download_routed_with_policy, run_download_with_cookies,
-    run_download_with_options, snapshot_download_dir, ytdlp_rs_failure_memory,
+    cleanup_failed_ytdlp_leftovers, fetch_remote_thumbnail_bytes, inspect_ytdlp_url,
+    inspect_ytdlp_url_routed, inspect_ytdlp_url_routed_with_policy, parse_ytdlp_inspect_json,
+    parse_ytdlp_progress_line, run_download, run_download_routed, run_download_routed_with_options,
+    run_download_routed_with_policy, run_download_with_cookies, run_download_with_options,
+    snapshot_download_dir, ytdlp_rs_failure_memory,
 };
