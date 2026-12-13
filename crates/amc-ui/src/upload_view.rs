@@ -1,8 +1,11 @@
 use crate::design;
-use amc_core::{RcloneConfig, UploadSidecarKind, parse_filezilla_sitemanager_xml};
+use amc_core::{
+    AWS_S3_REGIONS, FileZillaImportStatus, FileZillaSite, RcloneConfig, UploadBackendType,
+    UploadProfile, UploadSidecarKind, parse_filezilla_sites,
+};
 use amc_media::{
-    CancelFlag, MediaBinaries, UploadError, import_filezilla_server_to_rclone, list_rclone_remotes,
-    run_rclone_upload_with_sidecars,
+    CancelFlag, MediaBinaries, UploadError, list_rclone_remotes, run_rclone_upload_with_sidecars,
+    test_rclone_connection,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -10,12 +13,25 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Aggregated upload status summary for a set of file paths (e.g. an Encoding Group).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupUploadSummary {
+    pub total: usize,
+    pub uploaded: usize,
+    pub uploading: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub avg_progress: f64,
+    pub speed: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadStatus {
@@ -62,10 +78,22 @@ pub struct UploadView {
     detected_remotes: Vec<String>,
     remote_input: Entity<InputState>,
     path_input: Entity<InputState>,
+    profile_name_input: Entity<InputState>,
+    profile_server_input: Entity<InputState>,
+    profile_port_input: Entity<InputState>,
+    profile_user_input: Entity<InputState>,
+    profile_pass_input: Entity<InputState>,
+    profile_path_input: Entity<InputState>,
+    profile_extra1_input: Entity<InputState>,
+    profile_extra2_input: Entity<InputState>,
+    profile_extra3_input: Entity<InputState>,
     syncing_inputs: bool,
     pending_input_sync: bool,
     jobs: Vec<UploadJob>,
     pending_paths: Vec<PathBuf>,
+    /// Interactive FileZilla import review sheet state (`FileZillaImportSheet` parity).
+    filezilla_review_sites: Option<Vec<FileZillaSite>>,
+    filezilla_selected_ids: HashSet<Uuid>,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -102,6 +130,25 @@ impl UploadView {
             st.set_value(initial_path, window, cx);
             st
         });
+        let profile_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
+        let profile_server_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Host / Server or Bucket"));
+        let profile_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        let profile_user_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Username or Access Key ID"));
+        let profile_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Password or S3 Secret Key")
+                .masked(true)
+        });
+        let profile_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("/remote/path"));
+        let profile_extra1_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("SSH key / SMB share / S3 endpoint"));
+        let profile_extra2_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("SMB domain / S3 region"));
+        let profile_extra3_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("rclone.conf remote name"));
 
         let r_sub = cx.subscribe_in(&remote_input, window, |this, state, ev, _, cx| {
             if this.syncing_inputs {
@@ -123,6 +170,120 @@ impl UploadView {
                 cx.notify();
             }
         });
+        let pn_sub = cx.subscribe_in(&profile_name_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs
+                && matches!(ev, InputEvent::Change)
+                && let Some(p) = this.config.active_profile_mut()
+            {
+                p.name = state.read(cx).value().to_string();
+                cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                cx.notify();
+            }
+        });
+        let ps_sub = cx.subscribe_in(&profile_server_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs && matches!(ev, InputEvent::Change) {
+                let val = state.read(cx).value().trim().to_string();
+                if let Some(p) = this.config.active_profile_mut() {
+                    if p.backend == UploadBackendType::S3 {
+                        p.s3_bucket = if val.is_empty() { None } else { Some(val) };
+                    } else {
+                        p.server = val;
+                    }
+                    cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                    cx.notify();
+                }
+            }
+        });
+        let pport_sub = cx.subscribe_in(&profile_port_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs && matches!(ev, InputEvent::Change) {
+                let raw = state.read(cx).value().trim().to_string();
+                if let Some(p) = this.config.active_profile_mut() {
+                    p.port = raw.parse::<u16>().unwrap_or(0);
+                    cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                    cx.notify();
+                }
+            }
+        });
+        let puser_sub = cx.subscribe_in(&profile_user_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs && matches!(ev, InputEvent::Change) {
+                let val = state.read(cx).value().trim().to_string();
+                if let Some(p) = this.config.active_profile_mut() {
+                    if p.backend == UploadBackendType::S3 {
+                        p.s3_access_key_id = if val.is_empty() { None } else { Some(val) };
+                    } else {
+                        p.username = val;
+                    }
+                    cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                    cx.notify();
+                }
+            }
+        });
+        let ppass_sub = cx.subscribe_in(&profile_pass_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs && matches!(ev, InputEvent::Change) {
+                let val = state.read(cx).value().to_string();
+                if let Some(p) = this.config.active_profile_mut() {
+                    let opt = if val.is_empty() { None } else { Some(val) };
+                    if p.backend == UploadBackendType::S3 {
+                        p.s3_secret_access_key = opt;
+                    } else {
+                        p.password = opt;
+                    }
+                    cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                    cx.notify();
+                }
+            }
+        });
+        let ppath_sub = cx.subscribe_in(&profile_path_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs
+                && matches!(ev, InputEvent::Change)
+                && let Some(p) = this.config.active_profile_mut()
+            {
+                p.remote_path = state.read(cx).value().trim().to_string();
+                cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                cx.notify();
+            }
+        });
+        let pe1_sub = cx.subscribe_in(&profile_extra1_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs && matches!(ev, InputEvent::Change) {
+                let val = state.read(cx).value().trim().to_string();
+                let opt = if val.is_empty() { None } else { Some(val) };
+                if let Some(p) = this.config.active_profile_mut() {
+                    match p.backend {
+                        UploadBackendType::Sftp => p.sftp_key_file = opt,
+                        UploadBackendType::Smb => p.smb_share = opt,
+                        UploadBackendType::S3 => p.s3_endpoint = opt,
+                        _ => {}
+                    }
+                    cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                    cx.notify();
+                }
+            }
+        });
+        let pe2_sub = cx.subscribe_in(&profile_extra2_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs && matches!(ev, InputEvent::Change) {
+                let val = state.read(cx).value().trim().to_string();
+                let opt = if val.is_empty() { None } else { Some(val) };
+                if let Some(p) = this.config.active_profile_mut() {
+                    match p.backend {
+                        UploadBackendType::Smb => p.smb_domain = opt,
+                        UploadBackendType::S3 => p.s3_region = opt,
+                        _ => {}
+                    }
+                    cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                    cx.notify();
+                }
+            }
+        });
+        let pe3_sub = cx.subscribe_in(&profile_extra3_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_inputs
+                && matches!(ev, InputEvent::Change)
+                && let Some(p) = this.config.active_profile_mut()
+            {
+                p.remote_name = state.read(cx).value().trim().to_string();
+                cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                cx.notify();
+            }
+        });
 
         let mut view = Self {
             binaries,
@@ -130,12 +291,26 @@ impl UploadView {
             detected_remotes: Vec::new(),
             remote_input,
             path_input,
+            profile_name_input,
+            profile_server_input,
+            profile_port_input,
+            profile_user_input,
+            profile_pass_input,
+            profile_path_input,
+            profile_extra1_input,
+            profile_extra2_input,
+            profile_extra3_input,
             syncing_inputs: false,
-            pending_input_sync: false,
+            pending_input_sync: true,
             jobs: Vec::new(),
             pending_paths: Vec::new(),
+            filezilla_review_sites: None,
+            filezilla_selected_ids: HashSet::new(),
             notice: None,
-            _subscriptions: vec![r_sub, p_sub],
+            _subscriptions: vec![
+                r_sub, p_sub, pn_sub, ps_sub, pport_sub, puser_sub, ppass_sub, ppath_sub, pe1_sub,
+                pe2_sub, pe3_sub,
+            ],
         };
         view.refresh_remotes(cx);
         view
@@ -146,6 +321,68 @@ impl UploadView {
             .iter()
             .filter(|j| j.status == UploadStatus::Uploading)
             .count()
+    }
+
+    /// Cancels any active or pending upload for `path` (called before re-encoding overwrites `path`,
+    /// mirroring Swift `UploadManager.cancelUploadBeforeConversion`).
+    pub fn cancel_upload_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.pending_paths.retain(|p| p != path);
+        let mut cancelled_any = false;
+        for job in &mut self.jobs {
+            if job.local_path == path && job.status == UploadStatus::Uploading {
+                job.cancel_flag.store(true, Ordering::Relaxed);
+                job.stage = "Cancelling before re-encode…".into();
+                cancelled_any = true;
+            }
+        }
+        if cancelled_any {
+            cx.notify();
+        }
+    }
+
+    /// Cancels all active/pending uploads matching any path in `paths`.
+    pub fn cancel_uploads_for_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        for p in paths {
+            self.cancel_upload_for_path(p, cx);
+        }
+    }
+
+    /// Aggregates upload progress and outcome counts across `paths` (used by Encoding Group cards).
+    pub fn upload_summary_for_paths(&self, paths: &[PathBuf]) -> GroupUploadSummary {
+        let mut summary = GroupUploadSummary {
+            total: paths.len(),
+            ..Default::default()
+        };
+        let mut prog_sum = 0.0;
+        for path in paths {
+            if self.pending_paths.contains(path) {
+                summary.pending += 1;
+                continue;
+            }
+            if let Some(job) = self.jobs.iter().find(|j| &j.local_path == path) {
+                match job.status {
+                    UploadStatus::Done => {
+                        summary.uploaded += 1;
+                        prog_sum += 1.0;
+                    }
+                    UploadStatus::Uploading => {
+                        summary.uploading += 1;
+                        prog_sum += job.progress;
+                        if summary.speed.is_none() {
+                            summary.speed = job.speed.clone();
+                        }
+                    }
+                    UploadStatus::Failed => {
+                        summary.failed += 1;
+                    }
+                    UploadStatus::Cancelled => {}
+                }
+            }
+        }
+        if summary.total > 0 {
+            summary.avg_progress = prog_sum / summary.total as f64;
+        }
+        summary
     }
 
     pub fn sync_binaries(&mut self, binaries: MediaBinaries, cx: &mut Context<Self>) {
@@ -160,9 +397,7 @@ impl UploadView {
         cx: &mut Context<Self>,
     ) {
         self.binaries = binaries;
-        if self.config.remote_name != config.remote_name
-            || self.config.remote_path != config.remote_path
-        {
+        if self.config != config {
             self.pending_input_sync = true;
         }
         self.config = config;
@@ -240,34 +475,26 @@ impl UploadView {
             cx.notify();
             return;
         };
-        let Some(dest) = self.config.destination_spec() else {
-            self.notice = Some("Configure an rclone remote name first.".into());
+        if !self.config.is_ready() {
+            self.notice = Some(
+                self.config
+                    .configuration_hint()
+                    .unwrap_or_else(|| "Configure an upload profile or rclone remote first.".into()),
+            );
             cx.notify();
             return;
-        };
-        self.notice = Some(format!("Testing connection to {dest}…"));
+        }
+        let preview = self
+            .config
+            .effective_destination_preview()
+            .unwrap_or_else(|| "destination".into());
+        let cfg = self.config.clone();
+        self.notice = Some(format!("Testing connection to {preview}…"));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    let out = std::process::Command::new(&rclone)
-                        .args(["lsd", "--max-depth", "1", &dest])
-                        .stdin(std::process::Stdio::null())
-                        .output();
-                    match out {
-                        Ok(o) if o.status.success() => Ok(format!("Connection to {dest} succeeded.")),
-                        Ok(o) => {
-                            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                            Err(if err.is_empty() {
-                                format!("rclone lsd exited with {}", o.status)
-                            } else {
-                                err
-                            })
-                        }
-                        Err(e) => Err(format!("Failed to run rclone: {e}")),
-                    }
-                })
+                .spawn(async move { test_rclone_connection(&rclone, &cfg) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.notice = Some(match res {
@@ -385,11 +612,6 @@ impl UploadView {
     }
 
     fn import_filezilla_xml(&mut self, cx: &mut Context<Self>) {
-        let Some(rclone) = self.binaries.rclone.clone() else {
-            self.notice = Some("rclone binary not found — install rclone first.".into());
-            cx.notify();
-            return;
-        };
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -406,46 +628,116 @@ impl UploadView {
                 .spawn(async move {
                     let raw = std::fs::read_to_string(&xml_path)
                         .map_err(|e| format!("Failed to read XML: {e}"))?;
-                    let servers = parse_filezilla_sitemanager_xml(&raw);
-                    if servers.is_empty() {
-                        return Err("No FTP/SFTP <Server> entries found in XML.".to_string());
+                    let sites = parse_filezilla_sites(&raw)?;
+                    if sites.is_empty() {
+                        return Err("No <Server> entries found in FileZilla XML.".to_string());
                     }
-                    let mut imported = Vec::new();
-                    for srv in &servers {
-                        if let Ok(name) = import_filezilla_server_to_rclone(&rclone, srv) {
-                            imported.push((name, srv.remote_dir.clone()));
-                        }
-                    }
-                    if imported.is_empty() {
-                        return Err("rclone failed to create remotes from FileZilla XML.".into());
-                    }
-                    Ok(imported)
+                    Ok(sites)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match outcome {
-                    Ok(imported) => {
-                        let count = imported.len();
-                        if let Some((first_name, first_dir)) = imported.first() {
-                            view.config.remote_name = first_name.clone();
-                            if let Some(dir) = first_dir {
-                                view.config.remote_path = dir.clone();
-                            }
-                            view.pending_input_sync = true;
-                            cx.emit(UploadEvent::ConfigChanged(view.config.clone()));
-                        }
-                        view.refresh_remotes(cx);
-                        view.notice = Some(format!(
-                            "Imported {count} FileZilla server(s) into rclone."
-                        ));
+                    Ok(sites) => {
+                        let selected: HashSet<Uuid> = sites
+                            .iter()
+                            .filter(|s| s.status.can_import())
+                            .map(|s| s.id)
+                            .collect();
+                        view.filezilla_selected_ids = selected;
+                        view.filezilla_review_sites = Some(sites);
+                        view.notice = None;
                     }
                     Err(err) => {
                         view.notice = Some(err);
                     }
                 }
-                view.pump_upload_queue(cx);
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn commit_filezilla_import(&mut self, cx: &mut Context<Self>) {
+        let Some(sites) = self.filezilla_review_sites.take() else {
+            return;
+        };
+        let mut imported_count = 0usize;
+        let mut needs_password_count = 0usize;
+        let mut first_id: Option<Uuid> = None;
+        for site in sites {
+            if !site.status.can_import() || !self.filezilla_selected_ids.contains(&site.id) {
+                continue;
+            }
+            if matches!(
+                site.status,
+                FileZillaImportStatus::PasswordEncrypted | FileZillaImportStatus::PasswordRequired
+            ) {
+                needs_password_count += 1;
+            }
+            let profile = UploadProfile::from_filezilla_site(&site);
+            if first_id.is_none() {
+                first_id = Some(profile.id);
+            }
+            self.config.profiles.push(profile);
+            imported_count += 1;
+        }
+        self.filezilla_selected_ids.clear();
+        if let Some(id) = first_id {
+            self.config.active_profile_id = Some(id);
+            self.pending_input_sync = true;
+            cx.emit(UploadEvent::ConfigChanged(self.config.clone()));
+        }
+        self.notice = Some(if needs_password_count > 0 {
+            format!(
+                "Imported {imported_count} FileZilla profile(s) ({needs_password_count} require re-entering password)."
+            )
+        } else {
+            format!("Imported {imported_count} FileZilla profile(s).")
+        });
+        cx.notify();
+    }
+
+    fn add_profile(&mut self, backend: UploadBackendType, cx: &mut Context<Self>) {
+        let profile = UploadProfile::new_for_backend(backend);
+        let id = profile.id;
+        self.config.profiles.push(profile);
+        self.config.active_profile_id = Some(id);
+        self.pending_input_sync = true;
+        cx.emit(UploadEvent::ConfigChanged(self.config.clone()));
+        cx.notify();
+    }
+
+    fn delete_active_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.config.active_profile_id else {
+            return;
+        };
+        self.config.profiles.retain(|p| p.id != id);
+        self.config.active_profile_id = self.config.profiles.first().map(|p| p.id);
+        self.pending_input_sync = true;
+        cx.emit(UploadEvent::ConfigChanged(self.config.clone()));
+        cx.notify();
+    }
+
+    fn pick_sftp_key_file(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Select SSH Private Key File")
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(p) = view.config.active_profile_mut() {
+                        p.sftp_key_file = Some(path.to_string_lossy().into_owned());
+                        view.pending_input_sync = true;
+                        cx.emit(UploadEvent::ConfigChanged(view.config.clone()));
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -470,20 +762,333 @@ impl UploadView {
         })
         .detach();
     }
+    fn sync_profile_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.syncing_inputs = true;
+        let remote = self.config.remote_name.clone();
+        let path = self.config.remote_path.clone();
+        self.remote_input
+            .update(cx, |i, cx| i.set_value(remote, window, cx));
+        self.path_input
+            .update(cx, |i, cx| i.set_value(path, window, cx));
+        if let Some(p) = self.config.active_profile().cloned() {
+            self.profile_name_input
+                .update(cx, |i, cx| i.set_value(p.name.clone(), window, cx));
+            let server_or_bucket = if p.backend == UploadBackendType::S3 {
+                p.s3_bucket.clone().unwrap_or_default()
+            } else {
+                p.server.clone()
+            };
+            self.profile_server_input
+                .update(cx, |i, cx| i.set_value(server_or_bucket, window, cx));
+            let port_str = if p.port > 0 {
+                p.port.to_string()
+            } else {
+                p.backend.default_port().to_string()
+            };
+            self.profile_port_input
+                .update(cx, |i, cx| i.set_value(port_str, window, cx));
+            let user_or_ak = if p.backend == UploadBackendType::S3 {
+                p.s3_access_key_id.clone().unwrap_or_default()
+            } else {
+                p.username.clone()
+            };
+            self.profile_user_input
+                .update(cx, |i, cx| i.set_value(user_or_ak, window, cx));
+            let secret = if p.backend == UploadBackendType::S3 {
+                p.s3_secret_access_key.clone().unwrap_or_default()
+            } else {
+                p.password.clone().unwrap_or_default()
+            };
+            self.profile_pass_input
+                .update(cx, |i, cx| i.set_value(secret, window, cx));
+            self.profile_path_input
+                .update(cx, |i, cx| i.set_value(p.remote_path.clone(), window, cx));
+            let extra1 = match p.backend {
+                UploadBackendType::Sftp => p.sftp_key_file.clone().unwrap_or_default(),
+                UploadBackendType::Smb => p.smb_share.clone().unwrap_or_default(),
+                UploadBackendType::S3 => p.s3_endpoint.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            self.profile_extra1_input
+                .update(cx, |i, cx| i.set_value(extra1, window, cx));
+            let extra2 = match p.backend {
+                UploadBackendType::Smb => p.smb_domain.clone().unwrap_or_default(),
+                UploadBackendType::S3 => p.s3_region.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            self.profile_extra2_input
+                .update(cx, |i, cx| i.set_value(extra2, window, cx));
+            self.profile_extra3_input
+                .update(cx, |i, cx| i.set_value(p.remote_name.clone(), window, cx));
+        }
+        self.syncing_inputs = false;
+    }
+
+    fn render_filezilla_import_modal(
+        &self,
+        sites: &[FileZillaSite],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme_fg = cx.theme().foreground;
+        let theme_muted = cx.theme().muted_foreground;
+        let importable_count = sites.iter().filter(|s| s.status.can_import()).count();
+        let selected_count = sites
+            .iter()
+            .filter(|s| s.status.can_import() && self.filezilla_selected_ids.contains(&s.id))
+            .count();
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .w(px(640.0))
+                    .max_h(px(540.0))
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3()
+                            .border_b(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme_fg)
+                                            .child("Import FileZilla Sites"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child(format!(
+                                                "Found {} site(s), {} importable into Upload Profiles.",
+                                                sites.len(),
+                                                importable_count
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("fz-sel-all")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Select Importable")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(sites) = &this.filezilla_review_sites {
+                                                    this.filezilla_selected_ids = sites
+                                                        .iter()
+                                                        .filter(|s| s.status.can_import())
+                                                        .map(|s| s.id)
+                                                        .collect();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("fz-sel-none")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Deselect All")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.filezilla_selected_ids.clear();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("fz-review-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(sites.iter().map(|site| {
+                                let sid = site.id;
+                                let can = site.status.can_import();
+                                let checked = can && self.filezilla_selected_ids.contains(&sid);
+                                let (badge_bg, badge_fg) = match &site.status {
+                                    FileZillaImportStatus::Importable => {
+                                        (design::banner::SUCCESS.bg, design::banner::SUCCESS.fg)
+                                    }
+                                    FileZillaImportStatus::PasswordEncrypted
+                                    | FileZillaImportStatus::PasswordRequired => {
+                                        (design::banner::WARNING.bg, design::banner::WARNING.fg)
+                                    }
+                                    FileZillaImportStatus::UnsupportedProtocol(_)
+                                    | FileZillaImportStatus::Invalid(_) => {
+                                        (design::banner::DANGER.bg, design::banner::DANGER.fg)
+                                    }
+                                };
+                                let proto = if site.suggested_backend == UploadBackendType::Ftp
+                                    && site.use_ftps
+                                {
+                                    "FTPS"
+                                } else {
+                                    site.suggested_backend.short_label()
+                                };
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(design::radius::MD)
+                                    .bg(if checked {
+                                        design::surface::CARD_SELECTED
+                                    } else {
+                                        design::surface::SUBSURFACE
+                                    })
+                                    .border(design::HAIRLINE)
+                                    .border_color(if checked {
+                                        design::ring::SELECTED
+                                    } else {
+                                        design::ring::SUBTLE
+                                    })
+                                    .opacity(if can { 1.0 } else { 0.55 })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "fz-chk-{sid}"
+                                                )))
+                                                .xsmall()
+                                                .disabled(!can)
+                                                .label(if checked { "✓" } else { "○" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.filezilla_selected_ids.remove(&sid) {
+                                                        this.filezilla_selected_ids.insert(sid);
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme_fg)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{} ({proto})",
+                                                                site.name
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{}@{}  ·  {}",
+                                                                if site.username.is_empty() {
+                                                                    "anonymous"
+                                                                } else {
+                                                                    site.username.as_str()
+                                                                },
+                                                                if site.host.is_empty() {
+                                                                    "(no host)"
+                                                                } else {
+                                                                    site.host.as_str()
+                                                                },
+                                                                site.remote_path
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(design::radius::PILL)
+                                            .bg(badge_bg)
+                                            .text_xs()
+                                            .text_color(badge_fg)
+                                            .child(site.status.badge_label()),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3()
+                            .border_t(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("fz-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filezilla_review_sites = None;
+                                        this.filezilla_selected_ids.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("fz-commit")
+                                    .primary()
+                                    .small()
+                                    .disabled(selected_count == 0)
+                                    .label(format!("Import {selected_count} Profile(s)"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_filezilla_import(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for UploadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_input_sync {
             self.pending_input_sync = false;
-            self.syncing_inputs = true;
-            let remote = self.config.remote_name.clone();
-            let path = self.config.remote_path.clone();
-            self.remote_input
-                .update(cx, |i, cx| i.set_value(remote, window, cx));
-            self.path_input
-                .update(cx, |i, cx| i.set_value(path, window, cx));
-            self.syncing_inputs = false;
+            self.sync_profile_inputs(window, cx);
         }
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
@@ -491,10 +1096,13 @@ impl Render for UploadView {
         let rclone_ok = self.binaries.rclone.is_some();
         let dest_preview = self
             .config
-            .destination_spec()
+            .effective_destination_preview()
             .unwrap_or_else(|| "Not configured".to_string());
+        let active_profile = self.config.active_profile().cloned();
+        let config_hint = self.config.configuration_hint();
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -598,75 +1206,578 @@ impl Render for UploadView {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .when(!self.detected_remotes.is_empty(), |el| {
+                            // Upload Profiles switcher & quick add
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w(px(100.0))
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Upload Profile:"),
+                                            )
+                                            .child({
+                                                let legacy_active =
+                                                    self.config.active_profile_id.is_none();
+                                                let b = Button::new("up-prof-legacy")
+                                                    .xsmall()
+                                                    .label("rclone.conf");
+                                                let b = if legacy_active {
+                                                    b.primary()
+                                                } else {
+                                                    b.ghost()
+                                                };
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.config.active_profile_id = None;
+                                                    this.pending_input_sync = true;
+                                                    cx.emit(UploadEvent::ConfigChanged(
+                                                        this.config.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .children(self.config.profiles.iter().map(|prof| {
+                                                let pid = prof.id;
+                                                let active =
+                                                    self.config.active_profile_id == Some(pid);
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "up-prof-{pid}"
+                                                )))
+                                                .xsmall()
+                                                .label(prof.display_label());
+                                                let b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.active_profile_id = Some(pid);
+                                                    this.pending_input_sync = true;
+                                                    cx.emit(UploadEvent::ConfigChanged(
+                                                        this.config.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(UploadBackendType::ALL.iter().copied().map(
+                                                |backend| {
+                                                    Button::new(SharedString::from(format!(
+                                                        "up-add-{backend:?}"
+                                                    )))
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(format!("+ {}", backend.short_label()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.add_profile(backend, cx);
+                                                    }))
+                                                },
+                                            ))
+                                            .when(active_profile.is_some(), |el| {
+                                                el.child(
+                                                    Button::new("up-del-prof")
+                                                        .danger()
+                                                        .xsmall()
+                                                        .label("Delete")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.delete_active_profile(cx);
+                                                        })),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            // Active Profile Editor (FTP / SFTP / SMB / S3 / rclone)
+                            .when_some(active_profile.clone(), |el, prof| {
+                                let backend = prof.backend;
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .p_3()
+                                        .rounded(design::radius::MD)
+                                        .bg(design::surface::SUBSURFACE)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::SUBTLE)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .w(px(92.0))
+                                                        .text_xs()
+                                                        .text_color(theme_muted)
+                                                        .child("Name & Type:"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(190.0))
+                                                        .child(Input::new(&self.profile_name_input).small()),
+                                                )
+                                                .children(UploadBackendType::ALL.iter().copied().map(
+                                                    |btype| {
+                                                        let active = backend == btype;
+                                                        let b = Button::new(SharedString::from(
+                                                            format!("up-btype-{btype:?}"),
+                                                        ))
+                                                        .xsmall()
+                                                        .label(btype.short_label());
+                                                        let b = if active {
+                                                            b.primary()
+                                                        } else {
+                                                            b.ghost()
+                                                        };
+                                                        b.on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(p) =
+                                                                    this.config.active_profile_mut()
+                                                                {
+                                                                    p.backend = btype;
+                                                                    p.port = btype.default_port();
+                                                                    this.pending_input_sync = true;
+                                                                    cx.emit(
+                                                                        UploadEvent::ConfigChanged(
+                                                                            this.config.clone(),
+                                                                        ),
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                    },
+                                                )),
+                                        )
+                                        .when(backend == UploadBackendType::RcloneRemote, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(92.0))
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Remote & Path:"),
+                                                    )
+                                                    .child(
+                                                        div().w(px(190.0)).child(
+                                                            Input::new(&self.profile_extra3_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(div().text_xs().text_color(theme_muted).child(":"))
+                                                    .child(
+                                                        div().flex_1().child(
+                                                            Input::new(&self.profile_path_input)
+                                                                .small(),
+                                                        ),
+                                                    ),
+                                            )
+                                        })
+                                        .when(
+                                            matches!(
+                                                backend,
+                                                UploadBackendType::Ftp
+                                                    | UploadBackendType::Sftp
+                                                    | UploadBackendType::Smb
+                                            ),
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(92.0))
+                                                                .text_xs()
+                                                                .text_color(theme_muted)
+                                                                .child("Server & Port:"),
+                                                        )
+                                                        .child(
+                                                            div().flex_1().child(
+                                                                Input::new(&self.profile_server_input)
+                                                                    .small(),
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div().w(px(74.0)).child(
+                                                                Input::new(&self.profile_port_input)
+                                                                    .small(),
+                                                            ),
+                                                        )
+                                                        .when(backend == UploadBackendType::Ftp, |el| {
+                                                            let ftps = prof.use_ftps;
+                                                            let b = Button::new("up-prof-ftps")
+                                                                .xsmall()
+                                                                .label(if ftps {
+                                                                    "FTPS (TLS): On"
+                                                                } else {
+                                                                    "FTPS (TLS): Off"
+                                                                });
+                                                            let b = if ftps {
+                                                                b.primary()
+                                                            } else {
+                                                                b.ghost()
+                                                            };
+                                                            el.child(b.on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    if let Some(p) = this
+                                                                        .config
+                                                                        .active_profile_mut()
+                                                                    {
+                                                                        p.use_ftps = !p.use_ftps;
+                                                                        cx.emit(
+                                                                            UploadEvent::ConfigChanged(
+                                                                                this.config.clone(),
+                                                                            ),
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(92.0))
+                                                                .text_xs()
+                                                                .text_color(theme_muted)
+                                                                .child("Credentials:"),
+                                                        )
+                                                        .child(
+                                                            div().flex_1().child(
+                                                                Input::new(&self.profile_user_input)
+                                                                    .small(),
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div().flex_1().child(
+                                                                Input::new(&self.profile_pass_input)
+                                                                    .small(),
+                                                            ),
+                                                        ),
+                                                )
+                                                .when(backend == UploadBackendType::Sftp, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(92.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme_muted)
+                                                                    .child("SSH Key File:"),
+                                                            )
+                                                            .child(
+                                                                div().flex_1().child(
+                                                                    Input::new(
+                                                                        &self.profile_extra1_input,
+                                                                    )
+                                                                    .small(),
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                Button::new("up-pick-ssh-key")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label("Browse…")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.pick_sftp_key_file(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(backend == UploadBackendType::Smb, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(92.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme_muted)
+                                                                    .child("Share & Domain:"),
+                                                            )
+                                                            .child(
+                                                                div().flex_1().child(
+                                                                    Input::new(
+                                                                        &self.profile_extra1_input,
+                                                                    )
+                                                                    .small(),
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div().w(px(160.0)).child(
+                                                                    Input::new(
+                                                                        &self.profile_extra2_input,
+                                                                    )
+                                                                    .small(),
+                                                                ),
+                                                            ),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(92.0))
+                                                                .text_xs()
+                                                                .text_color(theme_muted)
+                                                                .child("Remote Path:"),
+                                                        )
+                                                        .child(
+                                                            div().flex_1().child(
+                                                                Input::new(&self.profile_path_input)
+                                                                    .small(),
+                                                            ),
+                                                        ),
+                                                )
+                                            },
+                                        )
+                                        .when(backend == UploadBackendType::S3, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(92.0))
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Bucket & Path:"),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().child(
+                                                            Input::new(&self.profile_server_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().child(
+                                                            Input::new(&self.profile_path_input)
+                                                                .small(),
+                                                        ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(92.0))
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Access & Secret:"),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().child(
+                                                            Input::new(&self.profile_user_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().child(
+                                                            Input::new(&self.profile_pass_input)
+                                                                .small(),
+                                                        ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(92.0))
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Endpoint/Region:"),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().child(
+                                                            Input::new(&self.profile_extra1_input)
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div().w(px(140.0)).child(
+                                                            Input::new(&self.profile_extra2_input)
+                                                                .small(),
+                                                        ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .w(px(92.0))
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("AWS Regions:"),
+                                                    )
+                                                    .children(AWS_S3_REGIONS.iter().map(|reg| {
+                                                        let reg_s = (*reg).to_string();
+                                                        let active = prof.s3_region.as_deref()
+                                                            == Some(*reg);
+                                                        let b = Button::new(SharedString::from(
+                                                            format!("up-s3-reg-{reg}"),
+                                                        ))
+                                                        .xsmall()
+                                                        .label(*reg);
+                                                        let b = if active {
+                                                            b.primary()
+                                                        } else {
+                                                            b.ghost()
+                                                        };
+                                                        b.on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(p) =
+                                                                    this.config.active_profile_mut()
+                                                                {
+                                                                    p.s3_region =
+                                                                        Some(reg_s.clone());
+                                                                    this.pending_input_sync = true;
+                                                                    cx.emit(
+                                                                        UploadEvent::ConfigChanged(
+                                                                            this.config.clone(),
+                                                                        ),
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                    })),
+                                            )
+                                        })
+                                        .when_some(config_hint.clone(), |el, hint| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(design::banner::WARNING.fg)
+                                                    .child(hint),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(
+                                active_profile.is_none() && !self.detected_remotes.is_empty(),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w(px(100.0))
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Detected Remotes:"),
+                                            )
+                                            .children(self.detected_remotes.iter().map(|r| {
+                                                let r_name = r.clone();
+                                                let active = self.config.remote_name == r_name;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "rc-rem-{r_name}"
+                                                )))
+                                                .xsmall()
+                                                .label(r_name.clone());
+                                                let btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.config.remote_name = r_name.clone();
+                                                        this.syncing_inputs = true;
+                                                        this.remote_input.update(cx, |inp, cx| {
+                                                            inp.set_value(
+                                                                r_name.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        this.syncing_inputs = false;
+                                                        cx.emit(UploadEvent::ConfigChanged(
+                                                            this.config.clone(),
+                                                        ));
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })),
+                                    )
+                                },
+                            )
+                            .when(active_profile.is_none(), |el| {
                                 el.child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .flex_wrap()
-                                        .gap_1()
+                                        .gap_3()
                                         .child(
                                             div()
                                                 .w(px(100.0))
                                                 .text_xs()
                                                 .text_color(theme_muted)
-                                                .child("Detected Remotes:"),
+                                                .child("Remote & Path:"),
                                         )
-                                        .children(self.detected_remotes.iter().map(|r| {
-                                            let r_name = r.clone();
-                                            let active = self.config.remote_name == r_name;
-                                            let btn = Button::new(SharedString::from(format!(
-                                                "rc-rem-{r_name}"
-                                            )))
-                                            .xsmall()
-                                            .label(r_name.clone());
-                                            let btn =
-                                                if active { btn.primary() } else { btn.ghost() };
-                                            btn.on_click(cx.listener(
-                                                move |this, _, window, cx| {
-                                                    this.config.remote_name = r_name.clone();
-                                                    this.syncing_inputs = true;
-                                                    this.remote_input.update(cx, |inp, cx| {
-                                                        inp.set_value(
-                                                            r_name.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                    this.syncing_inputs = false;
-                                                    cx.emit(UploadEvent::ConfigChanged(
-                                                        this.config.clone(),
-                                                    ));
-                                                    cx.notify();
-                                                },
-                                            ))
-                                        })),
+                                        .child(
+                                            div()
+                                                .w(px(200.0))
+                                                .child(Input::new(&self.remote_input).small()),
+                                        )
+                                        .child(div().text_sm().text_color(theme_muted).child(":"))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.path_input).small()),
+                                        ),
                                 )
                             })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .w(px(100.0))
-                                            .text_xs()
-                                            .text_color(theme_muted)
-                                            .child("Remote & Path:"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(200.0))
-                                            .child(Input::new(&self.remote_input).small()),
-                                    )
-                                    .child(div().text_sm().text_color(theme_muted).child(":"))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.path_input).small()),
-                                    ),
-                            )
                             // Bandwidth & flags
                             .child(
                                 div()
@@ -756,6 +1867,49 @@ impl Render for UploadView {
                                             ));
                                             cx.notify();
                                         }))
+                                    })
+                                    .child({
+                                        let retries = self.config.retry_count.min(5);
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child(format!("Retries: {retries}")),
+                                            )
+                                            .child(
+                                                Button::new("rc-retry-dec")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(retries == 0)
+                                                    .label("−")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.config.retry_count =
+                                                            this.config.retry_count.saturating_sub(1);
+                                                        cx.emit(UploadEvent::ConfigChanged(
+                                                            this.config.clone(),
+                                                        ));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("rc-retry-inc")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(retries >= 5)
+                                                    .label("+")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.config.retry_count =
+                                                            (this.config.retry_count + 1).min(5);
+                                                        cx.emit(UploadEvent::ConfigChanged(
+                                                            this.config.clone(),
+                                                        ));
+                                                        cx.notify();
+                                                    })),
+                                            )
                                     })
                                     .child({
                                         let sc = self.config.upload_sidecars;
@@ -859,7 +2013,6 @@ impl Render for UploadView {
                                         Button::new("rc-import-fz")
                                             .outline()
                                             .small()
-                                            .disabled(!rclone_ok)
                                             .label("Import FileZilla XML…")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.import_filezilla_xml(cx);
@@ -1107,5 +2260,8 @@ impl Render for UploadView {
                             })),
                     ),
             )
+            .when_some(self.filezilla_review_sites.clone(), |el, sites| {
+                el.child(self.render_filezilla_import_modal(&sites, cx))
+            })
     }
 }

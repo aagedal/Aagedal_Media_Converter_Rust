@@ -195,7 +195,7 @@ pub fn measure_video_quality(
 }
 
 /// Explicit per-metric selection for quality measurement (mirrors Swift `AnalyticsSettingsSnapshot`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityMetricsSelection {
     pub psnr: bool,
     pub xpsnr: bool,
@@ -203,6 +203,11 @@ pub struct QualityMetricsSelection {
     pub vmaf: bool,
     pub ssimulacra2: bool,
     pub ssimulacra2_max_frames: usize,
+    /// When `true`, scales distorted to reference resolution (compare at source res);
+    /// when `false`, scales reference to distorted resolution (compare at encoded res).
+    pub compare_at_source_res: bool,
+    /// Optional libvmaf model version string (e.g. `"vmaf_v0.6.1"`, `"vmaf_4k_v0.6.1"`).
+    pub vmaf_model: Option<String>,
 }
 
 impl Default for QualityMetricsSelection {
@@ -214,6 +219,8 @@ impl Default for QualityMetricsSelection {
             vmaf: false,
             ssimulacra2: false,
             ssimulacra2_max_frames: 30,
+            compare_at_source_res: true,
+            vmaf_model: None,
         }
     }
 }
@@ -229,6 +236,8 @@ impl QualityMetricsSelection {
             vmaf: has("vmaf"),
             ssimulacra2: has("ssimulacra2"),
             ssimulacra2_max_frames: ssimulacra2_max_frames.clamp(1, 120),
+            compare_at_source_res: true,
+            vmaf_model: None,
         };
         if !sel.psnr && !sel.xpsnr && !sel.ssim && !sel.vmaf && !sel.ssimulacra2 {
             Self::default()
@@ -263,6 +272,7 @@ pub fn measure_video_quality_extended(
             vmaf: include_vmaf,
             ssimulacra2: include_ssimulacra2,
             ssimulacra2_max_frames,
+            ..Default::default()
         },
         cancel,
     )
@@ -281,18 +291,27 @@ pub fn measure_video_quality_with_selection(
     let use_vmaf = selection.vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf");
     let use_xpsnr = selection.xpsnr && ffmpeg_supports_filter(ffmpeg_path, "xpsnr");
 
-    let mut branches: Vec<&str> = Vec::new();
+    let mut branches: Vec<String> = Vec::new();
     if selection.ssim {
-        branches.push("ssim");
+        branches.push("ssim".to_string());
     }
     if selection.psnr {
-        branches.push("psnr");
+        branches.push("psnr".to_string());
     }
     if use_xpsnr {
-        branches.push("xpsnr");
+        branches.push("xpsnr".to_string());
     }
     if use_vmaf {
-        branches.push("libvmaf");
+        let model_opt = selection
+            .vmaf_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "auto" && *m != "default");
+        if let Some(m) = model_opt {
+            branches.push(format!("libvmaf=model=version={m}"));
+        } else {
+            branches.push("libvmaf".to_string());
+        }
     }
 
     let mut metrics = VideoQualityMetrics {
@@ -309,13 +328,26 @@ pub fn measure_video_quality_with_selection(
 
     if !branches.is_empty() {
         let count = branches.len();
+        let (scale_stage, d_in, r_in) = if selection.compare_at_source_res {
+            (
+                "[dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s]",
+                "[dist_s]",
+                "[ref_raw]",
+            )
+        } else {
+            (
+                "[ref_raw][dist_raw]scale=rw:rh:flags=bicubic[ref_s]",
+                "[dist_raw]",
+                "[ref_s]",
+            )
+        };
         let graph = if count == 1 {
-            let f = branches[0];
+            let f = &branches[0];
             format!(
                 "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
                  [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-                 [dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s];\
-                 [dist_s][ref_raw]{f}"
+                 {scale_stage};\
+                 {d_in}{r_in}{f}"
             )
         } else {
             let d_outs: String = (1..=count).map(|i| format!("[d{i}]")).collect();
@@ -329,9 +361,9 @@ pub fn measure_video_quality_with_selection(
             format!(
                 "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist_raw];\
                  [1:v]settb=AVTB,setpts=PTS-STARTPTS[ref_raw];\
-                 [dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s];\
-                 [dist_s]split={count}{d_outs};\
-                 [ref_raw]split={count}{r_outs};\
+                 {scale_stage};\
+                 {d_in}split={count}{d_outs};\
+                 {r_in}split={count}{r_outs};\
                  {filters}"
             )
         };
@@ -582,11 +614,22 @@ pub fn analyze_bitrate(
     bucket_secs: f64,
     cancel: CancelFlag,
 ) -> Result<BitrateAnalysisReport, AnalyticsError> {
+    analyze_bitrate_stream(ffprobe_path, input, "v:0", bucket_secs, cancel)
+}
+
+/// Runs packet-level bitrate analysis for an arbitrary ffprobe stream selector (e.g. `"v:0"` or `"a:0"`).
+pub fn analyze_bitrate_stream(
+    ffprobe_path: &Path,
+    input: &Path,
+    stream_selector: &str,
+    bucket_secs: f64,
+    cancel: CancelFlag,
+) -> Result<BitrateAnalysisReport, AnalyticsError> {
     let args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
         "-select_streams".into(),
-        "v:0".into(),
+        stream_selector.into(),
         "-show_packets".into(),
         "-show_entries".into(),
         "packet=pts_time,dts_time,size,flags".into(),
@@ -660,11 +703,37 @@ pub fn detect_video_events(
     scene_threshold: f64,
     cancel: CancelFlag,
 ) -> Result<VideoEventReport, AnalyticsError> {
+    detect_video_events_with_options(
+        ffmpeg_path,
+        input,
+        black_min_duration,
+        0.98,
+        0.10,
+        freeze_min_duration,
+        scene_threshold,
+        cancel,
+    )
+}
+
+/// Detects black frames (with configurable `pic_th` and `pix_th`), freeze frames, and scene cuts.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_video_events_with_options(
+    ffmpeg_path: &Path,
+    input: &Path,
+    black_min_duration: f64,
+    picture_black_ratio: f64,
+    pixel_threshold: f64,
+    freeze_min_duration: f64,
+    scene_threshold: f64,
+    cancel: CancelFlag,
+) -> Result<VideoEventReport, AnalyticsError> {
     let b_dur = black_min_duration.clamp(0.05, 60.0);
+    let pic_th = picture_black_ratio.clamp(0.50, 1.0);
+    let pix_th = pixel_threshold.clamp(0.01, 0.50);
     let f_dur = freeze_min_duration.clamp(0.1, 60.0);
     let sc_thresh = scene_threshold.clamp(1.0, 100.0);
     let vf = format!(
-        "blackdetect=d={b_dur:.2}:pix_th=0.10,freezedetect=n=-60dB:d={f_dur:.2},scdet=t={sc_thresh:.1}"
+        "blackdetect=d={b_dur:.2}:pic_th={pic_th:.2}:pix_th={pix_th:.2},freezedetect=n=-60dB:d={f_dur:.2},scdet=t={sc_thresh:.1}"
     );
     let args: Vec<String> = vec![
         "-hide_banner".into(),

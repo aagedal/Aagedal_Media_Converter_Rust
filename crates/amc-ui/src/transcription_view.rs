@@ -2,8 +2,9 @@ use crate::design;
 use amc_core::{
     BitmapSubtitleTrack, QueueItemId, SpeakerSegment, SubtitleCueBuilder, SubtitleOcrConfig,
     SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript, TranscriptSegment, TrimPlan,
-    WhisperConfig, WhisperModel, assign_speaker_segments_to_words, format_duration, format_txt,
-    format_vtt, parse_diarization_auto, words_from_segments,
+    WHISPER_LANGUAGES, WhisperConfig, WhisperModel, assign_speaker_segments_to_words,
+    format_duration, format_txt, format_vtt, is_non_text_tesseract_model, parse_diarization_auto,
+    tesseract_language_display_name, words_from_segments,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError,
@@ -12,6 +13,7 @@ use amc_media::{
     resolve_silero_vad_model, run_bitmap_subtitle_ocr, run_transcription,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -42,19 +44,11 @@ pub enum TranscriptionEvent {
     Close,
 }
 
-const LANGUAGES: &[(&str, &str)] = &[
-    ("auto", "Auto"),
-    ("en", "English"),
-    ("nb", "Norwegian"),
-    ("de", "German"),
-    ("fr", "French"),
-    ("es", "Spanish"),
-    ("ja", "Japanese"),
-];
-
 const OCR_LANGUAGES: &[(&str, &str)] = &[
     ("eng", "English"),
     ("nor", "Norwegian"),
+    ("swe", "Swedish"),
+    ("dan", "Danish"),
     ("deu", "German"),
     ("fra", "French"),
     ("spa", "Spanish"),
@@ -76,6 +70,10 @@ pub struct TranscriptionView {
     selected_item_id: Option<QueueItemId>,
     custom_file_path: Option<PathBuf>,
     config: WhisperConfig,
+    vocab_input: Entity<InputState>,
+    syncing_vocab_input: bool,
+    pending_vocab_sync: bool,
+    show_all_languages: bool,
     ocr_language: String,
     installed_ocr_langs: Vec<String>,
     bitmap_tracks: Vec<BitmapSubtitleTrack>,
@@ -96,6 +94,7 @@ pub struct TranscriptionView {
     last_srt_path: Option<PathBuf>,
     last_output_path: Option<PathBuf>,
     notice: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Drop for TranscriptionView {
@@ -113,8 +112,23 @@ impl TranscriptionView {
         binaries: MediaBinaries,
         output_dir: PathBuf,
         config: WhisperConfig,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_vocab = config.vocabulary.clone();
+        let vocab_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Comma-separated names, brands, or jargon (Whisper --prompt)…");
+            st.set_value(initial_vocab, window, cx);
+            st
+        });
+        let sub_vocab = cx.subscribe_in(&vocab_input, window, |this, state, ev, _, cx| {
+            if !this.syncing_vocab_input && matches!(ev, InputEvent::Change) {
+                this.config.vocabulary = state.read(cx).value().to_string();
+                cx.emit(TranscriptionEvent::ConfigChanged(this.config.clone()));
+                cx.notify();
+            }
+        });
         let cached_model_path = find_local_whisper_model(&config);
         let cached_vad_path = resolve_silero_vad_model(config.vad_model_path.as_deref());
         let cached_w2v_dir = find_local_wav2vec2_model(config.wav2vec2_model_dir.as_deref());
@@ -148,6 +162,10 @@ impl TranscriptionView {
             selected_item_id: None,
             custom_file_path: None,
             config,
+            vocab_input,
+            syncing_vocab_input: false,
+            pending_vocab_sync: false,
+            show_all_languages: false,
             ocr_language: "eng".to_string(),
             installed_ocr_langs: Vec::new(),
             bitmap_tracks: Vec::new(),
@@ -167,6 +185,7 @@ impl TranscriptionView {
             last_srt_path: None,
             last_output_path: None,
             notice: None,
+            _subscriptions: vec![sub_vocab],
         }
     }
 
@@ -567,15 +586,12 @@ impl TranscriptionView {
             .detach();
         }
         self.output_dir = output_dir;
-        // Preserve active session selections (audio track, broadcast cue style, line width)
-        // when global settings change.
+        if self.config.vocabulary != config.vocabulary {
+            self.pending_vocab_sync = true;
+        }
         let prev_track = self.config.audio_stream_index;
-        let prev_speaker_style = self.config.speaker_style;
-        let prev_max_line = self.config.max_line_length;
         self.config = config;
         self.config.audio_stream_index = prev_track;
-        self.config.speaker_style = prev_speaker_style;
-        self.config.max_line_length = prev_max_line;
         self.refresh_model_cache();
         self.scan_bitmap_tracks(cx);
         cx.notify();
@@ -996,7 +1012,15 @@ impl TranscriptionView {
 }
 
 impl Render for TranscriptionView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_vocab_sync {
+            self.pending_vocab_sync = false;
+            self.syncing_vocab_input = true;
+            let v = self.config.vocabulary.clone();
+            self.vocab_input
+                .update(cx, |inp, cx| inp.set_value(v, window, cx));
+            self.syncing_vocab_input = false;
+        }
         let theme_fg = cx.theme().foreground;
         let theme_muted = cx.theme().muted_foreground;
 
@@ -1261,14 +1285,17 @@ impl Render for TranscriptionView {
                                                 .map(|(c, l)| ((*c).to_string(), (*l).to_string()))
                                                 .collect();
                                             for installed in &self.installed_ocr_langs {
+                                                if is_non_text_tesseract_model(installed) {
+                                                    continue;
+                                                }
                                                 if !langs.iter().any(|(c, _)| c == installed) {
                                                     langs.push((
                                                         installed.clone(),
-                                                        installed.to_uppercase(),
+                                                        tesseract_language_display_name(installed),
                                                     ));
                                                 }
                                             }
-                                            langs.into_iter().take(14).map(|(code, label)| {
+                                            langs.into_iter().take(18).map(|(code, label)| {
                                                 let active = self.ocr_language == code;
                                                 let installed = self.installed_ocr_langs.is_empty()
                                                     || self.installed_ocr_langs.iter().any(|l| l == &code);
@@ -1537,10 +1564,13 @@ impl Render for TranscriptionView {
                                                 rgb(0xfcd34d)
                                             })
                                             .truncate()
-                                            .child(model_label),
+                                            .child(format!(
+                                                "{model_label}  ·  {}",
+                                                self.config.model.size_and_ram_label()
+                                            )),
                                     ),
                             )
-                            // Language pills
+                            // Language pills (all 30 SwiftUI languages with compact/expanded toggle)
                             .child(
                                 div()
                                     .flex()
@@ -1554,22 +1584,51 @@ impl Render for TranscriptionView {
                                             .text_color(theme_muted)
                                             .child("Language:"),
                                     )
-                                    .children(LANGUAGES.iter().copied().map(|(code, lbl)| {
-                                        let active = self.config.language == code;
-                                        let btn = Button::new(SharedString::from(format!(
-                                            "wl-{code}"
-                                        )))
-                                        .xsmall()
-                                        .label(lbl);
-                                        let btn = if active { btn.primary() } else { btn.ghost() };
-                                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.config.language = code.to_string();
-                                            cx.emit(TranscriptionEvent::ConfigChanged(
-                                                this.config.clone(),
-                                            ));
-                                            cx.notify();
-                                        }))
-                                    }))
+                                    .children(
+                                        WHISPER_LANGUAGES
+                                            .iter()
+                                            .copied()
+                                            .enumerate()
+                                            .filter(|(idx, (code, _))| {
+                                                self.show_all_languages
+                                                    || *idx < 10
+                                                    || self.config.language == *code
+                                            })
+                                            .map(|(_, (code, lbl))| {
+                                                let active = self.config.language == code;
+                                                let btn = Button::new(SharedString::from(format!(
+                                                    "wl-{code}"
+                                                )))
+                                                .xsmall()
+                                                .label(lbl);
+                                                let btn = if active {
+                                                    btn.primary()
+                                                } else {
+                                                    btn.ghost()
+                                                };
+                                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.language = code.to_string();
+                                                    cx.emit(TranscriptionEvent::ConfigChanged(
+                                                        this.config.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("wl-more-langs")
+                                            .outline()
+                                            .xsmall()
+                                            .label(if self.show_all_languages {
+                                                "Fewer…"
+                                            } else {
+                                                "All 30 Languages…"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_all_languages = !this.show_all_languages;
+                                                cx.notify();
+                                            })),
+                                    )
                                     .child({
                                         let tr = self.config.translate_to_english;
                                         let btn = Button::new("wl-translate")
@@ -1584,7 +1643,45 @@ impl Render for TranscriptionView {
                                             ));
                                             cx.notify();
                                         }))
+                                    })
+                                    .child({
+                                        let fast = self.config.faster_transcription;
+                                        let btn = Button::new("wl-faster")
+                                            .xsmall()
+                                            .label(if fast {
+                                                "Faster 20s Chunks: On"
+                                            } else {
+                                                "Faster 20s Chunks: Off"
+                                            });
+                                        let btn = if fast { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.faster_transcription =
+                                                !this.config.faster_transcription;
+                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                                this.config.clone(),
+                                            ));
+                                            cx.notify();
+                                        }))
                                     }),
+                            )
+                            // Custom Vocabulary / Initial Prompt row
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(90.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Vocabulary:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.vocab_input).small()),
+                                    ),
                             )
                             // Silero VAD + wav2vec2 Forced Alignment row
                             .child(

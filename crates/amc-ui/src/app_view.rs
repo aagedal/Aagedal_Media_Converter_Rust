@@ -31,8 +31,8 @@ use amc_core::{
     MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, ProResProfile, ProxyCodec,
     ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, ReplacementAudioMode, Rgb,
     SavedQueueItem, ShortcutCommand, ShortcutScope, StreamCopyContainer, SubtitleAttachment,
-    SubtitleBurnPosition,
-    SubtitleMode, TimecodeMode, TrimPlan, TvFramerateMode, TvResolutionLimit, VideoRotation,
+    SubtitleBurnPosition, SubtitleConversionMethod, SubtitleMode, SubtitleOcrConfig, TimecodeMode,
+    TrimPlan, TvFramerateMode, TvResolutionLimit, VideoRotation,
     Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle,
     WhisperConfig, XdcamAudioChannels, XdcamFormat, detect_image_sequence, format_bytes,
     format_duration, is_bitmap_subtitle_codec, is_camera_card_directory,
@@ -47,8 +47,9 @@ use amc_media::{
     is_supported_media_file, measure_video_quality_with_selection, play_completion_sound,
     probe_file, probe_file_native, probe_file_with_bmx, probe_stream_copy_clean_end_cut,
     render_native_waveform_video, rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca,
-    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export,
-    run_imf_package, run_merge_with_bmx, run_transcription, send_desktop_notification,
+    run_av2_conversion, run_bitmap_subtitle_ocr, run_conversion, run_dcp_package,
+    run_image_sequence_export_with_options, run_imf_package, run_merge_with_bmx, run_transcription,
+    send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -65,19 +66,39 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const WORKFLOW_TIPS: &[&str] = &[
-    "Tip: Press Ctrl/Cmd+P to open the Preset Quick-Select overlay.",
+    "Tip: Press Ctrl/Cmd+P to open the Preset Quick-Select overlay (1–9, 0 selects instantly).",
     "Tip: Press Ctrl/Cmd+O to add files, and Ctrl/Cmd+Enter to start or cancel conversion.",
-    "Tip: In Preview, use J / K / L for reverse, pause, and fast-forward scrubbing.",
+    "Tip: Press Ctrl/Cmd+U to open the Quick Download URL overlay (auto-pastes clipboard URLs).",
+    "Tip: Alt+Click Play on the toolbar to pick a one-off output folder and start encoding immediately.",
+    "Tip: Alt+Click Reset to invert the 'Reset Clears Edits' setting for a single reset.",
+    "Tip: In Preview, use J / K / L for reverse, pause, and fast-forward scrubbing (Shift+J / Shift+L for slow shuttle).",
+    "Tip: Start typing any digits, +, -, :, or ; in Preview or Fullscreen to jump straight to a timecode.",
+    "Tip: Use Up / Down arrows in Preview or Fullscreen to step ±10 frames at a time.",
+    "Tip: Press Alt+I or Alt+O in Preview or Fullscreen to clear only Trim In or Trim Out.",
     "Tip: Press [ and ] in Preview to jump between keyframes, or Shift+K to snap trim points for lossless Stream Copy.",
+    "Tip: Press C in Preview to toggle Crop mode, R to reset crop, and Ctrl/Cmd+1–9 for crop aspect ratios.",
     "Tip: Press S in Preview or Fullscreen to save a high-bit-depth still-frame screenshot.",
     "Tip: Toggle VU / FFT in the Preview audio meter to inspect live 24-band frequency spectrum.",
+    "Tip: In Fullscreen Player, press A for Auto-Next and Ctrl/Cmd+L for Loop Queue across your playlist.",
+    "Tip: Hold Alt while dragging the Fullscreen timeline for 10× precision scrubbing.",
     "Tip: Press Ctrl/Cmd+D to toggle the automatic Date Tag on the selected clip's metadata comment.",
+    "Tip: Click a queue card's comment field and press Tab / Shift+Tab to cycle comments across clips.",
+    "Tip: Click 'Tags' on any queue card to open the tabbed Metadata Editor with per-field Write/Preserve controls.",
+    "Tip: Double-click an output filename on a queue or group card to rename it inline.",
+    "Tip: Shift+Click the top-left audio badge on a thumbnail to quick-mute, or click it to open Audio Routing.",
+    "Tip: Right-click any queue card or encoding group for quick actions, track pickers, and diagnostics.",
+    "Tip: Multi-select queue cards with Shift+Click or Ctrl/Cmd+Click to batch-group, mute, tag, or compare metadata.",
+    "Tip: Click Info on a completed queue item to automatically compare Source vs. Encoded metadata side by side.",
     "Tip: Drop a Sony XAVC, Panasonic P2, or cinema camera folder onto the window to open Memory Card Import.",
-    "Tip: Drop a folder of numbered PNG/TIFF/EXR/DPX frames to automatically import it as an Image Sequence.",
+    "Tip: Drop a folder of numbered PNG/TIFF/EXR/DPX/JXL/J2K frames to automatically import it as an Image Sequence.",
     "Tip: Drag finished queue cards directly out into your NLE or file manager.",
     "Tip: In Merge & Timeline, click 'Conform & Merge' to transcode only mismatched clips and keep matching clips lossless.",
+    "Tip: Configure multiple FTP/FTPS, SFTP, SMB, and S3 upload profiles — or import FileZilla sitemanager.xml.",
+    "Tip: Add custom vocabulary terms in Whisper Transcription to improve recognition of names and technical jargon.",
+    "Tip: Use the selective Export modal in Analytics to build custom JSON, Markdown, or HTML SVG reports.",
     "Tip: Customize all Main, Preview, and Fullscreen shortcuts in Settings → Shortcuts (with .amckeys import/export).",
     "Tip: Set up a Watch Folder in Settings → Watch Folder to auto-import and convert incoming media files.",
+    "Tip: Connect Claude Desktop, Claude Code, Codex, or OpenCode via Settings → Agent / MCP.",
     "Tip: Press Ctrl/Cmd+R anytime to cycle to another tip.",
 ];
 
@@ -97,6 +118,33 @@ enum ActivePage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackPickerMode {
+    WhisperAudio,
+    BitmapOcr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataPopoverTab {
+    Comment,
+    Description,
+    Title,
+    Artist,
+}
+
+impl MetadataPopoverTab {
+    const ALL: &'static [Self] = &[Self::Comment, Self::Description, Self::Title, Self::Artist];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Comment => "Comment",
+            Self::Description => "Description",
+            Self::Title => "Title",
+            Self::Artist => "Artist",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveSheet {
     Preview(QueueItemId),
     AudioRouting(QueueItemId),
@@ -105,6 +153,8 @@ enum ActiveSheet {
     ImfMetadata(QueueItemId),
     Timecode(QueueItemId),
     ErrorDetails(QueueItemId),
+    TrackPicker(QueueItemId, TrackPickerMode),
+    MetadataPopover(QueueItemId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +296,10 @@ pub struct ConverterAppView {
     url_overlay_live_from_start: bool,
     url_overlay_clip_enabled: bool,
     url_overlay_auto_enqueue: bool,
+    url_overlay_auto_encode: bool,
+    url_overlay_auto_upload: bool,
+    url_overlay_pasted_from_clipboard: bool,
+    url_overlay_schedule_delay_secs: Option<u64>,
     url_overlay_history_idx: Option<usize>,
     url_overlay_error: Option<String>,
     dcp_draft_kind: DcpContentKind,
@@ -279,6 +333,10 @@ pub struct ConverterAppView {
     meta_album_input: Entity<InputState>,
     meta_copyright_input: Entity<InputState>,
     meta_comment_input: Entity<InputState>,
+    meta_desc_input: Entity<InputState>,
+    meta_popover_tab: MetadataPopoverTab,
+    p2_import_progress: Option<(f32, String)>,
+    p2_import_cancel: Option<CancelFlag>,
     meta_timecode_input: Entity<InputState>,
     metadata_search_input: Entity<InputState>,
     queue_search_input: Entity<InputState>,
@@ -327,6 +385,7 @@ impl ConverterAppView {
         item.auto_analytics = self.settings.post_conversion.auto_analytics_default;
         item.auto_transcribe = self.settings.post_conversion.auto_transcribe_default;
         item.embed_subtitles = self.settings.post_conversion.embed_generated_subtitles;
+        item.auto_upload = self.settings.rclone.upload_default_enabled;
         match self.settings.default_timecode_mode {
             TimecodeMode::PreserveSource => {}
             TimecodeMode::Disable => {
@@ -359,11 +418,15 @@ impl ConverterAppView {
             vad_enabled: self.settings.whisper_vad_enabled,
             vad_model_path: self.settings.silero_vad_model_override.clone(),
             vad_threshold: self.settings.whisper_vad_threshold,
-            vad_min_speech_ms: 100,
-            vad_min_silence_ms: 500,
+            vad_min_speech_ms: self.settings.whisper_vad_min_speech_ms,
+            vad_min_silence_ms: self.settings.whisper_vad_min_silence_ms,
             wav2vec2_enabled: self.settings.wav2vec2_enabled,
             wav2vec2_model_dir: self.settings.wav2vec2_model_dir.clone(),
-            ..Default::default()
+            speaker_style: self.settings.whisper_speaker_style,
+            max_line_length: self.settings.whisper_max_line_length,
+            audio_stream_index: None,
+            vocabulary: self.settings.whisper_vocabulary.clone(),
+            faster_transcription: self.settings.whisper_faster_transcription,
         }
     }
 
@@ -491,6 +554,7 @@ impl ConverterAppView {
             || self.meta_album_input.focus_handle(cx).is_focused(window)
             || self.meta_copyright_input.focus_handle(cx).is_focused(window)
             || self.meta_comment_input.focus_handle(cx).is_focused(window)
+            || self.meta_desc_input.focus_handle(cx).is_focused(window)
             || self.meta_timecode_input.focus_handle(cx).is_focused(window)
             || self.metadata_search_input.focus_handle(cx).is_focused(window)
             || self.queue_search_input.focus_handle(cx).is_focused(window)
@@ -732,6 +796,7 @@ impl ConverterAppView {
         let idx = self.groups.len() + 1;
         let name = format!("Group {idx}");
         let mut grp = EncodingGroup::new(name.clone(), moved);
+        grp.preset = self.settings.default_group_preset;
         grp.concat_enabled = self.settings.default_group_merge;
         grp.sequential_naming_enabled =
             self.settings.default_group_sequential_naming && !grp.concat_enabled;
@@ -902,12 +967,25 @@ impl ConverterAppView {
         let selected_preset = launch_opts
             .preset_override
             .unwrap_or(settings.default_preset);
-        let mpv_preview = cx.new(MpvPreviewView::new);
+        let mpv_preview = cx.new(|cx| {
+            let mut pv = MpvPreviewView::new(cx);
+            pv.set_preferred_timecode_mode(settings.preferred_timecode_display_mode, cx);
+            pv
+        });
         let libmpv_ok = mpv_preview.read(cx).is_available();
         let settings_view = cx.new(|cx| {
             SettingsView::new(settings.clone(), binaries.clone(), libmpv_ok, window, cx)
         });
-        let analytics_view = cx.new(|cx| AnalyticsView::new(binaries.clone(), cx));
+        let analytics_view = cx.new(|cx| {
+            let mut av = AnalyticsView::new(binaries.clone(), cx);
+            av.sync_analytics_settings(
+                settings.analytics_comparison_use_source_res,
+                settings.analytics_vmaf_model.clone(),
+                settings.analytics_ssimulacra2_max_frames,
+                cx,
+            );
+            av
+        });
         let camera_card_view =
             cx.new(|cx| CameraCardImportView::new(binaries.clone(), window, cx));
         let capture_view =
@@ -930,17 +1008,22 @@ impl ConverterAppView {
             vad_enabled: settings.whisper_vad_enabled,
             vad_model_path: settings.silero_vad_model_override.clone(),
             vad_threshold: settings.whisper_vad_threshold,
-            vad_min_speech_ms: 100,
-            vad_min_silence_ms: 500,
+            vad_min_speech_ms: settings.whisper_vad_min_speech_ms,
+            vad_min_silence_ms: settings.whisper_vad_min_silence_ms,
             wav2vec2_enabled: settings.wav2vec2_enabled,
             wav2vec2_model_dir: settings.wav2vec2_model_dir.clone(),
-            ..Default::default()
+            speaker_style: settings.whisper_speaker_style,
+            max_line_length: settings.whisper_max_line_length,
+            audio_stream_index: None,
+            vocabulary: settings.whisper_vocabulary.clone(),
+            faster_transcription: settings.whisper_faster_transcription,
         };
         let transcription_view = cx.new(|cx| {
             let mut tv = TranscriptionView::new(
                 binaries.clone(),
                 settings.output_dir.clone(),
                 whisper_cfg,
+                window,
                 cx,
             );
             tv.set_ocr_language(settings.ocr_language.clone(), cx);
@@ -961,6 +1044,14 @@ impl ConverterAppView {
             );
             dv.set_prefer_ytdlp_rs(settings.prefer_ytdlp_rs, cx);
             dv.set_allow_private_network(settings.ytdlp_allow_private_network, cx);
+            dv.set_extended_options(
+                settings.ytdlp_filename_restriction,
+                settings.ytdlp_cookie_profile.clone(),
+                settings.ytdlp_auto_encode,
+                settings.ytdlp_auto_upload,
+                settings.ytdlp_keep_awake_while_waiting,
+                cx,
+            );
             dv
         });
         let encode_history = EncodeHistoryStore::load();
@@ -982,7 +1073,9 @@ impl ConverterAppView {
         let meta_copyright_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Copyright…"));
         let meta_comment_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Comment / Description…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Comment…"));
+        let meta_desc_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Description…"));
         let meta_timecode_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("01:00:00:00"));
         let metadata_search_input = cx.new(|cx| {
@@ -1597,6 +1690,10 @@ impl ConverterAppView {
                     this.settings.whisper_vad_enabled = cfg.vad_enabled;
                     this.settings.silero_vad_model_override = cfg.vad_model_path.clone();
                     this.settings.whisper_vad_threshold = cfg.vad_threshold;
+                    this.settings.whisper_speaker_style = cfg.speaker_style;
+                    this.settings.whisper_max_line_length = cfg.max_line_length;
+                    this.settings.whisper_vocabulary = cfg.vocabulary.clone();
+                    this.settings.whisper_faster_transcription = cfg.faster_transcription;
                     this.settings.wav2vec2_enabled = cfg.wav2vec2_enabled;
                     this.settings.wav2vec2_model_dir = cfg.wav2vec2_model_dir.clone();
                     this.save_settings_safely();
@@ -1662,9 +1759,12 @@ impl ConverterAppView {
                     path,
                     url,
                     auto_enqueue,
+                    auto_encode,
+                    auto_upload,
                 } => {
                     if *auto_enqueue {
                         this.enqueue_paths(vec![path.clone()], cx);
+                        let mut queued_id = None;
                         if let Some(item) = this
                             .items
                             .iter_mut()
@@ -1672,6 +1772,10 @@ impl ConverterAppView {
                             .find(|i| i.source_path == *path)
                         {
                             item.source_url = Some(url.clone());
+                            if *auto_upload {
+                                item.auto_upload = true;
+                            }
+                            queued_id = Some(item.id);
                         }
                         this.persist_last_session();
                         this.status_notice = Some(format!(
@@ -1680,6 +1784,12 @@ impl ConverterAppView {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("media file")
                         ));
+                        if *auto_encode
+                            && let Some(id) = queued_id
+                            && !this.is_converting
+                        {
+                            this.start_single_item_conversion(id, cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -1795,8 +1905,22 @@ impl ConverterAppView {
                     return;
                 }
                 let val = state.read(cx).value().trim().to_string();
+                let opt = if val.is_empty() { None } else { Some(val.clone()) };
+                if let Some(id) = this.selected_item_id
+                    && let Some(item) = this.find_item_mut(id)
+                {
+                    item.comment = opt.clone();
+                }
+                this.update_selected_metadata_edits(|e| e.comment = opt, cx);
+            });
+        let meta_desc_sub =
+            cx.subscribe_in(&meta_desc_input, window, |this, state, event, _, cx| {
+                if this.syncing_output_input || !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let val = state.read(cx).value().trim().to_string();
                 this.update_selected_metadata_edits(
-                    |e| e.comment = if val.is_empty() { None } else { Some(val) },
+                    |e| e.description = if val.is_empty() { None } else { Some(val) },
                     cx,
                 );
             });
@@ -1941,6 +2065,10 @@ impl ConverterAppView {
             url_overlay_live_from_start: false,
             url_overlay_clip_enabled: false,
             url_overlay_auto_enqueue: init_url_auto_enqueue,
+            url_overlay_auto_encode: false,
+            url_overlay_auto_upload: false,
+            url_overlay_pasted_from_clipboard: false,
+            url_overlay_schedule_delay_secs: None,
             url_overlay_history_idx: None,
             url_overlay_error: None,
             dcp_draft_kind: init_dcp_kind,
@@ -1974,6 +2102,10 @@ impl ConverterAppView {
             meta_album_input,
             meta_copyright_input,
             meta_comment_input,
+            meta_desc_input,
+            meta_popover_tab: MetadataPopoverTab::Comment,
+            p2_import_progress: None,
+            p2_import_cancel: None,
             meta_timecode_input,
             metadata_search_input,
             queue_search_input,
@@ -2007,6 +2139,7 @@ impl ConverterAppView {
                 meta_album_sub,
                 meta_copyright_sub,
                 meta_comment_sub,
+                meta_desc_sub,
                 meta_tc_sub,
                 meta_search_sub,
                 queue_search_sub,
@@ -2255,11 +2388,17 @@ impl ConverterAppView {
         let cookie_src = self.settings.ytdlp_cookie_source;
         let prefer_rs = self.settings.prefer_ytdlp_rs;
         let allow_priv = self.settings.ytdlp_allow_private_network;
+        let fn_restrict = self.settings.ytdlp_filename_restriction;
+        let cookie_prof = self.settings.ytdlp_cookie_profile.clone();
+        let auto_enc = self.settings.ytdlp_auto_encode;
+        let auto_up = self.settings.ytdlp_auto_upload;
+        let keep_awake = self.settings.ytdlp_keep_awake_while_waiting;
         let ocr_lang = self.settings.ocr_language.clone();
         self.download_view.update(cx, |dv, cx| {
             dv.sync_config(bins.clone(), dl_dir, q, cookie_src, auto, cx);
             dv.set_prefer_ytdlp_rs(prefer_rs, cx);
             dv.set_allow_private_network(allow_priv, cx);
+            dv.set_extended_options(fn_restrict, cookie_prof, auto_enc, auto_up, keep_awake, cx);
         });
         let analytics_items: Vec<AnalyticsItemOption> = self
             .items
@@ -2279,8 +2418,12 @@ impl ConverterAppView {
                     .map(|f| f.as_f64()),
             })
             .collect();
+        let an_src_res = self.settings.analytics_comparison_use_source_res;
+        let an_vmaf = self.settings.analytics_vmaf_model.clone();
+        let an_ssim2_max = self.settings.analytics_ssimulacra2_max_frames;
         self.analytics_view.update(cx, |av, cx| {
             av.sync_from_app(bins.clone(), analytics_items, None, cx);
+            av.sync_analytics_settings(an_src_res, an_vmaf, an_ssim2_max, cx);
         });
         self.merge_view.update(cx, |mv, cx| {
             mv.sync_config(bins.clone(), out_dir.clone(), preset_opts, cx);
@@ -2294,6 +2437,10 @@ impl ConverterAppView {
         });
         self.upload_view.update(cx, |uv, cx| {
             uv.sync_config(bins.clone(), rclone_cfg, cx);
+        });
+        let tc_pref = self.settings.preferred_timecode_display_mode;
+        self.mpv_preview.update(cx, |pv, cx| {
+            pv.set_preferred_timecode_mode(tc_pref, cx);
         });
         self.transcription_view.update(cx, |tv, cx| {
             tv.sync_settings(bins, out_dir, whisper_cfg, cx);
@@ -2512,14 +2659,15 @@ impl ConverterAppView {
 
     /// Runs automatic post-conversion Whisper transcription on `output_path` and optionally
     /// embeds the generated SRT into `output_path` atomically (`mov_text`/`subrip`).
-    /// When `defer_upload` is true, queues `output_path` for rclone upload only AFTER subtitle
-    /// embedding finishes, eliminating file-overwrite races.
+    /// When `defer_upload` is true, queues `upload_target_path` for rclone upload only AFTER
+    /// subtitle generation/embedding finishes, eliminating file-overwrite and missing-sidecar races.
     fn spawn_post_conversion_transcription(
         &mut self,
         item_id: QueueItemId,
         output_path: PathBuf,
         embed_subtitles: bool,
         defer_upload: bool,
+        upload_target_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
         let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
@@ -2527,7 +2675,7 @@ impl ConverterAppView {
                 item.subtitle_status = FollowUpStatus::Failed("FFmpeg unavailable".into());
             }
             if defer_upload {
-                let up_path = output_path.clone();
+                let up_path = upload_target_path.clone();
                 self.upload_view.update(cx, |uv, cx| {
                     uv.enqueue_upload(up_path, cx);
                 });
@@ -2538,10 +2686,38 @@ impl ConverterAppView {
             return;
         };
         let whisper_bin = self.binaries.whisper.clone();
-        let whisper_cfg = self.build_whisper_config();
+        let ffprobe_bin = self.binaries.ffprobe.clone();
+        let tesseract_bin = self.binaries.tesseract.clone();
+        let ocr_lang = self.settings.ocr_language.clone();
+        let mut whisper_cfg = self.build_whisper_config();
+        let (sub_method, source_for_ocr, bitmap_track_idx, trim_for_ocr) = self
+            .find_item(item_id)
+            .map(|i| {
+                if let Some(track_idx) = i.selected_audio_stream_index {
+                    whisper_cfg.audio_stream_index = Some(track_idx);
+                }
+                (
+                    i.subtitle_method,
+                    i.source_path.clone(),
+                    i.selected_bitmap_subtitle_stream_index,
+                    i.trim.clone(),
+                )
+            })
+            .unwrap_or((
+                SubtitleConversionMethod::Whisper,
+                output_path.clone(),
+                None,
+                TrimPlan::default(),
+            ));
 
         if let Some(item) = self.find_item_mut(item_id) {
-            item.subtitle_status = FollowUpStatus::Running("Transcribing...".into());
+            item.subtitle_status = FollowUpStatus::Running(
+                if sub_method == SubtitleConversionMethod::BitmapOcr {
+                    "Running OCR...".into()
+                } else {
+                    "Transcribing...".into()
+                },
+            );
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_followups += 1;
@@ -2550,41 +2726,85 @@ impl ConverterAppView {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_cancel = cancel.clone();
-        let out_for_upload = output_path.clone();
+        let out_for_upload = upload_target_path;
         std::thread::spawn(move || {
             let out_dir = output_path
                 .parent()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let res = run_transcription(
-                &ffmpeg,
-                whisper_bin.as_deref(),
-                &output_path,
-                &out_dir,
-                &whisper_cfg,
-                worker_cancel.clone(),
-                |_| {},
-            );
-            let outcome = match res {
-                Ok(tr) => {
-                    if embed_subtitles {
-                        let lang = (!whisper_cfg.language.eq_ignore_ascii_case("auto"))
-                            .then_some(whisper_cfg.language.as_str());
-                        match embed_subtitle_into_video(
-                            &ffmpeg,
-                            &output_path,
-                            &tr.srt_path,
-                            lang,
-                            worker_cancel,
-                        ) {
-                            Ok(codec) => Ok(format!("SRT + {codec}")),
-                            Err(err) => Err(format!("SRT saved; embed failed: {err}")),
+            let outcome = match sub_method {
+                SubtitleConversionMethod::BitmapOcr => {
+                    let Some(tess) = tesseract_bin.as_deref() else {
+                        let _ = tx.send(Err("Tesseract binary not found for bitmap OCR".into()));
+                        return;
+                    };
+                    let ocr_cfg = SubtitleOcrConfig {
+                        language: ocr_lang.clone(),
+                        trim_start: trim_for_ocr.start,
+                        trim_end: trim_for_ocr.end,
+                    };
+                    match run_bitmap_subtitle_ocr(
+                        Some(&ffmpeg),
+                        ffprobe_bin.as_deref(),
+                        tess,
+                        &source_for_ocr,
+                        bitmap_track_idx,
+                        &ocr_cfg,
+                        &out_dir,
+                        worker_cancel.clone(),
+                        |_| {},
+                    ) {
+                        Ok(res) => {
+                            if embed_subtitles {
+                                match embed_subtitle_into_video(
+                                    &ffmpeg,
+                                    &output_path,
+                                    &res.srt_path,
+                                    Some(ocr_lang.as_str()),
+                                    worker_cancel,
+                                ) {
+                                    Ok(codec) => Ok(format!("OCR SRT + {codec}")),
+                                    Err(err) => Err(format!("OCR SRT saved; embed failed: {err}")),
+                                }
+                            } else {
+                                Ok(format!("OCR SRT ({} cues)", res.segments.len()))
+                            }
                         }
-                    } else {
-                        Ok(format!("SRT ({} cues)", tr.segments.len()))
+                        Err(err) => Err(err.to_string()),
                     }
                 }
-                Err(err) => Err(err.to_string()),
+                SubtitleConversionMethod::Whisper => {
+                    let res = run_transcription(
+                        &ffmpeg,
+                        whisper_bin.as_deref(),
+                        &output_path,
+                        &out_dir,
+                        &whisper_cfg,
+                        worker_cancel.clone(),
+                        |_| {},
+                    );
+                    match res {
+                        Ok(tr) => {
+                            if embed_subtitles {
+                                let lang = (!whisper_cfg.language.eq_ignore_ascii_case("auto"))
+                                    .then_some(whisper_cfg.language.as_str());
+                                match embed_subtitle_into_video(
+                                    &ffmpeg,
+                                    &output_path,
+                                    &tr.srt_path,
+                                    lang,
+                                    worker_cancel,
+                                ) {
+                                    Ok(codec) => Ok(format!("SRT + {codec}")),
+                                    Err(err) => Err(format!("SRT saved; embed failed: {err}")),
+                                }
+                            } else {
+                                Ok(format!("SRT ({} cues)", tr.segments.len()))
+                            }
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
             };
             let _ = tx.send(outcome);
         });
@@ -3159,6 +3379,7 @@ impl ConverterAppView {
             let idx = self.groups.len() + 1;
             let name = format!("Group {idx}");
             let mut grp = EncodingGroup::new(name.clone(), moved);
+            grp.preset = self.settings.default_group_preset;
             grp.concat_enabled = self.settings.default_group_merge;
             grp.sequential_naming_enabled =
                 self.settings.default_group_sequential_naming && !grp.concat_enabled;
@@ -3198,6 +3419,7 @@ impl ConverterAppView {
                     let ids: Vec<QueueItemId> = items.iter().map(|i| i.id).collect();
                     let idx = view.groups.len() + 1;
                     let mut grp = EncodingGroup::new(format!("Group {idx}"), items);
+                    grp.preset = view.settings.default_group_preset;
                     grp.concat_enabled = view.settings.default_group_merge;
                     grp.sequential_naming_enabled =
                         view.settings.default_group_sequential_naming && !grp.concat_enabled;
@@ -3236,6 +3458,7 @@ impl ConverterAppView {
         let default_auto_analytics = self.settings.post_conversion.auto_analytics_default;
         let default_auto_transcribe = self.settings.post_conversion.auto_transcribe_default;
         let default_embed_subtitles = self.settings.post_conversion.embed_generated_subtitles;
+        let default_auto_upload = self.settings.rclone.upload_default_enabled;
         if let Some(grp) = self.groups.iter_mut().find(|g| g.id == gid) {
             for p in expanded {
                 if grp.items.iter().any(|i| i.source_path == p) {
@@ -3246,6 +3469,7 @@ impl ConverterAppView {
                 item.auto_analytics = default_auto_analytics;
                 item.auto_transcribe = default_auto_transcribe;
                 item.embed_subtitles = default_embed_subtitles;
+                item.auto_upload = default_auto_upload;
                 added_ids.push(item.id);
                 grp.items.push(item);
             }
@@ -3344,12 +3568,20 @@ impl ConverterAppView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                let default_wf = view.settings.default_waveform_video_enabled;
                 if let Some(item) = view.find_item_mut(id) {
                     if item.audio_routing.is_none()
                         && let Some(ref m) = meta
                         && !m.audio_streams.is_empty()
                     {
                         item.audio_routing = Some(AudioRoutingConfig::from_streams(&m.audio_streams));
+                    }
+                    if default_wf
+                        && let Some(ref m) = meta
+                        && m.video_streams.is_empty()
+                        && !m.audio_streams.is_empty()
+                    {
+                        item.waveform_video_enabled = true;
                     }
                     item.metadata = meta;
                     item.metadata_loaded = true;
@@ -3634,6 +3866,11 @@ impl ConverterAppView {
             Arc::new(move |id, pos_secs| {
                 let _ = pos_tx.send((id, pos_secs));
             });
+        let (vol_tx, vol_rx) = mpsc::channel::<(f64, bool)>();
+        let vol_sync_cb: Arc<dyn Fn(f64, bool) + Send + Sync> =
+            Arc::new(move |vol, muted| {
+                let _ = vol_tx.send((vol, muted));
+            });
 
         // Poll trim edits & close-time playback position emitted by the fullscreen player window
         cx.spawn(async move |this, cx| {
@@ -3675,6 +3912,17 @@ impl ConverterAppView {
                         }
                     });
                 }
+                let mut latest_vol = None;
+                while let Ok(v) = vol_rx.try_recv() {
+                    latest_vol = Some(v);
+                }
+                if let Some((vol_pct, muted)) = latest_vol {
+                    let _ = this.update(cx, |view, _cx| {
+                        view.settings.fullscreen_player_volume = (vol_pct / 100.0).clamp(0.0, 1.5);
+                        view.settings.fullscreen_player_muted = muted;
+                        view.save_settings_safely();
+                    });
+                }
                 if disconnected {
                     break;
                 }
@@ -3701,6 +3949,9 @@ impl ConverterAppView {
         let out_dir_fs = self.settings.screenshot.resolve_output_dir(&fallback_dir_fs);
         let shot_settings_fs = self.settings.screenshot.clone();
         let shortcuts_fs = self.settings.shortcuts.clone();
+        let tc_pref_fs = self.settings.preferred_timecode_display_mode;
+        let vol_pct_fs = (self.settings.fullscreen_player_volume * 100.0).clamp(0.0, 150.0);
+        let muted_fs = self.settings.fullscreen_player_muted;
         let _ = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 let mut fs = FullscreenPlayerView::new(
@@ -3724,6 +3975,13 @@ impl ConverterAppView {
                     has_alpha,
                     audio_tracks,
                     sub_tracks,
+                );
+                fs.set_initial_preferences(
+                    tc_pref_fs,
+                    vol_pct_fs,
+                    muted_fs,
+                    Some(vol_sync_cb),
+                    cx,
                 );
                 fs.set_playlist(
                     playlist_fs,
@@ -3801,7 +4059,11 @@ impl ConverterAppView {
                         let name = saved
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("still.png");
+                            .unwrap_or("still.png")
+                            .to_string();
+                        view.mpv_preview.update(cx, |pv, cx| {
+                            pv.set_last_screenshot_path(saved.clone(), cx);
+                        });
                         view.status_notice = Some(format!("Saved still frame: {name}"));
                     }
                     Err(e) => {
@@ -3853,6 +4115,10 @@ impl ConverterAppView {
         let target_id = focus_id
             .or(self.selected_item_id)
             .or_else(|| options.first().map(|i| i.id));
+        let tc_pref = self.settings.preferred_timecode_display_mode;
+        self.mpv_preview.update(cx, |pv, cx| {
+            pv.set_preferred_timecode_mode(tc_pref, cx);
+        });
         self.transcription_view.update(cx, |tv, cx| {
             tv.sync_from_app(bins, out_dir, options, target_id, cx);
         });
@@ -4090,6 +4356,10 @@ impl ConverterAppView {
                         grp.progress = 0.0;
                         grp.error_message = None;
                         grp.output_path = Some(plan.output_path.clone());
+                        let cancel_out = plan.output_path.clone();
+                        view.upload_view.update(cx, |uv, cx| {
+                            uv.cancel_upload_for_path(&cancel_out, cx);
+                        });
                         cx.notify();
                         Some((
                             gid,
@@ -4360,7 +4630,15 @@ impl ConverterAppView {
                         };
                         let filename_processing = view.settings.filename_processing.clone();
                         let item = view.find_item_mut(next_id)?;
-                        let preset = item.effective_preset(base_preset);
+                        let is_audio_only_item = item
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
+                        let preset = if is_audio_only_item && item.waveform_video_enabled {
+                            ExportPreset::WaveformVideo
+                        } else {
+                            item.effective_preset(base_preset)
+                        };
                         let out_dir = settings_snapshot.resolved_output_dir_for(&item.source_path, preset);
                         let output_path = item.expected_output_path_with_processing(
                             &out_dir,
@@ -4371,6 +4649,7 @@ impl ConverterAppView {
                             counter,
                             overwrite,
                         );
+                        let cancel_out = output_path.clone();
                         let source_path = item.source_path.clone();
                         let trim = item.trim.clone();
                         let crop = item.crop.clone();
@@ -4419,6 +4698,9 @@ impl ConverterAppView {
                         item.progress = 0.0;
                         item.error_message = None;
                         item.output_path = Some(output_path.clone());
+                        view.upload_view.update(cx, |uv, cx| {
+                            uv.cancel_upload_for_path(&cancel_out, cx);
+                        });
                         cx.notify();
 
                         Some((
@@ -4629,12 +4911,13 @@ impl ConverterAppView {
                         style: options.waveform_style,
                         width: w,
                         height: h,
-                        fps: 30,
+                        fps: options.waveform_fps.clamp(15, 60),
                         foreground: Rgb::from_waveform_color(options.waveform_color),
                         foreground_gradient_end: options
                             .waveform_gradient_color
                             .map(Rgb::from_waveform_color),
                         transparent_background: options.waveform_transparent,
+                        opacity: options.waveform_opacity.clamp(0.1, 1.0),
                         ..Default::default()
                     };
                     let src_clone = source_path.clone();
@@ -4725,11 +5008,13 @@ impl ConverterAppView {
                                     },
                                 )
                             }
-                            _ => run_image_sequence_export(
+                            _ => run_image_sequence_export_with_options(
                                 &ffmpeg_for_worker,
                                 &src_clone,
                                 &pkg_dir,
                                 opts_clone.image_sequence_format,
+                                opts_clone.image_sequence_jpeg_quality,
+                                opts_clone.image_sequence_padding,
                                 &trim_clone,
                                 duration,
                                 cancel_for_worker,
@@ -5135,27 +5420,46 @@ impl ConverterAppView {
                                 let _ = ledger.save_to(&ledger_path);
                             }
                         }
-                        let (item_auto_analytics, item_auto_transcribe, item_embed_sub, item_auto_upload) =
-                            view.find_item(item_id)
-                                .map(|i| {
-                                    (
-                                        i.auto_analytics,
-                                        i.auto_transcribe,
-                                        i.embed_subtitles,
-                                        i.auto_upload,
-                                    )
-                                })
-                                .unwrap_or((false, false, false, false));
+                        let (
+                            item_auto_analytics,
+                            item_auto_transcribe,
+                            item_embed_sub,
+                            item_auto_upload,
+                            item_upload_source,
+                        ) = view
+                            .find_item(item_id)
+                            .map(|i| {
+                                (
+                                    i.auto_analytics,
+                                    i.auto_transcribe,
+                                    i.embed_subtitles,
+                                    i.auto_upload,
+                                    i.upload_source_file,
+                                )
+                            })
+                            .unwrap_or((false, false, false, false, false));
 
                         let wants_upload = (item_auto_upload
                             || force_upload
                             || view.settings.rclone.auto_upload_converted)
-                            && view.settings.rclone.destination_spec().is_some()
+                            && view.settings.rclone.is_ready()
                             && view.binaries.rclone.is_some();
-                        let defer_upload = wants_upload && item_auto_transcribe && item_embed_sub;
+                        let upload_target = if item_upload_source {
+                            source_path.clone()
+                        } else {
+                            out_path.clone()
+                        };
+                        // Output uploads wait for transcription if subtitles will be embedded OR
+                        // if subtitle sidecars will be uploaded alongside the output.
+                        let defer_upload = wants_upload
+                            && !item_upload_source
+                            && view
+                                .settings
+                                .rclone
+                                .output_upload_waits_for_subtitles(item_auto_transcribe, item_embed_sub);
 
                         if wants_upload && !defer_upload {
-                            let up_path = out_path.clone();
+                            let up_path = upload_target.clone();
                             view.upload_view.update(cx, |uv, cx| {
                                 uv.enqueue_upload(up_path, cx);
                             });
@@ -5177,6 +5481,7 @@ impl ConverterAppView {
                                 out_path.clone(),
                                 item_embed_sub,
                                 defer_upload,
+                                upload_target,
                                 cx,
                             );
                         }
@@ -9220,12 +9525,11 @@ impl ConverterAppView {
             && !event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.shift
             && event.keystroke.key.eq_ignore_ascii_case("m")
+            && let Some(sel_id) = self.selected_item_id
         {
-            if let Some(sel_id) = self.selected_item_id {
-                self.toggle_mute_for_item(sel_id, cx);
-                cx.stop_propagation();
-                return;
-            }
+            self.toggle_mute_for_item(sel_id, cx);
+            cx.stop_propagation();
+            return;
         }
 
         if let Some(cmd) = self.settings.shortcuts.resolve(
@@ -9986,6 +10290,10 @@ impl ConverterAppView {
         self.url_overlay_error = None;
         self.url_overlay_history_idx = None;
         self.url_overlay_auto_enqueue = self.settings.ytdlp_auto_enqueue;
+        self.url_overlay_auto_encode = self.settings.ytdlp_auto_encode;
+        self.url_overlay_auto_upload = self.settings.ytdlp_auto_upload;
+        self.url_overlay_pasted_from_clipboard = false;
+        self.url_overlay_schedule_delay_secs = None;
 
         // Auto-prefill from clipboard if input is currently empty and clipboard holds an HTTP(S) URL.
         let current_val = self.url_overlay_input.read(cx).value().trim().to_string();
@@ -10001,6 +10309,7 @@ impl ConverterAppView {
                 self.url_overlay_input.update(cx, |inp, cx| {
                     inp.set_value(trimmed.to_string(), window, cx);
                 });
+                self.url_overlay_pasted_from_clipboard = true;
             }
         }
         self.url_overlay_input.update(cx, |inp, cx| {
@@ -10064,16 +10373,35 @@ impl ConverterAppView {
         let audio_only = self.url_overlay_audio_only;
         let live_from_start = self.url_overlay_live_from_start;
         let auto_enqueue = self.url_overlay_auto_enqueue;
+        let auto_encode = self.url_overlay_auto_encode;
+        let auto_upload = self.url_overlay_auto_upload;
+        let sched_delay = self.url_overlay_schedule_delay_secs;
 
         let res = self.download_view.update(cx, |dv, cx| {
-            dv.enqueue_quick_download(
-                url.clone(),
-                audio_only,
-                live_from_start,
-                section,
-                auto_enqueue,
-                cx,
-            )
+            if let Some(delay_secs) = sched_delay {
+                dv.schedule_quick_download(
+                    url.clone(),
+                    delay_secs,
+                    audio_only,
+                    live_from_start,
+                    section,
+                    auto_enqueue,
+                    auto_encode,
+                    auto_upload,
+                    cx,
+                )
+            } else {
+                dv.enqueue_quick_download(
+                    url.clone(),
+                    audio_only,
+                    live_from_start,
+                    section,
+                    auto_enqueue,
+                    auto_encode,
+                    auto_upload,
+                    cx,
+                )
+            }
         });
         match res {
             Ok(()) => {
@@ -12308,6 +12636,545 @@ impl ConverterAppView {
             )
     }
 
+    fn open_metadata_popover(
+        &mut self,
+        item_id: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_item_id = Some(item_id);
+        self.show_tools_menu = false;
+        self.show_preset_drawer = false;
+        self.context_menu = None;
+        let (title, artist, comment, desc) = self
+            .find_item(item_id)
+            .map(|it| {
+                let ed = it.metadata_edits.as_ref();
+                let src = it.metadata.as_ref();
+                let title = ed
+                    .and_then(|e| e.title.clone())
+                    .or_else(|| src.and_then(|m| m.title.clone()))
+                    .unwrap_or_default();
+                let artist = ed.and_then(|e| e.artist.clone()).unwrap_or_default();
+                let comment = it
+                    .comment
+                    .clone()
+                    .or_else(|| ed.and_then(|e| e.comment.clone()))
+                    .or_else(|| src.and_then(|m| m.comment.clone()))
+                    .unwrap_or_default();
+                let desc = ed.and_then(|e| e.description.clone()).unwrap_or_default();
+                (title, artist, comment, desc)
+            })
+            .unwrap_or_default();
+        self.syncing_output_input = true;
+        self.meta_title_input
+            .update(cx, |i, cx| i.set_value(title, window, cx));
+        self.meta_artist_input
+            .update(cx, |i, cx| i.set_value(artist, window, cx));
+        self.meta_comment_input
+            .update(cx, |i, cx| i.set_value(comment, window, cx));
+        self.meta_desc_input
+            .update(cx, |i, cx| i.set_value(desc, window, cx));
+        self.syncing_output_input = false;
+        self.active_sheet = Some(ActiveSheet::MetadataPopover(item_id));
+        cx.notify();
+    }
+
+    fn pick_waveform_bg_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Choose Waveform Video Background Image")
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "tif", "tiff"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(it) = view.find_item_mut(item_id) {
+                        it.waveform_background_image = Some(path.clone());
+                        it.waveform_video_enabled = true;
+                    }
+                    view.status_notice = Some(format!(
+                        "Set waveform background image: {}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// SwiftUI `MetadataEditorPopoverView`: tabbed per-item Comment / Description / Title / Artist
+    /// editor with master Write toggle, per-field Write/Preserve toggle, Source URL display, and
+    /// live Output Comment preview.
+    fn render_metadata_popover_sheet(
+        &self,
+        item_id: QueueItemId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let item = self.find_item(item_id);
+        let file_name = item
+            .map(|i| i.file_name())
+            .unwrap_or_else(|| "Selected Clip".into());
+        let edits = item
+            .and_then(|i| i.metadata_edits.clone())
+            .unwrap_or_default();
+        let write_master = edits.write_edited_metadata;
+        let include_date = item.is_some_and(|i| i.include_date_tag);
+        let source_url = item.and_then(|i| i.source_url.clone());
+        let date_ymd = amc_core::format_utc_timestamp(now_utc_secs())
+            .chars()
+            .take(10)
+            .collect::<String>();
+        let raw_comment = item
+            .and_then(|i| i.comment.as_deref())
+            .or(edits.comment.as_deref());
+        let live_comment_preview = self
+            .settings
+            .comment_settings
+            .format_comment(raw_comment, include_date, &date_ymd)
+            .unwrap_or_else(|| "(empty — preserves source unless explicitly cleared)".into());
+
+        let active_tab = self.meta_popover_tab;
+        let field_write_state = match active_tab {
+            MetadataPopoverTab::Comment => edits.write_comment,
+            MetadataPopoverTab::Description => edits.write_description,
+            MetadataPopoverTab::Title => edits.write_title,
+            MetadataPopoverTab::Artist => edits.write_artist,
+        };
+        let field_write_label = match field_write_state {
+            None => "Field Policy: Auto (Write if non-empty)",
+            Some(true) => "Field Policy: Always Write (Clears if empty)",
+            Some(false) => "Field Policy: Preserve Source Tag",
+        };
+
+        div()
+            .id("meta-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_sheet = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(540.0))
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child("Metadata Tag Editor"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .truncate()
+                                            .child(file_name),
+                                    ),
+                            )
+                            .child({
+                                let b = Button::new("mp-master-write").xsmall().label(
+                                    if write_master {
+                                        "Write Edited Tags: On"
+                                    } else {
+                                        "Write Edited Tags: Off"
+                                    },
+                                );
+                                let b = if write_master { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(it) = this.find_item_mut(item_id) {
+                                        let e = it
+                                            .metadata_edits
+                                            .get_or_insert_with(MetadataEdits::default);
+                                        e.write_edited_metadata = !e.write_edited_metadata;
+                                    }
+                                    cx.notify();
+                                }))
+                            }),
+                    )
+                    // Tab bar: Comment / Description / Title / Artist
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(MetadataPopoverTab::ALL.iter().copied().map(|tab| {
+                                let active = tab == active_tab;
+                                let b = Button::new(SharedString::from(format!("mp-tab-{tab:?}")))
+                                    .xsmall()
+                                    .label(tab.label());
+                                let b = if active { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.meta_popover_tab = tab;
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    // Active field input + per-field policy toggle
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(match active_tab {
+                                MetadataPopoverTab::Comment => {
+                                    Input::new(&self.meta_comment_input).small().into_any_element()
+                                }
+                                MetadataPopoverTab::Description => {
+                                    Input::new(&self.meta_desc_input).small().into_any_element()
+                                }
+                                MetadataPopoverTab::Title => {
+                                    Input::new(&self.meta_title_input).small().into_any_element()
+                                }
+                                MetadataPopoverTab::Artist => {
+                                    Input::new(&self.meta_artist_input).small().into_any_element()
+                                }
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("mp-field-policy")
+                                            .outline()
+                                            .xsmall()
+                                            .label(field_write_label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(it) = this.find_item_mut(item_id) {
+                                                    let e = it
+                                                        .metadata_edits
+                                                        .get_or_insert_with(MetadataEdits::default);
+                                                    let slot = match active_tab {
+                                                        MetadataPopoverTab::Comment => {
+                                                            &mut e.write_comment
+                                                        }
+                                                        MetadataPopoverTab::Description => {
+                                                            &mut e.write_description
+                                                        }
+                                                        MetadataPopoverTab::Title => {
+                                                            &mut e.write_title
+                                                        }
+                                                        MetadataPopoverTab::Artist => {
+                                                            &mut e.write_artist
+                                                        }
+                                                    };
+                                                    *slot = match *slot {
+                                                        None => Some(true),
+                                                        Some(true) => Some(false),
+                                                        Some(false) => None,
+                                                    };
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(active_tab == MetadataPopoverTab::Comment, |row| {
+                                        let b = Button::new("mp-date-tag").xsmall().label(
+                                            if include_date {
+                                                "Date Tag: On"
+                                            } else {
+                                                "Date Tag: Off"
+                                            },
+                                        );
+                                        let b = if include_date { b.primary() } else { b.ghost() };
+                                        row.child(b.on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) = this.find_item_mut(item_id) {
+                                                it.include_date_tag = !it.include_date_tag;
+                                            }
+                                            cx.notify();
+                                        })))
+                                    }),
+                            ),
+                    )
+                    // Live Output Comment preview box
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded(design::radius::MD)
+                            .bg(design::surface::WELL)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Output Comment Preview (with prefix / date tag / suffix):"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x93c5fd))
+                                    .child(live_comment_preview),
+                            ),
+                    )
+                    .when_some(source_url, |el, url| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .child(format!("Source URL: {url}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                Button::new("mp-done")
+                                    .primary()
+                                    .small()
+                                    .label("Done")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_sheet = None;
+                                        this.persist_last_session();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// SwiftUI `TrackPickerSheet` modal for picking an audio track (Whisper transcription) or
+    /// bitmap subtitle track (PGS/VOBSUB OCR) on a specific queue item.
+    fn render_track_picker_sheet(
+        &self,
+        item_id: QueueItemId,
+        mode: TrackPickerMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let item = self.find_item(item_id);
+        let file_name = item
+            .map(|i| i.file_name())
+            .unwrap_or_else(|| "Selected Clip".to_string());
+        let (title, message) = match mode {
+            TrackPickerMode::WhisperAudio => (
+                "Select Audio Track for Transcription",
+                format!("Choose which audio stream in {file_name} Whisper should transcribe."),
+            ),
+            TrackPickerMode::BitmapOcr => (
+                "Select Bitmap Subtitle Track for OCR",
+                format!("Choose which PGS/VOBSUB track in {file_name} Tesseract should OCR to SRT."),
+            ),
+        };
+
+        let mut rows: Vec<(Option<usize>, String, bool)> = Vec::new();
+        if let Some(it) = item {
+            match mode {
+                TrackPickerMode::WhisperAudio => {
+                    rows.push((
+                        None,
+                        "Default (First Audio Stream)".to_string(),
+                        it.selected_audio_stream_index.is_none(),
+                    ));
+                    if let Some(meta) = &it.metadata {
+                        for (idx, a) in meta.audio_streams.iter().enumerate() {
+                            let mut parts = vec![format!("Track {}", idx + 1)];
+                            if let Some(lang) = a.language.as_deref().filter(|s| !s.trim().is_empty()) {
+                                parts.push(lang.to_uppercase());
+                            }
+                            if let Some(t) = a.title.as_deref().filter(|s| !s.trim().is_empty()) {
+                                parts.push(t.to_string());
+                            }
+                            if let Some(ch) = a.channels {
+                                parts.push(format!("{ch}ch"));
+                            }
+                            if let Some(codec) = a.codec.as_deref() {
+                                parts.push(codec.to_string());
+                            }
+                            rows.push((
+                                Some(idx),
+                                parts.join(" · "),
+                                it.selected_audio_stream_index == Some(idx),
+                            ));
+                        }
+                    }
+                }
+                TrackPickerMode::BitmapOcr => {
+                    if let Some(meta) = &it.metadata {
+                        for (sub_idx, s) in meta.subtitle_streams.iter().enumerate() {
+                            let Some(codec) = s.codec.as_deref() else {
+                                continue;
+                            };
+                            if !is_bitmap_subtitle_codec(codec) {
+                                continue;
+                            }
+                            let mut parts = vec![format!("Subtitle #{}", sub_idx + 1)];
+                            if let Some(lang) = s.language.as_deref().filter(|l| !l.trim().is_empty()) {
+                                parts.push(lang.to_uppercase());
+                            }
+                            if let Some(t) = s.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                                parts.push(t.to_string());
+                            }
+                            parts.push(codec.to_string());
+                            rows.push((
+                                Some(sub_idx),
+                                parts.join(" · "),
+                                it.selected_bitmap_subtitle_stream_index == Some(sub_idx),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        div()
+            .id("track-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_sheet = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(420.0))
+                    .max_h(px(480.0))
+                    .rounded(design::radius::XL)
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3()
+                            .border_b(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(muted).child(message)),
+                    )
+                    .child(
+                        div()
+                            .id("track-picker-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(rows.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .p_3()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("No matching tracks detected on this clip."),
+                                )
+                            })
+                            .children(rows.into_iter().enumerate().map(|(i, (idx_opt, label, selected))| {
+                                let btn = Button::new(SharedString::from(format!("tp-row-{i}")))
+                                    .small()
+                                    .label(if selected {
+                                        format!("✓  {label}")
+                                    } else {
+                                        label
+                                    });
+                                let btn = if selected { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(it) = this.find_item_mut(item_id) {
+                                        match mode {
+                                            TrackPickerMode::WhisperAudio => {
+                                                it.selected_audio_stream_index = idx_opt;
+                                                it.subtitle_method = SubtitleConversionMethod::Whisper;
+                                                it.auto_transcribe = true;
+                                            }
+                                            TrackPickerMode::BitmapOcr => {
+                                                it.selected_bitmap_subtitle_stream_index = idx_opt;
+                                                it.subtitle_method = SubtitleConversionMethod::BitmapOcr;
+                                                it.auto_transcribe = true;
+                                            }
+                                        }
+                                    }
+                                    this.active_sheet = None;
+                                    this.persist_last_session();
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2p5()
+                            .border_t(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .justify_end()
+                            .child(
+                                Button::new("tp-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_sheet = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     /// SwiftUI `VideoFileCellView` Error Details diagnostic modal with Copy Diagnostics button.
     fn render_error_details_sheet(
         &self,
@@ -12753,6 +13620,77 @@ impl ConverterAppView {
                         false,
                         Box::new(move |this, _, cx| this.pick_subtitle_for_item(id, cx)),
                     ));
+                    let (audio_count, bitmap_sub_count, sub_method) = self
+                        .find_item(id)
+                        .map(|i| {
+                            let ac = i
+                                .metadata
+                                .as_ref()
+                                .map(|m| m.audio_streams.len())
+                                .unwrap_or(0);
+                            let bc = i
+                                .metadata
+                                .as_ref()
+                                .map(|m| {
+                                    m.subtitle_streams
+                                        .iter()
+                                        .filter(|s| {
+                                            s.codec
+                                                .as_deref()
+                                                .is_some_and(is_bitmap_subtitle_codec)
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            (ac, bc, i.subtitle_method)
+                        })
+                        .unwrap_or((0, 0, SubtitleConversionMethod::Whisper));
+                    if audio_count > 1 {
+                        rows.push(menu_row(
+                            "ctx-pick-audio-trk",
+                            "Select Transcription Audio Track…".into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                this.active_sheet =
+                                    Some(ActiveSheet::TrackPicker(id, TrackPickerMode::WhisperAudio));
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    if bitmap_sub_count > 0 {
+                        rows.push(menu_row(
+                            "ctx-pick-ocr-trk",
+                            "Select Bitmap Subtitle Track (OCR)…".into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                this.active_sheet =
+                                    Some(ActiveSheet::TrackPicker(id, TrackPickerMode::BitmapOcr));
+                                cx.notify();
+                            }),
+                        ));
+                        rows.push(menu_row(
+                            "ctx-toggle-sub-method",
+                            format!(
+                                "Post-Encode Subtitles: {} (Click to Switch)",
+                                sub_method.short_label()
+                            ),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                if let Some(item) = this.find_item_mut(id) {
+                                    item.subtitle_method = match item.subtitle_method {
+                                        SubtitleConversionMethod::Whisper => {
+                                            SubtitleConversionMethod::BitmapOcr
+                                        }
+                                        SubtitleConversionMethod::BitmapOcr => {
+                                            SubtitleConversionMethod::Whisper
+                                        }
+                                    };
+                                    item.auto_transcribe = true;
+                                }
+                                cx.notify();
+                            }),
+                        ));
+                    }
                     rows.push(menu_row(
                         "ctx-upload-src",
                         if upload_src {
@@ -13607,17 +14545,118 @@ impl ConverterAppView {
                                 let btn = Button::new("url-ov-autoq")
                                     .xsmall()
                                     .label(if on {
-                                        "Auto-Add to Queue: On"
+                                        "Auto-Add: On"
                                     } else {
-                                        "Auto-Add to Queue: Off"
+                                        "Auto-Add: Off"
                                     });
                                 let btn = if on { btn.primary() } else { btn.ghost() };
                                 btn.on_click(cx.listener(|this, _, _, cx| {
                                     this.url_overlay_auto_enqueue = !this.url_overlay_auto_enqueue;
                                     cx.notify();
                                 }))
+                            })
+                            .child({
+                                let on = self.url_overlay_auto_encode;
+                                let btn = Button::new("url-ov-autoenc")
+                                    .xsmall()
+                                    .label(if on { "Encode: On" } else { "Encode: Off" });
+                                let btn = if on { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_auto_encode = !this.url_overlay_auto_encode;
+                                    if this.url_overlay_auto_encode {
+                                        this.url_overlay_auto_enqueue = true;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let on = self.url_overlay_auto_upload;
+                                let btn = Button::new("url-ov-autoup")
+                                    .xsmall()
+                                    .label(if on { "Upload: On" } else { "Upload: Off" });
+                                let btn = if on { btn.primary() } else { btn.ghost() };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.url_overlay_auto_upload = !this.url_overlay_auto_upload;
+                                    if this.url_overlay_auto_upload {
+                                        this.url_overlay_auto_enqueue = true;
+                                    }
+                                    cx.notify();
+                                }))
                             }),
                     )
+                    // Schedule selector row (Now / +15m / +1h / +6h / +24h) + clipboard / URL validation badges
+                    .child({
+                        let raw_url = self.url_overlay_input.read(cx).value().trim().to_string();
+                        let invalid_url = !raw_url.is_empty()
+                            && !raw_url.to_ascii_lowercase().starts_with("http://")
+                            && !raw_url.to_ascii_lowercase().starts_with("https://");
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Schedule:"))
+                                    .children(
+                                        [
+                                            (None, "Now"),
+                                            (Some(15 * 60), "+15m"),
+                                            (Some(3600), "+1h"),
+                                            (Some(6 * 3600), "+6h"),
+                                            (Some(24 * 3600), "+24h"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(delay, lbl)| {
+                                            let active = self.url_overlay_schedule_delay_secs == delay;
+                                            let b = Button::new(SharedString::from(format!(
+                                                "url-ov-sched-{lbl}"
+                                            )))
+                                            .xsmall()
+                                            .label(lbl);
+                                            let b = if active { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.url_overlay_schedule_delay_secs = delay;
+                                                cx.notify();
+                                            }))
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(self.url_overlay_pasted_from_clipboard, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded(design::radius::PILL)
+                                                .bg(design::banner::SUCCESS.bg)
+                                                .text_xs()
+                                                .text_color(design::banner::SUCCESS.fg)
+                                                .child("Pasted from clipboard"),
+                                        )
+                                    })
+                                    .when(invalid_url, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded(design::radius::PILL)
+                                                .bg(design::banner::DANGER.bg)
+                                                .text_xs()
+                                                .text_color(design::banner::DANGER.fg)
+                                                .child("Invalid URL (expected http:// or https://)"),
+                                        )
+                                    }),
+                            )
+                    })
                     // Optional Clip Section start/end inputs
                     .when(
                         self.url_overlay_clip_enabled && !self.url_overlay_live_from_start,
@@ -14362,11 +15401,27 @@ impl Render for ConverterAppView {
                     .unwrap_or_else(|| self.settings.output_dir.clone());
                 let grp_rename_input = (self.inline_rename_group_id == Some(group.id))
                     .then_some(&self.inline_rename_input);
+                let grp_upload_paths: Vec<PathBuf> = if group.concat_enabled {
+                    group.output_path.iter().cloned().collect()
+                } else {
+                    group
+                        .items
+                        .iter()
+                        .filter_map(|i| i.output_path.clone())
+                        .collect()
+                };
+                let grp_upload_summary = (!grp_upload_paths.is_empty()).then(|| {
+                    self.upload_view
+                        .read(cx)
+                        .upload_summary_for_paths(&grp_upload_paths)
+                });
                 render_group_card(
                     group,
                     &self.thumbnails,
                     self.selected_group_id == Some(group.id),
                     self.is_converting,
+                    self.settings.compact_queue_view,
+                    grp_upload_summary,
                     grp_rename_input,
                     &grp_out_dir,
                     self.selected_preset,
@@ -14397,6 +15452,10 @@ impl Render for ConverterAppView {
                 let e_tc = entity.clone();
                 let e_audio = entity.clone();
                 let e_inspector = entity.clone();
+                let e_meta_pop = entity.clone();
+                let e_ocr_pick = entity.clone();
+                let e_wf_toggle = entity.clone();
+                let e_wf_bg = entity.clone();
                 let e_inline_comment = entity.clone();
                 let e_inline_rename = entity.clone();
                 let e_err_details = entity.clone();
@@ -14468,6 +15527,32 @@ impl Render for ConverterAppView {
                     on_inspector: Box::new(move |id, window, cx| {
                         e_inspector.update(cx, |this, cx| {
                             this.open_inspector_sheet(id, window, cx);
+                        });
+                    }),
+                    on_open_metadata_popover: Box::new(move |id, window, cx| {
+                        e_meta_pop.update(cx, |this, cx| {
+                            this.open_metadata_popover(id, window, cx);
+                        });
+                    }),
+                    on_open_ocr_picker: Box::new(move |id, _, cx| {
+                        e_ocr_pick.update(cx, |this, cx| {
+                            this.active_sheet =
+                                Some(ActiveSheet::TrackPicker(id, TrackPickerMode::BitmapOcr));
+                            cx.notify();
+                        });
+                    }),
+                    on_toggle_waveform_video: Box::new(move |id, _, cx| {
+                        e_wf_toggle.update(cx, |this, cx| {
+                            if let Some(it) = this.find_item_mut(id) {
+                                it.waveform_video_enabled = !it.waveform_video_enabled;
+                            }
+                            this.persist_last_session();
+                            cx.notify();
+                        });
+                    }),
+                    on_pick_waveform_bg: Box::new(move |id, _, cx| {
+                        e_wf_bg.update(cx, |this, cx| {
+                            this.pick_waveform_bg_for_item(id, cx);
                         });
                     }),
                     on_start_inline_comment: Box::new(move |id, window, cx| {
@@ -14653,6 +15738,7 @@ impl Render for ConverterAppView {
                     self.settings.overwrite_existing,
                     self.settings.compact_queue_view,
                     self.settings.show_date_tag_button,
+                    self.settings.show_comment_field,
                     callbacks,
                     cx,
                 )
@@ -16086,6 +17172,62 @@ impl Render for ConverterAppView {
                 ActiveSheet::ImfMetadata(id) => el.child(self.render_imf_metadata_sheet(id, cx)),
                 ActiveSheet::Timecode(id) => el.child(self.render_timecode_sheet(id, cx)),
                 ActiveSheet::ErrorDetails(id) => el.child(self.render_error_details_sheet(id, cx)),
+                ActiveSheet::TrackPicker(id, mode) => {
+                    el.child(self.render_track_picker_sheet(id, mode, cx))
+                }
+                ActiveSheet::MetadataPopover(id) => {
+                    el.child(self.render_metadata_popover_sheet(id, cx))
+                }
+            })
+            // Floating P2 Import Progress Overlay (Swift P2ImportProgressOverlay.swift)
+            .when_some(self.p2_import_progress.clone(), |el, (frac, msg)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_12()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .rounded(design::radius::PILL)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme_fg)
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(120.0))
+                                        .child(Progress::new("p2-import-prog").value(frac * 100.0)),
+                                )
+                                .child(
+                                    Button::new("p2-import-cancel")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(flag) = &this.p2_import_cancel {
+                                                flag.store(true, Ordering::Relaxed);
+                                            }
+                                            this.p2_import_progress = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
             })
             .when_some(self.preset_override_target, |el, target| {
                 el.child(self.render_preset_override_popover(target, cx))

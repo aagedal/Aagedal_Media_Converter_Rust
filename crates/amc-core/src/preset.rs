@@ -872,23 +872,90 @@ impl StreamCopyContainer {
     }
 }
 
+/// WAV PCM sample bit depth for Audio Only exports (Swift `AudioOnlySettings.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WavBitDepth {
+    Bit16,
+    #[default]
+    Bit24,
+    Float32,
+}
+
+impl WavBitDepth {
+    pub const ALL: &'static [Self] = &[Self::Bit16, Self::Bit24, Self::Float32];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bit16 => "16-bit PCM",
+            Self::Bit24 => "24-bit PCM",
+            Self::Float32 => "32-bit Float",
+        }
+    }
+
+    pub fn ffmpeg_codec(self) -> &'static str {
+        match self {
+            Self::Bit16 => "pcm_s16le",
+            Self::Bit24 => "pcm_s24le",
+            Self::Float32 => "pcm_f32le",
+        }
+    }
+}
+
+/// SVT-AV1 psychovisual tuning mode (Swift `CodecExportSettings.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Av1Tune {
+    #[default]
+    Vq,
+    Psnr,
+    Ssim,
+}
+
+impl Av1Tune {
+    pub const ALL: &'static [Self] = &[Self::Vq, Self::Psnr, Self::Ssim];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vq => "VQ (Perceptual)",
+            Self::Psnr => "PSNR",
+            Self::Ssim => "SSIM",
+        }
+    }
+
+    pub fn svtav1_value(self) -> u8 {
+        match self {
+            Self::Vq => 0,
+            Self::Psnr => 1,
+            Self::Ssim => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioOnlyFormat {
     Wav,
     Flac,
     Aac,
+    Mp4Aac,
     Mp3,
     Opus,
 }
 
 impl AudioOnlyFormat {
-    pub const ALL: &'static [Self] = &[Self::Wav, Self::Flac, Self::Aac, Self::Mp3, Self::Opus];
+    pub const ALL: &'static [Self] = &[
+        Self::Wav,
+        Self::Flac,
+        Self::Aac,
+        Self::Mp4Aac,
+        Self::Mp3,
+        Self::Opus,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Wav => "WAV (24-bit)",
+            Self::Wav => "WAV (PCM)",
             Self::Flac => "FLAC",
             Self::Aac => "AAC (.m4a)",
+            Self::Mp4Aac => "MP4 Audio (AAC)",
             Self::Mp3 => "MP3",
             Self::Opus => "Opus",
         }
@@ -899,6 +966,7 @@ impl AudioOnlyFormat {
             Self::Wav => "wav",
             Self::Flac => "flac",
             Self::Aac => "m4a",
+            Self::Mp4Aac => "mp4",
             Self::Mp3 => "mp3",
             Self::Opus => "opus",
         }
@@ -1142,77 +1210,94 @@ impl WaveformResolution {
     }
 }
 
+fn default_slot_active() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomPresetSlot {
     pub name: String,
     pub suffix: String,
     pub extension: String,
     pub ffmpeg_args: String,
+    /// Show this custom preset slot in the preset picker (`PresetSettingsView.customPresetSection`).
+    #[serde(default = "default_slot_active")]
+    pub active: bool,
+    /// Apply per-clip crop configuration to this custom preset slot.
+    #[serde(default)]
+    pub apply_crop: bool,
+    /// Apply per-clip audio routing configuration to this custom preset slot.
+    #[serde(default)]
+    pub apply_audio_routing: bool,
 }
 
 impl CustomPresetSlot {
     pub fn defaults() -> Vec<Self> {
+        let mk = |name: &str, suffix: &str, extension: &str, ffmpeg_args: &str| Self {
+            name: name.to_string(),
+            suffix: suffix.to_string(),
+            extension: extension.to_string(),
+            ffmpeg_args: ffmpeg_args.to_string(),
+            active: true,
+            apply_crop: false,
+            apply_audio_routing: false,
+        };
         vec![
-            Self {
-                name: "Custom 1 (H.264 HQ)".to_string(),
-                suffix: "_custom1".to_string(),
-                extension: "mp4".to_string(),
-                ffmpeg_args: "-c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p -c:a aac -b:a 256k -movflags +faststart".to_string(),
-            },
-            Self {
-                name: "Custom 2".to_string(),
-                suffix: "_custom2".to_string(),
-                extension: "mp4".to_string(),
-                ffmpeg_args: "-c:v libx265 -crf 24 -pix_fmt yuv420p10le -c:a aac -b:a 192k".to_string(),
-            },
-            Self {
-                name: "Custom 3".to_string(),
-                suffix: "_custom3".to_string(),
-                extension: "mkv".to_string(),
-                ffmpeg_args: "-c:v copy -c:a flac".to_string(),
-            },
-            Self {
-                name: "Custom 4".to_string(),
-                suffix: "_custom4".to_string(),
-                extension: "mov".to_string(),
-                ffmpeg_args: "-c:v prores_ks -profile:v 2 -pix_fmt yuv422p10le -c:a pcm_s24le".to_string(),
-            },
-            Self {
-                name: "Custom 5".to_string(),
-                suffix: "_custom5".to_string(),
-                extension: "mp4".to_string(),
-                ffmpeg_args: "-c:v libx264 -crf 23 -c:a aac -b:a 160k".to_string(),
-            },
-            Self {
-                name: "Custom 6".to_string(),
-                suffix: "_custom6".to_string(),
-                extension: "mp4".to_string(),
-                ffmpeg_args: "-c:v libsvtav1 -crf 30 -preset 6 -c:a libopus -b:a 160k".to_string(),
-            },
-            Self {
-                name: "Custom 7".to_string(),
-                suffix: "_custom7".to_string(),
-                extension: "mov".to_string(),
-                ffmpeg_args: "-c:v dnxhd -profile:v dnxhr_sq -pix_fmt yuv422p -c:a pcm_s24le".to_string(),
-            },
-            Self {
-                name: "Custom 8".to_string(),
-                suffix: "_custom8".to_string(),
-                extension: "webm".to_string(),
-                ffmpeg_args: "-c:v libvpx-vp9 -crf 32 -b:v 0 -c:a libopus -b:a 128k".to_string(),
-            },
-            Self {
-                name: "Custom 9".to_string(),
-                suffix: "_custom9".to_string(),
-                extension: "mkv".to_string(),
-                ffmpeg_args: "-c:v ffv1 -level 3 -c:a flac".to_string(),
-            },
-            Self {
-                name: "Custom 10".to_string(),
-                suffix: "_custom10".to_string(),
-                extension: "mp4".to_string(),
-                ffmpeg_args: "-c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k".to_string(),
-            },
+            mk(
+                "Custom 1 (H.264 HQ)",
+                "_custom1",
+                "mp4",
+                "-c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p -c:a aac -b:a 256k -movflags +faststart",
+            ),
+            mk(
+                "Custom 2",
+                "_custom2",
+                "mp4",
+                "-c:v libx265 -crf 24 -pix_fmt yuv420p10le -c:a aac -b:a 192k",
+            ),
+            mk("Custom 3", "_custom3", "mkv", "-c:v copy -c:a flac"),
+            mk(
+                "Custom 4",
+                "_custom4",
+                "mov",
+                "-c:v prores_ks -profile:v 2 -pix_fmt yuv422p10le -c:a pcm_s24le",
+            ),
+            mk(
+                "Custom 5",
+                "_custom5",
+                "mp4",
+                "-c:v libx264 -crf 23 -c:a aac -b:a 160k",
+            ),
+            mk(
+                "Custom 6",
+                "_custom6",
+                "mp4",
+                "-c:v libsvtav1 -crf 30 -preset 6 -c:a libopus -b:a 160k",
+            ),
+            mk(
+                "Custom 7",
+                "_custom7",
+                "mov",
+                "-c:v dnxhd -profile:v dnxhr_sq -pix_fmt yuv422p -c:a pcm_s24le",
+            ),
+            mk(
+                "Custom 8",
+                "_custom8",
+                "webm",
+                "-c:v libvpx-vp9 -crf 32 -b:v 0 -c:a libopus -b:a 128k",
+            ),
+            mk(
+                "Custom 9",
+                "_custom9",
+                "mkv",
+                "-c:v ffv1 -level 3 -c:a flac",
+            ),
+            mk(
+                "Custom 10",
+                "_custom10",
+                "mp4",
+                "-c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k",
+            ),
         ]
     }
 }
@@ -1609,6 +1694,16 @@ pub struct PresetOptions {
     pub proxy_resolution: ProxyResolutionLimit,
     pub stream_copy_container: StreamCopyContainer,
     pub audio_only_format: AudioOnlyFormat,
+    #[serde(default)]
+    pub audio_only_wav_bit_depth: WavBitDepth,
+    #[serde(default)]
+    pub av1_tune: Av1Tune,
+    /// SVT-AV1 film grain synthesis level (`0..=50`, `0` = off).
+    #[serde(default)]
+    pub av1_film_grain: u8,
+    /// SVT-AV1 fast-decode mode (`fast-decode=1`).
+    #[serde(default)]
+    pub av1_fast_decode: bool,
     pub animated_still_format: AnimatedStillFormat,
     #[serde(default)]
     pub animated_still: AnimatedStillOptions,
@@ -1627,10 +1722,24 @@ pub struct PresetOptions {
     pub waveform_transparent: bool,
     #[serde(default)]
     pub waveform_resolution: WaveformResolution,
+    #[serde(default = "default_waveform_opacity")]
+    pub waveform_opacity: f32,
+    #[serde(default = "default_waveform_fps")]
+    pub waveform_fps: u32,
+    #[serde(default = "default_waveform_bands")]
+    pub waveform_bands: usize,
+    #[serde(default)]
+    pub waveform_normalize: bool,
     #[serde(default)]
     pub av2: Av2Settings,
     #[serde(default)]
     pub image_sequence_format: ImageSequenceFormat,
+    /// JPEG quality for Image Sequence exports (`1..=31`, lower = higher quality, default `2`).
+    #[serde(default = "default_img_seq_jpeg_q")]
+    pub image_sequence_jpeg_quality: u8,
+    /// Frame number zero-padding width (`4..=8`, default `5` -> `%05d`).
+    #[serde(default = "default_img_seq_padding")]
+    pub image_sequence_padding: u8,
     #[serde(default)]
     pub dcp_resolution: DcpResolution,
     #[serde(default = "default_dcp_fps")]
@@ -1758,6 +1867,10 @@ impl Default for PresetOptions {
             proxy_resolution: ProxyResolutionLimit::R1080,
             stream_copy_container: StreamCopyContainer::KeepCurrent,
             audio_only_format: AudioOnlyFormat::Wav,
+            audio_only_wav_bit_depth: WavBitDepth::Bit24,
+            av1_tune: Av1Tune::Vq,
+            av1_film_grain: 0,
+            av1_fast_decode: false,
             animated_still_format: AnimatedStillFormat::Gif,
             animated_still: AnimatedStillOptions::default(),
             preserve_metadata: true,
@@ -1768,12 +1881,38 @@ impl Default for PresetOptions {
             waveform_gradient_color: None,
             waveform_transparent: false,
             waveform_resolution: WaveformResolution::default(),
+            waveform_opacity: default_waveform_opacity(),
+            waveform_fps: default_waveform_fps(),
+            waveform_bands: default_waveform_bands(),
+            waveform_normalize: false,
             av2: Av2Settings::default(),
             image_sequence_format: ImageSequenceFormat::default(),
+            image_sequence_jpeg_quality: default_img_seq_jpeg_q(),
+            image_sequence_padding: default_img_seq_padding(),
             dcp_resolution: DcpResolution::default(),
             dcp_fps: default_dcp_fps(),
             dcp_max_bitrate_mbps: default_dcp_bitrate_mbps(),
             imf_profile: ImfProfile::default(),
         }
     }
+}
+
+fn default_waveform_opacity() -> f32 {
+    1.0
+}
+
+fn default_waveform_fps() -> u32 {
+    30
+}
+
+fn default_waveform_bands() -> usize {
+    32
+}
+
+fn default_img_seq_jpeg_q() -> u8 {
+    2
+}
+
+fn default_img_seq_padding() -> u8 {
+    5
 }

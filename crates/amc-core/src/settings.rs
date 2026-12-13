@@ -22,6 +22,12 @@ pub enum YtDlpCookieSource {
     Brave,
     Edge,
     Safari,
+    Opera,
+    Vivaldi,
+    Whale,
+    Zen,
+    Helium,
+    HeliumNeo,
 }
 
 impl YtDlpCookieSource {
@@ -33,6 +39,12 @@ impl YtDlpCookieSource {
         Self::Brave,
         Self::Edge,
         Self::Safari,
+        Self::Opera,
+        Self::Vivaldi,
+        Self::Whale,
+        Self::Zen,
+        Self::Helium,
+        Self::HeliumNeo,
     ];
 
     pub fn label(self) -> &'static str {
@@ -44,6 +56,12 @@ impl YtDlpCookieSource {
             Self::Brave => "Brave",
             Self::Edge => "Edge",
             Self::Safari => "Safari",
+            Self::Opera => "Opera",
+            Self::Vivaldi => "Vivaldi",
+            Self::Whale => "Whale",
+            Self::Zen => "Zen",
+            Self::Helium => "Helium",
+            Self::HeliumNeo => "Helium Neo",
         }
     }
 
@@ -56,6 +74,49 @@ impl YtDlpCookieSource {
             Self::Brave => Some("brave"),
             Self::Edge => Some("edge"),
             Self::Safari => Some("safari"),
+            Self::Opera => Some("opera"),
+            Self::Vivaldi => Some("vivaldi"),
+            Self::Whale => Some("whale"),
+            Self::Zen => Some("firefox"),
+            Self::Helium | Self::HeliumNeo => Some("chromium"),
+        }
+    }
+
+    pub fn ytdlp_arg_with_profile(self, profile: Option<&str>) -> Option<String> {
+        let base = self.ytdlp_arg()?;
+        let prof = profile.map(str::trim).filter(|s| !s.is_empty());
+        match prof {
+            Some(p) => Some(format!("{base}:{p}")),
+            None => Some(base.to_string()),
+        }
+    }
+}
+
+/// Filename character restriction mode for `yt-dlp` downloads (Swift `YTDLPFilenameRestrictionMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum YtDlpFilenameRestrictionMode {
+    Off,
+    #[default]
+    WindowsSafe,
+    AsciiOnly,
+}
+
+impl YtDlpFilenameRestrictionMode {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::WindowsSafe, Self::AsciiOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Original)",
+            Self::WindowsSafe => "Windows-Safe",
+            Self::AsciiOnly => "ASCII Only",
+        }
+    }
+
+    pub fn ytdlp_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::WindowsSafe => Some("--windows-filenames"),
+            Self::AsciiOnly => Some("--restrict-filenames"),
         }
     }
 }
@@ -722,6 +783,35 @@ fn sanitize_subfolder_name(raw: &str) -> String {
     }
 }
 
+/// Preferred initial timecode display mode in Preview and Fullscreen players
+/// (ported from Swift `GeneralSettingsView.preferredTimecodeDisplayMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlayerTimecodeDisplayMode {
+    #[default]
+    RelativeSmpte,
+    SourceTimecode,
+    ElapsedSeconds,
+    Frames,
+}
+
+impl PlayerTimecodeDisplayMode {
+    pub const ALL: &'static [Self] = &[
+        Self::RelativeSmpte,
+        Self::SourceTimecode,
+        Self::ElapsedSeconds,
+        Self::Frames,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RelativeSmpte => "SMPTE TC (Relative)",
+            Self::SourceTimecode => "Source Timecode",
+            Self::ElapsedSeconds => "Elapsed Seconds",
+            Self::Frames => "Frame Numbers",
+        }
+    }
+}
+
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 fn default_settings_schema_version() -> u32 {
@@ -801,8 +891,28 @@ pub struct AppSettings {
     pub ytdlp_quality: YtDlpQuality,
     #[serde(default)]
     pub ytdlp_cookie_source: YtDlpCookieSource,
+    /// Optional browser profile name/path appended to `--cookies-from-browser` (e.g. Zen / Helium profile).
+    #[serde(default)]
+    pub ytdlp_cookie_profile: String,
+    #[serde(default)]
+    pub ytdlp_filename_restriction: YtDlpFilenameRestrictionMode,
     #[serde(default = "default_true")]
     pub ytdlp_auto_enqueue: bool,
+    /// Automatically start encoding queued files after download finishes.
+    #[serde(default)]
+    pub ytdlp_auto_encode: bool,
+    /// Automatically mark downloaded files for cloud upload.
+    #[serde(default)]
+    pub ytdlp_auto_upload: bool,
+    /// Keep system awake while waiting for scheduled or upcoming live-stream downloads.
+    #[serde(default = "default_true")]
+    pub ytdlp_keep_awake_while_waiting: bool,
+    /// Record live streams to edit-while-recording growing `.mov` when supported (`yt-dlp-rs`).
+    #[serde(default)]
+    pub ytdlp_growing_file_recording: bool,
+    /// Optional explicit path override for the `deno` JS runtime used by `yt-dlp`.
+    #[serde(default)]
+    pub deno_path_override: Option<PathBuf>,
     /// Prefer native `yt-dlp-rs` for supported sites with automatic fallback to `yt-dlp`.
     #[serde(default = "default_true")]
     pub prefer_ytdlp_rs: bool,
@@ -851,6 +961,10 @@ pub struct AppSettings {
     pub whisper_speaker_style: crate::transcription::SubtitleSpeakerStyle,
     #[serde(default = "default_whisper_max_line_length")]
     pub whisper_max_line_length: usize,
+    #[serde(default)]
+    pub whisper_vocabulary: String,
+    #[serde(default)]
+    pub whisper_faster_transcription: bool,
     #[serde(default)]
     pub wav2vec2_enabled: bool,
     #[serde(default)]
@@ -923,11 +1037,48 @@ pub struct AppSettings {
     /// Master enable toggle for output filename processing rules.
     #[serde(default = "default_true")]
     pub filename_processing_enabled: bool,
+    /// Separate toggle to enable/disable custom filename template without erasing the template string.
+    #[serde(default)]
+    pub filename_custom_template_enabled: bool,
+    /// Customizable `{date}` token format for filename templates (e.g. `YYYY-MM-DD`, `YYYYMMDD`).
+    #[serde(default)]
+    pub filename_date_format: CommentDateFormat,
     /// Mute audio by default on newly added VideoLoop items.
     #[serde(default)]
     pub videoloop_mute_by_default: bool,
+    /// Show inline metadata comment editor row on queue cards (Swift `showCommentField`).
+    #[serde(default = "default_true")]
+    pub show_comment_field: bool,
+    /// Preferred initial timecode display mode in Preview and Fullscreen players.
+    #[serde(default)]
+    pub preferred_timecode_display_mode: PlayerTimecodeDisplayMode,
+    /// Automatically export timeline markers (Resolve EDL + chapters) on stitched exports.
+    #[serde(default)]
+    pub export_stitch_markers: bool,
+    /// Ignore first clip's trim-in offset when computing stitched output start timecode.
+    #[serde(default)]
+    pub ignore_stitch_timecode_trim_offset: bool,
+    /// Preserve camera metadata via native trimmed MXF merges (`bmxtranswrap`).
+    #[serde(default = "default_true")]
+    pub native_mxf_trimmed_merge: bool,
+    /// Default preset applied to newly created Encoding Groups (`None` = follow queue preset).
+    #[serde(default)]
+    pub default_group_preset: Option<ExportPreset>,
+    /// Automatically enable waveform video on newly imported audio-only items.
+    #[serde(default)]
+    pub default_waveform_video_enabled: bool,
+    /// Persisted Fullscreen Player audio volume (`0..=100`).
+    #[serde(default = "default_fullscreen_volume")]
+    pub fullscreen_player_volume: f64,
+    /// Persisted Fullscreen Player mute state.
+    #[serde(default)]
+    pub fullscreen_player_muted: bool,
     #[serde(default)]
     pub shortcuts: ShortcutMap,
+}
+
+fn default_fullscreen_volume() -> f64 {
+    100.0
 }
 
 fn default_manual_timecode() -> String {
@@ -1008,7 +1159,14 @@ impl Default for AppSettings {
             output_cleanup_days: default_output_cleanup_days(),
             ytdlp_quality: YtDlpQuality::Best,
             ytdlp_cookie_source: YtDlpCookieSource::None,
+            ytdlp_cookie_profile: String::new(),
+            ytdlp_filename_restriction: YtDlpFilenameRestrictionMode::WindowsSafe,
             ytdlp_auto_enqueue: true,
+            ytdlp_auto_encode: false,
+            ytdlp_auto_upload: false,
+            ytdlp_keep_awake_while_waiting: true,
+            ytdlp_growing_file_recording: false,
+            deno_path_override: None,
             prefer_ytdlp_rs: true,
             keep_subtitles: false,
             ffmpeg_path_override: None,
@@ -1032,6 +1190,8 @@ impl Default for AppSettings {
             whisper_vad_min_silence_ms: default_vad_min_silence_ms(),
             whisper_speaker_style: crate::transcription::SubtitleSpeakerStyle::default(),
             whisper_max_line_length: default_whisper_max_line_length(),
+            whisper_vocabulary: String::new(),
+            whisper_faster_transcription: false,
             wav2vec2_enabled: false,
             wav2vec2_model_dir: None,
             rclone_path_override: None,
@@ -1061,7 +1221,18 @@ impl Default for AppSettings {
             analytics_ssimulacra2_max_frames: default_ssimulacra2_max_frames(),
             analytics_vmaf_model: default_vmaf_model(),
             filename_processing_enabled: true,
+            filename_custom_template_enabled: false,
+            filename_date_format: CommentDateFormat::IsoYyyyMmDd,
             videoloop_mute_by_default: false,
+            show_comment_field: true,
+            preferred_timecode_display_mode: PlayerTimecodeDisplayMode::RelativeSmpte,
+            export_stitch_markers: false,
+            ignore_stitch_timecode_trim_offset: false,
+            native_mxf_trimmed_merge: true,
+            default_group_preset: None,
+            default_waveform_video_enabled: false,
+            fullscreen_player_volume: default_fullscreen_volume(),
+            fullscreen_player_muted: false,
             shortcuts: ShortcutMap::default(),
         }
     }
@@ -1178,9 +1349,12 @@ impl AppSettings {
             .resolve_dir_for_source(source, &self.output_dir, &suffix)
     }
 
-    /// Exports a portable JSON settings snapshot (Swift `SettingsSnapshot.swift`).
+    /// Exports a portable JSON settings snapshot (Swift `SettingsSnapshot.swift`),
+    /// stripping upload profile passwords and S3 secret keys so credentials never leak into sync/backups.
     pub fn export_snapshot_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
+        let mut sanitized = self.clone();
+        sanitized.rclone.strip_secrets();
+        serde_json::to_string_pretty(&sanitized)
     }
 
     /// Imports a portable settings snapshot from JSON or TOML.
@@ -1264,6 +1438,7 @@ impl AppSettings {
         self.mxf2raw_path_override = local.mxf2raw_path_override.clone();
         self.ytdlp_path_override = local.ytdlp_path_override.clone();
         self.ytdlp_rs_path_override = local.ytdlp_rs_path_override.clone();
+        self.deno_path_override = local.deno_path_override.clone();
         self.whisper_path_override = local.whisper_path_override.clone();
         self.whisper_model_path = local.whisper_model_path.clone();
         self.silero_vad_model_override = local.silero_vad_model_override.clone();
@@ -1273,6 +1448,7 @@ impl AppSettings {
         self.avmenc_path_override = local.avmenc_path_override.clone();
         self.avmdec_path_override = local.avmdec_path_override.clone();
         self.ssimulacra2_path_override = local.ssimulacra2_path_override.clone();
+        self.rclone.restore_secrets_from(&local.rclone);
     }
 
     fn write_local_backup(&self) -> std::io::Result<PathBuf> {

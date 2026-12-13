@@ -2072,6 +2072,7 @@ fn dispatch_tool(
                     .get("ssimulacra2_max_frames")
                     .and_then(Value::as_u64)
                     .unwrap_or(30) as usize,
+                ..Default::default()
             };
             let ffmpeg = binaries
                 .ffmpeg
@@ -2239,6 +2240,7 @@ fn dispatch_tool(
                     .get("live_from_start")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                ..Default::default()
             };
             let (saved, engine) = run_download_routed_with_policy(
                 binaries.yt_dlp.as_deref(),
@@ -2461,6 +2463,7 @@ fn dispatch_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(settings.rclone.upload_sidecars),
                 sidecar_filter: settings.rclone.sidecar_filter.clone(),
+                ..Default::default()
             };
             let (remote, sidecars) =
                 run_rclone_upload_with_sidecars(rclone, Path::new(local_str), &cfg, cancel, |_| {})

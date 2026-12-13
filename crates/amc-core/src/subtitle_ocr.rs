@@ -55,6 +55,58 @@ impl BitmapSubtitleTrack {
     }
 }
 
+/// Returns a human-readable display name for a Tesseract `.traineddata` language code
+/// (ported from Swift `TesseractSettingsView.tesseractLanguageDisplayName`).
+pub fn tesseract_language_display_name(code: &str) -> String {
+    let trimmed = code.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "eng" => "English (eng)".into(),
+        "nor" | "nob" => "Norwegian (nor)".into(),
+        "nno" => "Norwegian Nynorsk (nno)".into(),
+        "swe" => "Swedish (swe)".into(),
+        "dan" => "Danish (dan)".into(),
+        "fin" => "Finnish (fin)".into(),
+        "deu" => "German (deu)".into(),
+        "fra" => "French (fra)".into(),
+        "spa" => "Spanish (spa)".into(),
+        "ita" => "Italian (ita)".into(),
+        "por" => "Portuguese (por)".into(),
+        "nld" => "Dutch (nld)".into(),
+        "pol" => "Polish (pol)".into(),
+        "rus" => "Russian (rus)".into(),
+        "ukr" => "Ukrainian (ukr)".into(),
+        "ces" => "Czech (ces)".into(),
+        "slk" => "Slovak (slk)".into(),
+        "hun" => "Hungarian (hun)".into(),
+        "ron" => "Romanian (ron)".into(),
+        "ell" => "Greek (ell)".into(),
+        "tur" => "Turkish (tur)".into(),
+        "ara" => "Arabic (ara)".into(),
+        "heb" => "Hebrew (heb)".into(),
+        "hin" => "Hindi (hin)".into(),
+        "jpn" => "Japanese (jpn)".into(),
+        "kor" => "Korean (kor)".into(),
+        "chi_sim" => "Chinese Simplified (chi_sim)".into(),
+        "chi_tra" => "Chinese Traditional (chi_tra)".into(),
+        "vie" => "Vietnamese (vie)".into(),
+        "tha" => "Thai (tha)".into(),
+        "ind" => "Indonesian (ind)".into(),
+        "osd" => "Orientation & Script Detection (osd)".into(),
+        "snum" => "Serial Numbers (snum)".into(),
+        "equ" => "Math / Equations (equ)".into(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Returns true for utility Tesseract traineddata models (`osd`, `snum`, `equ`) that should not be
+/// used as primary subtitle OCR text languages.
+pub fn is_non_text_tesseract_model(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "osd" | "snum" | "equ"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleOcrConfig {
     /// Tesseract language code (e.g. `"eng"`, `"nor"`, `"deu"`, `"eng+nor"`).

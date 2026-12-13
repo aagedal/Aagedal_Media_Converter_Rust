@@ -77,6 +77,15 @@ pub(crate) enum TimecodeDisplayMode {
 }
 
 impl TimecodeDisplayMode {
+    pub(crate) fn from_setting(mode: amc_core::PlayerTimecodeDisplayMode) -> Self {
+        match mode {
+            amc_core::PlayerTimecodeDisplayMode::RelativeSmpte => Self::Smpte,
+            amc_core::PlayerTimecodeDisplayMode::SourceTimecode => Self::SourceTimecode,
+            amc_core::PlayerTimecodeDisplayMode::ElapsedSeconds => Self::Elapsed,
+            amc_core::PlayerTimecodeDisplayMode::Frames => Self::Frames,
+        }
+    }
+
     pub(crate) fn next(self) -> Self {
         match self {
             Self::Smpte => Self::SourceTimecode,
@@ -488,6 +497,7 @@ pub struct MpvPreviewView {
     show_chapters: bool,
     tc_jump_active: bool,
     tc_jump_buffer: String,
+    last_screenshot_path: Option<PathBuf>,
     keyframes: KeyframeIndex,
     shortcuts: ShortcutMap,
     muted: bool,
@@ -544,6 +554,7 @@ impl MpvPreviewView {
             show_chapters: true,
             tc_jump_active: false,
             tc_jump_buffer: String::new(),
+            last_screenshot_path: None,
             keyframes: KeyframeIndex::default(),
             shortcuts: ShortcutMap::default(),
             muted: false,
@@ -593,6 +604,20 @@ impl MpvPreviewView {
 
     pub fn set_shortcuts(&mut self, shortcuts: ShortcutMap) {
         self.shortcuts = shortcuts;
+    }
+
+    pub fn set_preferred_timecode_mode(
+        &mut self,
+        mode: amc_core::PlayerTimecodeDisplayMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.timecode_mode = TimecodeDisplayMode::from_setting(mode);
+        cx.notify();
+    }
+
+    pub fn set_last_screenshot_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.last_screenshot_path = Some(path);
+        cx.notify();
     }
 
     pub fn sync_adjustments(&self, adjustments: Option<&MediaAdjustments>) {
@@ -1392,9 +1417,40 @@ impl MpvPreviewView {
             return;
         }
 
-        if primary && !alt && !shift && amc_core::normalize_key(&event.keystroke.key) == "a" {
-            self.show_audio_meter = !self.show_audio_meter;
-            cx.notify();
+        if primary && !alt && !shift {
+            let nk = amc_core::normalize_key(&event.keystroke.key);
+            if nk == "a" {
+                self.show_audio_meter = !self.show_audio_meter;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // SwiftUI CropControlsView: Ctrl/Cmd+0 resets crop, Ctrl/Cmd+1..7 selects aspect preset
+            if self.crop.is_some() {
+                if nk == "0" {
+                    if let Some(item_id) = self.active_item_id {
+                        self.crop = None;
+                        cx.emit(MpvPreviewEvent::CropChanged {
+                            item_id,
+                            crop: None,
+                        });
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if let Ok(digit) = nk.parse::<usize>()
+                    && (1..=CropAspectPreset::ALL.len()).contains(&digit)
+                {
+                    self.select_crop_aspect(CropAspectPreset::ALL[digit - 1], cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+        // Alt+L slow forward shuttle (0.5x)
+        if alt && !primary && !shift && amc_core::normalize_key(&event.keystroke.key) == "l" {
+            self.set_slow_shuttle(0.5, cx);
             cx.stop_propagation();
             return;
         }
@@ -1404,6 +1460,7 @@ impl MpvPreviewView {
         let norm_key = amc_core::normalize_key(&event.keystroke.key);
         match norm_key.as_str() {
             "j" if !shift => self.shuttle_jkl(-1, cx),
+            "j" if shift => self.set_slow_shuttle(-0.5, cx),
             "k" if !shift => self.shuttle_jkl(0, cx),
             "l" if !shift => self.shuttle_jkl(1, cx),
             "l" if shift => self.toggle_loop(cx),
@@ -1461,14 +1518,51 @@ impl MpvPreviewView {
                 let dur = self.state.duration.max(0.0);
                 self.seek_absolute((self.state.position + step).min(dur), cx);
             }
+            // SwiftUI PreviewPlayerView: Up / Down step ±10 frames
+            "up" => {
+                let step = 10.0 / self.source_fps.max(1.0);
+                let dur = self.state.duration.max(0.0);
+                self.seek_absolute((self.state.position + step).min(dur), cx);
+            }
+            "down" => {
+                let step = 10.0 / self.source_fps.max(1.0);
+                self.seek_absolute((self.state.position - step).max(0.0), cx);
+            }
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
             "end" => {
                 let target = self.trim.end.unwrap_or(self.state.duration);
                 self.seek_absolute(target, cx);
             }
-            _ => return,
+            _ => {
+                // Zero-friction direct timecode typing (SwiftUI PreviewTrimControls parity)
+                if let Some(ch) = event.keystroke.key_char.as_deref()
+                    && ch.len() == 1
+                    && ch
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ':' | ';'))
+                    && !(self.crop.is_some() && matches!(ch, "+" | "-"))
+                {
+                    self.tc_jump_active = true;
+                    self.tc_jump_buffer = ch.to_string();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                return;
+            }
         }
         cx.stop_propagation();
+    }
+
+    fn set_slow_shuttle(&mut self, rate: f64, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            let _ = guard.set_reverse(rate < 0.0);
+            let _ = guard.set_speed(rate.abs());
+            let _ = guard.set_paused(false);
+            self.state = guard.state();
+        }
+        cx.notify();
     }
 
     fn start_render_loop(&mut self, cx: &mut Context<Self>) {
@@ -2787,6 +2881,18 @@ impl Render for MpvPreviewView {
                                             });
                                         })),
                                 )
+                                .when_some(self.last_screenshot_path.clone(), |row, still_path| {
+                                    row.child(
+                                        Button::new("mpv-reveal-still")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reveal Still")
+                                            .tooltip("Reveal last captured still frame in file manager")
+                                            .on_click(move |_, _, _| {
+                                                crate::reveal_path_on_disk(&still_path);
+                                            }),
+                                    )
+                                })
                                 .child(
                                     Button::new("mpv-fullscreen")
                                         .outline()

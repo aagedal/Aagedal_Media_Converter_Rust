@@ -382,6 +382,52 @@ fn run_cancellable_command(
     })
 }
 
+/// Locates Tesseract's `tessdata` directory from `tesseract --list-langs`, `TESSDATA_PREFIX`,
+/// or common Linux/macOS system locations.
+pub fn find_tesseract_tessdata_dir(tesseract_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(bin) = tesseract_path
+        && let Ok(out) = Command::new(bin)
+            .arg("--list-langs")
+            .stdin(Stdio::null())
+            .output()
+    {
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for line in text.lines() {
+            if let Some(start) = line.find('"')
+                && let Some(end) = line[start + 1..].find('"')
+            {
+                let candidate = PathBuf::from(&line[start + 1..start + 1 + end]);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(env_dir) = std::env::var("TESSDATA_PREFIX") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    for candidate in [
+        "/usr/share/tessdata",
+        "/usr/share/tesseract-ocr/5/tessdata",
+        "/usr/share/tesseract-ocr/4.00/tessdata",
+        "/opt/homebrew/share/tessdata",
+        "/usr/local/share/tessdata",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Lists installed Tesseract language packs (`tesseract --list-langs`).
 pub fn list_tesseract_languages(tesseract_path: &Path) -> Vec<String> {
     let Ok(out) = Command::new(tesseract_path)

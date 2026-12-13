@@ -1,8 +1,495 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_retry_count() -> u8 {
+    2
+}
+
+/// Common AWS S3 regions offered in the Upload Profile S3 configuration picker.
+pub const AWS_S3_REGIONS: &[&str] = &[
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2",
+    "eu-west-1",
+    "eu-west-2",
+    "eu-central-1",
+    "eu-north-1",
+    "ap-southeast-1",
+    "ap-northeast-1",
+    "ap-south-1",
+];
+
+/// Supported upload backend types (ported from Swift `UploadModels.swift` + `rclone.conf` compatibility).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UploadBackendType {
+    /// Existing named remote in `~/.config/rclone/rclone.conf`.
+    #[default]
+    RcloneRemote,
+    /// Direct FTP or FTPS (explicit TLS) via in-memory `rclone` env config.
+    Ftp,
+    /// Direct SFTP (password or SSH keyfile) via in-memory `rclone` env config.
+    Sftp,
+    /// Direct SMB / CIFS share via in-memory `rclone` env config.
+    Smb,
+    /// Direct Amazon S3 or S3-compatible bucket via in-memory `rclone` env config.
+    S3,
+}
+
+impl UploadBackendType {
+    pub const ALL: &'static [Self] = &[
+        Self::RcloneRemote,
+        Self::Ftp,
+        Self::Sftp,
+        Self::Smb,
+        Self::S3,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RcloneRemote => "rclone Remote",
+            Self::Ftp => "FTP / FTPS",
+            Self::Sftp => "SFTP",
+            Self::Smb => "SMB / CIFS",
+            Self::S3 => "Amazon S3 / Compatible",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::RcloneRemote => "rclone",
+            Self::Ftp => "FTP",
+            Self::Sftp => "SFTP",
+            Self::Smb => "SMB",
+            Self::S3 => "S3",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Ftp => 21,
+            Self::Sftp => 22,
+            Self::Smb => 445,
+            Self::S3 | Self::RcloneRemote => 0,
+        }
+    }
+
+    pub fn rclone_backend_name(self) -> Option<&'static str> {
+        match self {
+            Self::RcloneRemote => None,
+            Self::Ftp => Some("ftp"),
+            Self::Sftp => Some("sftp"),
+            Self::Smb => Some("smb"),
+            Self::S3 => Some("s3"),
+        }
+    }
+}
+
+/// Named upload destination profile (ported from Swift `UploadProfile` in `UploadModels.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadProfile {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub backend: UploadBackendType,
+    /// Named remote from `rclone.conf` when `backend == UploadBackendType::RcloneRemote`.
+    #[serde(default)]
+    pub remote_name: String,
+    /// Server hostname/IP for FTP, SFTP, and SMB backends.
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    /// Password for FTP/SFTP/SMB (stripped from cross-machine settings sync snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub remote_path: String,
+    #[serde(default)]
+    pub use_ftps: bool,
+    /// SFTP SSH private key file path (when set, key auth is used instead of password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_key_file: Option<String>,
+    /// SMB share name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_share: Option<String>,
+    /// Optional SMB domain/workgroup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_domain: Option<String>,
+    /// S3 bucket name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_bucket: Option<String>,
+    /// S3 AWS region (e.g. `eu-north-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_region: Option<String>,
+    /// Custom S3-compatible endpoint URL (e.g. `https://s3.eu-central-003.backblazeb2.com`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint: Option<String>,
+    /// S3 access key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_access_key_id: Option<String>,
+    /// S3 secret access key (stripped from cross-machine settings sync snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_secret_access_key: Option<String>,
+}
+
+impl Default for UploadProfile {
+    fn default() -> Self {
+        Self::new_for_backend(UploadBackendType::Ftp)
+    }
+}
+
+impl UploadProfile {
+    pub fn new_for_backend(backend: UploadBackendType) -> Self {
+        let name = match backend {
+            UploadBackendType::RcloneRemote => "rclone Remote",
+            UploadBackendType::Ftp => "New FTP Profile",
+            UploadBackendType::Sftp => "New SFTP Profile",
+            UploadBackendType::Smb => "New SMB Profile",
+            UploadBackendType::S3 => "New S3 Profile",
+        };
+        Self {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            backend,
+            remote_name: String::new(),
+            server: String::new(),
+            port: backend.default_port(),
+            username: String::new(),
+            password: None,
+            remote_path: if matches!(backend, UploadBackendType::Ftp | UploadBackendType::Sftp) {
+                "/".to_string()
+            } else {
+                String::new()
+            },
+            use_ftps: false,
+            sftp_key_file: None,
+            smb_share: None,
+            smb_domain: None,
+            s3_bucket: None,
+            s3_region: if backend == UploadBackendType::S3 {
+                Some("us-east-1".to_string())
+            } else {
+                None
+            },
+            s3_endpoint: None,
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
+        }
+    }
+
+    pub fn from_filezilla_site(site: &FileZillaSite) -> Self {
+        let mut p = Self::new_for_backend(site.suggested_backend);
+        let trimmed_name = site.name.trim();
+        p.name = if trimmed_name.is_empty() {
+            "Imported FileZilla Site".to_string()
+        } else {
+            trimmed_name.to_string()
+        };
+        p.server = site.host.clone();
+        if let Some(port) = site.port
+            && port > 0
+        {
+            p.port = port;
+        }
+        p.username = site.username.clone();
+        p.password = site.plain_password.clone();
+        p.remote_path = if site.remote_path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            site.remote_path.clone()
+        };
+        p.use_ftps = site.use_ftps;
+        p
+    }
+
+    pub fn display_label(&self) -> String {
+        let base = if self.name.trim().is_empty() {
+            "Untitled"
+        } else {
+            self.name.trim()
+        };
+        let proto = if self.backend == UploadBackendType::Ftp && self.use_ftps {
+            "FTPS"
+        } else {
+            self.backend.short_label()
+        };
+        format!("{base} ({proto})")
+    }
+
+    pub fn effective_port(&self) -> u16 {
+        if self.port > 0 {
+            self.port
+        } else {
+            self.backend.default_port()
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.configuration_hint().is_none()
+    }
+
+    /// Returns a human-readable hint if required fields for this backend are missing.
+    pub fn configuration_hint(&self) -> Option<String> {
+        match self.backend {
+            UploadBackendType::RcloneRemote => {
+                if self.remote_name.trim().trim_end_matches(':').is_empty() {
+                    Some("Enter an rclone remote name from rclone.conf.".into())
+                } else {
+                    None
+                }
+            }
+            UploadBackendType::Ftp => {
+                if self.server.trim().is_empty() || self.username.trim().is_empty() {
+                    Some("Enter FTP server hostname and username.".into())
+                } else {
+                    None
+                }
+            }
+            UploadBackendType::Sftp => {
+                if self.server.trim().is_empty() || self.username.trim().is_empty() {
+                    Some("Enter SFTP server hostname and username.".into())
+                } else {
+                    None
+                }
+            }
+            UploadBackendType::Smb => {
+                if self.server.trim().is_empty()
+                    || self.username.trim().is_empty()
+                    || self.smb_share.as_deref().map(str::trim).unwrap_or("").is_empty()
+                {
+                    Some("Enter SMB server hostname, username, and share name.".into())
+                } else {
+                    None
+                }
+            }
+            UploadBackendType::S3 => {
+                if self.s3_bucket.as_deref().map(str::trim).unwrap_or("").is_empty()
+                    || self
+                        .s3_access_key_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    Some("Enter S3 bucket name and access key ID.".into())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Human-readable destination preview string for UI display.
+    pub fn destination_preview(&self) -> String {
+        let clean_path = self.remote_path.trim().trim_start_matches('/');
+        match self.backend {
+            UploadBackendType::RcloneRemote => {
+                let remote = self.remote_name.trim().trim_end_matches(':');
+                if remote.is_empty() {
+                    "(no remote)".to_string()
+                } else if clean_path.is_empty() {
+                    format!("{remote}:")
+                } else {
+                    format!("{remote}:{clean_path}")
+                }
+            }
+            UploadBackendType::Ftp => {
+                let scheme = if self.use_ftps { "ftps" } else { "ftp" };
+                let host = if self.server.trim().is_empty() {
+                    "host"
+                } else {
+                    self.server.trim()
+                };
+                format!("{scheme}://{host}:{}/{clean_path}", self.effective_port())
+            }
+            UploadBackendType::Sftp => {
+                let host = if self.server.trim().is_empty() {
+                    "host"
+                } else {
+                    self.server.trim()
+                };
+                format!("sftp://{host}:{}/{clean_path}", self.effective_port())
+            }
+            UploadBackendType::Smb => {
+                let host = if self.server.trim().is_empty() {
+                    "host"
+                } else {
+                    self.server.trim()
+                };
+                let share = self.smb_share.as_deref().map(str::trim).unwrap_or("share");
+                if clean_path.is_empty() {
+                    format!("smb://{host}/{share}")
+                } else {
+                    format!("smb://{host}/{share}/{clean_path}")
+                }
+            }
+            UploadBackendType::S3 => {
+                let bucket = self.s3_bucket.as_deref().map(str::trim).unwrap_or("bucket");
+                if clean_path.is_empty() {
+                    format!("s3://{bucket}/")
+                } else {
+                    format!("s3://{bucket}/{clean_path}/")
+                }
+            }
+        }
+    }
+
+    /// Builds the destination spec for `rclone` (`<in_memory_name>:/path` or `<remote>:path`).
+    pub fn rclone_destination(&self, in_memory_name: &str) -> Option<String> {
+        if !self.is_configured() {
+            return None;
+        }
+        match self.backend {
+            UploadBackendType::RcloneRemote => {
+                let remote = self.remote_name.trim().trim_end_matches(':');
+                let path = self.remote_path.trim().trim_start_matches('/');
+                if path.is_empty() {
+                    Some(format!("{remote}:"))
+                } else {
+                    Some(format!("{remote}:{path}"))
+                }
+            }
+            UploadBackendType::Ftp | UploadBackendType::Sftp => {
+                let trimmed = self.remote_path.trim();
+                let path = if trimmed.is_empty() || trimmed == "/" {
+                    "/".to_string()
+                } else if trimmed.starts_with('/') {
+                    trimmed.to_string()
+                } else {
+                    format!("/{trimmed}")
+                };
+                Some(format!("{in_memory_name}:{path}"))
+            }
+            UploadBackendType::Smb => {
+                let share = self.smb_share.as_deref().map(str::trim).unwrap_or("");
+                let stripped = self.remote_path.trim().trim_start_matches('/');
+                if stripped.is_empty() {
+                    Some(format!("{in_memory_name}:{share}"))
+                } else {
+                    Some(format!("{in_memory_name}:{share}/{stripped}"))
+                }
+            }
+            UploadBackendType::S3 => {
+                let bucket = self.s3_bucket.as_deref().map(str::trim).unwrap_or("");
+                let stripped = self.remote_path.trim().trim_start_matches('/');
+                if stripped.is_empty() {
+                    Some(format!("{in_memory_name}:{bucket}"))
+                } else {
+                    Some(format!("{in_memory_name}:{bucket}/{stripped}"))
+                }
+            }
+        }
+    }
+
+    /// Conservative normalized remote-file identity key (mirrors Swift `UploadDestinationIdentity`)
+    /// used to serialize concurrent uploads targeting the exact same remote destination file.
+    pub fn destination_identity_key(&self, file_name: &str) -> String {
+        let norm_path = |raw: &str| -> String {
+            let mut segs: Vec<&str> = Vec::new();
+            for s in raw.split('/') {
+                match s {
+                    "" | "." => {}
+                    ".." => {
+                        segs.pop();
+                    }
+                    other => segs.push(other),
+                }
+            }
+            segs.join("/")
+        };
+        match self.backend {
+            UploadBackendType::S3 => {
+                let endpoint = self
+                    .s3_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "aws".to_string());
+                let bucket = self.s3_bucket.as_deref().map(str::trim).unwrap_or("");
+                let p = norm_path(&format!("{bucket}/{}/{file_name}", self.remote_path.trim()));
+                format!("s3|{endpoint}|0|{p}")
+            }
+            UploadBackendType::RcloneRemote => {
+                let remote = self
+                    .remote_name
+                    .trim()
+                    .trim_end_matches(':')
+                    .to_ascii_lowercase();
+                let p = norm_path(&format!("{}/{file_name}", self.remote_path.trim()))
+                    .to_ascii_lowercase();
+                format!("rclone|{remote}|0|{p}")
+            }
+            UploadBackendType::Ftp | UploadBackendType::Sftp | UploadBackendType::Smb => {
+                let host = self
+                    .server
+                    .trim()
+                    .trim_matches(|c| matches!(c, '.' | '[' | ']'))
+                    .to_ascii_lowercase();
+                let port = self.effective_port();
+                let share = if self.backend == UploadBackendType::Smb {
+                    self.smb_share.as_deref().map(str::trim).unwrap_or("")
+                } else {
+                    ""
+                };
+                let p = norm_path(&format!("{share}/{}/{file_name}", self.remote_path.trim()))
+                    .to_ascii_lowercase();
+                format!("{}|{host}|{port}|{p}", self.backend.short_label())
+            }
+        }
+    }
+}
+
+/// Outcome of inspecting a single FileZilla site entry (ported from Swift `FileZillaImporter.swift`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileZillaImportStatus {
+    Importable,
+    PasswordEncrypted,
+    PasswordRequired,
+    UnsupportedProtocol(String),
+    Invalid(String),
+}
+
+impl FileZillaImportStatus {
+    pub fn can_import(&self) -> bool {
+        matches!(
+            self,
+            Self::Importable | Self::PasswordEncrypted | Self::PasswordRequired
+        )
+    }
+
+    pub fn badge_label(&self) -> String {
+        match self {
+            Self::Importable => "Ready".into(),
+            Self::PasswordEncrypted => "Encrypted Password (re-enter)".into(),
+            Self::PasswordRequired => "Password Required".into(),
+            Self::UnsupportedProtocol(proto) => format!("Unsupported ({proto})"),
+            Self::Invalid(reason) => format!("Invalid ({reason})"),
+        }
+    }
+}
+
+/// Rich parsed entry from FileZilla `sitemanager.xml` for interactive import review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileZillaSite {
+    pub id: Uuid,
+    pub name: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub plain_password: Option<String>,
+    pub remote_path: String,
+    pub suggested_backend: UploadBackendType,
+    pub use_ftps: bool,
+    pub status: FileZillaImportStatus,
 }
 
 /// Sidecar categories that can accompany a media file to an `rclone` destination
@@ -68,7 +555,7 @@ impl UploadSidecarFilter {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RcloneConfig {
     pub remote_name: String,
     pub remote_path: String,
@@ -81,11 +568,140 @@ pub struct RcloneConfig {
     pub upload_sidecars: bool,
     #[serde(default)]
     pub sidecar_filter: UploadSidecarFilter,
+    /// Named upload profiles (FTP/FTPS, SFTP, SMB, S3, or rclone.conf remote).
+    #[serde(default)]
+    pub profiles: Vec<UploadProfile>,
+    /// Currently selected profile ID; when `None`, falls back to legacy `remote_name`/`remote_path`.
+    #[serde(default)]
+    pub active_profile_id: Option<Uuid>,
+    /// Number of automatic retries on transient upload failure (`0..=5`).
+    #[serde(default = "default_retry_count")]
+    pub retry_count: u8,
+    /// Automatically mark newly added queue items for upload after conversion.
+    #[serde(default)]
+    pub upload_default_enabled: bool,
+}
+
+impl Default for RcloneConfig {
+    fn default() -> Self {
+        Self {
+            remote_name: String::new(),
+            remote_path: String::new(),
+            bandwidth_limit: None,
+            auto_upload_converted: false,
+            verify_checksum: false,
+            upload_sidecars: false,
+            sidecar_filter: UploadSidecarFilter::default(),
+            profiles: Vec::new(),
+            active_profile_id: None,
+            retry_count: default_retry_count(),
+            upload_default_enabled: false,
+        }
+    }
 }
 
 impl RcloneConfig {
+    /// Returns the currently active `UploadProfile`, if one is selected and exists.
+    pub fn active_profile(&self) -> Option<&UploadProfile> {
+        let id = self.active_profile_id?;
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    /// Returns a mutable reference to the active `UploadProfile`.
+    pub fn active_profile_mut(&mut self) -> Option<&mut UploadProfile> {
+        let id = self.active_profile_id?;
+        self.profiles.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Returns a human-readable destination string for the active profile or legacy remote.
+    pub fn effective_destination_preview(&self) -> Option<String> {
+        if let Some(profile) = self.active_profile() {
+            if profile.is_configured() {
+                return Some(profile.destination_preview());
+            }
+            return None;
+        }
+        self.destination_spec()
+    }
+
+    /// Returns `true` when either the active profile or legacy `remote_name` is ready to upload.
+    pub fn is_ready(&self) -> bool {
+        if let Some(profile) = self.active_profile() {
+            profile.is_configured()
+        } else {
+            self.destination_spec().is_some()
+        }
+    }
+
+    /// Returns a human-readable hint if upload configuration is incomplete.
+    pub fn configuration_hint(&self) -> Option<String> {
+        if let Some(profile) = self.active_profile() {
+            profile.configuration_hint()
+        } else if self.destination_spec().is_none() {
+            Some("Add an upload profile or enter an rclone remote name.".into())
+        } else {
+            None
+        }
+    }
+
+    /// Returns a normalized remote-file identity key for serializing concurrent uploads.
+    pub fn destination_identity_key(&self, file_name: &str) -> String {
+        if let Some(profile) = self.active_profile() {
+            profile.destination_identity_key(file_name)
+        } else {
+            let remote = self
+                .remote_name
+                .trim()
+                .trim_end_matches(':')
+                .to_ascii_lowercase();
+            let path = self
+                .remote_path
+                .trim()
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            format!("rclone|{remote}|0|{path}/{}", file_name.to_ascii_lowercase())
+        }
+    }
+
+    /// Mirrors Swift `UploadSidecars.outputUploadWaitsForSubtitles`:
+    /// Returns true if post-conversion upload should wait for subtitle generation to finish
+    /// (either because subtitles are embedded into the video or because subtitle sidecars are uploaded).
+    pub fn output_upload_waits_for_subtitles(
+        &self,
+        auto_transcribe: bool,
+        embed_subtitles: bool,
+    ) -> bool {
+        auto_transcribe
+            && (embed_subtitles || (self.upload_sidecars && self.sidecar_filter.subtitles))
+    }
+
+    /// Strips profile passwords and S3 secret access keys before exporting/syncing settings.
+    pub fn strip_secrets(&mut self) {
+        for profile in &mut self.profiles {
+            profile.password = None;
+            profile.s3_secret_access_key = None;
+        }
+    }
+
+    /// Restores machine-local profile secrets from `local` onto `self` (matched by profile ID).
+    pub fn restore_secrets_from(&mut self, local: &RcloneConfig) {
+        for profile in &mut self.profiles {
+            if let Some(prev) = local.profiles.iter().find(|p| p.id == profile.id) {
+                if profile.password.is_none() {
+                    profile.password = prev.password.clone();
+                }
+                if profile.s3_secret_access_key.is_none() {
+                    profile.s3_secret_access_key = prev.s3_secret_access_key.clone();
+                }
+            }
+        }
+    }
+
     /// Returns a normalized rclone remote destination string (`remote:path/to/dir`).
     pub fn destination_spec(&self) -> Option<String> {
+        if let Some(profile) = self.active_profile() {
+            return profile.rclone_destination("amc_upload");
+        }
         let remote = self.remote_name.trim().trim_end_matches(':');
         if remote.is_empty() {
             return None;
@@ -108,6 +724,12 @@ impl RcloneConfig {
             "--stats-log-level".into(),
             "NOTICE".into(),
         ];
+        if self
+            .active_profile()
+            .is_some_and(|p| p.backend != UploadBackendType::RcloneRemote)
+        {
+            args.push("--config=/dev/null".into());
+        }
         if self.verify_checksum {
             args.push("--checksum".into());
         }
@@ -265,6 +887,177 @@ impl FileZillaServer {
     }
 }
 
+fn filezilla_protocol_display_name(code: i32) -> String {
+    match code {
+        0 => "FTP".into(),
+        1 => "SFTP".into(),
+        3 => "FTPS".into(),
+        4 => "FTPES".into(),
+        6 => "Storj".into(),
+        7 => "Storj Grant".into(),
+        8 => "OneDrive".into(),
+        9 => "WebDAV (HTTP)".into(),
+        10 => "WebDAV (HTTPS)".into(),
+        11 => "Azure Blob".into(),
+        12 => "Swift".into(),
+        13 => "Google Cloud".into(),
+        14 => "AWS S3".into(),
+        15 => "Backblaze B2".into(),
+        16 => "Box".into(),
+        17 => "Dropbox".into(),
+        18 => "Google Drive".into(),
+        19 => "OpenStack Swift".into(),
+        20 => "Rackspace".into(),
+        other => format!("Unknown (code {other})"),
+    }
+}
+
+fn map_filezilla_protocol(code: i32) -> Option<(UploadBackendType, bool)> {
+    match code {
+        0 => Some((UploadBackendType::Ftp, false)),
+        1 => Some((UploadBackendType::Sftp, false)),
+        3 | 4 => Some((UploadBackendType::Ftp, true)),
+        _ => None,
+    }
+}
+
+/// Parses FileZilla's `sitemanager.xml` into rich `FileZillaSite` entries for interactive import review
+/// (ported from Swift `FileZillaImporter.swift`).
+pub fn parse_filezilla_sites(xml: &str) -> Result<Vec<FileZillaSite>, String> {
+    if !xml.contains("<FileZilla3") {
+        return Err("This does not appear to be a FileZilla site manager file (<FileZilla3> root missing).".into());
+    }
+    let mut sites = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open_rel) = xml[cursor..].find("<Server>") {
+        let start = cursor + open_rel + "<Server>".len();
+        let Some(end_rel) = xml[start..].find("</Server>") else {
+            break;
+        };
+        let block = &xml[start..start + end_rel];
+        cursor = start + end_rel + "</Server>".len();
+
+        let name = extract_xml_value(block, "Name").unwrap_or_else(|| "Untitled".into());
+        let host = extract_xml_value(block, "Host").unwrap_or_default();
+        let port = extract_xml_value(block, "Port").and_then(|p| p.parse::<u16>().ok());
+        let username = extract_xml_value(block, "User").unwrap_or_default();
+        let protocol_code = extract_xml_value(block, "Protocol")
+            .and_then(|p| p.parse::<i32>().ok())
+            .unwrap_or(0);
+        let logon_type = extract_xml_value(block, "Logontype")
+            .and_then(|l| l.parse::<i32>().ok())
+            .unwrap_or(1);
+        let remote_path = extract_xml_value(block, "RemoteDir")
+            .and_then(|raw| decode_filezilla_remote_dir(&raw))
+            .unwrap_or_else(|| "/".into());
+
+        let Some((backend, use_ftps)) = map_filezilla_protocol(protocol_code) else {
+            sites.push(FileZillaSite {
+                id: Uuid::new_v4(),
+                name,
+                host,
+                port,
+                username,
+                plain_password: None,
+                remote_path,
+                suggested_backend: UploadBackendType::Ftp,
+                use_ftps: false,
+                status: FileZillaImportStatus::UnsupportedProtocol(filezilla_protocol_display_name(
+                    protocol_code,
+                )),
+            });
+            continue;
+        };
+
+        if host.trim().is_empty() {
+            sites.push(FileZillaSite {
+                id: Uuid::new_v4(),
+                name,
+                host,
+                port,
+                username,
+                plain_password: None,
+                remote_path,
+                suggested_backend: backend,
+                use_ftps,
+                status: FileZillaImportStatus::Invalid("Missing host".into()),
+            });
+            continue;
+        }
+
+        let (plain_password, status) = resolve_filezilla_password(block, logon_type);
+        sites.push(FileZillaSite {
+            id: Uuid::new_v4(),
+            name,
+            host,
+            port,
+            username,
+            plain_password,
+            remote_path,
+            suggested_backend: backend,
+            use_ftps,
+            status,
+        });
+    }
+    Ok(sites)
+}
+
+fn resolve_filezilla_password(block: &str, logon_type: i32) -> (Option<String>, FileZillaImportStatus) {
+    // Logontype: 0=Anonymous, 1=Normal, 2=Ask, 3=Interactive, 4=Account, 5=Key file (SFTP)
+    match logon_type {
+        0 | 5 => return (None, FileZillaImportStatus::Importable),
+        2 | 3 => return (None, FileZillaImportStatus::PasswordRequired),
+        _ => {}
+    }
+
+    let mut search_from = 0usize;
+    let after = loop {
+        let Some(rel) = block[search_from..].find("<Pass") else {
+            return (None, FileZillaImportStatus::PasswordRequired);
+        };
+        let pos = search_from + rel + "<Pass".len();
+        let next = block.as_bytes().get(pos).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            break &block[search_from + rel..];
+        }
+        search_from = pos;
+    };
+    let Some(gt) = after.find('>') else {
+        return (None, FileZillaImportStatus::PasswordRequired);
+    };
+    let header = &after[..gt];
+    if header.trim_end().ends_with('/') {
+        return (None, FileZillaImportStatus::PasswordRequired);
+    }
+    let body = &after[gt + 1..];
+    let Some(end) = body.find("</Pass>") else {
+        return (None, FileZillaImportStatus::PasswordRequired);
+    };
+    let raw = body[..end].trim();
+    let header_lc = header.to_ascii_lowercase();
+    if header_lc.contains("encoding=") {
+        if header_lc.contains("base64") {
+            match decode_base64_utf8(raw) {
+                Some(decoded) => (Some(decoded), FileZillaImportStatus::Importable),
+                None => (None, FileZillaImportStatus::PasswordRequired),
+            }
+        } else {
+            // "crypt", "aes256", or any encrypted encoding
+            (None, FileZillaImportStatus::PasswordEncrypted)
+        }
+    } else if raw.is_empty() {
+        (None, FileZillaImportStatus::Importable)
+    } else {
+        let plain = raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        (Some(plain), FileZillaImportStatus::Importable)
+    }
+}
+
 /// Parses FileZilla's `sitemanager.xml` into importable FTP/SFTP server definitions.
 pub fn parse_filezilla_sitemanager_xml(xml: &str) -> Vec<FileZillaServer> {
     let mut servers = Vec::new();
@@ -281,9 +1074,14 @@ pub fn parse_filezilla_sitemanager_xml(xml: &str) -> Vec<FileZillaServer> {
         if host.is_empty() {
             continue;
         }
-        let protocol_num = extract_xml_value(block, "Protocol").unwrap_or_else(|| "0".into());
-        let (protocol, default_port) = match protocol_num.as_str() {
-            "1" => ("sftp".to_string(), 22),
+        let protocol_code = extract_xml_value(block, "Protocol")
+            .and_then(|p| p.parse::<i32>().ok())
+            .unwrap_or(0);
+        let Some((backend, _use_ftps)) = map_filezilla_protocol(protocol_code) else {
+            continue;
+        };
+        let (protocol, default_port) = match backend {
+            UploadBackendType::Sftp => ("sftp".to_string(), 22),
             _ => ("ftp".to_string(), 21),
         };
         let port = extract_xml_value(block, "Port")
@@ -380,8 +1178,9 @@ fn extract_filezilla_pass(block: &str) -> Option<String> {
     }
 }
 
-/// Decodes FileZilla's `1 0 3 pub 6 upload` remote dir format or plain Unix paths.
-fn decode_filezilla_remote_dir(raw: &str) -> Option<String> {
+/// Decodes FileZilla's `<type> <prefix> <len1> <seg1> <len2> <seg2> …` remote dir format
+/// (byte-length-aware so folder names containing spaces are preserved) or plain Unix paths.
+pub fn decode_filezilla_remote_dir(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -389,16 +1188,28 @@ fn decode_filezilla_remote_dir(raw: &str) -> Option<String> {
     if trimmed.starts_with('/') {
         return Some(trimmed.to_string());
     }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() >= 4 && parts[0] == "1" {
+    let tokens: Vec<&str> = trimmed.split(' ').collect();
+    if tokens.len() >= 4
+        && tokens[0].parse::<i32>().is_ok()
+        && tokens[1].parse::<i32>().is_ok()
+    {
         let mut segs = Vec::new();
         let mut i = 2usize;
-        while i + 1 < parts.len() {
-            if parts[i].parse::<usize>().is_ok() {
-                segs.push(parts[i + 1]);
-                i += 2;
-            } else {
+        while i < tokens.len() {
+            let Ok(byte_len) = tokens[i].parse::<usize>() else {
                 break;
+            };
+            i += 1;
+            let mut consumed = String::new();
+            while i < tokens.len() && consumed.len() < byte_len {
+                if !consumed.is_empty() {
+                    consumed.push(' ');
+                }
+                consumed.push_str(tokens[i]);
+                i += 1;
+            }
+            if !consumed.is_empty() {
+                segs.push(consumed);
             }
         }
         if !segs.is_empty() {
@@ -446,6 +1257,7 @@ mod tests {
             verify_checksum: true,
             upload_sidecars: true,
             sidecar_filter: UploadSidecarFilter::default(),
+            ..Default::default()
         };
         assert_eq!(
             cfg.destination_spec().as_deref(),
@@ -550,5 +1362,102 @@ mod tests {
         assert_eq!(servers[0].host, "ftp.example.com");
         assert_eq!(servers[0].name, "Bob's Server");
         assert_eq!(servers[0].password, None);
+    }
+
+    #[test]
+    fn parses_rich_filezilla_sites_with_spaces_ftps_and_unsupported_protocols() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FileZilla3>
+  <Servers>
+    <Server>
+      <Host>ftps.studio.example</Host>
+      <Port>21</Port>
+      <Protocol>4</Protocol>
+      <Logontype>1</Logontype>
+      <User>ingest</User>
+      <Pass encoding="base64">cGFzcw==</Pass>
+      <Name>Broadcast FTPS</Name>
+      <RemoteDir>1 0 11 Daily Clips 6 Export</RemoteDir>
+    </Server>
+    <Server>
+      <Host>webdav.example.com</Host>
+      <Port>443</Port>
+      <Protocol>10</Protocol>
+      <Name>Unsupported WebDAV</Name>
+    </Server>
+    <Server>
+      <Host>ask.example.com</Host>
+      <Port>22</Port>
+      <Protocol>1</Protocol>
+      <Logontype>2</Logontype>
+      <User>ops</User>
+      <Name>Ask SFTP</Name>
+    </Server>
+  </Servers>
+</FileZilla3>"#;
+        let sites = parse_filezilla_sites(xml).expect("valid FileZilla3 XML");
+        assert_eq!(sites.len(), 3);
+        assert_eq!(sites[0].suggested_backend, UploadBackendType::Ftp);
+        assert!(sites[0].use_ftps);
+        assert_eq!(sites[0].plain_password.as_deref(), Some("pass"));
+        assert_eq!(sites[0].remote_path, "/Daily Clips/Export");
+        assert_eq!(sites[0].status, FileZillaImportStatus::Importable);
+
+        assert_eq!(
+            sites[1].status,
+            FileZillaImportStatus::UnsupportedProtocol("WebDAV (HTTPS)".into())
+        );
+        assert!(!sites[1].status.can_import());
+
+        assert_eq!(sites[2].status, FileZillaImportStatus::PasswordRequired);
+        assert!(sites[2].status.can_import());
+
+        let profile = UploadProfile::from_filezilla_site(&sites[0]);
+        assert_eq!(profile.display_label(), "Broadcast FTPS (FTPS)");
+        assert_eq!(
+            profile.destination_preview(),
+            "ftps://ftps.studio.example:21/Daily Clips/Export"
+        );
+    }
+
+    #[test]
+    fn upload_profile_identity_and_subtitle_wait_policy() {
+        let mut s3 = UploadProfile::new_for_backend(UploadBackendType::S3);
+        s3.name = "Deliveries".into();
+        s3.s3_bucket = Some("my-bucket".into());
+        s3.s3_access_key_id = Some("AKIA123".into());
+        s3.s3_secret_access_key = Some("supersecret".into());
+        s3.remote_path = "/masters/./2026".into();
+        assert!(s3.is_configured());
+        assert_eq!(s3.destination_preview(), "s3://my-bucket/masters/./2026/");
+        assert_eq!(
+            s3.destination_identity_key("clip.mov"),
+            "s3|aws|0|my-bucket/masters/2026/clip.mov"
+        );
+
+        let mut cfg = RcloneConfig {
+            upload_sidecars: true,
+            sidecar_filter: UploadSidecarFilter {
+                camera_metadata: false,
+                subtitles: true,
+                clip_markers: false,
+            },
+            profiles: vec![s3.clone()],
+            active_profile_id: Some(s3.id),
+            ..Default::default()
+        };
+        // Must wait for subtitles even when embed_subtitles is false if subtitle sidecars are uploaded
+        assert!(cfg.output_upload_waits_for_subtitles(true, false));
+        assert!(!cfg.output_upload_waits_for_subtitles(false, false));
+
+        // Secret stripping/restoring for settings sync
+        let original = cfg.clone();
+        cfg.strip_secrets();
+        assert_eq!(cfg.profiles[0].s3_secret_access_key, None);
+        cfg.restore_secrets_from(&original);
+        assert_eq!(
+            cfg.profiles[0].s3_secret_access_key.as_deref(),
+            Some("supersecret")
+        );
     }
 }

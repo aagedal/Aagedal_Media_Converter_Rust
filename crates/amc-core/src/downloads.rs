@@ -1,5 +1,5 @@
 use crate::history::now_utc_secs;
-use crate::settings::YtDlpQuality;
+use crate::settings::{YtDlpFilenameRestrictionMode, YtDlpQuality};
 use crate::ytdlp_router::{YtDlpEngine, site_for_url};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,26 @@ impl DownloadSection {
         Ok(())
     }
 
+    /// Returns a padded download section (adding `padding_secs` before start and after end)
+    /// so keyframe-aligned downloads still cover the exact requested clip range
+    /// (mirrors Swift `DownloadSection.padding`).
+    pub fn with_padding(&self, padding_secs: f64) -> Self {
+        let pad = padding_secs.max(0.0);
+        Self {
+            start_secs: self.start_secs.map(|s| (s - pad).max(0.0)),
+            end_secs: self.end_secs.map(|e| e + pad),
+        }
+    }
+
+    /// Computes the `(trim_start, trim_end)` range relative to the padded downloaded file.
+    pub fn relative_trim_after_padding(&self, padding_secs: f64) -> (Option<f64>, Option<f64>) {
+        let pad = padding_secs.max(0.0);
+        let padded_start = self.start_secs.map(|s| (s - pad).max(0.0)).unwrap_or(0.0);
+        let trim_start = self.start_secs.map(|s| (s - padded_start).max(0.0)).filter(|&v| v > 0.05);
+        let trim_end = self.end_secs.map(|e| (e - padded_start).max(0.1));
+        (trim_start, trim_end)
+    }
+
     /// Formats the yt-dlp `--download-sections` argument (`*start-end`, `*start-inf`, or `*0-end`).
     pub fn ytdlp_section_arg(&self) -> Option<String> {
         if self.start_secs.is_none() && self.end_secs.is_none() {
@@ -162,13 +182,23 @@ fn format_section_time(secs: f64) -> String {
     }
 }
 
-/// Optional per-download modifiers (clip section & live-from-start).
+/// Optional per-download modifiers (clip section, live-from-start, overwrite, automation).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DownloadRequestOptions {
     #[serde(default)]
     pub section: Option<DownloadSection>,
     #[serde(default)]
     pub live_from_start: bool,
+    #[serde(default)]
+    pub force_overwrite: bool,
+    #[serde(default)]
+    pub filename_restriction: YtDlpFilenameRestrictionMode,
+    #[serde(default)]
+    pub cookie_profile: Option<String>,
+    #[serde(default)]
+    pub auto_encode: bool,
+    #[serde(default)]
+    pub auto_upload: bool,
 }
 
 /// Single persisted yt-dlp download history record (matching Swift `DownloadHistoryService.swift`).
@@ -214,9 +244,28 @@ impl DownloadHistoryStore {
     }
 
     pub fn load_default() -> Self {
-        Self::default_path()
-            .and_then(|p| Self::load_from_path(&p).ok())
-            .unwrap_or_default()
+        Self::load_default_checked().0
+    }
+
+    /// Loads download history while reporting any corrupt-JSON storage error instead of
+    /// silently overwriting the unreadable file on disk (Swift `historyStorageWarning`).
+    pub fn load_default_checked() -> (Self, Option<String>) {
+        let Some(path) = Self::default_path() else {
+            return (Self::default(), None);
+        };
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match Self::load_from_path(&path) {
+            Ok(store) => (store, None),
+            Err(err) => (
+                Self::default(),
+                Some(format!(
+                    "Download history file at {} could not be read ({err}). Reset storage to recover.",
+                    path.display()
+                )),
+            ),
+        }
     }
 
     pub fn load_from_path(path: &Path) -> std::io::Result<Self> {
@@ -321,6 +370,57 @@ pub struct ScheduledDownloadQueue {
 }
 
 impl ScheduledDownloadQueue {
+    pub fn default_path() -> Option<PathBuf> {
+        ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+            .map(|d| d.data_local_dir().join("scheduled_downloads.json"))
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_default_checked().0
+    }
+
+    /// Loads persisted scheduled downloads while reporting any corrupt storage error
+    /// instead of silently discarding them (Swift `ScheduledDownloadStore`).
+    pub fn load_default_checked() -> (Self, Option<String>) {
+        let Some(path) = Self::default_path() else {
+            return (Self::default(), None);
+        };
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match Self::load_from_path(&path) {
+            Ok(q) => (q, None),
+            Err(err) => (
+                Self::default(),
+                Some(format!(
+                    "Scheduled downloads file at {} could not be read ({err}). Reset storage to recover.",
+                    path.display()
+                )),
+            ),
+        }
+    }
+
+    pub fn load_from_path(path: &Path) -> std::io::Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let mut q: Self = serde_json::from_str(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        q.items.sort_by_key(|i| i.scheduled_at_utc);
+        Ok(q)
+    }
+
+    pub fn save_default(&self) -> std::io::Result<()> {
+        let Some(path) = Self::default_path() else {
+            return Ok(());
+        };
+        self.save_to_path(&path)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::settings::atomic_write_string(path, &json)
+    }
+
     pub fn schedule(&mut self, item: ScheduledDownloadItem) {
         self.items.push(item);
         self.items.sort_by_key(|i| i.scheduled_at_utc);
@@ -453,5 +553,45 @@ mod tests {
             "https://vimeo.com/123456",
             false
         ));
+    }
+
+    #[test]
+    fn download_section_padding_and_scheduled_queue_persistence() {
+        let sec = DownloadSection {
+            start_secs: Some(25.0),
+            end_secs: Some(60.0),
+        };
+        let padded = sec.with_padding(10.0);
+        assert_eq!(padded.start_secs, Some(15.0));
+        assert_eq!(padded.end_secs, Some(70.0));
+        let (rel_s, rel_e) = sec.relative_trim_after_padding(10.0);
+        assert!((rel_s.unwrap() - 10.0).abs() < 1e-6);
+        assert!((rel_e.unwrap() - 45.0).abs() < 1e-6);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scheduled.json");
+        let mut queue = ScheduledDownloadQueue::default();
+        queue.schedule(ScheduledDownloadItem::with_options(
+            "https://example.com/live".into(),
+            YtDlpQuality::Best,
+            300,
+            DownloadRequestOptions {
+                section: Some(sec),
+                live_from_start: true,
+                auto_encode: true,
+                auto_upload: false,
+                ..Default::default()
+            },
+        ));
+        queue.save_to_path(&path).unwrap();
+        let loaded = ScheduledDownloadQueue::load_from_path(&path).unwrap();
+        assert_eq!(loaded.items.len(), 1);
+        assert!(loaded.items[0].options.auto_encode);
+
+        // Corrupt JSON returns an InvalidData error without clobbering file
+        std::fs::write(&path, "{not valid json").unwrap();
+        let corrupt = ScheduledDownloadQueue::load_from_path(&path);
+        assert!(corrupt.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
     }
 }

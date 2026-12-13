@@ -1,8 +1,9 @@
 use crate::design;
 use amc_core::{
     DownloadHistoryEntry, DownloadHistoryStore, DownloadRequestOptions, DownloadSection,
-    ScheduledDownloadItem, ScheduledDownloadQueue, YtDlpCookieSource, YtDlpEngine, YtDlpQuality,
-    format_duration, format_utc_timestamp, now_utc_secs,
+    ScheduledDownloadItem, ScheduledDownloadQueue, YtDlpCookieSource, YtDlpEngine,
+    YtDlpFilenameRestrictionMode, YtDlpQuality, format_duration, format_utc_timestamp,
+    now_utc_secs,
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
@@ -14,6 +15,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +63,8 @@ pub enum DownloadEvent {
         path: PathBuf,
         url: String,
         auto_enqueue: bool,
+        auto_encode: bool,
+        auto_upload: bool,
     },
     EnqueueFile(PathBuf),
     SettingsChanged {
@@ -78,10 +82,16 @@ pub struct DownloadView {
     download_dir: PathBuf,
     quality: YtDlpQuality,
     cookie_source: YtDlpCookieSource,
+    cookie_profile: String,
+    filename_restriction: YtDlpFilenameRestrictionMode,
     auto_enqueue: bool,
+    auto_encode: bool,
+    auto_upload: bool,
+    keep_awake_while_waiting: bool,
     prefer_ytdlp_rs: bool,
     allow_private_network: bool,
     pending_playlist_queue: Vec<(String, YtDlpQuality)>,
+    selected_playlist_urls: HashSet<String>,
     url_input: Entity<InputState>,
     clip_enabled: bool,
     clip_start_input: Entity<InputState>,
@@ -89,7 +99,9 @@ pub struct DownloadView {
     live_from_start: bool,
     jobs: Vec<DownloadJob>,
     history: DownloadHistoryStore,
+    history_storage_warning: Option<String>,
     scheduled: ScheduledDownloadQueue,
+    scheduled_storage_warning: Option<String>,
     inspect_result: Option<YtDlpInspectResult>,
     last_engine: Option<YtDlpEngine>,
     is_inspecting: bool,
@@ -144,23 +156,33 @@ impl DownloadView {
             }
         });
 
-        Self {
+        let (history, history_storage_warning) = DownloadHistoryStore::load_default_checked();
+        let (scheduled, scheduled_storage_warning) = ScheduledDownloadQueue::load_default_checked();
+        let mut view = Self {
             binaries,
             download_dir,
             quality,
             cookie_source,
+            cookie_profile: String::new(),
+            filename_restriction: YtDlpFilenameRestrictionMode::WindowsSafe,
             auto_enqueue,
+            auto_encode: false,
+            auto_upload: false,
+            keep_awake_while_waiting: true,
             prefer_ytdlp_rs: true,
             allow_private_network: false,
             pending_playlist_queue: Vec::new(),
+            selected_playlist_urls: HashSet::new(),
             url_input,
             clip_enabled: false,
             clip_start_input,
             clip_end_input,
             live_from_start: false,
             jobs: Vec::new(),
-            history: DownloadHistoryStore::load_default(),
-            scheduled: ScheduledDownloadQueue::default(),
+            history,
+            history_storage_warning,
+            scheduled,
+            scheduled_storage_warning,
             inspect_result: None,
             last_engine: None,
             is_inspecting: false,
@@ -168,7 +190,11 @@ impl DownloadView {
             _schedule_task: None,
             notice: None,
             _subscriptions: vec![sub, sub_clip_start, sub_clip_end],
+        };
+        if !view.scheduled.is_empty() {
+            view.ensure_schedule_timer(cx);
         }
+        view
     }
 
     pub fn active_count(&self) -> usize {
@@ -205,6 +231,71 @@ impl DownloadView {
         cx.notify();
     }
 
+    pub fn set_extended_options(
+        &mut self,
+        filename_restriction: YtDlpFilenameRestrictionMode,
+        cookie_profile: String,
+        auto_encode: bool,
+        auto_upload: bool,
+        keep_awake_while_waiting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.filename_restriction = filename_restriction;
+        self.cookie_profile = cookie_profile;
+        self.auto_encode = auto_encode;
+        self.auto_upload = auto_upload;
+        self.keep_awake_while_waiting = keep_awake_while_waiting;
+        if !self.keep_awake_while_waiting {
+            self._schedule_guard = None;
+        }
+        cx.notify();
+    }
+
+    /// Schedules a quick download initiated from the global `URLInputOverlay` (`Ctrl/Cmd+U`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_quick_download(
+        &mut self,
+        url: String,
+        delay_secs: u64,
+        audio_only: bool,
+        live_from_start: bool,
+        section: Option<DownloadSection>,
+        auto_enqueue: bool,
+        auto_encode: bool,
+        auto_upload: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let trimmed = url.trim().to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err("URL must start with http:// or https://".to_string());
+        }
+        self.auto_enqueue = auto_enqueue;
+        let quality = if audio_only {
+            YtDlpQuality::AudioM4a
+        } else {
+            self.quality
+        };
+        let options = DownloadRequestOptions {
+            section,
+            live_from_start,
+            force_overwrite: false,
+            filename_restriction: self.filename_restriction,
+            cookie_profile: (!self.cookie_profile.trim().is_empty())
+                .then(|| self.cookie_profile.clone()),
+            auto_encode,
+            auto_upload,
+        };
+        let item = ScheduledDownloadItem::with_options(trimmed, quality, delay_secs, options);
+        self.scheduled.schedule(item);
+        if self.scheduled_storage_warning.is_none() {
+            let _ = self.scheduled.save_default();
+        }
+        self.ensure_schedule_timer(cx);
+        cx.notify();
+        Ok(())
+    }
+
     pub fn recent_history_entries(&self) -> &[amc_core::DownloadHistoryEntry] {
         &self.history.entries
     }
@@ -217,6 +308,7 @@ impl DownloadView {
     }
 
     /// Starts a quick download initiated from the global `URLInputOverlay` (`Ctrl/Cmd+U`).
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_quick_download(
         &mut self,
         url: String,
@@ -224,6 +316,8 @@ impl DownloadView {
         live_from_start: bool,
         section: Option<DownloadSection>,
         auto_enqueue: bool,
+        auto_encode: bool,
+        auto_upload: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let trimmed = url.trim().to_string();
@@ -250,6 +344,12 @@ impl DownloadView {
         let options = DownloadRequestOptions {
             section,
             live_from_start,
+            force_overwrite: false,
+            filename_restriction: self.filename_restriction,
+            cookie_profile: (!self.cookie_profile.trim().is_empty())
+                .then(|| self.cookie_profile.clone()),
+            auto_encode,
+            auto_upload,
         };
         if self.start_download_url_with_options(trimmed, quality, options, cx) {
             Ok(())
@@ -363,6 +463,12 @@ impl DownloadView {
                 match res {
                     Ok((info, engine)) => {
                         view.last_engine = Some(engine);
+                        view.selected_playlist_urls = info
+                            .entries
+                            .iter()
+                            .filter(|e| e.unavailability.is_none())
+                            .map(|e| e.url.clone())
+                            .collect();
                         view.notice = if info.is_playlist {
                             Some(format!(
                                 "Playlist '{}' ({} entries) ready via {}.",
@@ -413,6 +519,12 @@ impl DownloadView {
         Ok(DownloadRequestOptions {
             section,
             live_from_start: self.live_from_start,
+            force_overwrite: false,
+            filename_restriction: self.filename_restriction,
+            cookie_profile: (!self.cookie_profile.trim().is_empty())
+                .then(|| self.cookie_profile.clone()),
+            auto_encode: self.auto_encode,
+            auto_upload: self.auto_upload,
         })
     }
 
@@ -463,6 +575,9 @@ impl DownloadView {
         };
         let item = ScheduledDownloadItem::with_options(url, self.quality, delay_secs, options);
         self.scheduled.schedule(item);
+        if self.scheduled_storage_warning.is_none() {
+            let _ = self.scheduled.save_default();
+        }
         self.url_input.update(cx, |i, cx| {
             i.set_value(String::new(), window, cx);
         });
@@ -480,7 +595,7 @@ impl DownloadView {
             self._schedule_guard = None;
             return;
         }
-        if self._schedule_guard.is_none() {
+        if self.keep_awake_while_waiting && self._schedule_guard.is_none() {
             self._schedule_guard = Some(PowerAssertionGuard::acquire("Waiting for scheduled download"));
         }
         if self._schedule_task.is_some() {
@@ -493,6 +608,9 @@ impl DownloadView {
                     .await;
                 let keep_going = this.update(cx, |view, cx| {
                     let due = view.scheduled.take_due(now_utc_secs());
+                    if !due.is_empty() && view.scheduled_storage_warning.is_none() {
+                        let _ = view.scheduled.save_default();
+                    }
                     for item in due {
                         view.start_download_url_with_options(
                             item.url,
@@ -521,25 +639,14 @@ impl DownloadView {
 
     fn cancel_scheduled(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.scheduled.cancel(id);
+        if self.scheduled_storage_warning.is_none() {
+            let _ = self.scheduled.save_default();
+        }
         if self.scheduled.is_empty() {
             self._schedule_task = None;
             self._schedule_guard = None;
         }
         cx.notify();
-    }
-
-    fn start_download_url(
-        &mut self,
-        url: String,
-        quality: YtDlpQuality,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.start_download_url_with_options(
-            url,
-            quality,
-            DownloadRequestOptions::default(),
-            cx,
-        )
     }
 
     fn start_download_url_with_options(
@@ -687,11 +794,21 @@ impl DownloadView {
                         quality,
                         Some(path.clone()),
                     ));
-                    let _ = view.history.save_default();
+                    if view.history_storage_warning.is_none() {
+                        let _ = view.history.save_default();
+                    }
+                    let (job_auto_encode, job_auto_upload) = view
+                        .jobs
+                        .iter()
+                        .find(|j| j.id == job_id)
+                        .map(|j| (j.options.auto_encode, j.options.auto_upload))
+                        .unwrap_or((view.auto_encode, view.auto_upload));
                     cx.emit(DownloadEvent::Completed {
                         path,
                         url,
                         auto_enqueue: auto,
+                        auto_encode: job_auto_encode,
+                        auto_upload: job_auto_upload,
                     });
                 }
                 view.pump_playlist_queue(cx);
@@ -998,6 +1115,16 @@ impl Render for DownloadView {
                                     })),
                             )
                             .child(
+                                Button::new("dl-sched-5m")
+                                    .outline()
+                                    .small()
+                                    .disabled(!ytdlp_ok)
+                                    .label("+5m")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.schedule_download_from_input(5 * 60, window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("dl-sched-15m")
                                     .outline()
                                     .small()
@@ -1015,6 +1142,26 @@ impl Render for DownloadView {
                                     .label("+1h")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.schedule_download_from_input(60 * 60, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dl-sched-6h")
+                                    .outline()
+                                    .small()
+                                    .disabled(!ytdlp_ok)
+                                    .label("+6h")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.schedule_download_from_input(6 * 3600, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("dl-sched-24h")
+                                    .outline()
+                                    .small()
+                                    .disabled(!ytdlp_ok)
+                                    .label("+24h")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.schedule_download_from_input(24 * 3600, window, cx);
                                     })),
                             ),
                     )
@@ -1235,6 +1382,72 @@ impl Render for DownloadView {
                                 el.child(div().text_xs().text_color(color).child(text))
                             })
                     })
+                    .when_some(self.history_storage_warning.clone(), |el, warn| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(design::radius::SM)
+                                .bg(design::banner::DANGER.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::banner::DANGER.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(design::banner::DANGER.fg)
+                                        .child(warn),
+                                )
+                                .child(
+                                    Button::new("dl-reset-hist-storage")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Reset History File")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.history = DownloadHistoryStore::default();
+                                            this.history_storage_warning = None;
+                                            let _ = this.history.save_default();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when_some(self.scheduled_storage_warning.clone(), |el, warn| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(design::radius::SM)
+                                .bg(design::banner::DANGER.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::banner::DANGER.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(design::banner::DANGER.fg)
+                                        .child(warn),
+                                )
+                                .child(
+                                    Button::new("dl-reset-sched-storage")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Reset Schedule File")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.scheduled = ScheduledDownloadQueue::default();
+                                            this.scheduled_storage_warning = None;
+                                            let _ = this.scheduled.save_default();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(self.notice.clone(), |el, msg| {
                         el.child(div().text_xs().text_color(rgb(0xfcd34d)).child(msg))
                     })
@@ -1346,29 +1559,71 @@ impl Render for DownloadView {
                                                     )
                                                 })
                                                 .when(is_playlist && !entries_preview.is_empty(), |b| {
-                                                    let all_urls: Vec<String> = entries_preview
+                                                    let avail_urls: Vec<String> = entries_preview
                                                         .iter()
+                                                        .filter(|e| e.unavailability.is_none())
                                                         .map(|e| e.url.clone())
                                                         .collect();
+                                                    let selected_urls: Vec<String> = entries_preview
+                                                        .iter()
+                                                        .filter(|e| {
+                                                            e.unavailability.is_none()
+                                                                && self
+                                                                    .selected_playlist_urls
+                                                                    .contains(&e.url)
+                                                        })
+                                                        .map(|e| e.url.clone())
+                                                        .collect();
+                                                    let sel_count = selected_urls.len();
                                                     b.child(
+                                                        Button::new("dl-pl-sel-all")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Select All")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.selected_playlist_urls =
+                                                                        avail_urls
+                                                                            .iter()
+                                                                            .cloned()
+                                                                            .collect();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("dl-pl-sel-none")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("None")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.selected_playlist_urls
+                                                                        .clear();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
                                                         Button::new("dl-queue-all-playlist")
                                                             .primary()
                                                             .xsmall()
+                                                            .disabled(sel_count == 0)
                                                             .label(format!(
-                                                                "Download All ({})",
-                                                                all_urls.len()
+                                                                "Download Selected ({sel_count})"
                                                             ))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     let q = this.quality;
-                                                                    for u in &all_urls {
+                                                                    for u in &selected_urls {
                                                                         this.pending_playlist_queue
                                                                             .push((u.clone(), q));
                                                                     }
                                                                     this.inspect_result = None;
+                                                                    this.selected_playlist_urls
+                                                                        .clear();
                                                                     this.notice = Some(format!(
-                                                                        "Queued {} playlist items (max 2 concurrent).",
-                                                                        all_urls.len()
+                                                                        "Queued {sel_count} playlist item(s) (max 2 concurrent)."
                                                                     ));
                                                                     this.pump_playlist_queue(cx);
                                                                     cx.notify();
@@ -1396,9 +1651,18 @@ impl Render for DownloadView {
                                                                             DownloadRequestOptions {
                                                                                 section: None,
                                                                                 live_from_start: true,
+                                                                                filename_restriction: this.filename_restriction,
+                                                                                cookie_profile: (!this.cookie_profile.trim().is_empty())
+                                                                                    .then(|| this.cookie_profile.clone()),
+                                                                                auto_encode: this.auto_encode,
+                                                                                auto_upload: this.auto_upload,
+                                                                                ..Default::default()
                                                                             },
                                                                         );
                                                                         this.scheduled.schedule(item);
+                                                                        if this.scheduled_storage_warning.is_none() {
+                                                                            let _ = this.scheduled.save_default();
+                                                                        }
                                                                         this.notice = Some(format!(
                                                                             "Scheduled for premiere at {} (--live-from-start).",
                                                                             format_utc_timestamp(rel)
@@ -1466,6 +1730,12 @@ impl Render for DownloadView {
                                             .children(entries_preview.into_iter().enumerate().map(
                                                 |(idx, entry)| {
                                                     let entry_url = entry.url.clone();
+                                                    let entry_url_chk = entry.url.clone();
+                                                    let unavail = entry.unavailability;
+                                                    let checked = unavail.is_none()
+                                                        && self
+                                                            .selected_playlist_urls
+                                                            .contains(&entry.url);
                                                     let dur = entry
                                                         .duration_secs
                                                         .map(format_duration)
@@ -1474,21 +1744,70 @@ impl Render for DownloadView {
                                                         .px_2()
                                                         .py_1()
                                                         .rounded(px(4.0))
-                                                        .bg(design::surface::SUBSURFACE)
+                                                        .bg(if checked {
+                                                            design::surface::CARD_SELECTED
+                                                        } else {
+                                                            design::surface::SUBSURFACE
+                                                        })
+                                                        .opacity(if unavail.is_some() { 0.55 } else { 1.0 })
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
                                                         .gap_2()
                                                         .child(
                                                             div()
-                                                                .text_xs()
-                                                                .text_color(fg)
-                                                                .truncate()
-                                                                .child(format!(
-                                                                    "{}. {} ({dur})",
-                                                                    idx + 1,
-                                                                    entry.title
-                                                                )),
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .child(
+                                                                    Button::new(SharedString::from(
+                                                                        format!("dl-pl-chk-{idx}"),
+                                                                    ))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .disabled(unavail.is_some())
+                                                                    .label(if checked { "✓" } else { "○" })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if !this
+                                                                                .selected_playlist_urls
+                                                                                .remove(&entry_url_chk)
+                                                                            {
+                                                                                this.selected_playlist_urls
+                                                                                    .insert(
+                                                                                        entry_url_chk
+                                                                                            .clone(),
+                                                                                    );
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(fg)
+                                                                        .truncate()
+                                                                        .child(format!(
+                                                                            "{}. {} ({dur})",
+                                                                            idx + 1,
+                                                                            entry.title
+                                                                        )),
+                                                                )
+                                                                .when_some(unavail, |row, reason| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py(px(1.0))
+                                                                            .rounded(design::radius::PILL)
+                                                                            .bg(design::banner::DANGER.bg)
+                                                                            .text_xs()
+                                                                            .text_color(design::banner::DANGER.fg)
+                                                                            .child(reason.label()),
+                                                                    )
+                                                                }),
                                                         )
                                                         .child(
                                                             Button::new(SharedString::from(format!(
@@ -1496,6 +1815,7 @@ impl Render for DownloadView {
                                                             )))
                                                             .outline()
                                                             .xsmall()
+                                                            .disabled(unavail.is_some())
                                                             .label("Download")
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -1676,16 +1996,38 @@ impl Render for DownloadView {
                                                 })),
                                         )
                                     })
-                                    .child(
+                                    .child({
+                                        let url_force = url.clone();
                                         Button::new(SharedString::from(format!("dl-hist-redl-{id}")))
                                             .ghost()
                                             .xsmall()
                                             .disabled(!ytdlp_ok)
-                                            .label("Re-download")
+                                            .label(if exists {
+                                                "Force Re-download"
+                                            } else {
+                                                "Re-download"
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_download_url(url.clone(), q, cx);
-                                            })),
-                                    ),
+                                                let opts = DownloadRequestOptions {
+                                                    force_overwrite: exists,
+                                                    filename_restriction: this.filename_restriction,
+                                                    cookie_profile: (!this
+                                                        .cookie_profile
+                                                        .trim()
+                                                        .is_empty())
+                                                    .then(|| this.cookie_profile.clone()),
+                                                    auto_encode: this.auto_encode,
+                                                    auto_upload: this.auto_upload,
+                                                    ..Default::default()
+                                                };
+                                                this.start_download_url_with_options(
+                                                    url_force.clone(),
+                                                    q,
+                                                    opts,
+                                                    cx,
+                                                );
+                                            }))
+                                    }),
                             )
                             .into_any_element()
                     })

@@ -1,11 +1,222 @@
 use crate::converter::CancelFlag;
-use amc_core::{FileZillaServer, RcloneConfig, discover_sidecar_files_filtered};
-use std::io::{BufRead, BufReader};
+use amc_core::{
+    FileZillaServer, RcloneConfig, UploadBackendType, UploadProfile,
+    discover_sidecar_files_filtered,
+};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use thiserror::Error;
+
+/// Process-global mutex table keyed by normalized remote destination identity
+/// so concurrent uploads targeting the exact same remote file serialize safely.
+fn destination_locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn acquire_destination_lock(identity_key: &str) -> Arc<Mutex<()>> {
+    let mut map = destination_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(identity_key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn obscure_secret(rclone_path: &Path, raw: &str) -> Result<String, UploadError> {
+    let mut child = Command::new(rclone_path)
+        .args(["obscure", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(raw.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(UploadError::RcloneFailed {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Builds in-memory `RCLONE_CONFIG_AMC_UPLOAD_*` environment variables for direct protocol profiles
+/// (FTP/FTPS, SFTP, SMB, S3) so credentials never appear in process `argv`.
+pub fn build_profile_rclone_env(
+    rclone_path: &Path,
+    profile: &UploadProfile,
+) -> Result<Vec<(String, String)>, UploadError> {
+    const PREFIX: &str = "RCLONE_CONFIG_AMC_UPLOAD_";
+    let mut env = Vec::new();
+    match profile.backend {
+        UploadBackendType::RcloneRemote => {}
+        UploadBackendType::Ftp => {
+            env.push((format!("{PREFIX}TYPE"), "ftp".into()));
+            env.push((format!("{PREFIX}HOST"), profile.server.trim().into()));
+            env.push((format!("{PREFIX}PORT"), profile.effective_port().to_string()));
+            env.push((format!("{PREFIX}USER"), profile.username.trim().into()));
+            if let Some(pass) = profile.password.as_deref().filter(|p| !p.is_empty()) {
+                let obscured = obscure_secret(rclone_path, pass)?;
+                env.push((format!("{PREFIX}PASS"), obscured));
+            }
+            if profile.use_ftps {
+                env.push((format!("{PREFIX}TLS"), "true".into()));
+            }
+        }
+        UploadBackendType::Sftp => {
+            env.push((format!("{PREFIX}TYPE"), "sftp".into()));
+            env.push((format!("{PREFIX}HOST"), profile.server.trim().into()));
+            env.push((format!("{PREFIX}PORT"), profile.effective_port().to_string()));
+            env.push((format!("{PREFIX}USER"), profile.username.trim().into()));
+            if let Some(key) = profile
+                .sftp_key_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                env.push((format!("{PREFIX}KEY_FILE"), key.into()));
+            } else if let Some(pass) = profile.password.as_deref().filter(|p| !p.is_empty()) {
+                let obscured = obscure_secret(rclone_path, pass)?;
+                env.push((format!("{PREFIX}PASS"), obscured));
+            }
+        }
+        UploadBackendType::Smb => {
+            env.push((format!("{PREFIX}TYPE"), "smb".into()));
+            env.push((format!("{PREFIX}HOST"), profile.server.trim().into()));
+            env.push((format!("{PREFIX}PORT"), profile.effective_port().to_string()));
+            env.push((format!("{PREFIX}USER"), profile.username.trim().into()));
+            if let Some(pass) = profile.password.as_deref().filter(|p| !p.is_empty()) {
+                let obscured = obscure_secret(rclone_path, pass)?;
+                env.push((format!("{PREFIX}PASS"), obscured));
+            }
+            if let Some(domain) = profile
+                .smb_domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                env.push((format!("{PREFIX}DOMAIN"), domain.into()));
+            }
+        }
+        UploadBackendType::S3 => {
+            env.push((format!("{PREFIX}TYPE"), "s3".into()));
+            if let Some(ep) = profile
+                .s3_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                env.push((format!("{PREFIX}PROVIDER"), "Other".into()));
+                env.push((format!("{PREFIX}ENDPOINT"), ep.into()));
+            } else {
+                env.push((format!("{PREFIX}PROVIDER"), "AWS".into()));
+            }
+            if let Some(region) = profile
+                .s3_region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                env.push((format!("{PREFIX}REGION"), region.into()));
+            }
+            if let Some(ak) = profile
+                .s3_access_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                env.push((format!("{PREFIX}ACCESS_KEY_ID"), ak.into()));
+            }
+            if let Some(sk) = profile
+                .s3_secret_access_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                env.push((format!("{PREFIX}SECRET_ACCESS_KEY"), sk.into()));
+            }
+        }
+    }
+    Ok(env)
+}
+
+fn apply_sanitized_profile_env(cmd: &mut Command, profile_env: &[(String, String)]) {
+    // Strip any ambient RCLONE_CONFIG_AMC_UPLOAD_* variables from parent env before injecting ours
+    for (k, _) in std::env::vars() {
+        if k.to_ascii_uppercase().starts_with("RCLONE_CONFIG_AMC_UPLOAD_") {
+            cmd.env_remove(&k);
+        }
+    }
+    for (k, v) in profile_env {
+        cmd.env(k, v);
+    }
+}
+
+fn is_auth_error_stderr(stderr: &str) -> bool {
+    let lc = stderr.to_ascii_lowercase();
+    lc.contains("authentication failed")
+        || lc.contains("login incorrect")
+        || lc.contains("530 ")
+        || lc.contains("accessdenied")
+        || lc.contains("invalidaccesskeyid")
+        || lc.contains("signaturedoesnotmatch")
+        || lc.contains("permission denied (publickey")
+}
+
+/// Tests connectivity to the configured active profile or legacy `rclone` remote via `rclone lsd`.
+pub fn test_rclone_connection(
+    rclone_path: &Path,
+    config: &RcloneConfig,
+) -> Result<String, UploadError> {
+    let dest = config.destination_spec().ok_or(UploadError::MissingRemote)?;
+    let profile_env = if let Some(profile) = config.active_profile() {
+        build_profile_rclone_env(rclone_path, profile)?
+    } else {
+        Vec::new()
+    };
+    let mut args = vec![
+        "lsd".to_string(),
+        "--contimeout".into(),
+        "10s".into(),
+        "--timeout".into(),
+        "20s".into(),
+        "--retries".into(),
+        "1".into(),
+    ];
+    if config
+        .active_profile()
+        .is_some_and(|p| p.backend != UploadBackendType::RcloneRemote)
+    {
+        args.push("--config=/dev/null".into());
+    }
+    args.push("--".into());
+    args.push(dest.clone());
+
+    let mut cmd = Command::new(rclone_path);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_sanitized_profile_env(&mut cmd, &profile_env);
+
+    let out = cmd.output()?;
+    if out.status.success() {
+        let preview = config.effective_destination_preview().unwrap_or(dest);
+        Ok(format!("Connected to {preview}"))
+    } else {
+        Err(UploadError::RcloneFailed {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RcloneProgress {
@@ -93,7 +304,8 @@ pub fn parse_rclone_stats_line(line: &str) -> Option<RcloneProgress> {
     })
 }
 
-/// Runs `rclone copy` for a local file to the configured remote destination with live progress & cancellation.
+/// Runs `rclone copy` for a local file to the configured remote destination with live progress,
+/// destination serialization, automatic retries (`config.retry_count`), and cancellation.
 pub fn run_rclone_upload<F>(
     rclone_path: &Path,
     local_file: &Path,
@@ -112,70 +324,107 @@ where
     let args = config
         .build_copy_args(local_file)
         .ok_or(UploadError::MissingRemote)?;
-
-    let mut child = Command::new(rclone_path)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let (finished, watchdog) =
-        crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
-
-    let mut stderr_tail = Vec::new();
-    if let Some(err) = child.stderr.take() {
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                break;
-            }
-            if let Some(prog) = parse_rclone_stats_line(&line) {
-                on_progress(prog);
-            }
-            if stderr_tail.len() >= 10 {
-                stderr_tail.remove(0);
-            }
-            stderr_tail.push(line);
-        }
-    }
-
-    // Stop watchdog before reaping `child` so PID cannot be recycled and signalled.
-    finished.store(true, Ordering::Release);
-    let _ = watchdog.join();
-    if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(UploadError::Cancelled);
-    }
-
-    if !status.success() {
-        return Err(UploadError::RcloneFailed {
-            code: status.code(),
-            stderr: stderr_tail.join("\n"),
-        });
-    }
-
-    // `rclone copy <dir> <dest>` copies directory contents directly into `<dest>`;
-    // `rclone copy <file> <dest>` places `<file_name>` under `<dest>`.
-    let final_remote = if local_file.is_dir() {
-        dest
+    let profile_env = if let Some(profile) = config.active_profile() {
+        build_profile_rclone_env(rclone_path, profile)?
     } else {
-        let file_name = local_file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if dest.ends_with(':') || dest.ends_with('/') {
-            format!("{dest}{file_name}")
-        } else {
-            format!("{dest}/{file_name}")
-        }
+        Vec::new()
     };
 
-    Ok(final_remote)
+    let file_name = local_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let identity_key = config.destination_identity_key(file_name);
+    let dest_lock = acquire_destination_lock(&identity_key);
+    let _dest_guard = dest_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let max_attempts = (config.retry_count.min(5) as usize) + 1;
+    let mut last_err: Option<UploadError> = None;
+
+    for attempt in 1..=max_attempts {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(UploadError::Cancelled);
+        }
+        if attempt > 1 {
+            on_progress(RcloneProgress {
+                fraction: 0.0,
+                speed: None,
+                eta: None,
+                stage: format!("Retrying upload ({attempt}/{max_attempts})…"),
+            });
+            std::thread::sleep(Duration::from_millis(750));
+            if cancel.load(Ordering::Relaxed) {
+                return Err(UploadError::Cancelled);
+            }
+        }
+
+        let mut cmd = Command::new(rclone_path);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        apply_sanitized_profile_env(&mut cmd, &profile_env);
+        let mut child = cmd.spawn()?;
+
+        let (finished, watchdog) =
+            crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
+
+        let mut stderr_tail = Vec::new();
+        if let Some(err) = child.stderr.take() {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    break;
+                }
+                if let Some(prog) = parse_rclone_stats_line(&line) {
+                    on_progress(prog);
+                }
+                if stderr_tail.len() >= 10 {
+                    stderr_tail.remove(0);
+                }
+                stderr_tail.push(line);
+            }
+        }
+
+        // Stop watchdog before reaping `child` so PID cannot be recycled and signalled.
+        finished.store(true, Ordering::Release);
+        let _ = watchdog.join();
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(UploadError::Cancelled);
+        }
+
+        if status.success() {
+            let preview_dest = config.effective_destination_preview().unwrap_or(dest);
+            let final_remote = if local_file.is_dir() {
+                preview_dest
+            } else if preview_dest.ends_with(':') || preview_dest.ends_with('/') {
+                format!("{preview_dest}{file_name}")
+            } else {
+                format!("{preview_dest}/{file_name}")
+            };
+            return Ok(final_remote);
+        }
+
+        let stderr = stderr_tail.join("\n");
+        let auth_failed = is_auth_error_stderr(&stderr);
+        last_err = Some(UploadError::RcloneFailed {
+            code: status.code(),
+            stderr,
+        });
+        if auth_failed {
+            break;
+        }
+    }
+
+    Err(last_err.unwrap_or(UploadError::RcloneFailed {
+        code: None,
+        stderr: "Upload failed".into(),
+    }))
 }
 
 /// Uploads `local_file` and, when `config.upload_sidecars` is enabled, also uploads any

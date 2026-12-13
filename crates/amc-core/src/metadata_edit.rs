@@ -139,7 +139,11 @@ impl TimecodeMode {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true_meta() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataEdits {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -150,6 +154,18 @@ pub struct MetadataEdits {
     pub copyright: Option<String>,
     pub genre: Option<String>,
     pub creation_time: Option<String>,
+    /// Master toggle for writing edited text tags (Swift `MetadataEditorSettings.writeEditedMetadata`).
+    #[serde(default = "default_true_meta")]
+    pub write_edited_metadata: bool,
+    /// Per-field write overrides (`Some(true)` = write even if empty to clear; `Some(false)` = preserve source; `None` = write if non-empty).
+    #[serde(default)]
+    pub write_title: Option<bool>,
+    #[serde(default)]
+    pub write_artist: Option<bool>,
+    #[serde(default)]
+    pub write_comment: Option<bool>,
+    #[serde(default)]
+    pub write_description: Option<bool>,
     /// Timecode handling mode (`PreserveSource`, `Manual`, or `Disable`).
     #[serde(default)]
     pub timecode_mode: TimecodeMode,
@@ -157,6 +173,29 @@ pub struct MetadataEdits {
     pub timecode_override: Option<String>,
     #[serde(default)]
     pub strip_existing_metadata: bool,
+}
+
+impl Default for MetadataEdits {
+    fn default() -> Self {
+        Self {
+            title: None,
+            artist: None,
+            album: None,
+            comment: None,
+            description: None,
+            copyright: None,
+            genre: None,
+            creation_time: None,
+            write_edited_metadata: true,
+            write_title: None,
+            write_artist: None,
+            write_comment: None,
+            write_description: None,
+            timecode_mode: TimecodeMode::PreserveSource,
+            timecode_override: None,
+            strip_existing_metadata: false,
+        }
+    }
 }
 
 impl MetadataEdits {
@@ -183,6 +222,10 @@ impl MetadataEdits {
     pub fn is_empty(&self) -> bool {
         !self.strip_existing_metadata
             && self.effective_timecode_mode() == TimecodeMode::PreserveSource
+            && self.write_title != Some(true)
+            && self.write_artist != Some(true)
+            && self.write_comment != Some(true)
+            && self.write_description != Some(true)
             && self.title.as_deref().is_none_or(|s| s.trim().is_empty())
             && self.artist.as_deref().is_none_or(|s| s.trim().is_empty())
             && self.album.as_deref().is_none_or(|s| s.trim().is_empty())
@@ -228,21 +271,40 @@ impl MetadataEdits {
     }
 
     pub fn append_ffmpeg_args(&self, args: &mut Vec<String>) {
-        let pairs: [(&str, Option<&str>); 8] = [
-            ("title", self.title.as_deref()),
-            ("artist", self.artist.as_deref()),
-            ("album", self.album.as_deref()),
-            ("comment", self.comment.as_deref()),
-            ("description", self.description.as_deref()),
-            ("copyright", self.copyright.as_deref()),
-            ("genre", self.genre.as_deref()),
-            ("creation_time", self.creation_time.as_deref()),
-        ];
-
-        for (key, val) in pairs {
-            if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
-                args.push("-metadata".into());
-                args.push(format!("{key}={v}"));
+        if self.write_edited_metadata {
+            let controlled: [(&str, Option<&str>, Option<bool>); 4] = [
+                ("title", self.title.as_deref(), self.write_title),
+                ("artist", self.artist.as_deref(), self.write_artist),
+                ("comment", self.comment.as_deref(), self.write_comment),
+                ("description", self.description.as_deref(), self.write_description),
+            ];
+            for (key, val, mode) in controlled {
+                let trimmed = val.map(str::trim).unwrap_or("");
+                match mode {
+                    Some(false) => {}
+                    Some(true) => {
+                        args.push("-metadata".into());
+                        args.push(format!("{key}={trimmed}"));
+                    }
+                    None => {
+                        if !trimmed.is_empty() {
+                            args.push("-metadata".into());
+                            args.push(format!("{key}={trimmed}"));
+                        }
+                    }
+                }
+            }
+            let extra: [(&str, Option<&str>); 4] = [
+                ("album", self.album.as_deref()),
+                ("copyright", self.copyright.as_deref()),
+                ("genre", self.genre.as_deref()),
+                ("creation_time", self.creation_time.as_deref()),
+            ];
+            for (key, val) in extra {
+                if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                    args.push("-metadata".into());
+                    args.push(format!("{key}={v}"));
+                }
             }
         }
 
@@ -843,5 +905,38 @@ mod tests {
         let mut dargs = Vec::new();
         disabled.append_ffmpeg_args(&mut dargs);
         assert!(dargs.contains(&"timecode=".to_string()));
+    }
+
+    #[test]
+    fn metadata_edits_respects_master_and_per_field_write_flags() {
+        // Explicit clear (`write_title = Some(true)` with empty title) emits `title=`,
+        // while `write_artist = Some(false)` suppresses writing even when artist is non-empty.
+        let edits = MetadataEdits {
+            write_edited_metadata: true,
+            title: None,
+            write_title: Some(true),
+            artist: Some("Ignored Artist".into()),
+            write_artist: Some(false),
+            comment: Some("Written Comment".into()),
+            write_comment: None,
+            ..Default::default()
+        };
+        let mut args = Vec::new();
+        edits.append_ffmpeg_args(&mut args);
+        assert!(args.contains(&"title=".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("artist=")));
+        assert!(args.contains(&"comment=Written Comment".to_string()));
+
+        // Master toggle `write_edited_metadata = false` suppresses all tag writes
+        let suppressed = MetadataEdits {
+            write_edited_metadata: false,
+            title: Some("Should Not Write".into()),
+            comment: Some("Should Not Write".into()),
+            ..Default::default()
+        };
+        let mut sargs = Vec::new();
+        suppressed.append_ffmpeg_args(&mut sargs);
+        assert!(!sargs.iter().any(|a| a.starts_with("title=")));
+        assert!(!sargs.iter().any(|a| a.starts_with("comment=")));
     }
 }

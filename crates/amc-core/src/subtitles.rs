@@ -4,6 +4,32 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Per-item post-conversion subtitle generation method (ported from Swift `SubtitleConversionMethod.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubtitleConversionMethod {
+    #[default]
+    Whisper,
+    BitmapOcr,
+}
+
+impl SubtitleConversionMethod {
+    pub const ALL: &'static [Self] = &[Self::Whisper, Self::BitmapOcr];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Whisper => "Whisper Speech-to-Text",
+            Self::BitmapOcr => "Bitmap Subtitle OCR (Tesseract)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Whisper => "Whisper",
+            Self::BitmapOcr => "OCR",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SubtitleMode {
     #[default]

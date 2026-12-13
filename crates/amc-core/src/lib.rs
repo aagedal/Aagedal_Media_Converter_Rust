@@ -166,30 +166,33 @@ pub use mxf_broadcast::{
 };
 pub use subtitles::{
     SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnPosition, SubtitleBurnStyle,
-    SubtitleMappingPlan, SubtitleMode, SubtitleSrtMethod, SubtitleSrtOwnershipEntry,
-    SubtitleSrtOwnershipLedger, is_bitmap_subtitle_codec,
+    SubtitleConversionMethod, SubtitleMappingPlan, SubtitleMode, SubtitleSrtMethod,
+    SubtitleSrtOwnershipEntry, SubtitleSrtOwnershipLedger, is_bitmap_subtitle_codec,
 };
 pub use transcription::{
     SpeakerSegment, SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat,
-    TranscriptScript, TranscriptSegment, TranscriptWord, WhisperConfig, WhisperModel,
-    assign_speaker_segments_to_words, assign_speakers_to_words, build_ffmpeg_whisper_filter,
-    build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
-    format_srt, format_srt_timestamp, format_srt_wrapped, format_txt, format_vtt,
-    format_vtt_timestamp, format_vtt_wrapped, parse_diarization_auto, parse_diarization_json,
-    parse_diarization_rttm, parse_srt, words_from_segments, wrap_subtitle_lines,
+    TranscriptScript, TranscriptSegment, TranscriptWord, WHISPER_LANGUAGES, WhisperConfig,
+    WhisperModel, assign_speaker_segments_to_words, assign_speakers_to_words,
+    build_ffmpeg_whisper_filter, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args,
+    build_whisper_cpp_args_with_vad, format_srt, format_srt_timestamp, format_srt_wrapped,
+    format_txt, format_vtt, format_vtt_timestamp, format_vtt_wrapped, parse_diarization_auto,
+    parse_diarization_json, parse_diarization_rttm, parse_srt, words_from_segments,
+    wrap_subtitle_lines,
 };
 pub use upload::{
-    FileZillaServer, RcloneConfig, UploadSidecarFilter, UploadSidecarKind, classify_sidecar_kind,
-    discover_sidecar_files, discover_sidecar_files_filtered, parse_filezilla_sitemanager_xml,
+    AWS_S3_REGIONS, FileZillaImportStatus, FileZillaServer, FileZillaSite, RcloneConfig,
+    UploadBackendType, UploadProfile, UploadSidecarFilter, UploadSidecarKind,
+    classify_sidecar_kind, decode_filezilla_remote_dir, discover_sidecar_files,
+    discover_sidecar_files_filtered, parse_filezilla_sitemanager_xml, parse_filezilla_sites,
 };
 pub use preset::{
-    AnimatedStillFormat, AnimatedStillOptions, AudioBitrate, AudioOnlyFormat, CineFormProfile,
-    CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit,
-    CustomPresetSlot, DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel,
-    MxfWrapperMode, PresetOptions, ProResProfile, ProxyCodec, ProxyResolutionLimit,
-    StreamCopyContainer, TvFramerateMode, TvResolutionLimit, Vp9BitDepth, Vp9Container, Vp9Speed,
-    WaveformColor, WaveformResolution, WaveformStyle, XdcamAudioChannels, XdcamFormat,
-    parse_preset_name, parse_shell_args,
+    AnimatedStillFormat, AnimatedStillOptions, AudioBitrate, AudioOnlyFormat, Av1Tune,
+    CineFormProfile, CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel,
+    CodecResolutionLimit, CustomPresetSlot, DnxHrContainer, DnxHrProfile, EncodingSpeed,
+    ExportPreset, HardwareAccel, MxfWrapperMode, PresetOptions, ProResProfile, ProxyCodec,
+    ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit, Vp9BitDepth,
+    Vp9Container, Vp9Speed, WavBitDepth, WaveformColor, WaveformResolution, WaveformStyle,
+    XdcamAudioChannels, XdcamFormat, parse_preset_name, parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{ConversionStatus, FollowUpStatus, QueueItem, QueueItemId, QueueState};
@@ -200,8 +203,9 @@ pub use screenshot::{
 pub use settings::{
     AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat, CommentSettings,
     McpClientKind, OutputDestinationSettings, OutputSubfolderMode, PackageMetadataSettings,
-    PostConversionSettings, PreviewCacheCleanupPolicy, SettingsSyncOutcome, YtDlpCookieSource,
-    YtDlpQuality, atomic_write_string, default_capture_dir,
+    PlayerTimecodeDisplayMode, PostConversionSettings, PreviewCacheCleanupPolicy,
+    SettingsSyncOutcome, YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality,
+    atomic_write_string, default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,
@@ -212,7 +216,8 @@ pub use spectrum::{
 };
 pub use subtitle_ocr::{
     BitmapSubtitleFormat, BitmapSubtitleFrame, BitmapSubtitleTrack, SubtitleOcrConfig,
-    SubtitleOcrParseError, cleanup_ocr_text, parse_pgs_sup, parse_vobsub_idx_sub,
+    SubtitleOcrParseError, cleanup_ocr_text, is_non_text_tesseract_model, parse_pgs_sup,
+    parse_vobsub_idx_sub, tesseract_language_display_name,
 };
 pub use waveform_render::{
     BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState, render_waveform_frame,

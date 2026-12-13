@@ -1,5 +1,6 @@
 use crate::design;
 use crate::queue_card::{DraggedQueueCard, render_draggable_file_chip};
+use crate::upload_view::GroupUploadSummary;
 use amc_core::{
     ConversionStatus, EncodingGroup, EncodingGroupId, ExportPreset, MergeCompatibility,
     PresetOptions, QueueItemId, format_bytes, format_duration,
@@ -60,6 +61,8 @@ pub fn render_group_card(
     thumbnails: &HashMap<QueueItemId, Arc<RenderImage>>,
     is_selected: bool,
     is_queue_converting: bool,
+    compact: bool,
+    upload_summary: Option<GroupUploadSummary>,
     inline_rename_input: Option<&Entity<InputState>>,
     output_dir: &Path,
     global_preset: ExportPreset,
@@ -221,7 +224,8 @@ pub fn render_group_card(
             div()
                 .id(SharedString::from(format!("group-card-{gid}")))
                 .w_full()
-                .p_3()
+                .when(compact, |el| el.px_3().py_2())
+                .when(!compact, |el| el.p_3())
                 .rounded(design::radius::LG)
                 .bg(card_bg)
                 .border(design::HAIRLINE)
@@ -255,105 +259,122 @@ pub fn render_group_card(
                 .flex()
                 .items_center()
                 .gap_3()
-                // Left: Stacked thumbnail pile + clip count badge
-                .child(
-                    div()
-                        .w(px(120.0))
-                        .h(px(68.0))
-                        .flex_shrink_0()
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        // Back card shadow layer
-                        .when(stacked_thumbs.len() >= 3, |el| {
-                            el.child(
+                // Left: Stacked thumbnail pile + clip count badge (shrinks cleanly in compact mode)
+                .when(!compact, |el| {
+                    el.child(
+                        div()
+                            .w(px(120.0))
+                            .h(px(68.0))
+                            .flex_shrink_0()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            // Back card shadow layer
+                            .when(stacked_thumbs.len() >= 3, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .left(px(8.0))
+                                        .w(px(104.0))
+                                        .h(px(58.0))
+                                        .rounded(px(5.0))
+                                        .overflow_hidden()
+                                        .bg(design::surface::CHROME)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::DEFAULT)
+                                        .child(
+                                            img(stacked_thumbs[2].clone())
+                                                .size_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        ),
+                                )
+                            })
+                            // Middle card layer
+                            .when(stacked_thumbs.len() >= 2, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .left(px(4.0))
+                                        .w(px(108.0))
+                                        .h(px(60.0))
+                                        .rounded(px(5.0))
+                                        .overflow_hidden()
+                                        .bg(design::surface::PANEL)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::STRONG)
+                                        .child(
+                                            img(stacked_thumbs[1].clone())
+                                                .size_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        ),
+                                )
+                            })
+                            // Front primary thumbnail
+                            .child(
                                 div()
                                     .absolute()
-                                    .top(px(0.0))
-                                    .left(px(8.0))
-                                    .w(px(104.0))
-                                    .h(px(58.0))
-                                    .rounded(px(5.0))
+                                    .bottom(px(0.0))
+                                    .left(px(0.0))
+                                    .w(px(112.0))
+                                    .h(px(60.0))
+                                    .rounded(design::radius::SM)
                                     .overflow_hidden()
-                                    .bg(design::surface::CHROME)
+                                    .bg(design::surface::WELL)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::ACCENT_SUBTLE)
+                                    .shadow(design::shadow::well_inset())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when_some(front_thumb.clone(), |el, thumb| {
+                                        el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
+                                    })
+                                    .when(front_thumb.is_none(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .child("GROUP"),
+                                        )
+                                    }),
+                            )
+                            // Clip count pill badge
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(3.0))
+                                    .right(px(10.0))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(design::radius::XS)
+                                    .bg(design::surface::MEDIA_OVERLAY)
                                     .border(design::HAIRLINE)
                                     .border_color(design::ring::DEFAULT)
-                                    .child(
-                                        img(stacked_thumbs[2].clone())
-                                            .size_full()
-                                            .object_fit(ObjectFit::Cover),
-                                    ),
-                            )
-                        })
-                        // Middle card layer
-                        .when(stacked_thumbs.len() >= 2, |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .top(px(4.0))
-                                    .left(px(4.0))
-                                    .w(px(108.0))
-                                    .h(px(60.0))
-                                    .rounded(px(5.0))
-                                    .overflow_hidden()
-                                    .bg(design::surface::PANEL)
-                                    .border(design::HAIRLINE)
-                                    .border_color(design::ring::STRONG)
-                                    .child(
-                                        img(stacked_thumbs[1].clone())
-                                            .size_full()
-                                            .object_fit(ObjectFit::Cover),
-                                    ),
-                            )
-                        })
-                        // Front primary thumbnail
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom(px(0.0))
-                                .left(px(0.0))
-                                .w(px(112.0))
-                                .h(px(60.0))
-                                .rounded(design::radius::SM)
-                                .overflow_hidden()
-                                .bg(design::surface::WELL)
-                                .border(design::HAIRLINE)
-                                .border_color(design::ring::ACCENT_SUBTLE)
-                                .shadow(design::shadow::well_inset())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when_some(front_thumb.clone(), |el, thumb| {
-                                    el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
-                                })
-                                .when(front_thumb.is_none(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0x93c5fd))
-                                            .child("GROUP"),
-                                    )
-                                }),
-                        )
-                        // Clip count pill badge
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom(px(3.0))
-                                .right(px(10.0))
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(design::radius::XS)
-                                .bg(design::surface::MEDIA_OVERLAY)
-                                .border(design::HAIRLINE)
-                                .border_color(design::ring::DEFAULT)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .child(format!("{clip_count}")),
-                        ),
-                )
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child(format!("{clip_count}")),
+                            ),
+                    )
+                })
+                .when(compact, |el| {
+                    el.child(
+                        div()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(design::radius::SM)
+                            .bg(design::chip::BLUE.bg)
+                            .border(design::HAIRLINE)
+                            .border_color(design::chip::BLUE.border)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(design::chip::BLUE.fg)
+                            .child(format!("GRP · {clip_count}")),
+                    )
+                })
                 // Right: 3-row content stack
                 .child(
                     div()
@@ -703,25 +724,32 @@ pub fn render_group_card(
                                                 on_toggle_concat(gid, window, cx);
                                             }),
                                         )
-                                        .when(!group.concat_enabled, |el| {
-                                            el.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "grp-seq-{gid}"
-                                                )))
-                                                .ghost()
-                                                .xsmall()
-                                                .disabled(is_busy)
-                                                .label(if group.sequential_naming_enabled {
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "grp-seq-{gid}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(is_busy || group.concat_enabled)
+                                            .label(
+                                                if group.sequential_naming_enabled
+                                                    && !group.concat_enabled
+                                                {
                                                     "☑ #001"
                                                 } else {
                                                     "☐ #001"
-                                                })
-                                                .on_click(move |_, window, cx| {
-                                                    cx.stop_propagation();
-                                                    on_toggle_sequential(gid, window, cx);
-                                                }),
+                                                },
                                             )
-                                        })
+                                            .tooltip(if group.concat_enabled {
+                                                "Sequential naming (#001) is disabled while Merge mode is active"
+                                            } else {
+                                                "Number exported clips sequentially (_001, _002, …)"
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_sequential(gid, window, cx);
+                                            }),
+                                        )
                                         .child(
                                             Button::new(SharedString::from(format!(
                                                 "grp-tl-{gid}"
@@ -838,6 +866,75 @@ pub fn render_group_card(
                                             )
                                         }),
                                 ),
+                        )
+                        // Aggregated Group Upload status row (Swift EncodingGroupHeaderCellView.uploadRow)
+                        .when_some(
+                            upload_summary.filter(|s| {
+                                s.uploading > 0 || s.uploaded > 0 || s.failed > 0 || s.pending > 0
+                            }),
+                            |el, s| {
+                                let (tint, label) = if s.uploading > 0 {
+                                    let sp = s
+                                        .speed
+                                        .as_deref()
+                                        .map(|v| format!(" · {v}"))
+                                        .unwrap_or_default();
+                                    (
+                                        design::chip::BLUE,
+                                        format!("Uploading {}/{}{sp}", s.uploading, s.total),
+                                    )
+                                } else if s.failed > 0 {
+                                    (
+                                        design::chip::RED,
+                                        format!(
+                                            "Upload failed {}/{} ({} done)",
+                                            s.failed, s.total, s.uploaded
+                                        ),
+                                    )
+                                } else if s.pending > 0 {
+                                    (
+                                        design::chip::AMBER,
+                                        format!("Upload pending {}/{}", s.pending, s.total),
+                                    )
+                                } else {
+                                    (
+                                        design::chip::GREEN,
+                                        format!("Uploaded {}/{}", s.uploaded, s.total),
+                                    )
+                                };
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(design::radius::PILL)
+                                                .bg(tint.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(tint.border)
+                                                .text_xs()
+                                                .text_color(tint.fg)
+                                                .child(label),
+                                        )
+                                        .when(s.uploading > 0, |row| {
+                                            row.child(
+                                                div().w(px(110.0)).child(
+                                                    Progress::new(SharedString::from(format!(
+                                                        "grp-up-prog-{gid}"
+                                                    )))
+                                                    .value(
+                                                        (s.avg_progress * 100.0).clamp(0.0, 100.0)
+                                                            as f32,
+                                                    ),
+                                                ),
+                                            )
+                                        }),
+                                )
+                            },
                         ),
                 ),
         )

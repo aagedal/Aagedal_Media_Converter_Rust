@@ -6,9 +6,10 @@ use amc_core::{
     suggest_non_silent_trim,
 };
 use amc_media::{
-    AnalyticsError, CancelFlag, MediaBinaries, analyze_audio_peaks, analyze_audio_phase,
-    analyze_bitrate, analyze_loudness, detect_silence, detect_video_events, ffmpeg_supports_filter,
-    measure_video_quality_extended,
+    AnalyticsError, CancelFlag, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
+    analyze_audio_phase, analyze_bitrate_stream, analyze_loudness, detect_silence,
+    detect_video_events_with_options, ffmpeg_supports_filter,
+    measure_video_quality_with_selection,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -55,6 +56,7 @@ pub struct AnalyticsView {
 
     // Loudness state
     target_preset: LoudnessTarget,
+    loudness_use_encoded: bool,
     loudness_result: Option<LoudnessMeasurement>,
 
     // Silence detection state
@@ -67,17 +69,34 @@ pub struct AnalyticsView {
     quality_dist_override: Option<PathBuf>,
     include_vmaf: bool,
     include_ssimulacra2: bool,
+    compare_at_source_res: bool,
+    vmaf_model: String,
+    ssimulacra2_max_frames: usize,
     quality_result: Option<VideoQualityMetrics>,
 
     // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
+    bitrate_audio_stream: bool,
     bitrate_result: Option<BitrateAnalysisReport>,
+    audio_peak_threshold_dbfs: f64,
     audio_peak_result: Option<AudioPeakReport>,
     audio_phase_result: Option<AudioPhaseReport>,
     video_events_result: Option<VideoEventReport>,
     video_event_filter: Option<VideoEventKind>,
     video_event_black_min_dur: f64,
+    video_event_black_pic_th: f64,
+    video_event_black_pix_th: f64,
     video_event_freeze_min_dur: f64,
     video_event_scene_threshold: f64,
+
+    // Selective report export modal (Swift `AnalysisReportExportView` parity)
+    show_export_modal: bool,
+    export_include_loudness: bool,
+    export_include_silence: bool,
+    export_include_quality: bool,
+    export_include_bitrate: bool,
+    export_include_audio_peak: bool,
+    export_include_audio_phase: bool,
+    export_include_video_events: bool,
 
     // Execution state
     is_running: bool,
@@ -122,6 +141,7 @@ impl AnalyticsView {
             selected_item_id: None,
             custom_file_path: None,
             target_preset: LoudnessTarget::EbuR128,
+            loudness_use_encoded: false,
             loudness_result: None,
             silence_noise_db: -40.0,
             silence_min_duration: 0.5,
@@ -130,21 +150,49 @@ impl AnalyticsView {
             quality_dist_override: None,
             include_vmaf: false,
             include_ssimulacra2: false,
+            compare_at_source_res: true,
+            vmaf_model: String::new(),
+            ssimulacra2_max_frames: 30,
             quality_result: None,
+            bitrate_audio_stream: false,
             bitrate_result: None,
+            audio_peak_threshold_dbfs: -0.5,
             audio_peak_result: None,
             audio_phase_result: None,
             video_events_result: None,
             video_event_filter: None,
             video_event_black_min_dur: 0.25,
+            video_event_black_pic_th: 0.98,
+            video_event_black_pix_th: 0.10,
             video_event_freeze_min_dur: 1.0,
             video_event_scene_threshold: 12.0,
+            show_export_modal: false,
+            export_include_loudness: true,
+            export_include_silence: true,
+            export_include_quality: true,
+            export_include_bitrate: true,
+            export_include_audio_peak: true,
+            export_include_audio_phase: true,
+            export_include_video_events: true,
             is_running: false,
             running_label: String::new(),
             cancel_flag: None,
             generation: 0,
             notice: None,
         }
+    }
+
+    pub fn sync_analytics_settings(
+        &mut self,
+        use_source_res: bool,
+        vmaf_model: String,
+        ssimulacra2_max_frames: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.compare_at_source_res = use_source_res;
+        self.vmaf_model = vmaf_model;
+        self.ssimulacra2_max_frames = ssimulacra2_max_frames.clamp(1, 120);
+        cx.notify();
     }
 
     pub fn sync_from_app(
@@ -266,7 +314,14 @@ impl AnalyticsView {
             cx.notify();
             return;
         };
-        let Some(path) = self.active_file_path() else {
+        let path = if self.loudness_use_encoded {
+            self.selected_item()
+                .and_then(|i| i.output_path.clone())
+                .or_else(|| self.active_file_path())
+        } else {
+            self.active_file_path()
+        };
+        let Some(path) = path else {
             self.notice = Some("Select a queued clip or choose a file to analyze.".into());
             cx.notify();
             return;
@@ -387,6 +442,16 @@ impl AnalyticsView {
         let include_vmaf = self.include_vmaf && self.vmaf_available;
         let ssim2_bin = self.binaries.ssimulacra2.clone();
         let include_ssim2 = self.include_ssimulacra2 && ssim2_bin.is_some();
+        let selection = QualityMetricsSelection {
+            psnr: true,
+            xpsnr: true,
+            ssim: true,
+            vmaf: include_vmaf,
+            ssimulacra2: include_ssim2,
+            ssimulacra2_max_frames: self.ssimulacra2_max_frames.clamp(1, 120),
+            compare_at_source_res: self.compare_at_source_res,
+            vmaf_model: (!self.vmaf_model.trim().is_empty()).then(|| self.vmaf_model.clone()),
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
@@ -404,14 +469,12 @@ impl AnalyticsView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    measure_video_quality_extended(
+                    measure_video_quality_with_selection(
                         &ffmpeg,
                         ssim2_bin.as_deref(),
                         &ref_path,
                         &dist_path,
-                        include_vmaf,
-                        include_ssim2,
-                        30,
+                        selection,
                         cancel,
                     )
                 })
@@ -497,10 +560,15 @@ impl AnalyticsView {
             return;
         };
 
+        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
-        self.running_label = "Analyzing packet bitrate & GOP structure…".into();
+        self.running_label = if self.bitrate_audio_stream {
+            "Analyzing audio packet bitrate…".into()
+        } else {
+            "Analyzing video packet bitrate & GOP structure…".into()
+        };
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -508,7 +576,9 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_bitrate(&ffprobe, &path, 1.0, cancel) })
+                .spawn(async move {
+                    analyze_bitrate_stream(&ffprobe, &path, stream_sel, 1.0, cancel)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != run_gen {
@@ -547,10 +617,11 @@ impl AnalyticsView {
             return;
         };
 
+        let peak_th = self.audio_peak_threshold_dbfs;
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
-        self.running_label = "Scanning audio peaks & clipping…".into();
+        self.running_label = format!("Scanning audio peaks (threshold {peak_th:.1} dBFS)…");
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -558,7 +629,7 @@ impl AnalyticsView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_audio_peaks(&ffmpeg, &path, -0.5, cancel) })
+                .spawn(async move { analyze_audio_peaks(&ffmpeg, &path, peak_th, cancel) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != run_gen {
@@ -656,13 +727,24 @@ impl AnalyticsView {
         cx.notify();
 
         let black_min = self.video_event_black_min_dur;
+        let black_pic = self.video_event_black_pic_th;
+        let black_pix = self.video_event_black_pix_th;
         let freeze_min = self.video_event_freeze_min_dur;
         let scene_th = self.video_event_scene_threshold;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    detect_video_events(&ffmpeg, &path, black_min, freeze_min, scene_th, cancel)
+                    detect_video_events_with_options(
+                        &ffmpeg,
+                        &path,
+                        black_min,
+                        black_pic,
+                        black_pix,
+                        freeze_min,
+                        scene_th,
+                        cancel,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -688,19 +770,33 @@ impl AnalyticsView {
     }
 
     fn build_combined_report(&self) -> CombinedAnalyticsReport {
+        self.build_selective_report(true, true, true, true, true, true, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_selective_report(
+        &self,
+        inc_loudness: bool,
+        inc_silence: bool,
+        inc_quality: bool,
+        inc_bitrate: bool,
+        inc_audio_peak: bool,
+        inc_audio_phase: bool,
+        inc_video_events: bool,
+    ) -> CombinedAnalyticsReport {
         let file_name = self
             .active_file_path()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "Untitled".into());
         CombinedAnalyticsReport {
             file_name,
-            loudness: self.loudness_result.clone(),
-            silence: self.silence_results.clone(),
-            quality: self.quality_result.clone(),
-            bitrate: self.bitrate_result.clone(),
-            audio_peak: self.audio_peak_result.clone(),
-            audio_phase: self.audio_phase_result.clone(),
-            video_events: self.video_events_result.clone(),
+            loudness: if inc_loudness { self.loudness_result.clone() } else { None },
+            silence: if inc_silence { self.silence_results.clone() } else { None },
+            quality: if inc_quality { self.quality_result.clone() } else { None },
+            bitrate: if inc_bitrate { self.bitrate_result.clone() } else { None },
+            audio_peak: if inc_audio_peak { self.audio_peak_result.clone() } else { None },
+            audio_phase: if inc_audio_phase { self.audio_phase_result.clone() } else { None },
+            video_events: if inc_video_events { self.video_events_result.clone() } else { None },
         }
     }
 
@@ -797,6 +893,7 @@ impl Render for AnalyticsView {
 
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(design::surface::CANVAS)
@@ -889,6 +986,16 @@ impl Render for AnalyticsView {
                                                 r.to_html(),
                                                 cx,
                                             );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("an-export-selective")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Export Report…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_export_modal = true;
+                                            cx.notify();
                                         })),
                                 )
                             })
@@ -1065,6 +1172,34 @@ impl Render for AnalyticsView {
                                                         })),
                                                 )
                                             })
+                                            .when(
+                                                self.selected_item()
+                                                    .and_then(|i| i.output_path.as_ref())
+                                                    .is_some(),
+                                                |el| {
+                                                    let use_enc = self.loudness_use_encoded;
+                                                    el.child({
+                                                        let b = Button::new("an-loud-src")
+                                                            .xsmall()
+                                                            .label("Source");
+                                                        let b = if !use_enc { b.primary() } else { b.ghost() };
+                                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                                            this.loudness_use_encoded = false;
+                                                            cx.notify();
+                                                        }))
+                                                    })
+                                                    .child({
+                                                        let b = Button::new("an-loud-enc")
+                                                            .xsmall()
+                                                            .label("Encoded");
+                                                        let b = if use_enc { b.primary() } else { b.ghost() };
+                                                        b.on_click(cx.listener(|this, _, _, cx| {
+                                                            this.loudness_use_encoded = true;
+                                                            cx.notify();
+                                                        }))
+                                                    })
+                                                },
+                                            )
                                             .child(
                                                 Button::new("an-run-loudness")
                                                     .primary()
@@ -1850,14 +1985,42 @@ impl Render for AnalyticsView {
                                             ),
                                     )
                                     .child(
-                                        Button::new("an-run-bitrate")
-                                            .primary()
-                                            .small()
-                                            .disabled(self.is_running || active_path.is_none())
-                                            .label("Analyze Bitrate")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.run_bitrate_analysis(cx);
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child({
+                                                let is_vid = !self.bitrate_audio_stream;
+                                                let b = Button::new("an-br-vid")
+                                                    .xsmall()
+                                                    .label("Video (v:0)");
+                                                let b = if is_vid { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bitrate_audio_stream = false;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child({
+                                                let is_aud = self.bitrate_audio_stream;
+                                                let b = Button::new("an-br-aud")
+                                                    .xsmall()
+                                                    .label("Audio (a:0)");
+                                                let b = if is_aud { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bitrate_audio_stream = true;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child(
+                                                Button::new("an-run-bitrate")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(self.is_running || active_path.is_none())
+                                                    .label("Analyze Bitrate")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_bitrate_analysis(cx);
+                                                    })),
+                                            ),
                                     ),
                             )
                             .when_some(self.bitrate_result.clone(), |el, br| {
@@ -1961,6 +2124,36 @@ impl Render for AnalyticsView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.run_audio_peak_analysis(cx);
                                                     })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Clip Threshold:"),
+                                            )
+                                            .children(
+                                                [0.0f64, -0.5, -1.0, -3.0, -6.0, -12.0, -20.0]
+                                                    .into_iter()
+                                                    .map(|db| {
+                                                        let active = (self.audio_peak_threshold_dbfs - db).abs() < 0.05;
+                                                        let b = Button::new(SharedString::from(
+                                                            format!("an-pkth-{db}"),
+                                                        ))
+                                                        .xsmall()
+                                                        .label(format!("{db:.1} dBFS"));
+                                                        let b = if active { b.primary() } else { b.ghost() };
+                                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.audio_peak_threshold_dbfs = db;
+                                                            cx.notify();
+                                                        }))
+                                                    }),
                                             ),
                                     )
                                     .when_some(self.audio_peak_result.clone(), |el, p| {
@@ -2429,6 +2622,50 @@ impl Render for AnalyticsView {
                                             ),
                                     ),
                             )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(theme_muted).child("Black Area (pic_th):"))
+                                            .children([0.90f64, 0.95, 0.98, 1.00].into_iter().map(|v| {
+                                                let active = (self.video_event_black_pic_th - v).abs() < 0.005;
+                                                let pct = (v * 100.0).round() as u32;
+                                                let b = Button::new(SharedString::from(format!("an-ev-pic-{pct}")))
+                                                    .xsmall()
+                                                    .label(format!("{pct}%"));
+                                                let b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.video_event_black_pic_th = v;
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(theme_muted).child("Black Luma (pix_th):"))
+                                            .children([0.05f64, 0.10, 0.15, 0.20].into_iter().map(|v| {
+                                                let active = (self.video_event_black_pix_th - v).abs() < 0.005;
+                                                let b = Button::new(SharedString::from(format!("an-ev-pix-{v:.2}")))
+                                                    .xsmall()
+                                                    .label(format!("{v:.2}"));
+                                                let b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.video_event_black_pix_th = v;
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    ),
+                            )
                             .when_some(self.video_events_result.clone(), |el, ev| {
                                 let sel_for_ev = self.selected_item_id;
                                 let ev_dur = self
@@ -2662,6 +2899,194 @@ impl Render for AnalyticsView {
                             }),
                     ),
             )
+            .when(self.show_export_modal, |el| {
+                let sections: Vec<(&'static str, &'static str, bool, bool)> = vec![
+                    ("loudness", "EBU R128 Loudness & True Peak", self.loudness_result.is_some(), self.export_include_loudness),
+                    ("silence", "Audio Silence Intervals", self.silence_results.is_some(), self.export_include_silence),
+                    ("quality", "Video Quality (PSNR / SSIM / XPSNR / VMAF / SSIMULACRA2)", self.quality_result.is_some(), self.export_include_quality),
+                    ("bitrate", "Bitrate Profile & GOP Structure", self.bitrate_result.is_some(), self.export_include_bitrate),
+                    ("peak", "Audio Peak & Clipping", self.audio_peak_result.is_some(), self.export_include_audio_peak),
+                    ("phase", "Stereo Phase Correlation", self.audio_phase_result.is_some(), self.export_include_audio_phase),
+                    ("events", "Video Events (Black / Freeze / Scene Cuts)", self.video_events_result.is_some(), self.export_include_video_events),
+                ];
+                let selected_count = sections.iter().filter(|(_, _, avail, inc)| *avail && *inc).count();
+                el.child(
+                    div()
+                        .id("an-export-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000099))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_export_modal = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("an-export-modal-card")
+                                .w(px(520.0))
+                                .p_4()
+                                .rounded(design::radius::LG)
+                                .bg(design::surface::POPOVER)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme_fg)
+                                                .child("Export Analytics Report"),
+                                        )
+                                        .child(
+                                            Button::new("an-exp-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Close")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_export_modal = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme_muted)
+                                        .child("Choose which completed analysis sections to include in the exported report:"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .children(sections.into_iter().map(|(key, lbl, avail, inc)| {
+                                            let b = Button::new(SharedString::from(format!("an-exp-sec-{key}")))
+                                                .xsmall()
+                                                .disabled(!avail)
+                                                .label(if !avail {
+                                                    format!("○  {lbl} (not run)")
+                                                } else if inc {
+                                                    format!("☑  {lbl}")
+                                                } else {
+                                                    format!("☐  {lbl}")
+                                                });
+                                            let b = if avail && inc { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                match key {
+                                                    "loudness" => this.export_include_loudness = !this.export_include_loudness,
+                                                    "silence" => this.export_include_silence = !this.export_include_silence,
+                                                    "quality" => this.export_include_quality = !this.export_include_quality,
+                                                    "bitrate" => this.export_include_bitrate = !this.export_include_bitrate,
+                                                    "peak" => this.export_include_audio_peak = !this.export_include_audio_peak,
+                                                    "phase" => this.export_include_audio_phase = !this.export_include_audio_phase,
+                                                    "events" => this.export_include_video_events = !this.export_include_video_events,
+                                                    _ => {}
+                                                }
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .pt_2()
+                                        .child(
+                                            Button::new("an-exp-do-json")
+                                                .outline()
+                                                .small()
+                                                .disabled(selected_count == 0)
+                                                .label("Save JSON…")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let r = this.build_selective_report(
+                                                        this.export_include_loudness,
+                                                        this.export_include_silence,
+                                                        this.export_include_quality,
+                                                        this.export_include_bitrate,
+                                                        this.export_include_audio_peak,
+                                                        this.export_include_audio_phase,
+                                                        this.export_include_video_events,
+                                                    );
+                                                    this.show_export_modal = false;
+                                                    this.save_text_export(
+                                                        "analytics_report.json".into(),
+                                                        r.to_json(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("an-exp-do-md")
+                                                .outline()
+                                                .small()
+                                                .disabled(selected_count == 0)
+                                                .label("Save Markdown…")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let r = this.build_selective_report(
+                                                        this.export_include_loudness,
+                                                        this.export_include_silence,
+                                                        this.export_include_quality,
+                                                        this.export_include_bitrate,
+                                                        this.export_include_audio_peak,
+                                                        this.export_include_audio_phase,
+                                                        this.export_include_video_events,
+                                                    );
+                                                    this.show_export_modal = false;
+                                                    this.save_text_export(
+                                                        "analytics_report.md".into(),
+                                                        r.to_markdown(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("an-exp-do-html")
+                                                .primary()
+                                                .small()
+                                                .disabled(selected_count == 0)
+                                                .label("Save HTML…")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let r = this.build_selective_report(
+                                                        this.export_include_loudness,
+                                                        this.export_include_silence,
+                                                        this.export_include_quality,
+                                                        this.export_include_bitrate,
+                                                        this.export_include_audio_peak,
+                                                        this.export_include_audio_phase,
+                                                        this.export_include_video_events,
+                                                    );
+                                                    this.show_export_modal = false;
+                                                    this.save_text_export(
+                                                        "analytics_report.html".into(),
+                                                        r.to_html(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

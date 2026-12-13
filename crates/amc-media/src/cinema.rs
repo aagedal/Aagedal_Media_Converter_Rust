@@ -666,9 +666,41 @@ pub fn run_image_sequence_export<F>(
 where
     F: FnMut(FfmpegProgress),
 {
+    run_image_sequence_export_with_options(
+        ffmpeg_path,
+        input,
+        seq_dir,
+        format,
+        2,
+        5,
+        trim,
+        source_duration,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Exports every video frame into a dedicated directory with configurable JPEG quality and frame-number padding.
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_sequence_export_with_options<F>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    seq_dir: &Path,
+    format: ImageSequenceFormat,
+    jpeg_quality: u8,
+    padding: u8,
+    trim: &TrimPlan,
+    source_duration: Option<f64>,
+    cancel: CancelFlag,
+    on_progress: F,
+) -> Result<PathBuf, ConversionError>
+where
+    F: FnMut(FfmpegProgress),
+{
     let existed_before = seq_dir.exists();
     std::fs::create_dir_all(seq_dir)?;
-    let pattern = seq_dir.join(format!("frame_%05d.{}", format.extension()));
+    let pad = padding.clamp(3, 8);
+    let pattern = seq_dir.join(format!("frame_%0{pad}d.{}", format.extension()));
     let eff_dur = trim.effective_duration(source_duration);
 
     let mut args = vec![
@@ -682,7 +714,7 @@ where
     ];
     push_trim_input(&mut args, input, trim);
     args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
-    args.extend(format.ffmpeg_codec_args());
+    args.extend(format.ffmpeg_codec_args_with_quality(jpeg_quality));
     args.push(pattern.to_string_lossy().into_owned());
 
     let cmd = FfmpegCommand {
