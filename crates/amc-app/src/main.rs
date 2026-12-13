@@ -1,7 +1,15 @@
-use amc_core::{AppSettings, ExportPreset, PresetOptions};
+use amc_core::{
+    AppSettings, CommandExtras, ExportPreset, FfmpegCommandBuilder, PresetOptions, TrimPlan,
+    resolve_output_path_with_processing,
+};
+use amc_media::{
+    CancelFlag, MediaBinaries, apply_post_encode_mxf_processing_with_mca_defaults,
+    is_supported_media_file, probe_with_native_fallback, run_conversion,
+};
 use amc_ui::CliLaunchOptions;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{Arc, atomic::AtomicBool};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18,6 +26,8 @@ struct LaunchArgs {
     output_dir: Option<PathBuf>,
     auto_start: bool,
     quit_on_complete: bool,
+    headless: bool,
+    overwrite: bool,
     log_level: Option<String>,
 }
 
@@ -55,7 +65,19 @@ where
             "-V" | "--version" => return Ok(CliAction::Version),
             "--auto-start" => out.auto_start = true,
             "--quit-on-complete" => out.quit_on_complete = true,
+            "--headless" => out.headless = true,
+            "--overwrite" => out.overwrite = true,
             "--" => positional_only = true,
+            // Ignore macOS LaunchServices process serial number (`-psn_0_*`) and Cocoa defaults
+            // flags (`-NS*`, `-Apple*`) passed automatically when launched as a `.app` bundle.
+            other if other.starts_with("-psn_") => {}
+            other if other.starts_with("-NS") || other.starts_with("-Apple") => {
+                if let Some(next) = iter.peek()
+                    && next.to_str().is_some_and(|v| !v.starts_with('-'))
+                {
+                    let _ = iter.next();
+                }
+            }
             "-p" | "--preset" => {
                 let raw_val = iter
                     .next()
@@ -167,25 +189,162 @@ fn print_help() {
          \t-o, --output-dir <DIR>   Override output directory for this session\n\
          \t    --auto-start         Immediately start converting queued CLI files on launch\n\
          \t    --quit-on-complete   Exit automatically after an --auto-start batch finishes\n\
+         \t    --headless           Convert input files directly without opening a GUI window\n\
+         \t    --overwrite          Overwrite existing outputs in --headless mode\n\
          \t    --log-level <LEVEL>  Set tracing filter level (error, warn, info, debug, trace)\n\
          \t-V, --version            Print version and exit\n\
          \t-h, --help               Print this help text and exit\n\n\
          PRESETS:",
         env!("CARGO_PKG_VERSION")
     );
-    let defaults = PresetOptions::default();
+    let loaded = AppSettings::load().preset_options;
     for &p in ExportPreset::ALL {
         if writeln!(
             out,
             "\t{:<20} {}",
             format!("{p:?}").to_ascii_lowercase(),
-            p.resolved_display_name(&defaults)
+            p.resolved_display_name(&loaded)
         )
         .is_err()
         {
             break;
         }
     }
+}
+
+fn collect_headless_inputs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for p in paths {
+        if p.is_file() {
+            files.push(p.clone());
+        } else if p.is_dir()
+            && let Ok(entries) = std::fs::read_dir(p)
+        {
+            let mut sub: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|c| c.is_file() && is_supported_media_file(c))
+                .collect();
+            sub.sort();
+            files.extend(sub);
+        }
+    }
+    files
+}
+
+fn run_headless_batch(launch: LaunchArgs) -> i32 {
+    let settings = AppSettings::load();
+    let binaries = MediaBinaries::discover_from_settings(&settings);
+    let Some(ffmpeg) = binaries.ffmpeg.as_deref() else {
+        eprintln!("Error: ffmpeg binary not found. Install FFmpeg or configure its path in Settings.");
+        return 1;
+    };
+    let inputs = collect_headless_inputs(&launch.files);
+    if inputs.is_empty() {
+        eprintln!("Error: --headless requires at least one supported input file or folder.");
+        return 2;
+    }
+    let preset = launch.preset.unwrap_or(settings.default_preset);
+    let options = settings.preset_options.clone();
+    let out_dir = launch.output_dir.unwrap_or_else(|| settings.output_dir.clone());
+    if let Err(err) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("Error: failed to create output directory '{}': {err}", out_dir.display());
+        return 1;
+    }
+    let overwrite = launch.overwrite || settings.overwrite_existing;
+    let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+    let mut failed = 0usize;
+
+    for (idx, input) in inputs.iter().enumerate() {
+        let meta = probe_with_native_fallback(binaries.ffprobe.as_deref(), input);
+        let dims = meta
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.oriented_dimensions());
+        let dur = meta.as_ref().and_then(|m| m.duration);
+        let output = resolve_output_path_with_processing(
+            input,
+            &out_dir,
+            preset,
+            &options,
+            &settings.filename_template,
+            None,
+            None,
+            None,
+            None,
+            &settings.filename_processing,
+            overwrite,
+        );
+        let cmd = match FfmpegCommandBuilder::build_with_extras(
+            input,
+            &output,
+            preset,
+            &options,
+            &TrimPlan::default(),
+            &CommandExtras {
+                keep_subtitles: settings.keep_subtitles,
+                source_metadata: meta.as_ref(),
+                source_subtitle_codecs: meta
+                    .as_ref()
+                    .map(|m| {
+                        m.subtitle_streams
+                            .iter()
+                            .filter_map(|s| s.codec.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                source_fps: meta
+                    .as_ref()
+                    .and_then(|m| m.primary_video())
+                    .and_then(|v| v.frame_rate.as_ref())
+                    .map(|f| f.as_f64()),
+                ..Default::default()
+            },
+            dims,
+            dur,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[{}/{}] FAILED {}: {err}", idx + 1, inputs.len(), input.display());
+                failed += 1;
+                continue;
+            }
+        };
+        eprintln!(
+            "[{}/{}] Converting {} -> {}",
+            idx + 1,
+            inputs.len(),
+            input.display(),
+            output.display()
+        );
+        match run_conversion(ffmpeg, &cmd, cancel.clone(), |_| {}) {
+            Ok(()) => {
+                let mut final_out = output;
+                if let Ok(mxf_res) = apply_post_encode_mxf_processing_with_mca_defaults(
+                    Some(ffmpeg),
+                    binaries.bmxtranswrap.as_deref(),
+                    preset,
+                    &options,
+                    &final_out,
+                    meta.as_ref(),
+                    None,
+                    Some(&settings.avc_intra_mca_defaults),
+                    None,
+                    None,
+                    cancel.clone(),
+                    |_| {},
+                ) {
+                    final_out = mxf_res.output_path;
+                }
+                println!("{}", final_out.display());
+            }
+            Err(err) => {
+                eprintln!("[{}/{}] FAILED {}: {err}", idx + 1, inputs.len(), input.display());
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 { 1 } else { 0 }
 }
 
 fn main() {
@@ -206,6 +365,11 @@ fn main() {
                 None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
             };
             tracing_subscriber::fmt().with_env_filter(filter).init();
+
+            if launch.headless {
+                let code = run_headless_batch(launch);
+                std::process::exit(code);
+            }
 
             amc_ui::launch_app_with_options(CliLaunchOptions {
                 initial_files: launch.files,
@@ -252,7 +416,34 @@ mod tests {
                 output_dir: Some(PathBuf::from("/tmp/out")),
                 auto_start: true,
                 quit_on_complete: true,
+                headless: false,
+                overwrite: false,
                 log_level: Some("debug".into()),
+            })
+        );
+
+        // macOS LaunchServices `-psn_*` and `-NS*` flags must be accepted silently,
+        // alongside `--headless` and `--overwrite`.
+        let mac_parsed = parse_cli_args(os(&[
+            "-psn_0_123456",
+            "-NSDocumentRevisionsDebugMode",
+            "YES",
+            "--headless",
+            "--overwrite",
+            "input.mov",
+        ]))
+        .unwrap();
+        assert_eq!(
+            mac_parsed,
+            CliAction::Launch(LaunchArgs {
+                files: vec![PathBuf::from("input.mov")],
+                preset: None,
+                output_dir: None,
+                auto_start: false,
+                quit_on_complete: false,
+                headless: true,
+                overwrite: true,
+                log_level: None,
             })
         );
     }
