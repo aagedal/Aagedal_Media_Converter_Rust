@@ -38,6 +38,10 @@ pub enum TranscriptionEvent {
         item_id: QueueItemId,
         srt_path: PathBuf,
     },
+    SeekPreview {
+        item_id: QueueItemId,
+        time_secs: f64,
+    },
     ConfigChanged(WhisperConfig),
     OcrLanguageChanged(String),
     ModelPathChanged(Option<PathBuf>),
@@ -74,6 +78,7 @@ pub struct TranscriptionView {
     syncing_vocab_input: bool,
     pending_vocab_sync: bool,
     show_all_languages: bool,
+    show_all_segments: bool,
     ocr_language: String,
     installed_ocr_langs: Vec<String>,
     bitmap_tracks: Vec<BitmapSubtitleTrack>,
@@ -166,6 +171,7 @@ impl TranscriptionView {
             syncing_vocab_input: false,
             pending_vocab_sync: false,
             show_all_languages: false,
+            show_all_segments: false,
             ocr_language: "eng".to_string(),
             installed_ocr_langs: Vec::new(),
             bitmap_tracks: Vec::new(),
@@ -2113,6 +2119,60 @@ impl Render for TranscriptionView {
                                                         })),
                                                 )
                                                 .child(
+                                                    Button::new("tr-save-broadcast-srt")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Save Updated SRT")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let sample: String = this
+                                                                .segments
+                                                                .iter()
+                                                                .take(20)
+                                                                .map(|s| s.text.as_str())
+                                                                .collect::<Vec<_>>()
+                                                                .join(" ");
+                                                            let lang = (this.config.language != "auto")
+                                                                .then_some(this.config.language.as_str());
+                                                            let builder = SubtitleCueBuilder {
+                                                                max_line_length: this.config.max_line_length,
+                                                                script: TranscriptScript::detect(lang, &sample),
+                                                                speaker_style: this.config.speaker_style,
+                                                                ..Default::default()
+                                                            };
+                                                            let mut words = words_from_segments(&this.segments);
+                                                            if !this.diarization_segments.is_empty() {
+                                                                assign_speaker_segments_to_words(
+                                                                    &mut words,
+                                                                    &this.diarization_segments,
+                                                                    0.5,
+                                                                );
+                                                            }
+                                                            let srt = builder.build_srt(&words);
+                                                            let dest = this.last_srt_path.clone().or_else(|| {
+                                                                this.result_source_path
+                                                                    .as_ref()
+                                                                    .map(|p| p.with_extension("srt"))
+                                                            });
+                                                            if let Some(path) = dest {
+                                                                match std::fs::write(&path, &srt) {
+                                                                    Ok(()) => {
+                                                                        this.last_srt_path = Some(path.clone());
+                                                                        this.notice = Some(format!(
+                                                                            "Saved broadcast-formatted SRT to {}",
+                                                                            path.display()
+                                                                        ));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.notice = Some(format!(
+                                                                            "Failed to save SRT: {e}"
+                                                                        ));
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
                                                     Button::new("tr-copy-vtt")
                                                         .outline()
                                                         .xsmall()
@@ -2156,68 +2216,107 @@ impl Render for TranscriptionView {
                                                 }),
                                         ),
                                 )
-                                .child(
+                                .child({
+                                    let visible_limit = if self.show_all_segments {
+                                        self.segments.len()
+                                    } else {
+                                        60
+                                    };
+                                    let remaining = self.segments.len().saturating_sub(visible_limit);
+                                    let seek_item_id = self.selected_item_id;
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .children(self.segments.iter().take(60).map(|seg| {
-                                            div()
-                                                .px_3()
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(design::surface::SUBSURFACE)
-                                                .flex()
-                                                .items_start()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .w(px(120.0))
-                                                        .flex_shrink_0()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x93c5fd))
-                                                        .child(format!(
-                                                            "{} → {}",
-                                                            format_duration(seg.start_secs),
-                                                            format_duration(seg.end_secs)
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(theme_fg)
-                                                                .child(seg.text.clone()),
-                                                        )
-                                                        .when(!seg.words.is_empty(), |el| {
-                                                            el.child(
+                                        .children(self.segments.iter().take(visible_limit).enumerate().map(
+                                            |(seg_idx, seg)| {
+                                                let seek_secs = seg.start_secs;
+                                                div()
+                                                    .id(SharedString::from(format!("tr-cue-{seg_idx}")))
+                                                    .px_3()
+                                                    .py(px(5.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(design::surface::SUBSURFACE)
+                                                    .hover(|s| s.bg(design::surface::CAPSULE))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        if let Some(id) = seek_item_id {
+                                                            cx.emit(TranscriptionEvent::SeekPreview {
+                                                                item_id: id,
+                                                                time_secs: seek_secs,
+                                                            });
+                                                        }
+                                                    }))
+                                                    .flex()
+                                                    .items_start()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .w(px(120.0))
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(rgb(0x93c5fd))
+                                                            .child(format!(
+                                                                "{} → {}",
+                                                                format_duration(seg.start_secs),
+                                                                format_duration(seg.end_secs)
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(4.0))
+                                                            .child(
                                                                 div()
-                                                                    .flex()
-                                                                    .flex_wrap()
-                                                                    .gap(px(4.0))
-                                                                    .children(seg.words.iter().map(|w| {
-                                                                        div()
-                                                                            .px(px(5.0))
-                                                                            .py(px(1.0))
-                                                                            .rounded(px(4.0))
-                                                                            .bg(rgba(0x3b82f624))
-                                                                            .text_xs()
-                                                                            .text_color(rgb(0x93c5fd))
-                                                                            .child(format!(
-                                                                                "{} ({:.2}s)",
-                                                                                w.word, w.start_secs
-                                                                            ))
-                                                                    })),
+                                                                    .text_xs()
+                                                                    .text_color(theme_fg)
+                                                                    .child(seg.text.clone()),
                                                             )
-                                                        }),
-                                                )
-                                        })),
-                                ),
+                                                            .when(!seg.words.is_empty(), |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_wrap()
+                                                                        .gap(px(4.0))
+                                                                        .children(seg.words.iter().map(|w| {
+                                                                            div()
+                                                                                .px(px(5.0))
+                                                                                .py(px(1.0))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(rgba(0x3b82f624))
+                                                                                .text_xs()
+                                                                                .text_color(rgb(0x93c5fd))
+                                                                                .child(format!(
+                                                                                    "{} ({:.2}s)",
+                                                                                    w.word, w.start_secs
+                                                                                ))
+                                                                        })),
+                                                                )
+                                                            }),
+                                                    )
+                                            },
+                                        ))
+                                        .when(self.segments.len() > 60, |el| {
+                                            el.child(
+                                                div().pt_1().child(
+                                                    Button::new("tr-toggle-show-all-cues")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label(if self.show_all_segments {
+                                                            "Show First 60 Cues".to_string()
+                                                        } else {
+                                                            format!("Show All {} Cues (+{remaining} more)", self.segments.len())
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_all_segments = !this.show_all_segments;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                            )
+                                        })
+                                }),
                         )
                     }),
             )

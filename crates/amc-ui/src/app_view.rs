@@ -26,14 +26,15 @@ use amc_core::{
     CommandExtras, ConversionStatus, DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution,
     DnxHrContainer, DnxHrProfile, DownloadSection, EncodeHistoryEntry, EncodeHistoryStore,
     EncodeOutcome, EncodeSourceFacts, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
-    FfmpegCommandBuilder, FollowUpStatus, GroupSortMode, HardwareAccel, ImageSequenceFormat,
-    ImfConfig, ImfContentKind, ImfItemMetadata, ImfProfile, LastSessionSnapshot, LoudnessConfig,
-    LoudnessTarget, MatroskaMetadata, MediaAdjustments, MergeClip, MergeCompatibility,
-    MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, ProResProfile, ProxyCodec,
-    ProxyResolutionLimit, QueueItem, QueueItemId, QueueState, ReplacementAudioMode, Rgb,
-    SavedQueueItem, ShortcutCommand, ShortcutScope, StreamCopyContainer, SubtitleAttachment,
-    SubtitleBurnPosition, SubtitleConversionMethod, SubtitleMode, SubtitleOcrConfig, TimecodeMode,
-    TrimPlan, TvFramerateMode, TvResolutionLimit, VideoRotation,
+    FfmpegCommandBuilder, FollowUpStatus, GroupSortMode, HardwareAccel, HdrTonemapAlgorithm,
+    ImageSequenceFormat, ImfConfig, ImfContentKind, ImfItemMetadata, ImfProfile,
+    LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MatroskaMetadata, MediaAdjustments,
+    MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig,
+    ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueItem, QueueItemId, QueueState,
+    ReplacementAudioMode, Rgb, SavedQueueItem, ShortcutCommand, ShortcutScope,
+    StreamCopyContainer, SubtitleAttachment, SubtitleBurnPosition, SubtitleConversionMethod,
+    SubtitleMode, SubtitleOcrConfig, TargetFrameRate, TimecodeMode, TrimPlan, TvFramerateMode,
+    TvResolutionLimit, VideoRotation,
     Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle,
     WhisperConfig, XdcamAudioChannels, XdcamFormat, detect_image_sequence, format_bytes,
     format_duration, is_bitmap_subtitle_codec, is_camera_card_directory,
@@ -254,6 +255,18 @@ impl QueueSortMode {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CopiedClipSettings {
+    preset_override: Option<ExportPreset>,
+    adjustments: Option<MediaAdjustments>,
+    crop: Option<amc_core::CropRect>,
+    loudness_override: Option<LoudnessConfig>,
+    auto_analytics: bool,
+    auto_transcribe: bool,
+    embed_subtitles: bool,
+    auto_upload: bool,
+}
+
 pub struct ConverterAppView {
     focus_handle: FocusHandle,
     binaries: MediaBinaries,
@@ -263,6 +276,9 @@ pub struct ConverterAppView {
     selected_preset: ExportPreset,
     items: Vec<QueueItem>,
     groups: Vec<EncodingGroup>,
+    queue_undo_stack: Vec<Vec<QueueItem>>,
+    queue_redo_stack: Vec<Vec<QueueItem>>,
+    copied_clip_settings: Option<CopiedClipSettings>,
     queue_filter: QueueFilter,
     queue_sort: QueueSortMode,
     queue_search_query: String,
@@ -924,10 +940,194 @@ impl ConverterAppView {
         }
     }
 
+    pub fn enqueue_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if !paths.is_empty() {
+            self.enqueue_paths(paths, cx);
+        }
+    }
+
+    fn push_queue_undo_snapshot(&mut self) {
+        self.queue_undo_stack.push(self.items.clone());
+        if self.queue_undo_stack.len() > 20 {
+            self.queue_undo_stack.remove(0);
+        }
+        self.queue_redo_stack.clear();
+    }
+
+    fn undo_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_converting {
+            return;
+        }
+        let Some(prev) = self.queue_undo_stack.pop() else {
+            return;
+        };
+        self.queue_redo_stack.push(self.items.clone());
+        self.items = prev;
+        self.selected_item_ids
+            .retain(|id| self.items.iter().any(|i| i.id == *id));
+        if self
+            .selected_item_id
+            .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
+        {
+            if let Some(first) = self.items.first().map(|i| i.id) {
+                self.selected_item_ids.insert(first);
+                self.select_item(first, window, cx);
+            } else {
+                self.selected_item_id = None;
+                self.clear_inspector_inputs(window, cx);
+            }
+        }
+        self.persist_last_session();
+        self.status_notice = Some("Undid last queue change.".into());
+        cx.notify();
+    }
+
+    fn redo_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_converting {
+            return;
+        }
+        let Some(next) = self.queue_redo_stack.pop() else {
+            return;
+        };
+        self.queue_undo_stack.push(self.items.clone());
+        self.items = next;
+        self.selected_item_ids
+            .retain(|id| self.items.iter().any(|i| i.id == *id));
+        if self
+            .selected_item_id
+            .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
+        {
+            if let Some(first) = self.items.first().map(|i| i.id) {
+                self.selected_item_ids.insert(first);
+                self.select_item(first, window, cx);
+            } else {
+                self.selected_item_id = None;
+                self.clear_inspector_inputs(window, cx);
+            }
+        }
+        self.persist_last_session();
+        self.status_notice = Some("Redid queue change.".into());
+        cx.notify();
+    }
+
+    fn copy_selected_clip_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(sel_id) = self.selected_item_id else {
+            return;
+        };
+        if let Some((copied, fname)) = self.find_item(sel_id).map(|item| {
+            (
+                CopiedClipSettings {
+                    preset_override: item.preset_override,
+                    adjustments: item.adjustments.clone(),
+                    crop: item.crop.clone(),
+                    loudness_override: item.loudness_override.clone(),
+                    auto_analytics: item.auto_analytics,
+                    auto_transcribe: item.auto_transcribe,
+                    embed_subtitles: item.embed_subtitles,
+                    auto_upload: item.auto_upload,
+                },
+                item.file_name(),
+            )
+        }) {
+            self.copied_clip_settings = Some(copied);
+            self.status_notice = Some(format!(
+                "Copied clip settings (adjustments/crop/loudness/preset) from {fname}."
+            ));
+            cx.notify();
+        }
+    }
+
+    fn paste_clip_settings_to_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(copied) = self.copied_clip_settings.clone() else {
+            return;
+        };
+        let targets: Vec<QueueItemId> = if !self.selected_item_ids.is_empty() {
+            self.selected_item_ids.iter().copied().collect()
+        } else if let Some(sel) = self.selected_item_id {
+            vec![sel]
+        } else {
+            return;
+        };
+        self.push_queue_undo_snapshot();
+        let mut applied = 0usize;
+        for id in &targets {
+            if let Some(item) = self.find_item_mut(*id)
+                && item.status != ConversionStatus::Converting
+            {
+                item.preset_override = copied.preset_override;
+                item.adjustments = copied.adjustments.clone();
+                item.crop = copied.crop.clone();
+                item.loudness_override = copied.loudness_override.clone();
+                item.auto_analytics = copied.auto_analytics;
+                item.auto_transcribe = copied.auto_transcribe;
+                item.embed_subtitles = copied.embed_subtitles;
+                item.auto_upload = copied.auto_upload;
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            if let Some(sel_id) = self.selected_item_id
+                && let Some(item) = self.find_item(sel_id)
+            {
+                let adj = item.adjustments.clone();
+                self.mpv_preview.update(cx, |pv, _| {
+                    pv.sync_adjustments(adj.as_ref());
+                });
+            }
+            self.persist_last_session();
+            self.status_notice = Some(format!("Pasted clip settings to {applied} clip(s)."));
+            cx.notify();
+        }
+    }
+
+    fn pick_lut_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Select 3D LUT File (.cube / .3dl)")
+                        .add_filter("3D LUT Files", &["cube", "3dl", "dat", "m3d"])
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(item) = view.find_item_mut(item_id) {
+                        let mut adj = item.adjustments.clone().unwrap_or_default();
+                        adj.lut_path = Some(path.clone());
+                        item.adjustments = Some(adj.clone());
+                        if view.selected_item_id == Some(item_id) {
+                            view.mpv_preview.update(cx, |pv, _| {
+                                pv.sync_adjustments(Some(&adj));
+                            });
+                        }
+                        view.persist_last_session();
+                        view.status_notice = Some(format!(
+                            "Applied 3D LUT: {}",
+                            path.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("LUT")
+                        ));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn batch_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.selected_item_ids.clone();
         if selected.is_empty() {
             return;
+        }
+        if self
+            .items
+            .iter()
+            .any(|i| selected.contains(&i.id) && i.status != ConversionStatus::Converting)
+        {
+            self.push_queue_undo_snapshot();
         }
         let mut removed = 0usize;
         self.items.retain(|i| {
@@ -1416,10 +1616,7 @@ impl ConverterAppView {
                         let id = *item_id;
                         let target_secs = (*time_secs).max(0.0);
                         this.active_page = ActivePage::Queue;
-                        this.preview_item(id, window, cx);
-                        this.mpv_preview.update(cx, |pv, cx| {
-                            pv.seek_absolute(target_secs, cx);
-                        });
+                        this.preview_item_at(id, Some(target_secs), window, cx);
                         this.status_notice = Some(format!(
                             "Opened preview at {}.",
                             format_duration(target_secs)
@@ -1795,15 +1992,27 @@ impl ConverterAppView {
             },
         );
 
-        let transcription_sub = cx.subscribe(
+        let transcription_sub = cx.subscribe_in(
             &transcription_view,
-            |this, _, event: &TranscriptionEvent, cx| match event {
+            window,
+            |this, _, event: &TranscriptionEvent, window, cx| match event {
                 TranscriptionEvent::AttachSubtitle { item_id, srt_path } => {
                     if let Some(item) = this.find_item_mut(*item_id) {
                         item.subtitle = Some(SubtitleAttachment::new(srt_path.clone()));
                         this.status_notice = Some("Attached Whisper SRT subtitles to clip.".into());
                         cx.notify();
                     }
+                }
+                TranscriptionEvent::SeekPreview { item_id, time_secs } => {
+                    let id = *item_id;
+                    let target = (*time_secs).max(0.0);
+                    this.active_page = ActivePage::Queue;
+                    this.preview_item_at(id, Some(target), window, cx);
+                    this.status_notice = Some(format!(
+                        "Jumped preview to subtitle cue at {}.",
+                        format_duration(target)
+                    ));
+                    cx.notify();
                 }
                 TranscriptionEvent::ConfigChanged(cfg) => {
                     this.settings.whisper_model = cfg.model;
@@ -2179,6 +2388,9 @@ impl ConverterAppView {
             selected_preset,
             items: Vec::new(),
             groups: Vec::new(),
+            queue_undo_stack: Vec::new(),
+            queue_redo_stack: Vec::new(),
+            copied_clip_settings: None,
             queue_filter: QueueFilter::All,
             queue_sort: QueueSortMode::Manual,
             queue_search_query: String::new(),
@@ -2458,8 +2670,8 @@ impl ConverterAppView {
                             return None;
                         }
                         let dir = view.settings.watch_folder_path.clone()?;
-                        let delete_days = view.settings.watch_folder_delete_source_days;
-                        let protected = if delete_days > 0 && poll_ticks % 15 == 0 {
+                        let delete_secs = view.settings.effective_watch_delete_source_secs();
+                        let protected = if delete_secs > 0 && poll_ticks % 15 == 0 {
                             let mut set = HashSet::new();
                             for item in &view.items {
                                 set.insert(item.source_path.clone());
@@ -2482,16 +2694,16 @@ impl ConverterAppView {
                                 retention_days: view.settings.watch_folder_ledger_retention_days,
                                 settling_secs: view.settings.watch_folder_settling_secs,
                                 ignore_older_days: view.settings.watch_folder_ignore_older_days,
-                            ignore_older_secs: view.settings.effective_watch_ignore_older_secs(),
+                                ignore_older_secs: view.settings.effective_watch_ignore_older_secs(),
                             },
-                            delete_days,
+                            delete_secs,
                             protected,
                         ))
                     })
                     .ok()
                     .flatten();
 
-                let Some((watch_dir, output_dir, auto_convert, poll_opts, delete_days, protected)) =
+                let Some((watch_dir, output_dir, auto_convert, poll_opts, delete_secs, protected)) =
                     watch_cfg
                 else {
                     if !last_pending_snapshot.is_empty() {
@@ -2511,9 +2723,10 @@ impl ConverterAppView {
                         let files =
                             guard.poll_with_options(&watch_dir, Some(&output_dir), poll_opts);
                         if let Some(prot) = protected
-                            && delete_days > 0
+                            && delete_secs > 0
                         {
-                            let _ = guard.cleanup_old_watch_sources(&watch_dir, delete_days, &prot);
+                            let _ =
+                                guard.cleanup_old_watch_sources_secs(&watch_dir, delete_secs, &prot);
                         }
                         let pend: Vec<(PathBuf, u64, bool)> = guard
                             .pending_details()
@@ -3938,6 +4151,7 @@ impl ConverterAppView {
                 window,
                 cx,
             );
+            mv.focus_view(window, cx);
         });
         self.active_page = ActivePage::Merge;
         cx.notify();
@@ -4168,6 +4382,16 @@ impl ConverterAppView {
     }
 
     fn preview_item(&mut self, id: QueueItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_item_at(id, None, window, cx);
+    }
+
+    fn preview_item_at(
+        &mut self,
+        id: QueueItemId,
+        initial_seek_secs: Option<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.select_item(id, window, cx);
         self.active_sheet = Some(ActiveSheet::Preview(id));
         self.show_tools_menu = false;
@@ -4280,7 +4504,19 @@ impl ConverterAppView {
 
             self.mpv_preview.update(cx, |preview, cx| {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
-                preview.load_item(id, &path, fps, dims, dur, trim, crop, ffmpeg, ffprobe, cx);
+                preview.load_item_at(
+                    id,
+                    &path,
+                    fps,
+                    dims,
+                    dur,
+                    trim,
+                    crop,
+                    ffmpeg,
+                    ffprobe,
+                    initial_seek_secs,
+                    cx,
+                );
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
                 preview.set_track_labels(audio_labels, sub_labels, cx);
                 preview.set_display_aspect_ratio(display_aspect_ratio, cx);
@@ -4288,6 +4524,7 @@ impl ConverterAppView {
                 preview.set_preview_flags(has_alpha, is_stream_copy, is_img_seq, seq_fps, cx);
                 preview.sync_adjustments(adjustments.as_ref());
                 preview.set_export_gain_state(gain_db, loudness_on, cx);
+                preview.focus_view(window, cx);
             });
         }
         cx.notify();
@@ -6044,6 +6281,7 @@ impl ConverterAppView {
                             let _ = amc_core::renumber_mxf_mpeg2_first_gop(&out_path_worker);
                         }
 
+                        let mut final_out_path = out_path_worker.clone();
                         if is_mxf_output {
                             let mxf_res = apply_post_encode_mxf_processing_with_mca_defaults(
                                 Some(&ffmpeg_for_worker),
@@ -6066,7 +6304,9 @@ impl ConverterAppView {
                                 },
                             );
                             match mxf_res {
-                                Ok(_) => {}
+                                Ok(res) => {
+                                    final_out_path = res.output_path;
+                                }
                                 Err(amc_media::BmxError::Cancelled) => {
                                     return Err(ConversionError::Cancelled);
                                 }
@@ -6082,7 +6322,7 @@ impl ConverterAppView {
                             }
                         }
 
-                        Ok(out_path_worker)
+                        Ok(final_out_path)
                     })
                 };
 
@@ -9817,6 +10057,206 @@ impl ConverterAppView {
                                         )
                                     }),
                             )
+                            // HDR-to-SDR Tonemapping, 3D LUT, Color EQ, & Output CFR FPS
+                            .child({
+                                let cur_tm = adj.hdr_tonemap;
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("HDR→SDR:"))
+                                    .children(HdrTonemapAlgorithm::ALL.iter().copied().map(|tm| {
+                                        let sel = cur_tm == tm;
+                                        let b = Button::new(SharedString::from(format!("adj-tm-{tm:?}")))
+                                            .xsmall()
+                                            .label(tm.short_label());
+                                        let b = if sel { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| a.hdr_tonemap = tm,
+                                                cx,
+                                            );
+                                        }))
+                                    }))
+                            })
+                            .child({
+                                let lut_name = adj
+                                    .lut_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|s| s.to_str())
+                                    .map(str::to_string);
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("3D LUT:"))
+                                    .child(
+                                        Button::new("adj-pick-lut")
+                                            .outline()
+                                            .xsmall()
+                                            .label(if lut_name.is_some() {
+                                                "Change .cube…"
+                                            } else {
+                                                "+ Load .cube…"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pick_lut_for_item(item_id, cx);
+                                            })),
+                                    )
+                                    .when_some(lut_name, |el, fname| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .max_w(px(140.0))
+                                                .truncate()
+                                                .child(fname),
+                                        )
+                                        .child(
+                                            Button::new("adj-clear-lut")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_selected_adjustments(
+                                                        |a| a.lut_path = None,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                            })
+                            .child({
+                                let eq_active = adj.has_color_eq();
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("Color EQ:"))
+                                    .child(
+                                        Button::new("adj-eq-b-dec").ghost().xsmall().label("B−").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.brightness = (a.brightness - 0.05).clamp(-1.0, 1.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("{:+.2}", adj.brightness)),
+                                    )
+                                    .child(
+                                        Button::new("adj-eq-b-inc").ghost().xsmall().label("B+").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.brightness = (a.brightness + 0.05).clamp(-1.0, 1.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("adj-eq-c-dec").ghost().xsmall().label("C−").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.contrast = (a.contrast - 0.05).clamp(0.0, 2.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("{:.2}", adj.contrast)),
+                                    )
+                                    .child(
+                                        Button::new("adj-eq-c-inc").ghost().xsmall().label("C+").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.contrast = (a.contrast + 0.05).clamp(0.0, 2.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("adj-eq-s-dec").ghost().xsmall().label("S−").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.saturation = (a.saturation - 0.1).clamp(0.0, 3.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("{:.1}", adj.saturation)),
+                                    )
+                                    .child(
+                                        Button::new("adj-eq-s-inc").ghost().xsmall().label("S+").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.saturation = (a.saturation + 0.1).clamp(0.0, 3.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .when(eq_active, |row| {
+                                        row.child(
+                                            Button::new("adj-eq-reset").ghost().xsmall().label("Reset").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.update_selected_adjustments(
+                                                        |a| {
+                                                            a.brightness = 0.0;
+                                                            a.contrast = 1.0;
+                                                            a.saturation = 1.0;
+                                                            a.gamma = 1.0;
+                                                        },
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    })
+                            })
+                            .child({
+                                let cur_fps = adj.target_fps;
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(muted).child("CFR FPS:"))
+                                    .children(TargetFrameRate::ALL.iter().copied().map(|rate| {
+                                        let sel = cur_fps == rate;
+                                        let b = Button::new(SharedString::from(format!(
+                                            "adj-fps-{rate:?}"
+                                        )))
+                                        .xsmall()
+                                        .label(rate.label());
+                                        let b = if sel { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.update_selected_adjustments(
+                                                |a| a.target_fps = rate,
+                                                cx,
+                                            );
+                                        }))
+                                    }))
+                            })
                             // External Replacement Audio (Replace or Mix with Original)
                             .child(
                                 div()
@@ -10741,7 +11181,9 @@ impl ConverterAppView {
             return;
         }
 
-        if event.keystroke.modifiers.control
+        if self.active_page == ActivePage::Queue
+            && self.active_sheet.is_none()
+            && event.keystroke.modifiers.control
             && !event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.shift
             && event.keystroke.key.eq_ignore_ascii_case("m")
@@ -10829,16 +11271,20 @@ impl ConverterAppView {
                     }
                 }
                 ShortcutCommand::ToggleDateTag => {
-                    if let Some(sel_id) = self.selected_item_id
-                        && let Some(item) = self.find_item_mut(sel_id)
-                    {
-                        item.include_date_tag = !item.include_date_tag;
-                        let state = if item.include_date_tag { "On" } else { "Off" };
-                        self.status_notice = Some(format!(
-                            "Date tag {state} for {}",
-                            item.file_name()
-                        ));
-                        cx.notify();
+                    if self.active_page == ActivePage::Queue {
+                        if self.selected_item_ids.len() > 1 {
+                            self.batch_toggle_date_tag_selected(cx);
+                        } else if let Some(sel_id) = self.selected_item_id
+                            && let Some(item) = self.find_item_mut(sel_id)
+                        {
+                            item.include_date_tag = !item.include_date_tag;
+                            let state = if item.include_date_tag { "On" } else { "Off" };
+                            self.status_notice = Some(format!(
+                                "Date tag {state} for {}",
+                                item.file_name()
+                            ));
+                            cx.notify();
+                        }
                     }
                 }
                 ShortcutCommand::OpenQuickUrlOverlay => {
@@ -10877,6 +11323,23 @@ impl ConverterAppView {
             return;
         }
 
+        // Cmd/Ctrl+Z (undo) & Cmd/Ctrl+Shift+Z (redo) on Queue page
+        if self.active_page == ActivePage::Queue
+            && self.active_sheet.is_none()
+            && cmd_mod
+            && !alt_mod
+            && !self.any_inspector_input_focused(window, cx)
+            && amc_core::normalize_key(&event.keystroke.key) == "z"
+        {
+            if shift_mod {
+                self.redo_queue(window, cx);
+            } else {
+                self.undo_queue(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         // Cmd/Ctrl+A (select all visible) & Cmd/Ctrl+G (group selected) on Queue page
         if self.active_page == ActivePage::Queue
             && self.active_sheet.is_none()
@@ -10908,8 +11371,9 @@ impl ConverterAppView {
             }
         }
 
-        // Queue navigation shortcuts when on the Queue page without modifiers
+        // Queue navigation shortcuts when on the Queue page without modifiers (strictly isolated from modal sheets)
         if self.active_page == ActivePage::Queue
+            && self.active_sheet.is_none()
             && !cmd_mod
             && !alt_mod
             && !shift_mod
@@ -10954,6 +11418,7 @@ impl ConverterAppView {
                         && let Some(pos) = self.items.iter().position(|i| i.id == sel_id)
                         && self.items[pos].status != ConversionStatus::Converting
                     {
+                        self.push_queue_undo_snapshot();
                         self.items.remove(pos);
                         self.thumbnails.remove(&sel_id);
                         self.selected_item_ids.remove(&sel_id);
@@ -13426,7 +13891,7 @@ impl ConverterAppView {
                             "Timeline / Merge".into(),
                             "",
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.show_tools_menu = false;
                             let bins = this.binaries.clone();
                             let out_dir = this.settings.output_dir.clone();
@@ -13434,6 +13899,7 @@ impl ConverterAppView {
                             let has_clips = this.merge_view.read(cx).has_clips();
                             this.merge_view.update(cx, |mv, cx| {
                                 mv.sync_config(bins, out_dir, opts, cx);
+                                mv.focus_view(window, cx);
                             });
                             if !has_clips && !this.items.is_empty() {
                                 this.sync_merge_clips_from_queue(cx);
@@ -18473,13 +18939,17 @@ impl Render for ConverterAppView {
                                             .tooltip(design::tooltip(
                                                 "Merge / Stitch queue clips in timeline",
                                             ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.show_tools_menu = false;
                                                 if this.active_page == ActivePage::Merge {
                                                     this.active_page = ActivePage::Queue;
+                                                    this.focus_handle.focus(window, cx);
                                                 } else {
                                                     this.sync_merge_clips_from_queue(cx);
                                                     this.active_page = ActivePage::Merge;
+                                                    this.merge_view.update(cx, |mv, cx| {
+                                                        mv.focus_view(window, cx);
+                                                    });
                                                 }
                                                 cx.notify();
                                             }))
@@ -19081,6 +19551,34 @@ impl Render for ConverterAppView {
                                                                 },
                                                             )),
                                                     )
+                                                    .child(
+                                                        Button::new("batch-copy-settings")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Copy Settings")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.copy_selected_clip_settings(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(self.copied_clip_settings.is_some(), |el| {
+                                                        el.child(
+                                                            Button::new("batch-paste-settings")
+                                                                .primary()
+                                                                .xsmall()
+                                                                .label("Paste Settings")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.paste_clip_settings_to_selected(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
                                                     .child(
                                                         Button::new("batch-reset-sel")
                                                             .ghost()

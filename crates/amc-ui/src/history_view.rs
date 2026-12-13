@@ -1,9 +1,10 @@
 use crate::design;
 use amc_core::{
     CategoryStatsRow, DcpValidationReport, DcpValidationSeverity, EncodeHistoryEntry,
-    EncodeHistoryStore, EncodeOutcome, ImfPackageSummary, LastSessionSnapshot, SavedEncodingGroup,
-    SavedQueueItem, StatisticsPeriod, format_bytes, format_duration, format_utc_timestamp,
-    parse_imf_package, relink_sibling_paths, validate_dcp_directory_with_progress,
+    EncodeHistoryStore, EncodeOutcome, ImfPackageSummary, ImfValidationReport, LastSessionSnapshot,
+    SavedEncodingGroup, SavedQueueItem, StatisticsPeriod, format_bytes, format_duration,
+    format_utc_timestamp, parse_imf_package, relink_sibling_paths,
+    validate_dcp_directory_with_progress, validate_imf_package,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -81,6 +82,8 @@ pub struct HistoryView {
     dcp_progress: Option<(f32, String)>,
     dcp_cancel: Option<Arc<AtomicBool>>,
     imf_summary: Option<ImfPackageSummary>,
+    imf_report: Option<ImfValidationReport>,
+    imf_verify_hashes: bool,
     cinema_busy: bool,
     confirm_clear_history: bool,
     interrupted_banner_dismissed: bool,
@@ -126,6 +129,8 @@ impl HistoryView {
             dcp_progress: None,
             dcp_cancel: None,
             imf_summary: None,
+            imf_report: None,
+            imf_verify_hashes: false,
             cinema_busy: false,
             confirm_clear_history: false,
             interrupted_banner_dismissed: false,
@@ -395,27 +400,57 @@ impl HistoryView {
                 .await;
             let Some(dir) = picked else { return };
             let _ = this.update(cx, |view, cx| {
-                view.cinema_busy = true;
-                view.notice = Some("Inspecting IMF package…".into());
-                cx.notify();
+                view.inspect_imf_dir(dir, cx);
             });
-            let parsed = cx
+        })
+        .detach();
+    }
+
+    fn inspect_imf_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.cinema_busy {
+            return;
+        }
+        let verify_hashes = self.imf_verify_hashes;
+        self.cinema_busy = true;
+        self.notice = Some("Inspecting & validating IMF package…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (parsed, report) = cx
                 .background_executor()
-                .spawn(async move { parse_imf_package(&dir) })
+                .spawn(async move {
+                    let summary = parse_imf_package(&dir);
+                    let validation = validate_imf_package(&dir, verify_hashes);
+                    (summary, validation)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.cinema_busy = false;
+                let err_count = report
+                    .issues
+                    .iter()
+                    .filter(|i| i.severity == DcpValidationSeverity::Error)
+                    .count();
+                let warn_count = report
+                    .issues
+                    .iter()
+                    .filter(|i| i.severity == DcpValidationSeverity::Warning)
+                    .count();
+                view.imf_report = Some(report);
                 match parsed {
                     Ok(summary) => {
                         view.notice = Some(format!(
-                            "Parsed IMF '{}' ({} essence file(s)).",
+                            "IMF '{}': {} essence file(s) · {} error(s), {} warning(s).",
                             summary.title,
-                            summary.essence_files.len()
+                            summary.essence_files.len(),
+                            err_count,
+                            warn_count
                         ));
                         view.imf_summary = Some(summary);
                     }
                     Err(err) => {
-                        view.notice = Some(format!("IMF parse error: {err}"));
+                        view.notice = Some(format!(
+                            "IMF parse error: {err} ({err_count} validation error(s))."
+                        ));
                         view.imf_summary = None;
                     }
                 }
@@ -2247,7 +2282,7 @@ impl HistoryView {
                         )
                     }),
             )
-            // IMF Package Importer Card
+            // IMF Package Validator & Importer Card (supports folder drag-and-drop)
             .child(
                 div()
                     .p_4()
@@ -2259,6 +2294,16 @@ impl HistoryView {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        if let Some(first) = paths.paths().first() {
+                            let dir = if first.is_dir() {
+                                first.clone()
+                            } else {
+                                first.parent().unwrap_or(first).to_path_buf()
+                            };
+                            this.inspect_imf_dir(dir, cx);
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
@@ -2272,26 +2317,126 @@ impl HistoryView {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("IMF Package Importer"),
+                                            .child("IMF Package Validator & Importer (ST 2067-3)"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .child("Parses ASSETMAP + CPL XML in an IMF package and resolves MXF essence files into the queue."),
+                                            .child("Drop or open an IMF folder to validate ASSETMAP/PKL/CPL/SHA-1 hashes and enqueue MXF essence."),
                                     ),
                             )
                             .child(
-                                Button::new("imf-import-btn")
-                                    .label("Open IMF Package…")
-                                    .small()
-                                    .primary()
-                                    .disabled(self.cinema_busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_and_inspect_imf(cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("imf-hash-toggle")
+                                            .label(if self.imf_verify_hashes {
+                                                "SHA-1: On"
+                                            } else {
+                                                "SHA-1: Off"
+                                            })
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.imf_verify_hashes = !this.imf_verify_hashes;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("imf-import-btn")
+                                            .label("Validate & Open IMF…")
+                                            .small()
+                                            .primary()
+                                            .disabled(self.cinema_busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_and_inspect_imf(cx);
+                                            })),
+                                    ),
                             ),
                     )
+                    .when_some(self.imf_report.clone(), |el, rep| {
+                        let ok = rep.valid;
+                        let err_count = rep
+                            .issues
+                            .iter()
+                            .filter(|i| i.severity == DcpValidationSeverity::Error)
+                            .count();
+                        let warn_count = rep
+                            .issues
+                            .iter()
+                            .filter(|i| i.severity == DcpValidationSeverity::Warning)
+                            .count();
+                        let badge_bg = if ok {
+                            rgba(0x22c55e24)
+                        } else {
+                            rgba(0xef444424)
+                        };
+                        let badge_fg = if ok { rgb(0x86efac) } else { rgb(0xfca5a5) };
+                        el.child(
+                            div()
+                                .p_3()
+                                .rounded(px(6.0))
+                                .bg(design::surface::WELL)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::SUBTLE)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(badge_bg)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(badge_fg)
+                                                .child(if ok {
+                                                    format!("VALID IMF · {warn_count} warning(s)")
+                                                } else {
+                                                    format!(
+                                                        "INVALID IMF · {err_count} error(s), {warn_count} warning(s)"
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!(
+                                                    "{} resource(s) · {}",
+                                                    rep.resource_count,
+                                                    if rep.hashes_verified > 0 {
+                                                        format!("{} SHA-1 verified", rep.hashes_verified)
+                                                    } else {
+                                                        "Structure checked".to_string()
+                                                    }
+                                                )),
+                                        ),
+                                )
+                                .children(rep.issues.iter().take(12).map(|iss| {
+                                    let col: Hsla = match iss.severity {
+                                        DcpValidationSeverity::Error => rgb(0xfca5a5).into(),
+                                        DcpValidationSeverity::Warning | DcpValidationSeverity::Bv21 => {
+                                            rgb(0xfcd34d).into()
+                                        }
+                                        DcpValidationSeverity::Info => muted,
+                                    };
+                                    div()
+                                        .text_xs()
+                                        .text_color(col)
+                                        .child(format!("[{}] {}", iss.code, iss.message))
+                                })),
+                        )
+                    })
                     .when_some(self.imf_summary.clone(), |el, imf| {
                         let essence = imf.essence_files.clone();
                         el.child(

@@ -1279,6 +1279,7 @@ impl SettingsView {
         self.sync_inputs_from_settings(window, cx);
         self.load_slot_into_inputs(self.active_slot, window, cx);
         self.refresh_versions(cx);
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -8367,20 +8368,106 @@ impl SettingsView {
                                 .child("Changes save automatically to settings.toml and appear under the Custom preset category."),
                         )
                         .child(
-                            Button::new("reset-custom-slot")
-                                .ghost()
-                                .xsmall()
-                                .label("Reset Slot to Default")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let idx = this.active_slot;
-                                    let defaults = CustomPresetSlot::defaults();
-                                    if let Some(def) = defaults.get(idx).cloned() {
-                                        this.ensure_slots();
-                                        this.settings.preset_options.custom_slots[idx] = def;
-                                        this.commit(cx);
-                                        this.load_slot_into_inputs(idx, window, cx);
-                                    }
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("export-custom-slot")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Export Slot…")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ensure_slots();
+                                            let idx = this.active_slot;
+                                            let Some(slot) = this.settings.preset_options.custom_slots.get(idx).cloned() else {
+                                                return;
+                                            };
+                                            let default_name = format!(
+                                                "{}.amcslot.json",
+                                                slot.name.trim().replace(' ', "_").to_ascii_lowercase()
+                                            );
+                                            cx.spawn(async move |this, cx| {
+                                                let picked = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        rfd::FileDialog::new()
+                                                            .set_title("Export Custom Preset Slot")
+                                                            .set_file_name(&default_name)
+                                                            .add_filter("AMC Custom Slot", &["json"])
+                                                            .save_file()
+                                                    })
+                                                    .await;
+                                                if let Some(dest) = picked
+                                                    && let Ok(json) = serde_json::to_string_pretty(&slot)
+                                                {
+                                                    let res = std::fs::write(&dest, json);
+                                                    let _ = this.update(cx, |v, cx| {
+                                                        v.settings_notice = Some(match res {
+                                                            Ok(()) => format!("Exported custom slot to {}", dest.display()),
+                                                            Err(e) => format!("Export failed: {e}"),
+                                                        });
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("import-custom-slot")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Import Slot…")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let idx = this.active_slot;
+                                            let picked = rfd::FileDialog::new()
+                                                .set_title("Import Custom Preset Slot")
+                                                .add_filter("AMC Custom Slot", &["json"])
+                                                .pick_file();
+                                            if let Some(src) = picked {
+                                                match std::fs::read_to_string(&src)
+                                                    .ok()
+                                                    .and_then(|s| serde_json::from_str::<CustomPresetSlot>(&s).ok())
+                                                {
+                                                    Some(slot) => {
+                                                        this.ensure_slots();
+                                                        this.settings.preset_options.custom_slots[idx] = slot;
+                                                        this.commit(cx);
+                                                        this.load_slot_into_inputs(idx, window, cx);
+                                                        this.settings_notice = Some(format!(
+                                                            "Imported custom slot {} from {}",
+                                                            idx + 1,
+                                                            src.display()
+                                                        ));
+                                                        cx.notify();
+                                                    }
+                                                    None => {
+                                                        this.settings_notice = Some(
+                                                            "Invalid custom slot JSON file.".into(),
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("reset-custom-slot")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Reset Slot to Default")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let idx = this.active_slot;
+                                            let defaults = CustomPresetSlot::defaults();
+                                            if let Some(def) = defaults.get(idx).cloned() {
+                                                this.ensure_slots();
+                                                this.settings.preset_options.custom_slots[idx] = def;
+                                                this.commit(cx);
+                                                this.load_slot_into_inputs(idx, window, cx);
+                                            }
+                                        })),
+                                ),
                         ),
                 )
                 .into_any_element(),
