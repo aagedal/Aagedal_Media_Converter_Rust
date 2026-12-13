@@ -80,6 +80,8 @@ pub struct CameraCardImportView {
     p2_progress: f32,
     p2_status: Option<String>,
     cancel_flag: Option<CancelFlag>,
+    force_merge_group_idx: Option<usize>,
+    force_merge_ref_idx: usize,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -126,6 +128,8 @@ impl CameraCardImportView {
             p2_progress: 0.0,
             p2_status: None,
             cancel_flag: None,
+            force_merge_group_idx: None,
+            force_merge_ref_idx: 0,
             notice: None,
             _subscriptions: vec![name_sub],
         }
@@ -1276,11 +1280,200 @@ impl Render for CameraCardImportView {
                                         ),
                                 )
                                 .when(self.concat_enabled && group.requires_review(), |el| {
+                                    let is_fm_open = self.force_merge_group_idx == Some(gidx);
+                                    let can_split = self.grouping_mode != CardGroupingMode::RecordingDayAndGaps;
+                                    let fm_clips = group.clips.clone();
+                                    let fm_label = group.label.clone();
+                                    let fm_ref_idx = self
+                                        .force_merge_ref_idx
+                                        .min(fm_clips.len().saturating_sub(1));
+                                    let fm_merge_clips: Vec<MergeClip> = fm_clips
+                                        .iter()
+                                        .map(|c| c.to_merge_clip(c.source_path.clone()))
+                                        .collect();
+                                    let fm_report = amc_core::analyze_conformance(&fm_merge_clips, fm_ref_idx);
                                     el.child(
                                         div()
-                                            .text_xs()
-                                            .text_color(rgb(0xfcd34d))
-                                            .child("Formats conflict or metadata is incomplete — this group will import without concatenation unless you Force Merge in Timeline."),
+                                            .p_2()
+                                            .rounded(design::radius::SM)
+                                            .bg(design::banner::WARNING.bg)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::banner::WARNING.border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0xfcd34d))
+                                                            .child("Formats conflict or metadata is incomplete — auto-split compatible groups or Force Merge to conform mismatched clips."),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .when(can_split, |row| {
+                                                                row.child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "card-autosplit-{gidx}"
+                                                                    )))
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .label("Auto-Split Groups")
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.grouping_mode =
+                                                                            CardGroupingMode::RecordingDayAndGaps;
+                                                                        this.force_merge_group_idx = None;
+                                                                        this.notice = Some(
+                                                                            "Split clips into groups by recording day & time gaps."
+                                                                                .into(),
+                                                                        );
+                                                                        cx.notify();
+                                                                    })),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                Button::new(SharedString::from(format!(
+                                                                    "card-forcemerge-{gidx}"
+                                                                )))
+                                                                .outline()
+                                                                .xsmall()
+                                                                .disabled(busy)
+                                                                .label(if is_fm_open {
+                                                                    "Hide Force Merge"
+                                                                } else {
+                                                                    "Force Merge…"
+                                                                })
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    if this.force_merge_group_idx == Some(gidx) {
+                                                                        this.force_merge_group_idx = None;
+                                                                    } else {
+                                                                        this.force_merge_group_idx = Some(gidx);
+                                                                        this.force_merge_ref_idx = 0;
+                                                                    }
+                                                                    cx.notify();
+                                                                })),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Inline 2-Step Force Merge Conformance Picker (Swift ConformanceMergeDialog parity)
+                                            .when(is_fm_open, |box_el| {
+                                                let non_cnt = fm_report.non_conforming_count();
+                                                let clips_for_launch = fm_clips.clone();
+                                                let label_for_launch = fm_label.clone();
+                                                box_el.child(
+                                                    div()
+                                                        .p_2()
+                                                        .rounded(design::radius::SM)
+                                                        .bg(design::surface::WELL)
+                                                        .border(design::HAIRLINE)
+                                                        .border_color(design::ring::DEFAULT)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(rgb(0xf8fafc))
+                                                                        .child(format!(
+                                                                            "Force Merge Reference Format ({non_cnt} of {} clip(s) will conform)",
+                                                                            fm_clips.len()
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "card-fm-go-{gidx}"
+                                                                    )))
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .label("Open Conformance Merge")
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        let mut ordered = clips_for_launch.clone();
+                                                                        let ridx = this
+                                                                            .force_merge_ref_idx
+                                                                            .min(ordered.len().saturating_sub(1));
+                                                                        if ridx > 0 && ridx < ordered.len() {
+                                                                            let chosen = ordered.remove(ridx);
+                                                                            ordered.insert(0, chosen);
+                                                                        }
+                                                                        this.force_merge_group_idx = None;
+                                                                        this.open_clips_in_timeline(
+                                                                            ordered,
+                                                                            label_for_launch.clone(),
+                                                                            MergeCompatibility::Incompatible {
+                                                                                reasons: vec![
+                                                                                    "Conformance merge requested".into(),
+                                                                                ],
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    })),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .flex_wrap()
+                                                                .gap_1()
+                                                                .children(fm_clips.iter().enumerate().map(|(c_idx, entry)| {
+                                                                    let is_ref = c_idx == fm_ref_idx;
+                                                                    let b = Button::new(SharedString::from(format!(
+                                                                        "card-fm-ref-{gidx}-{c_idx}"
+                                                                    )))
+                                                                    .xsmall()
+                                                                    .label(format!(
+                                                                        "#{}: {} ({})",
+                                                                        c_idx + 1,
+                                                                        entry.display_name,
+                                                                        entry.format_summary()
+                                                                    ));
+                                                                    let b = if is_ref { b.primary() } else { b.ghost() };
+                                                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.force_merge_ref_idx = c_idx;
+                                                                        cx.notify();
+                                                                    }))
+                                                                })),
+                                                        )
+                                                        .when(non_cnt > 0, |plan_el| {
+                                                            let diff_lines: Vec<String> = fm_report
+                                                                .clips
+                                                                .iter()
+                                                                .filter(|c| !c.conforms)
+                                                                .take(5)
+                                                                .map(|c| {
+                                                                    format!(
+                                                                        "• #{} {} → re-encode ({})",
+                                                                        c.clip_index + 1,
+                                                                        c.file_name,
+                                                                        c.mismatches.join(", ")
+                                                                    )
+                                                                })
+                                                                .collect();
+                                                            plan_el.children(diff_lines.into_iter().map(|line| {
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme_muted)
+                                                                    .child(line)
+                                                            }))
+                                                        }),
+                                                )
+                                            }),
                                     )
                                 })
                                 .children(group.clips.iter().enumerate().map(|(cidx, entry)| {

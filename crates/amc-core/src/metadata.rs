@@ -182,6 +182,18 @@ pub struct AudioStream {
 }
 
 impl AudioStream {
+    /// Returns `true` if FFmpeg can decode this audio stream.
+    /// Skips unsupported codecs such as Apple's `apac` spatial audio (Swift `FFMPEGProbeService`).
+    pub fn is_decodable(&self) -> bool {
+        let Some(codec) = self.codec.as_deref().map(str::trim) else {
+            return true;
+        };
+        if codec.is_empty() {
+            return false;
+        }
+        !matches!(codec.to_ascii_lowercase().as_str(), "apac")
+    }
+
     pub fn display_label(&self, track_number: usize) -> String {
         let mut parts = vec![format!("Track {track_number}")];
         if let Some(title) = self.title.as_deref().filter(|t| !t.is_empty()) {

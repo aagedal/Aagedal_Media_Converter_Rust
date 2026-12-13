@@ -88,6 +88,7 @@ pub struct DownloadView {
     auto_encode: bool,
     auto_upload: bool,
     keep_awake_while_waiting: bool,
+    growing_file_recording: bool,
     prefer_ytdlp_rs: bool,
     allow_private_network: bool,
     pending_playlist_queue: Vec<(String, YtDlpQuality)>,
@@ -169,6 +170,7 @@ impl DownloadView {
             auto_encode: false,
             auto_upload: false,
             keep_awake_while_waiting: true,
+            growing_file_recording: false,
             prefer_ytdlp_rs: true,
             allow_private_network: false,
             pending_playlist_queue: Vec::new(),
@@ -231,6 +233,11 @@ impl DownloadView {
         cx.notify();
     }
 
+    pub fn set_growing_file_recording(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.growing_file_recording = enabled;
+        cx.notify();
+    }
+
     pub fn set_extended_options(
         &mut self,
         filename_restriction: YtDlpFilenameRestrictionMode,
@@ -285,6 +292,8 @@ impl DownloadView {
                 .then(|| self.cookie_profile.clone()),
             auto_encode,
             auto_upload,
+            deno_path: self.binaries.deno.clone(),
+            growing_file_recording: self.growing_file_recording,
         };
         let item = ScheduledDownloadItem::with_options(trimmed, quality, delay_secs, options);
         self.scheduled.schedule(item);
@@ -350,6 +359,8 @@ impl DownloadView {
                 .then(|| self.cookie_profile.clone()),
             auto_encode,
             auto_upload,
+            deno_path: self.binaries.deno.clone(),
+            growing_file_recording: self.growing_file_recording,
         };
         if self.start_download_url_with_options(trimmed, quality, options, cx) {
             Ok(())
@@ -525,6 +536,8 @@ impl DownloadView {
                 .then(|| self.cookie_profile.clone()),
             auto_encode: self.auto_encode,
             auto_upload: self.auto_upload,
+            deno_path: self.binaries.deno.clone(),
+            growing_file_recording: self.growing_file_recording,
         })
     }
 
@@ -1656,6 +1669,8 @@ impl Render for DownloadView {
                                                                                     .then(|| this.cookie_profile.clone()),
                                                                                 auto_encode: this.auto_encode,
                                                                                 auto_upload: this.auto_upload,
+                                                                                deno_path: this.binaries.deno.clone(),
+                                                                                growing_file_recording: this.growing_file_recording,
                                                                                 ..Default::default()
                                                                             },
                                                                         );
@@ -2018,6 +2033,8 @@ impl Render for DownloadView {
                                                     .then(|| this.cookie_profile.clone()),
                                                     auto_encode: this.auto_encode,
                                                     auto_upload: this.auto_upload,
+                                                    deno_path: this.binaries.deno.clone(),
+                                                    growing_file_recording: this.growing_file_recording,
                                                     ..Default::default()
                                                 };
                                                 this.start_download_url_with_options(

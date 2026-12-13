@@ -416,8 +416,17 @@ pub fn build_ytdlp_args_with_options(
     if options.live_from_start {
         extra.push("--live-from-start".into());
     }
+    if options.growing_file_recording {
+        extra.push("--no-part".into());
+    }
     if options.force_overwrite {
         extra.push("--force-overwrites".into());
+    }
+    if let Some(deno_path) = options.deno_path.as_deref()
+        && !deno_path.as_os_str().is_empty()
+    {
+        extra.push("--js-runtimes".into());
+        extra.push(format!("deno:{}", deno_path.display()));
     }
     if !extra.is_empty() {
         args.splice(insert_at..insert_at, extra);
@@ -1127,6 +1136,8 @@ mod tests {
             force_overwrite: true,
             filename_restriction: amc_core::YtDlpFilenameRestrictionMode::AsciiOnly,
             cookie_profile: Some("Profile 2".into()),
+            deno_path: Some(PathBuf::from("/opt/deno/bin/deno")),
+            growing_file_recording: true,
             ..Default::default()
         };
         let ext_args = build_ytdlp_args_with_options(
@@ -1140,5 +1151,9 @@ mod tests {
         assert!(ext_args.contains(&"--force-overwrites".to_string()));
         assert!(ext_args.contains(&"--restrict-filenames".to_string()));
         assert!(ext_args.contains(&"chrome:Profile 2".to_string()));
+        assert!(ext_args.contains(&"--no-part".to_string()));
+        assert!(ext_args
+            .windows(2)
+            .any(|w| w[0] == "--js-runtimes" && w[1] == "deno:/opt/deno/bin/deno"));
     }
 }

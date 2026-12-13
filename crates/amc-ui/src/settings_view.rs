@@ -3,22 +3,23 @@ use crate::icons::{AmcIcon, icon};
 use crate::mpv_preview::mpv_frame_to_render_image;
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, Av1Tune, Av2AudioCodec,
-    Av2BitDepth, Av2Container, Av2RateControl, CaptureFrameRate, CapturePreset, CineFormProfile,
-    CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit,
-    CommentDateFormat, CustomPresetSlot, DcpResolution, DnxHrContainer, DnxHrProfile,
-    EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat, ImfProfile, KeyBinding,
-    LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode, NativeWaveformRenderConfig,
-    OutputSubfolderMode, PackageMetadataSettings, PlayerTimecodeDisplayMode,
-    PostConversionSettings, ProResProfile, ProxyCodec, ProxyResolutionLimit, Rgb,
-    ScreenshotAlphaHandling, ScreenshotFormat, SettingsSyncOutcome, ShortcutCommand, ShortcutMap,
-    ShortcutScope, SpecialCharRemovalMode, StreamCopyContainer, SubtitleSpeakerStyle,
-    TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadBackendType,
-    UploadProfile, UploadSidecarKind, Vp9BitDepth, Vp9Container, Vp9Speed, WHISPER_LANGUAGES,
-    WavBitDepth, WaveformAnimationState, WaveformColor, WaveformResolution, WaveformStyle,
-    WhisperModel, XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpFilenameRestrictionMode,
-    YtDlpQuality, format_bytes, format_utc_timestamp, is_non_text_tesseract_model,
-    parse_filezilla_sites, render_filename_stem_full, render_simulated_waveform_preview_rgba,
-    step_timecode, tesseract_language_display_name,
+    Av2BitDepth, Av2Container, Av2RateControl, AvcIntraAudioChannels, AvcIntraClass,
+    CaptureFrameRate, CapturePreset, CineFormProfile, CineFormQuality, CodecAudioFormat,
+    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CommentDateFormat, CustomPresetSlot,
+    DcpResolution, DnxHrContainer, DnxHrProfile, EncodingSpeed, ExportPreset, HardwareAccel,
+    ImageSequenceFormat, ImfProfile, KeyBinding, LoudnessConfig, LoudnessTarget, McpClientKind,
+    MxfWrapperMode, NativeWaveformRenderConfig, OutputSubfolderMode, PackageMetadataSettings,
+    PlayerTimecodeDisplayMode, PostConversionSettings, ProResProfile, ProxyCodec,
+    ProxyResolutionLimit, Rgb, ScreenshotAlphaHandling, ScreenshotFormat, SettingsSyncOutcome,
+    ShortcutCommand, ShortcutMap, ShortcutScope, SpecialCharRemovalMode, StreamCopyContainer,
+    SubtitleSpeakerStyle, TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit,
+    UpdateCheckFrequency, UploadBackendType, UploadProfile, UploadSidecarKind, Vp9BitDepth,
+    Vp9Container, Vp9Speed, WHISPER_LANGUAGES, WavBitDepth, WaveformAnimationState, WaveformColor,
+    WaveformResolution, WaveformStyle, WhisperModel, XdcamAudioChannels, XdcamFormat,
+    YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, format_bytes,
+    format_utc_timestamp, is_non_text_tesseract_model, parse_filezilla_sites,
+    render_filename_stem_full, render_simulated_waveform_preview_rgba, step_timecode,
+    tesseract_language_display_name,
 };
 use amc_media::{
     CancelFlag, CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries,
@@ -232,6 +233,7 @@ pub struct ToolVersions {
     pub mxf2raw: Option<String>,
     pub ytdlp: Option<String>,
     pub ytdlp_rs: Option<String>,
+    pub deno: Option<String>,
     pub mpv: Option<String>,
     pub whisper: Option<String>,
     pub rclone: Option<String>,
@@ -254,6 +256,7 @@ enum BinaryOverrideTarget {
     Mxf2raw,
     YtDlp,
     YtDlpRs,
+    Deno,
     Whisper,
     Rclone,
     Tesseract,
@@ -323,6 +326,8 @@ pub struct SettingsView {
     whisper_show_all_langs: bool,
     show_builtin_shortcuts: bool,
     shortcut_customized_only: bool,
+    shortcut_search_query: String,
+    shortcut_search_input: Entity<InputState>,
     shortcut_conflict: Option<(ShortcutCommand, ShortcutCommand, KeyBinding)>,
     rclone_test_status: Option<Result<String, String>>,
     rclone_testing: bool,
@@ -573,6 +578,17 @@ impl SettingsView {
             }
             s
         });
+
+        let shortcut_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search commands or keys…")
+        });
+        let sub_shortcut_search =
+            cx.subscribe_in(&shortcut_search_input, window, |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.shortcut_search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            });
 
         let sub_search = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -951,6 +967,8 @@ impl SettingsView {
             whisper_show_all_langs: false,
             show_builtin_shortcuts: false,
             shortcut_customized_only: false,
+            shortcut_search_query: String::new(),
+            shortcut_search_input,
             shortcut_conflict: None,
             rclone_test_status: None,
             rclone_testing: false,
@@ -998,6 +1016,7 @@ impl SettingsView {
             ytdlp_cookie_profile_input,
             _subscriptions: vec![
                 sub_search,
+                sub_shortcut_search,
                 sub_tpl,
                 sub_out_sub,
                 sub_c_prefix,
@@ -1525,6 +1544,7 @@ impl SettingsView {
                         mxf2raw: diag_detail("mxf2raw"),
                         ytdlp: diag_detail("yt-dlp"),
                         ytdlp_rs: diag_detail("yt-dlp-rs"),
+                        deno: diag_detail("deno"),
                         mpv: diag_detail("mpv"),
                         whisper: bins
                             .whisper
@@ -1693,6 +1713,7 @@ impl SettingsView {
             BinaryOverrideTarget::Mxf2raw => self.settings.mxf2raw_path_override = path,
             BinaryOverrideTarget::YtDlp => self.settings.ytdlp_path_override = path,
             BinaryOverrideTarget::YtDlpRs => self.settings.ytdlp_rs_path_override = path,
+            BinaryOverrideTarget::Deno => self.settings.deno_path_override = path,
             BinaryOverrideTarget::Whisper => self.settings.whisper_path_override = path,
             BinaryOverrideTarget::Rclone => self.settings.rclone_path_override = path,
             BinaryOverrideTarget::Tesseract => self.settings.tesseract_path_override = path,
@@ -4941,21 +4962,46 @@ impl SettingsView {
                 );
                 detail_rows.push(
                     form_row(
+                        "AVC-Intra Class",
+                        AvcIntraClass::ALL
+                            .iter()
+                            .copied()
+                            .map(|cls| {
+                                let b = Button::new(SharedString::from(format!("pmd-avci-c-{cls:?}")))
+                                    .xsmall()
+                                    .label(cls.label());
+                                let b = if opts.avc_intra_class == cls {
+                                    b.primary()
+                                } else {
+                                    b.outline()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.preset_options.avc_intra_class = cls;
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
                         "Audio Channels",
-                        XdcamAudioChannels::ALL
+                        AvcIntraAudioChannels::ALL
                             .iter()
                             .copied()
                             .map(|ch| {
                                 let b = Button::new(SharedString::from(format!("pmd-avci-a-{ch:?}")))
                                     .xsmall()
                                     .label(ch.label());
-                                let b = if opts.xdcam_audio_channels == ch {
+                                let b = if opts.avc_intra_audio_channels == ch {
                                     b.primary()
                                 } else {
                                     b.outline()
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.preset_options.xdcam_audio_channels = ch;
+                                    this.settings.preset_options.avc_intra_audio_channels = ch;
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -7948,6 +7994,7 @@ impl SettingsView {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
 
+        let sc_query = self.shortcut_search_query.trim().to_ascii_lowercase();
         let commands: Vec<ShortcutCommand> = ShortcutCommand::ALL
             .iter()
             .copied()
@@ -7955,6 +8002,16 @@ impl SettingsView {
                 self.shortcut_scope_filter
                     .is_none_or(|scope| cmd.scope() == scope)
                     && (!self.shortcut_customized_only || self.settings.shortcuts.is_customized(*cmd))
+                    && (sc_query.is_empty()
+                        || cmd.label().to_ascii_lowercase().contains(&sc_query)
+                        || cmd.scope().label().to_ascii_lowercase().contains(&sc_query)
+                        || self
+                            .settings
+                            .shortcuts
+                            .binding_for(*cmd)
+                            .display_label()
+                            .to_ascii_lowercase()
+                            .contains(&sc_query))
             })
             .collect();
 
@@ -8017,7 +8074,13 @@ impl SettingsView {
                                         this.shortcut_customized_only = !this.shortcut_customized_only;
                                         cx.notify();
                                     }))
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .w(px(190.0))
+                                        .ml_2()
+                                        .child(Input::new(&self.shortcut_search_input).xsmall()),
+                                ),
                         )
                         .child(
                             div()
@@ -9150,6 +9213,53 @@ impl SettingsView {
                     ],
                     cx,
                 ))
+                // Deno JS Runtime management row (Swift YTDLPSettingsView parity)
+                .child(self.pill_row(
+                    "Deno JS Runtime",
+                    vec![
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(design::radius::SM)
+                            .bg(if self.binaries.deno.is_some() {
+                                design::chip::GREEN.bg
+                            } else {
+                                design::chip::NEUTRAL.bg
+                            })
+                            .text_xs()
+                            .text_color(if self.binaries.deno.is_some() {
+                                Hsla::from(design::chip::GREEN.fg)
+                            } else {
+                                muted
+                            })
+                            .child(
+                                self.binaries
+                                    .deno
+                                    .as_ref()
+                                    .map(|p| format!("Detected: {}", p.display()))
+                                    .unwrap_or_else(|| "Not detected (optional for YouTube JS challenges)".into()),
+                            )
+                            .into_any_element(),
+                        Button::new("si-deno-pick")
+                            .outline()
+                            .xsmall()
+                            .label("Override…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_binary_override("deno", BinaryOverrideTarget::Deno, cx);
+                            }))
+                            .into_any_element(),
+                        Button::new("si-deno-reset")
+                            .ghost()
+                            .xsmall()
+                            .disabled(self.settings.deno_path_override.is_none())
+                            .label("Reset")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_binary_override(BinaryOverrideTarget::Deno, None, cx);
+                            }))
+                            .into_any_element(),
+                    ],
+                    cx,
+                ))
                 .into_any_element(),
             cx,
         );
@@ -10278,6 +10388,59 @@ impl SettingsView {
                     cx,
                 ))
                 .child(self.pill_row(
+                    "VAD Timing",
+                    vec![
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Min Speech:")
+                            .into_any_element(),
+                        {
+                            let cur = self.settings.whisper_vad_min_speech_ms;
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children([100u32, 250, 500].into_iter().map(|ms| {
+                                    let b = Button::new(SharedString::from(format!("si-vad-sp-{ms}")))
+                                        .xsmall()
+                                        .label(format!("{ms}ms"));
+                                    let b = if cur == ms { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.whisper_vad_min_speech_ms = ms;
+                                        this.commit(cx);
+                                    }))
+                                }))
+                                .into_any_element()
+                        },
+                        div()
+                            .ml_2()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Min Silence:")
+                            .into_any_element(),
+                        {
+                            let cur = self.settings.whisper_vad_min_silence_ms;
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children([100u32, 300, 600].into_iter().map(|ms| {
+                                    let b = Button::new(SharedString::from(format!("si-vad-si-{ms}")))
+                                        .xsmall()
+                                        .label(format!("{ms}ms"));
+                                    let b = if cur == ms { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.whisper_vad_min_silence_ms = ms;
+                                        this.commit(cx);
+                                    }))
+                                }))
+                                .into_any_element()
+                        },
+                    ],
+                    cx,
+                ))
+                .child(self.pill_row(
                     "wav2vec2 Alignment",
                     vec![{
                         let en = self.settings.wav2vec2_enabled;
@@ -10809,7 +10972,7 @@ impl SettingsView {
                         .border(design::HAIRLINE)
                         .border_color(design::ring::SUBTLE)
                         .shadow(design::shadow::well_inset())
-                        .font_family(mono_font)
+                        .font_family(mono_font.clone())
                         .text_xs()
                         .text_color(rgb(0xdbeafe))
                         .child(config_snippet),
@@ -10843,11 +11006,118 @@ impl SettingsView {
             cx,
         );
 
+        let access_card = self.section_box(
+            "Agent Access Policy & Approved Source Folders",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
+                    "Local MCP Access",
+                    vec![{
+                        let on = self.settings.mcp_enabled;
+                        let b = Button::new("s-mcp-enabled").xsmall().label(if on {
+                            "MCP Access: Enabled"
+                        } else {
+                            "MCP Access: Disabled"
+                        });
+                        let b = if on { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.mcp_enabled = !this.settings.mcp_enabled;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    }],
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(if self.settings.mcp_approved_folders.is_empty() {
+                                    "Approved Source Folders: Unrestricted (add folders to restrict agent read access)."
+                                } else {
+                                    "Approved Source Folders (agents may only read media inside these directories):"
+                                }),
+                        )
+                        .child(
+                            Button::new("s-mcp-add-folder")
+                                .outline()
+                                .xsmall()
+                                .label("+ Add Folder…")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.spawn(async move |entity, cx| {
+                                        let picked = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                rfd::FileDialog::new()
+                                                    .set_title("Approve Source Folder for MCP Agents")
+                                                    .pick_folder()
+                                            })
+                                            .await;
+                                        if let Some(dir) = picked {
+                                            let _ = entity.update(cx, |v, cx| {
+                                                if !v.settings.mcp_approved_folders.contains(&dir) {
+                                                    v.settings.mcp_approved_folders.push(dir);
+                                                    v.commit(cx);
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                )
+                .children(self.settings.mcp_approved_folders.iter().enumerate().map(|(idx, dir)| {
+                    let path_str = dir.display().to_string();
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(design::radius::SM)
+                        .bg(design::surface::SUBSURFACE)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::SUBTLE)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono_font.clone())
+                                .text_color(fg)
+                                .truncate()
+                                .child(path_str),
+                        )
+                        .child(
+                            Button::new(("s-mcp-rm-dir", idx))
+                                .ghost()
+                                .xsmall()
+                                .label("Remove")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if idx < this.settings.mcp_approved_folders.len() {
+                                        this.settings.mcp_approved_folders.remove(idx);
+                                        this.commit(cx);
+                                    }
+                                })),
+                        )
+                }))
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(status_card)
+            .child(access_card)
             .child(config_card)
             .into_any_element()
     }
@@ -10981,6 +11251,18 @@ impl SettingsView {
                 version: self.versions.ytdlp_rs.clone(),
                 override_target: Some(BinaryOverrideTarget::YtDlpRs),
                 is_overridden: self.settings.ytdlp_rs_path_override.is_some(),
+            },
+            ToolRow {
+                id: "deno",
+                name: "deno (yt-dlp JS runtime)",
+                path: self
+                    .binaries
+                    .deno
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self.versions.deno.clone(),
+                override_target: Some(BinaryOverrideTarget::Deno),
+                is_overridden: self.settings.deno_path_override.is_some(),
             },
             ToolRow {
                 id: "whisper",
@@ -11194,6 +11476,38 @@ impl SettingsView {
                                 ),
                         ),
                 )
+                .child(self.pill_row(
+                    "Auto-Check",
+                    std::iter::once({
+                        let on = self.settings.auto_check_updates;
+                        let b = Button::new("t-auto-upd").xsmall().label(if on {
+                            "Check Automatically: On"
+                        } else {
+                            "Check Automatically: Off"
+                        });
+                        let b = if on { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.auto_check_updates = !this.settings.auto_check_updates;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .chain(UpdateCheckFrequency::ALL.iter().copied().map(|freq| {
+                        let active = self.settings.update_check_frequency == freq;
+                        let b = Button::new(SharedString::from(format!("t-upd-f-{freq:?}")))
+                            .xsmall()
+                            .disabled(!self.settings.auto_check_updates)
+                            .label(freq.label());
+                        let b = if active { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.update_check_frequency = freq;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    }))
+                    .collect(),
+                    cx,
+                ))
                 .when_some(self.update_check_result.clone(), |el, res| {
                     match res {
                         Ok(info) => {
@@ -11342,6 +11656,32 @@ impl SettingsView {
                                                 })
                                                 .child(if ok { "Detected" } else { "Not Found" }),
                                         )
+                                        .when(!ok, |el| {
+                                            let jump_tab = match row.id {
+                                                "ytdlp" | "ytdlp-rs" | "deno" | "whisper"
+                                                | "silero_vad" | "wav2vec2" | "rclone"
+                                                | "tesseract" => Some(SettingsTab::Integrations),
+                                                "amc-mcp" => Some(SettingsTab::Agent),
+                                                "bmxtranswrap" | "raw2bmx" | "mxf2raw"
+                                                | "avmenc" | "avmdec" => Some(SettingsTab::Presets),
+                                                _ => None,
+                                            };
+                                            el.when_some(jump_tab, |el, target_tab| {
+                                                el.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "tool-cfg-{}",
+                                                        row.id
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Configure →")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.tab = target_tab;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            })
+                                        })
                                         .when_some(target, |el, tgt| {
                                             el.child(
                                                 Button::new(SharedString::from(format!(

@@ -19,8 +19,9 @@ use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, Transc
 use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioChannelOperation, AudioOnlyFormat,
-    AudioRoutingConfig, Av2AudioCodec, Av2BitDepth, Av2Container, Av2RateControl,
-    Av2SourceGeometry, Av2TrimPlan, CineFormProfile, CineFormQuality, CodecAudioFormat,
+    AudioRoutingConfig, AudioTrackEncoding, Av2AudioCodec, Av2BitDepth, Av2Container,
+    Av2RateControl, Av2SourceGeometry, Av2TrimPlan, ChannelDownmix, CineFormProfile,
+    CineFormQuality, CodecAudioFormat,
     CodecContainer, CodecQualityLevel, CodecResolutionLimit, CombinedAnalyticsReport,
     CommandExtras, ConversionStatus, DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution,
     DnxHrContainer, DnxHrProfile, DownloadSection, EncodeHistoryEntry, EncodeHistoryStore,
@@ -304,9 +305,17 @@ pub struct ConverterAppView {
     url_overlay_schedule_delay_secs: Option<u64>,
     url_overlay_history_idx: Option<usize>,
     url_overlay_error: Option<String>,
+    url_overlay_inspect: Option<amc_media::YtDlpInspectResult>,
+    url_overlay_inspecting: bool,
     dcp_draft_kind: DcpContentKind,
     imf_draft_kind: ImfContentKind,
     show_about_modal: bool,
+    show_about_licenses: bool,
+    about_license_idx: usize,
+    update_banner_release: Option<amc_media::ReleaseUpdateCheck>,
+    update_banner_dismissed: bool,
+    audio_routing_selected_tracks: HashSet<usize>,
+    audio_routing_last_clicked_track: Option<usize>,
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
     metadata_view: MetadataViewState,
@@ -1065,6 +1074,7 @@ impl ConverterAppView {
                 settings.ytdlp_keep_awake_while_waiting,
                 cx,
             );
+            dv.set_growing_file_recording(settings.ytdlp_growing_file_recording, cx);
             dv
         });
         let mut encode_history = EncodeHistoryStore::load();
@@ -1233,8 +1243,9 @@ impl ConverterAppView {
                 }
             },
         );
-        mpv_preview.update(cx, |pv, _| {
+        mpv_preview.update(cx, |pv, cx| {
             pv.set_shortcuts(settings.shortcuts.clone());
+            pv.set_waveform_log_scale(settings.trim_waveform_log_scale, cx);
         });
 
         let mpv_sub = cx.subscribe(&mpv_preview, |this, _, event: &MpvPreviewEvent, cx| {
@@ -1265,6 +1276,22 @@ impl ConverterAppView {
                         && let Some(seq) = item.image_sequence.as_mut()
                     {
                         seq.fps = (*fps).round().clamp(1.0, 240.0) as u32;
+                        this.persist_last_session();
+                        cx.notify();
+                    }
+                }
+                MpvPreviewEvent::WaveformLogScaleChanged(log_scale) => {
+                    this.settings.trim_waveform_log_scale = *log_scale;
+                    this.save_settings_safely();
+                    cx.notify();
+                }
+                MpvPreviewEvent::ExportGainChanged { item_id, gain_db } => {
+                    if let Some(item) = this.find_item_mut(*item_id) {
+                        let adj = item.adjustments.get_or_insert_with(MediaAdjustments::default);
+                        adj.audio_gain_db = *gain_db;
+                        if !adj.is_active() {
+                            item.adjustments = None;
+                        }
                         this.persist_last_session();
                         cx.notify();
                     }
@@ -2070,6 +2097,7 @@ impl ConverterAppView {
             DcpContentKind::from_str_lossy(&settings.package_metadata.dcp_content_kind);
         let init_imf_kind =
             ImfContentKind::from_str_lossy(&settings.package_metadata.imf_content_kind);
+        let init_meta_collapsed = settings.metadata_collapsed_sections.clone();
 
         let mut view = Self {
             focus_handle: cx.focus_handle(),
@@ -2123,12 +2151,23 @@ impl ConverterAppView {
             url_overlay_schedule_delay_secs: None,
             url_overlay_history_idx: None,
             url_overlay_error: None,
+            url_overlay_inspect: None,
+            url_overlay_inspecting: false,
             dcp_draft_kind: init_dcp_kind,
             imf_draft_kind: init_imf_kind,
             show_about_modal: false,
+            show_about_licenses: false,
+            about_license_idx: 0,
+            update_banner_release: None,
+            update_banner_dismissed: false,
+            audio_routing_selected_tracks: HashSet::new(),
+            audio_routing_last_clicked_track: None,
             show_watch_drawer: false,
             show_all_item_overrides: false,
-            metadata_view: MetadataViewState::default(),
+            metadata_view: MetadataViewState {
+                collapsed_sections: init_meta_collapsed.into_iter().collect(),
+                ..Default::default()
+            },
             camera_card_view,
             capture_view,
             analytics_view,
@@ -2220,6 +2259,35 @@ impl ConverterAppView {
                 let _ = apply_preview_cache_policy(cache_policy);
             })
             .detach();
+
+        // Automatic non-blocking GitHub Releases update check honoring frequency (Swift UpdateChecker parity).
+        if view.settings.auto_check_updates {
+            let now = now_utc_secs();
+            let last = view.settings.last_update_check_utc.unwrap_or(0);
+            let interval = view.settings.update_check_frequency.interval_secs();
+            if now.saturating_sub(last) >= interval {
+                cx.spawn(async move |this, cx| {
+                    let check = cx
+                        .background_executor()
+                        .spawn(async move {
+                            amc_media::check_latest_github_release(env!("CARGO_PKG_VERSION")).ok()
+                        })
+                        .await;
+                    if let Some(res) = check {
+                        let _ = this.update(cx, |v, cx| {
+                            v.settings.last_update_check_utc = Some(now_utc_secs());
+                            v.save_settings_safely();
+                            if res.update_available {
+                                v.update_banner_release = Some(res);
+                                v.update_banner_dismissed = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
 
         // Check for crash-orphaned growing screen recordings from an interrupted session.
         {
@@ -2495,12 +2563,14 @@ impl ConverterAppView {
         let auto_enc = self.settings.ytdlp_auto_encode;
         let auto_up = self.settings.ytdlp_auto_upload;
         let keep_awake = self.settings.ytdlp_keep_awake_while_waiting;
+        let growing_rec = self.settings.ytdlp_growing_file_recording;
         let ocr_lang = self.settings.ocr_language.clone();
         self.download_view.update(cx, |dv, cx| {
             dv.sync_config(bins.clone(), dl_dir, q, cookie_src, auto, cx);
             dv.set_prefer_ytdlp_rs(prefer_rs, cx);
             dv.set_allow_private_network(allow_priv, cx);
             dv.set_extended_options(fn_restrict, cookie_prof, auto_enc, auto_up, keep_awake, cx);
+            dv.set_growing_file_recording(growing_rec, cx);
         });
         let analytics_items: Vec<AnalyticsItemOption> = self
             .items
@@ -3917,13 +3987,20 @@ impl ConverterAppView {
                 .unwrap_or(25.0);
             let ffmpeg = self.binaries.ffmpeg.clone();
             let ffprobe = self.binaries.ffprobe.clone();
+            let gain_db = adjustments.as_ref().map(|a| a.audio_gain_db).unwrap_or(0.0);
+            let loudness_on = item
+                .effective_loudness(&self.settings.preset_options.loudness)
+                .is_enabled();
+            let wave_log_scale = self.settings.trim_waveform_log_scale;
 
             self.mpv_preview.update(cx, |preview, cx| {
+                preview.set_waveform_log_scale(wave_log_scale, cx);
                 preview.load_item(id, &path, fps, dims, dur, trim, crop, ffmpeg, ffprobe, cx);
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
                 preview.set_media_context(source_tc, chapters, cx);
                 preview.set_preview_flags(has_alpha, is_stream_copy, is_img_seq, seq_fps, cx);
                 preview.sync_adjustments(adjustments.as_ref());
+                preview.set_export_gain_state(gain_db, loudness_on, cx);
             });
         }
         cx.notify();
@@ -5395,6 +5472,7 @@ impl ConverterAppView {
                                         .collect()
                                 })
                                 .unwrap_or_default(),
+                            source_metadata: source_meta.as_ref(),
                         },
                         dims,
                         duration,
@@ -8131,6 +8209,7 @@ impl ConverterAppView {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    source_metadata: item.metadata.as_ref(),
                 },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
@@ -9972,6 +10051,173 @@ impl ConverterAppView {
             return;
         }
 
+        // Sheet-scoped keyboard shortcuts for Audio Routing & Timecode sheets (Swift parity).
+        if let Some(ActiveSheet::AudioRouting(item_id)) = self.active_sheet {
+            let key = event.keystroke.key.as_str();
+            if event.keystroke.modifiers.control
+                && !alt_mod
+                && !shift_mod
+                && key.eq_ignore_ascii_case("m")
+            {
+                self.mutate_audio_routing(
+                    item_id,
+                    |r| r.mute_all = !r.mute_all,
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            if cmd_mod && alt_mod && !shift_mod && key.eq_ignore_ascii_case("s") {
+                let streams = self
+                    .find_item(item_id)
+                    .and_then(|i| i.metadata.as_ref())
+                    .map(|m| m.audio_streams.clone())
+                    .unwrap_or_default();
+                self.mutate_audio_routing(
+                    item_id,
+                    |r| r.toggle_all_surround_downmix(&streams),
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            if cmd_mod && alt_mod && !shift_mod && key.len() == 1
+                && let Some(d) = key.chars().next().and_then(|c| c.to_digit(10))
+                && (1..=9).contains(&d)
+            {
+                let out_idx = (d - 1) as usize;
+                self.mutate_audio_routing(
+                    item_id,
+                    |r| {
+                        let enabled_positions: Vec<usize> = r
+                            .tracks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| t.enabled)
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        if let Some(&raw_pos) = enabled_positions.get(out_idx)
+                            && let Some(track) = r.tracks.get_mut(raw_pos)
+                        {
+                            track.downmix = if track.downmix == ChannelDownmix::Stereo {
+                                ChannelDownmix::Original
+                            } else {
+                                ChannelDownmix::Stereo
+                            };
+                        }
+                    },
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            if cmd_mod && !alt_mod && !shift_mod && key.len() == 1
+                && let Some(d) = key.chars().next().and_then(|c| c.to_digit(10))
+                && (1..=8).contains(&d)
+            {
+                let in_idx = (d - 1) as usize;
+                self.mutate_audio_routing(
+                    item_id,
+                    |r| {
+                        if let Some(pos) = r
+                            .tracks
+                            .iter()
+                            .position(|t| t.source_audio_index == in_idx)
+                        {
+                            r.toggle_track(pos);
+                        }
+                    },
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+            if !cmd_mod && !alt_mod && (key == "backspace" || key == "delete")
+                && !self.audio_routing_selected_tracks.is_empty()
+            {
+                let selected: Vec<usize> = self.audio_routing_selected_tracks.drain().collect();
+                self.mutate_audio_routing(
+                    item_id,
+                    |r| {
+                        for pos in selected {
+                            if let Some(t) = r.tracks.get_mut(pos) {
+                                t.enabled = false;
+                            }
+                        }
+                    },
+                    cx,
+                );
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if let Some(ActiveSheet::Timecode(item_id)) = self.active_sheet {
+            let key = event.keystroke.key.as_str();
+            if cmd_mod && !alt_mod && !shift_mod && matches!(key, "1" | "2" | "3") {
+                let target_mode = match key {
+                    "1" => TimecodeMode::PreserveSource,
+                    "2" => TimecodeMode::Manual,
+                    _ => TimecodeMode::Disable,
+                };
+                self.tc_sheet_error = None;
+                let default_tc = self.settings.default_manual_timecode.clone();
+                let mut sync_val: Option<String> = None;
+                if let Some(it) = self.find_item_mut(item_id) {
+                    let edits = it.metadata_edits.get_or_insert_with(MetadataEdits::default);
+                    edits.timecode_mode = target_mode;
+                    if target_mode != TimecodeMode::Manual {
+                        edits.timecode_override = None;
+                    } else if edits.timecode_override.is_none() {
+                        let initial = it
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.timecode.clone())
+                            .unwrap_or_else(|| default_tc.clone());
+                        edits.timecode_override = Some(initial.clone());
+                        sync_val = Some(initial);
+                    }
+                }
+                if let Some(val) = sync_val {
+                    self.tc_sheet_input.update(cx, |inp, cx| {
+                        inp.set_value(val, window, cx);
+                    });
+                }
+                if target_mode == TimecodeMode::Manual {
+                    self.tc_sheet_input.update(cx, |inp, cx| inp.focus(window, cx));
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // Instant digit typing while in Preserve/Disable switches to Manual Override & enters digit
+            if !cmd_mod && !alt_mod && !shift_mod && key.len() == 1
+                && key.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                let cur_mode = self
+                    .find_item(item_id)
+                    .and_then(|i| i.metadata_edits.as_ref())
+                    .map(|e| e.effective_timecode_mode())
+                    .unwrap_or(TimecodeMode::PreserveSource);
+                if cur_mode != TimecodeMode::Manual {
+                    let digit = key.to_string();
+                    if let Some(it) = self.find_item_mut(item_id) {
+                        let edits = it.metadata_edits.get_or_insert_with(MetadataEdits::default);
+                        edits.timecode_mode = TimecodeMode::Manual;
+                        edits.timecode_override = Some(digit.clone());
+                    }
+                    self.tc_sheet_input.update(cx, |inp, cx| {
+                        inp.set_value(digit, window, cx);
+                        inp.focus(window, cx);
+                    });
+                    self.tc_sheet_error = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
         if self.show_url_overlay {
             let key = event.keystroke.key.as_str();
             if !cmd_mod && !alt_mod && !shift_mod && (key == "up" || key == "down") {
@@ -10802,8 +11048,11 @@ impl ConverterAppView {
         self.url_overlay_auto_upload = self.settings.ytdlp_auto_upload;
         self.url_overlay_pasted_from_clipboard = false;
         self.url_overlay_schedule_delay_secs = None;
+        self.url_overlay_inspect = None;
+        self.url_overlay_inspecting = false;
 
         // Auto-prefill from clipboard if input is currently empty and clipboard holds an HTTP(S) URL.
+        let mut auto_probe_url: Option<String> = None;
         let current_val = self.url_overlay_input.read(cx).value().trim().to_string();
         if current_val.is_empty()
             && let Some(clip) = cx.read_from_clipboard()
@@ -10818,11 +11067,67 @@ impl ConverterAppView {
                     inp.set_value(trimmed.to_string(), window, cx);
                 });
                 self.url_overlay_pasted_from_clipboard = true;
+                auto_probe_url = Some(trimmed.to_string());
+            }
+        } else if !current_val.is_empty() {
+            let lower = current_val.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                auto_probe_url = Some(current_val);
             }
         }
         self.url_overlay_input.update(cx, |inp, cx| {
             inp.focus(window, cx);
         });
+        if let Some(probe_url) = auto_probe_url {
+            self.probe_url_overlay(probe_url, cx);
+        }
+        cx.notify();
+    }
+
+    fn probe_url_overlay(&mut self, url: String, cx: &mut Context<Self>) {
+        let trimmed = url.trim().to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || (!lower.starts_with("http://") && !lower.starts_with("https://"))
+            || (self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none())
+        {
+            return;
+        }
+        self.url_overlay_inspecting = true;
+        self.url_overlay_inspect = None;
+        let yt_dlp = self.binaries.yt_dlp.clone();
+        let yt_dlp_rs = self.binaries.yt_dlp_rs.clone();
+        let prefer_rs = self.settings.prefer_ytdlp_rs;
+        let cookies = self.settings.ytdlp_cookie_source;
+        let allow_priv = self.settings.ytdlp_allow_private_network;
+        let expected_url = trimmed.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    amc_media::inspect_ytdlp_url_routed_with_policy(
+                        yt_dlp.as_deref(),
+                        yt_dlp_rs.as_deref(),
+                        prefer_rs,
+                        &trimmed,
+                        cookies,
+                        allow_priv,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let current = view.url_overlay_input.read(cx).value().trim().to_string();
+                if current != expected_url {
+                    return;
+                }
+                view.url_overlay_inspecting = false;
+                if let Ok((info, _engine)) = res {
+                    view.url_overlay_inspect = Some(info);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -10868,7 +11173,18 @@ impl ConverterAppView {
             let start = self.url_overlay_clip_start.read(cx).value().to_string();
             let end = self.url_overlay_clip_end.read(cx).value().to_string();
             match DownloadSection::from_text_fields(&start, &end) {
-                Ok(sec) => sec,
+                Ok(sec) => {
+                    if let (Some(s), Some(dur)) = (
+                        sec.as_ref(),
+                        self.url_overlay_inspect.as_ref().and_then(|i| i.duration_secs),
+                    ) && let Err(err) = s.validate(Some(dur))
+                    {
+                        self.url_overlay_error = Some(err);
+                        cx.notify();
+                        return;
+                    }
+                    sec
+                }
                 Err(err) => {
                     self.url_overlay_error = Some(err);
                     cx.notify();
@@ -11682,6 +11998,181 @@ impl ConverterAppView {
                                                     )),
                                             ),
                                     )
+                                    // Multi-select bulk output track toolbar (Swift AudioRoutingView parity)
+                                    .when(!mute_all && !self.audio_routing_selected_tracks.is_empty(), |el| {
+                                        let sel_count = self.audio_routing_selected_tracks.len();
+                                        let sel_vec: Vec<usize> = {
+                                            let mut v: Vec<usize> = self
+                                                .audio_routing_selected_tracks
+                                                .iter()
+                                                .copied()
+                                                .collect();
+                                            v.sort_unstable();
+                                            v
+                                        };
+                                        let sel_up = sel_vec.clone();
+                                        let sel_dn = sel_vec.clone();
+                                        let sel_copy = sel_vec.clone();
+                                        let sel_aac = sel_vec.clone();
+                                        let sel_preset = sel_vec.clone();
+                                        let sel_rm = sel_vec;
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .mb_1()
+                                                .rounded(design::radius::MD)
+                                                .bg(design::chip::BLUE.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::chip::BLUE.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(design::chip::BLUE.fg)
+                                                        .child(format!("{sel_count} selected")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("ar-bulk-up")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("↑")
+                                                                .tooltip("Move selected tracks up")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    let mut next_sel = HashSet::new();
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_up {
+                                                                                if pos > 0 {
+                                                                                    r.move_up(pos);
+                                                                                    next_sel.insert(pos - 1);
+                                                                                } else {
+                                                                                    next_sel.insert(pos);
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                    this.audio_routing_selected_tracks = next_sel;
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-dn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("↓")
+                                                                .tooltip("Move selected tracks down")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    let mut next_sel = HashSet::new();
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            let len = r.tracks.len();
+                                                                            for &pos in sel_dn.iter().rev() {
+                                                                                if pos + 1 < len {
+                                                                                    r.move_down(pos);
+                                                                                    next_sel.insert(pos + 1);
+                                                                                } else {
+                                                                                    next_sel.insert(pos);
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                    this.audio_routing_selected_tracks = next_sel;
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-preset")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Preset")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_preset {
+                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                    t.encoding = AudioTrackEncoding::Preset;
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-copy")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Copy")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_copy {
+                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                    t.encoding = AudioTrackEncoding::Copy;
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-aac")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("AAC 192k")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_aac {
+                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                    t.encoding = AudioTrackEncoding::Aac192;
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-rm")
+                                                                .danger()
+                                                                .xsmall()
+                                                                .label("Remove")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.audio_routing_selected_tracks.clear();
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_rm {
+                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                    t.enabled = false;
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        ),
+                                                ),
+                                        )
+                                    })
                                     .when(mute_all || enabled_routes.is_empty(), |el| {
                                         el.child(
                                             div()
@@ -11722,15 +12213,60 @@ impl ConverterAppView {
                                                 let enc_lbl = route.encoding.label();
                                                 let mca_lbl = route.mca_override.label();
                                                 let total_tracks = routing.tracks.len();
+                                                let is_row_selected = self
+                                                    .audio_routing_selected_tracks
+                                                    .contains(&raw_pos);
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "ar-out-row-{raw_pos}"
+                                                    )))
                                                     .w_full()
                                                     .px_3()
                                                     .py_2p5()
                                                     .rounded(design::radius::LG)
-                                                    .bg(design::surface::CARD)
+                                                    .bg(if is_row_selected {
+                                                        design::surface::CARD_SELECTED
+                                                    } else {
+                                                        design::surface::CARD
+                                                    })
                                                     .border(design::HAIRLINE)
-                                                    .border_color(design::ring::DEFAULT)
+                                                    .border_color(if is_row_selected {
+                                                        design::ring::SELECTED
+                                                    } else {
+                                                        design::ring::DEFAULT
+                                                    })
                                                     .shadow(design::shadow::card())
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                                        let mods = ev.modifiers();
+                                                        if mods.shift
+                                                            && let Some(anchor) = this.audio_routing_last_clicked_track
+                                                        {
+                                                            let (lo, hi) = if anchor <= raw_pos {
+                                                                (anchor, raw_pos)
+                                                            } else {
+                                                                (raw_pos, anchor)
+                                                            };
+                                                            for idx in lo..=hi {
+                                                                this.audio_routing_selected_tracks.insert(idx);
+                                                            }
+                                                        } else if mods.platform || mods.control {
+                                                            if !this.audio_routing_selected_tracks.remove(&raw_pos) {
+                                                                this.audio_routing_selected_tracks.insert(raw_pos);
+                                                            }
+                                                            this.audio_routing_last_clicked_track = Some(raw_pos);
+                                                        } else if this.audio_routing_selected_tracks.len() == 1
+                                                            && this.audio_routing_selected_tracks.contains(&raw_pos)
+                                                        {
+                                                            this.audio_routing_selected_tracks.clear();
+                                                            this.audio_routing_last_clicked_track = None;
+                                                        } else {
+                                                            this.audio_routing_selected_tracks.clear();
+                                                            this.audio_routing_selected_tracks.insert(raw_pos);
+                                                            this.audio_routing_last_clicked_track = Some(raw_pos);
+                                                        }
+                                                        cx.notify();
+                                                    }))
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
@@ -12531,10 +13067,91 @@ impl ConverterAppView {
                             .child("Licensed under GPL-3.0-or-later.")
                             .child("Uses FFmpeg, libmpv, BBC bmxtools, AVM, SSIMULACRA2, yt-dlp / yt-dlp-rs, Whisper, Silero VAD, wav2vec2, Tesseract OCR, rclone, and GPUI. Each component is distributed under its respective license."),
                     )
+                    // Collapsible Bundled Licenses viewer (Swift AboutView / BundledLicensesView parity)
+                    .when(self.show_about_licenses, |el| {
+                        const LICENSES: &[(&str, &str, &str)] = &[
+                            (
+                                "FFmpeg",
+                                "GPL-3.0-or-later / LGPL-2.1+",
+                                "FFmpeg is a trademark of Fabrice Bellard. Bundled and system FFmpeg binaries provide decoding, filtering, loudness analysis, and encoding under the GNU General Public License v3 (or later).",
+                            ),
+                            (
+                                "libmpv",
+                                "GPL-2.0-or-later / LGPL-2.1+",
+                                "mpv media player library (https://mpv.io) powers hardware/software frame rendering, JKL shuttle playback, and track selection via dynamic libmpv FFI.",
+                            ),
+                            (
+                                "GPUI / gpui-kit",
+                                "Apache-2.0",
+                                "GPUI GPU-accelerated desktop UI framework (Zed Industries) and gpui-kit components render the cross-platform Linux (Wayland/Vulkan) and macOS (Metal) interface.",
+                            ),
+                            (
+                                "BBC bmxtools",
+                                "BSD-3-Clause",
+                                "BBC Research & Development bmx (bmxtranswrap, raw2bmx, mxf2raw) provides broadcast SMPTE OP1a, RDD9, AS-11, and Avid OP-Atom MXF rewrapping and inspection.",
+                            ),
+                            (
+                                "whisper.cpp",
+                                "MIT License",
+                                "Local speech-to-text transcription and GGML Whisper model inference (Georgi Gerganov / contributors), with optional Silero VAD (MIT) and wav2vec2 (Apache-2.0) forced alignment.",
+                            ),
+                            (
+                                "yt-dlp / rclone",
+                                "Unlicense / MIT",
+                                "yt-dlp (Unlicense) and yt-dlp-rs handle web media inspection & downloading; rclone (MIT) handles multi-protocol cloud uploads (S3, SFTP, FTP/FTPS, SMB, rclone remotes).",
+                            ),
+                        ];
+                        let sel = self.about_license_idx.min(LICENSES.len() - 1);
+                        let (comp_name, comp_lic, comp_body) = LICENSES[sel];
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::WELL)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children(LICENSES.iter().enumerate().map(|(idx, (name, _, _))| {
+                                            let b = Button::new(SharedString::from(format!(
+                                                "about-lic-{idx}"
+                                            )))
+                                            .xsmall()
+                                            .label(*name);
+                                            let b = if idx == sel { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.about_license_idx = idx;
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(format!("{comp_name} — {comp_lic}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(comp_body),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 Button::new("about-check-updates")
@@ -12551,31 +13168,37 @@ impl ConverterAppView {
                                     })),
                             )
                             .child(
-                                Button::new("about-copy-repo")
+                                Button::new("about-licenses-toggle")
                                     .outline()
                                     .xsmall()
-                                    .label("Copy GitHub URL")
+                                    .label(if self.show_about_licenses {
+                                        "Hide Licenses"
+                                    } else {
+                                        "Licenses…"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            "https://github.com/aagedal/aagedal-media-converter-rs".to_string(),
-                                        ));
-                                        this.status_notice =
-                                            Some("Copied GitHub repository URL to clipboard.".into());
+                                        this.show_about_licenses = !this.show_about_licenses;
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                Button::new("about-copy-home")
+                                Button::new("about-open-repo")
+                                    .outline()
+                                    .xsmall()
+                                    .label("GitHub ↗")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.open_url(
+                                            "https://github.com/aagedal/aagedal-media-converter-rs",
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("about-open-home")
                                     .ghost()
                                     .xsmall()
-                                    .label("Copy Homepage URL")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            "https://mediaconverter.aagedal.me".to_string(),
-                                        ));
-                                        this.status_notice =
-                                            Some("Copied homepage URL to clipboard.".into());
-                                        cx.notify();
+                                    .label("Homepage ↗")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.open_url("https://mediaconverter.aagedal.me");
                                     })),
                             ),
                     ),
@@ -15016,15 +15639,143 @@ impl ConverterAppView {
                                             let trimmed = text.trim().to_string();
                                             if !trimmed.is_empty() {
                                                 this.url_overlay_input.update(cx, |inp, cx| {
-                                                    inp.set_value(trimmed, window, cx);
+                                                    inp.set_value(trimmed.clone(), window, cx);
                                                 });
                                                 this.url_overlay_error = None;
+                                                this.probe_url_overlay(trimmed, cx);
                                                 cx.notify();
                                             }
                                         }
                                     })),
+                            )
+                            .child(
+                                Button::new("url-ov-inspect")
+                                    .ghost()
+                                    .small()
+                                    .disabled(self.url_overlay_inspecting || !has_tool)
+                                    .label(if self.url_overlay_inspecting {
+                                        "Probing…"
+                                    } else {
+                                        "Inspect"
+                                    })
+                                    .tooltip("Probe title, duration, and playlist entries before downloading")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let u = this.url_overlay_input.read(cx).value().trim().to_string();
+                                        this.probe_url_overlay(u, cx);
+                                    })),
                             ),
                     )
+                    // Probed URL metadata / playlist preview card (Swift URLInputOverlay parity)
+                    .when_some(self.url_overlay_inspect.clone(), |el, info| {
+                        let is_pl = info.is_playlist || info.entries.len() > 1;
+                        let pl_count = info.entries.len();
+                        let unavail_cnt = info
+                            .entries
+                            .iter()
+                            .filter(|e| e.unavailability.is_some())
+                            .count();
+                        let mut meta_parts = Vec::new();
+                        if let Some(up) = info.uploader.as_deref().filter(|s| !s.is_empty()) {
+                            meta_parts.push(up.to_string());
+                        }
+                        if let Some(dur) = info.duration_secs {
+                            meta_parts.push(format_duration(dur));
+                        }
+                        if let Some(res) = info.resolution.as_deref() {
+                            meta_parts.push(res.to_string());
+                        }
+                        if is_pl {
+                            meta_parts.push(format!("{pl_count} items"));
+                        }
+                        if unavail_cnt > 0 {
+                            meta_parts.push(format!("{unavail_cnt} unavailable"));
+                        }
+                        let url_for_full = info.url.clone();
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::SUBSURFACE)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(fg)
+                                                        .truncate()
+                                                        .child(info.title.clone()),
+                                                )
+                                                .when(info.is_upcoming_or_live(), |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded(design::radius::PILL)
+                                                            .bg(design::chip::RED.bg)
+                                                            .text_xs()
+                                                            .text_color(design::chip::RED.fg)
+                                                            .child("LIVE"),
+                                                    )
+                                                })
+                                                .when(is_pl, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.0))
+                                                            .rounded(design::radius::PILL)
+                                                            .bg(design::chip::BLUE.bg)
+                                                            .text_xs()
+                                                            .text_color(design::chip::BLUE.fg)
+                                                            .child(format!("Playlist ({pl_count})")),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!meta_parts.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(meta_parts.join("  •  ")),
+                                            )
+                                        }),
+                                )
+                                .when(is_pl, |row| {
+                                    row.child(
+                                        Button::new("url-ov-open-pl")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Pick Items…")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.show_url_overlay = false;
+                                                this.download_view.update(cx, |dv, cx| {
+                                                    dv.prefill_url(url_for_full.clone(), window, cx);
+                                                });
+                                                this.active_page = ActivePage::Downloads;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
                     // Options row: Audio Only · Record from Start · Clip Section · Auto-Enqueue
                     .child(
                         div()
@@ -15188,10 +15939,46 @@ impl ConverterAppView {
                                     }),
                             )
                     })
-                    // Optional Clip Section start/end inputs
+                    // Optional Clip Section start/end inputs + live duration validation & speed hint
                     .when(
                         self.url_overlay_clip_enabled && !self.url_overlay_live_from_start,
                         |el| {
+                            let url_txt = self.url_overlay_input.read(cx).value().trim().to_string();
+                            let s_txt = self.url_overlay_clip_start.read(cx).value().to_string();
+                            let e_txt = self.url_overlay_clip_end.read(cx).value().to_string();
+                            let probed_dur = self
+                                .url_overlay_inspect
+                                .as_ref()
+                                .and_then(|i| i.duration_secs);
+                            let clip_hint: Option<(bool, String)> =
+                                match DownloadSection::from_text_fields(&s_txt, &e_txt) {
+                                    Err(err) => Some((true, err)),
+                                    Ok(Some(sec)) => {
+                                        if let Err(err) = sec.validate(probed_dur) {
+                                            Some((true, err))
+                                        } else if let Some(dur) = probed_dur
+                                            && sec.is_whole_download_likely_faster(
+                                                dur,
+                                                None,
+                                                &url_txt,
+                                                self.url_overlay_audio_only,
+                                            )
+                                        {
+                                            Some((
+                                                false,
+                                                "Tip: downloading the full video may be faster than streaming a large section."
+                                                    .to_string(),
+                                            ))
+                                        } else {
+                                            probed_dur.map(|d| {
+                                                (false, format!("Source duration: {}", format_duration(d)))
+                                            })
+                                        }
+                                    }
+                                    Ok(None) => probed_dur.map(|d| {
+                                        (false, format!("Source duration: {}", format_duration(d)))
+                                    }),
+                                };
                             el.child(
                                 div()
                                     .p_2p5()
@@ -15200,26 +15987,44 @@ impl ConverterAppView {
                                     .border(design::HAIRLINE)
                                     .border_color(design::ring::SUBTLE)
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("Section:"))
+                                    .flex_col()
+                                    .gap_1p5()
                                     .child(
                                         div()
-                                            .w(px(140.0))
-                                            .child(Input::new(&self.url_overlay_clip_start).xsmall()),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_xs().text_color(muted).child("Section:"))
+                                            .child(
+                                                div()
+                                                    .w(px(140.0))
+                                                    .child(Input::new(&self.url_overlay_clip_start).xsmall()),
+                                            )
+                                            .child(div().text_xs().text_color(muted).child("→"))
+                                            .child(
+                                                div()
+                                                    .w(px(140.0))
+                                                    .child(Input::new(&self.url_overlay_clip_end).xsmall()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("MM:SS or HH:MM:SS"),
+                                            ),
                                     )
-                                    .child(div().text_xs().text_color(muted).child("→"))
-                                    .child(
-                                        div()
-                                            .w(px(140.0))
-                                            .child(Input::new(&self.url_overlay_clip_end).xsmall()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("MM:SS or HH:MM:SS"),
-                                    ),
+                                    .when_some(clip_hint, |col, (is_err, msg)| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_err {
+                                                    design::banner::DANGER.fg
+                                                } else {
+                                                    design::banner::WARNING.fg
+                                                })
+                                                .child(msg),
+                                        )
+                                    }),
                             )
                         },
                     )
@@ -16092,10 +16897,29 @@ impl Render for ConverterAppView {
                             this.open_metadata_popover(id, window, cx);
                         });
                     }),
-                    on_open_ocr_picker: Box::new(move |id, _, cx| {
+                    on_open_ocr_picker: Box::new(move |id, mods, window, cx| {
                         e_ocr_pick.update(cx, |this, cx| {
-                            this.active_sheet =
-                                Some(ActiveSheet::TrackPicker(id, TrackPickerMode::BitmapOcr));
+                            if mods.shift && (mods.platform || mods.control) {
+                                this.open_settings_tab(crate::settings_view::SettingsTab::Integrations, window, cx);
+                            } else if mods.alt {
+                                if let Some(src) = this.find_item(id).map(|i| i.source_path.clone()) {
+                                    if let Some(it) = this.find_item_mut(id) {
+                                        it.subtitle_method = SubtitleConversionMethod::BitmapOcr;
+                                    }
+                                    this.spawn_post_conversion_transcription(
+                                        id,
+                                        src.clone(),
+                                        false,
+                                        false,
+                                        src,
+                                        cx,
+                                    );
+                                    this.status_notice = Some("Started standalone Bitmap OCR SRT generation.".into());
+                                }
+                            } else {
+                                this.active_sheet =
+                                    Some(ActiveSheet::TrackPicker(id, TrackPickerMode::BitmapOcr));
+                            }
                             cx.notify();
                         });
                     }),
@@ -16134,20 +16958,62 @@ impl Render for ConverterAppView {
                             this.toggle_mute_for_item(id, cx);
                         });
                     }),
-                    on_transcribe: Box::new(move |id, _, cx| {
+                    on_transcribe: Box::new(move |id, mods, window, cx| {
                         e_transcribe.update(cx, |this, cx| {
-                            this.open_transcription_for_item(Some(id), cx);
+                            if mods.shift && (mods.platform || mods.control) {
+                                this.open_settings_tab(crate::settings_view::SettingsTab::Integrations, window, cx);
+                            } else if mods.alt {
+                                if let Some(src) = this.find_item(id).map(|i| i.source_path.clone()) {
+                                    if let Some(it) = this.find_item_mut(id) {
+                                        it.subtitle_method = SubtitleConversionMethod::Whisper;
+                                    }
+                                    this.spawn_post_conversion_transcription(
+                                        id,
+                                        src.clone(),
+                                        false,
+                                        false,
+                                        src,
+                                        cx,
+                                    );
+                                    this.status_notice = Some("Started standalone Whisper SRT generation.".into());
+                                }
+                            } else {
+                                this.open_transcription_for_item(Some(id), cx);
+                            }
                         });
                     }),
-                    on_analytics: Box::new(move |id, _, cx| {
+                    on_analytics: Box::new(move |id, mods, window, cx| {
                         e_analytics.update(cx, |this, cx| {
-                            this.open_analytics_for_item(Some(id), cx);
+                            if mods.shift && (mods.platform || mods.control) {
+                                this.open_settings_tab(crate::settings_view::SettingsTab::General, window, cx);
+                            } else {
+                                this.open_analytics_for_item(Some(id), cx);
+                            }
                         });
                     }),
-                    on_upload: Box::new(move |_, _, cx| {
+                    on_upload: Box::new(move |id, mods, window, cx| {
                         e_upload.update(cx, |this, cx| {
-                            this.active_page = ActivePage::Upload;
-                            cx.notify();
+                            if mods.shift && (mods.platform || mods.control) {
+                                this.open_settings_tab(crate::settings_view::SettingsTab::Integrations, window, cx);
+                            } else if mods.alt {
+                                if let Some(it) = this.find_item_mut(id) {
+                                    it.upload_source_file = !it.upload_source_file;
+                                    if it.upload_source_file {
+                                        it.auto_upload = true;
+                                    }
+                                    let on = it.upload_source_file;
+                                    this.status_notice = Some(if on {
+                                        "Upload switched to original source file.".into()
+                                    } else {
+                                        "Upload switched to encoded output file.".into()
+                                    });
+                                }
+                                this.persist_last_session();
+                                cx.notify();
+                            } else {
+                                this.active_page = ActivePage::Upload;
+                                cx.notify();
+                            }
                         });
                     }),
                     on_metadata: Box::new(move |id, _, cx| {
@@ -16377,12 +17243,17 @@ impl Render for ConverterAppView {
                     on_toggle_section: Box::new(move |section, _, cx| {
                         e_sec.update(cx, |this, cx| {
                             this.metadata_view.toggle_section(&section);
+                            this.settings.metadata_collapsed_sections =
+                                this.metadata_view.collapsed_sections.iter().cloned().collect();
+                            this.save_settings_safely();
                             cx.notify();
                         });
                     }),
                     on_expand_all: Box::new(move |_, cx| {
                         e_exp.update(cx, |this, cx| {
                             this.metadata_view.collapsed_sections.clear();
+                            this.settings.metadata_collapsed_sections.clear();
+                            this.save_settings_safely();
                             cx.notify();
                         });
                     }),
@@ -16390,6 +17261,9 @@ impl Render for ConverterAppView {
                         e_col.update(cx, |this, cx| {
                             this.metadata_view.collapsed_sections =
                                 sections.into_iter().collect();
+                            this.settings.metadata_collapsed_sections =
+                                this.metadata_view.collapsed_sections.iter().cloned().collect();
+                            this.save_settings_safely();
                             cx.notify();
                         });
                     }),
@@ -17901,6 +18775,81 @@ impl Render for ConverterAppView {
             .when(self.show_about_modal, |el| {
                 el.child(self.render_about_modal(cx))
             })
+            // Floating Update Notification Banner (Swift UpdateNotificationView parity)
+            .when_some(
+                (!self.update_banner_dismissed)
+                    .then(|| self.update_banner_release.clone())
+                    .flatten(),
+                |el, rel| {
+                    let rel_url = rel.release_url.clone();
+                    el.child(
+                        div()
+                            .id("update-notif-banner")
+                            .absolute()
+                            .top(px(58.0))
+                            .right_4()
+                            .w(px(340.0))
+                            .p_3()
+                            .rounded(design::radius::LG)
+                            .bg(design::surface::POPOVER)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::SELECTED)
+                            .shadow(design::shadow::popover())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0x93c5fd))
+                                            .child(format!("Update Available: v{}", rel.latest_version)),
+                                    )
+                                    .child(
+                                        Button::new("update-banner-dismiss")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Dismiss")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_banner_dismissed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Current: v{} → Latest: v{}",
+                                        rel.current_version, rel.latest_version
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("update-banner-open")
+                                            .primary()
+                                            .xsmall()
+                                            .label("Release Notes & Download ↗")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.open_url(&rel_url);
+                                                this.update_banner_dismissed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
     }
 }
 

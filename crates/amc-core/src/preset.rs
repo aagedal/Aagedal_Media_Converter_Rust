@@ -331,6 +331,39 @@ impl ExportPreset {
                 | Self::Imf
         )
     }
+
+    /// Returns whether per-item crop filters should be injected for this preset,
+    /// honoring `CustomPresetSlot::apply_crop` for custom slots.
+    pub fn supports_crop(self, options: &PresetOptions) -> bool {
+        if !self.supports_video_filters() {
+            return false;
+        }
+        if let Some(idx) = self.custom_slot_index() {
+            return options
+                .custom_slots
+                .get(idx)
+                .is_some_and(|slot| slot.apply_crop);
+        }
+        true
+    }
+
+    /// Returns whether per-item audio routing should be applied for this preset,
+    /// honoring `CustomPresetSlot::apply_audio_routing` for custom slots.
+    pub fn supports_audio_routing(self, options: &PresetOptions) -> bool {
+        if matches!(
+            self,
+            Self::VideoLoop | Self::AnimatedStill | Self::WaveformVideo
+        ) {
+            return false;
+        }
+        if let Some(idx) = self.custom_slot_index() {
+            return options
+                .custom_slots
+                .get(idx)
+                .is_some_and(|slot| slot.apply_audio_routing);
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1635,6 +1668,70 @@ impl XdcamFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AvcIntraClass {
+    Class50,
+    #[default]
+    Class100,
+    Class200,
+}
+
+impl AvcIntraClass {
+    pub const ALL: &'static [Self] = &[Self::Class50, Self::Class100, Self::Class200];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Class50 => "AVC-Intra 50",
+            Self::Class100 => "AVC-Intra 100",
+            Self::Class200 => "AVC-Intra 200",
+        }
+    }
+
+    pub fn class_number(self) -> u32 {
+        match self {
+            Self::Class50 => 50,
+            Self::Class100 => 100,
+            Self::Class200 => 200,
+        }
+    }
+
+    pub fn bitrate(self) -> &'static str {
+        match self {
+            Self::Class50 => "50M",
+            Self::Class100 => "100M",
+            Self::Class200 => "200M",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AvcIntraAudioChannels {
+    Ch4,
+    #[default]
+    Ch8,
+    Ch16,
+}
+
+impl AvcIntraAudioChannels {
+    pub const ALL: &'static [Self] = &[Self::Ch4, Self::Ch8, Self::Ch16];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ch4 => "4 ch PCM",
+            Self::Ch8 => "8 ch PCM",
+            Self::Ch16 => "16 ch PCM",
+        }
+    }
+
+    pub fn count(self) -> u32 {
+        match self {
+            Self::Ch4 => 4,
+            Self::Ch8 => 8,
+            Self::Ch16 => 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum XdcamAudioChannels {
     Ch4,
     #[default]
@@ -1686,6 +1783,10 @@ pub struct PresetOptions {
     pub xdcam_format: XdcamFormat,
     #[serde(default)]
     pub xdcam_audio_channels: XdcamAudioChannels,
+    #[serde(default)]
+    pub avc_intra_class: AvcIntraClass,
+    #[serde(default)]
+    pub avc_intra_audio_channels: AvcIntraAudioChannels,
     pub tv_resolution: TvResolutionLimit,
     pub tv_framerate: TvFramerateMode,
     #[serde(default)]
@@ -1860,6 +1961,8 @@ impl Default for PresetOptions {
             cineform_quality: CineFormQuality::default(),
             xdcam_format: XdcamFormat::default(),
             xdcam_audio_channels: XdcamAudioChannels::default(),
+            avc_intra_class: AvcIntraClass::default(),
+            avc_intra_audio_channels: AvcIntraAudioChannels::default(),
             tv_resolution: TvResolutionLimit::R1080,
             tv_framerate: TvFramerateMode::P50,
             mxf_wrapper: MxfWrapperMode::default(),

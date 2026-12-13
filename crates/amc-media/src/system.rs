@@ -593,6 +593,7 @@ mod tests {
             mxf2raw: None,
             yt_dlp: None,
             yt_dlp_rs: None,
+            deno: None,
             whisper: None,
             rclone: None,
             tesseract: None,

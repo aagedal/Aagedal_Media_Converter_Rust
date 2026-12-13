@@ -3,7 +3,7 @@ use amc_core::{
     AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, CombinedAnalyticsReport,
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QueueItemId, SilenceInterval,
     VideoEventKind, VideoEventReport, VideoQualityMetrics, format_bitrate, format_duration,
-    suggest_non_silent_trim,
+    format_timecode, suggest_non_silent_trim,
 };
 use amc_media::{
     AnalyticsError, CancelFlag, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
@@ -2256,6 +2256,32 @@ impl Render for AnalyticsView {
                                         })
                                         .collect();
 
+                                    // Compute 5th-percentile (P5) & lowest distinct sections (Swift QualityInspectionView parity)
+                                    let mut sorted_vals: Vec<f64> =
+                                        pts.iter().map(|&(_, _, v)| v).collect();
+                                    sorted_vals.sort_by(|a, b| a.total_cmp(b));
+                                    let p5_val = sorted_vals
+                                        .get((sorted_vals.len() as f64 * 0.05).floor() as usize)
+                                        .copied();
+                                    let mut lowest_sections: Vec<(f64, f64)> = Vec::new();
+                                    let mut by_score: Vec<(f64, f64)> = pts
+                                        .iter()
+                                        .map(|&(fidx, t_opt, val)| {
+                                            let t = t_opt
+                                                .unwrap_or_else(|| fidx as f64 / item_fps.max(1.0));
+                                            (t, val)
+                                        })
+                                        .collect();
+                                    by_score.sort_by(|a, b| a.1.total_cmp(&b.1));
+                                    for (t, val) in by_score {
+                                        if lowest_sections.iter().all(|(et, _)| (et - t).abs() >= 2.0) {
+                                            lowest_sections.push((t, val));
+                                            if lowest_sections.len() >= 4 {
+                                                break;
+                                            }
+                                        }
+                                    }
+
                                     el.child(
                                         div()
                                             .mt_2()
@@ -2307,6 +2333,9 @@ impl Render for AnalyticsView {
                                                     )
                                                     .when_some(min_pt, |el, (wf_idx, wf_time, wf_val)| {
                                                         let seek_t = wf_time.unwrap_or_else(|| wf_idx as f64 / item_fps.max(1.0));
+                                                        let p5_str = p5_val
+                                                            .map(|v| format!(" · P5 {}", format_val(v)))
+                                                            .unwrap_or_default();
                                                         el.child(
                                                             div()
                                                                 .flex()
@@ -2317,7 +2346,7 @@ impl Render for AnalyticsView {
                                                                         .text_xs()
                                                                         .text_color(theme_muted)
                                                                         .child(format!(
-                                                                            "Min {} · Avg {} ({} pts)",
+                                                                            "Min {}{p5_str} · Avg {} ({} pts)",
                                                                             format_val(wf_val),
                                                                             format_val(avg_val),
                                                                             pts.len()
@@ -2370,7 +2399,47 @@ impl Render for AnalyticsView {
                                                                 }))
                                                             })
                                                     })),
-                                            ),
+                                            )
+                                            .when(!lowest_sections.is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .flex_wrap()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme_muted)
+                                                                .child("Lowest sections:"),
+                                                        )
+                                                        .children(lowest_sections.into_iter().enumerate().map(
+                                                            |(idx, (t, val))| {
+                                                                let lbl = format!(
+                                                                    "{} ({})",
+                                                                    format_timecode(t, item_fps),
+                                                                    format_val(val)
+                                                                );
+                                                                let b = Button::new(SharedString::from(format!(
+                                                                    "an-q-low-{idx}"
+                                                                )))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(lbl);
+                                                                if let Some(id) = seek_item_id {
+                                                                    b.on_click(cx.listener(move |_, _, _, cx| {
+                                                                        cx.emit(AnalyticsEvent::SeekPreview {
+                                                                            item_id: id,
+                                                                            time_secs: t,
+                                                                        });
+                                                                    }))
+                                                                } else {
+                                                                    b
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                 })
                             }),
@@ -2730,7 +2799,10 @@ impl Render for AnalyticsView {
                                             ),
                                     )
                                     .when_some(self.audio_peak_result.clone(), |el, p| {
-                                        let peak_bars = downsample_audio_peak_bars(&p, 64);
+                                        let peak_bars = downsample_audio_peak_bars_timed(&p, 64);
+                                        let sel_for_peak = self.selected_item_id;
+                                        let headroom_db = (-p.max_peak_dbfs).max(0.0);
+                                        let crest_db = (p.max_peak_dbfs - p.mean_rms_dbfs).max(0.0);
                                         el.child(
                                             div()
                                                 .flex()
@@ -2761,6 +2833,17 @@ impl Render for AnalyticsView {
                                                         rgb(0x86efac)
                                                     }),
                                                     cx,
+                                                ))
+                                                .child(self.metric_tile(
+                                                    "Headroom / Crest",
+                                                    format!("{headroom_db:.1} dB"),
+                                                    format!("Crest factor {crest_db:.1} dB"),
+                                                    Some(if headroom_db < 1.0 {
+                                                        rgb(0xfbbf24)
+                                                    } else {
+                                                        rgb(0x93c5fd)
+                                                    }),
+                                                    cx,
                                                 )),
                                         )
                                         .when(!peak_bars.is_empty(), |col| {
@@ -2777,8 +2860,8 @@ impl Render for AnalyticsView {
                                                     .flex()
                                                     .items_end()
                                                     .gap(px(2.0))
-                                                    .children(peak_bars.into_iter().map(
-                                                        |(frac, clipped, hot)| {
+                                                    .children(peak_bars.into_iter().enumerate().map(
+                                                        |(bidx, (t_secs, frac, clipped, hot))| {
                                                             let bar_col = if clipped {
                                                                 rgb(0xef4444)
                                                             } else if hot {
@@ -2787,10 +2870,23 @@ impl Render for AnalyticsView {
                                                                 rgb(0x22c55e)
                                                             };
                                                             div()
+                                                                .id(SharedString::from(format!(
+                                                                    "an-peak-bar-{bidx}"
+                                                                )))
                                                                 .flex_1()
                                                                 .h(relative(frac))
                                                                 .rounded(px(1.5))
                                                                 .bg(bar_col)
+                                                                .when_some(sel_for_peak, |d, item_id| {
+                                                                    d.cursor_pointer().on_click(
+                                                                        cx.listener(move |_, _, _, cx| {
+                                                                            cx.emit(AnalyticsEvent::SeekPreview {
+                                                                                item_id,
+                                                                                time_secs: t_secs,
+                                                                            });
+                                                                        }),
+                                                                    )
+                                                                })
                                                         },
                                                     )),
                                             )
@@ -2834,8 +2930,18 @@ impl Render for AnalyticsView {
                                     )
                                     .when_some(self.audio_phase_result.clone(), |el, ph| {
                                         let bad = ph.out_of_phase_percent > 1.0;
-                                        let phase_bars = downsample_phase_bars(&ph.samples, 64);
+                                        let phase_bars = downsample_phase_bars_timed(&ph.samples, 64);
                                         let sel_for_phase = self.selected_item_id;
+                                        // Estimated mono fold-down attenuation from average correlation r: 10*log10((1+r)/2)
+                                        let mono_ratio = ((1.0 + ph.average_phase.clamp(-0.999, 1.0)) * 0.5).max(0.001);
+                                        let mono_delta_db = 10.0 * mono_ratio.log10();
+                                        let mono_label = if ph.average_phase >= 0.5 {
+                                            "Mono Safe"
+                                        } else if ph.average_phase >= 0.0 {
+                                            "Check Mono"
+                                        } else {
+                                            "Phase Risk"
+                                        };
                                         el.child(
                                             div()
                                                 .flex()
@@ -2854,9 +2960,22 @@ impl Render for AnalyticsView {
                                                     format!("{} warning interval(s)", ph.out_of_phase_intervals.len()),
                                                     Some(if bad { rgb(0xf87171) } else { rgb(0x86efac) }),
                                                     cx,
+                                                ))
+                                                .child(self.metric_tile(
+                                                    "Mono Fold-Down",
+                                                    format!("{mono_delta_db:+.1} dB"),
+                                                    mono_label.to_string(),
+                                                    Some(if ph.average_phase < 0.0 {
+                                                        rgb(0xf87171)
+                                                    } else if ph.average_phase < 0.5 {
+                                                        rgb(0xfbbf24)
+                                                    } else {
+                                                        rgb(0x86efac)
+                                                    }),
+                                                    cx,
                                                 )),
                                         )
-                                        // Bipolar stereo phase correlation timeline (-1.0 to +1.0)
+                                        // Bipolar stereo phase correlation timeline (-1.0 to +1.0, click to seek)
                                         .when(!phase_bars.is_empty(), |col| {
                                             col.child(
                                                 div()
@@ -2882,10 +3001,11 @@ impl Render for AnalyticsView {
                                                             .h(px(1.0))
                                                             .bg(design::ring::DEFAULT),
                                                     )
-                                                    .children(phase_bars.into_iter().map(|val| {
+                                                    .children(phase_bars.into_iter().enumerate().map(|(bidx, (t_secs, val))| {
                                                         let mag = (val.abs() as f32).clamp(0.08, 1.0);
-                                                        if val >= 0.0 {
+                                                        let bar = if val >= 0.0 {
                                                             div()
+                                                                .id(SharedString::from(format!("an-ph-bar-{bidx}")))
                                                                 .flex_1()
                                                                 .h_full()
                                                                 .flex()
@@ -2906,6 +3026,7 @@ impl Render for AnalyticsView {
                                                                 .child(div().flex_1())
                                                         } else {
                                                             div()
+                                                                .id(SharedString::from(format!("an-ph-bar-{bidx}")))
                                                                 .flex_1()
                                                                 .h_full()
                                                                 .flex()
@@ -2924,7 +3045,17 @@ impl Render for AnalyticsView {
                                                                                 .bg(rgb(0xef4444)),
                                                                         ),
                                                                 )
-                                                        }
+                                                        };
+                                                        bar.when_some(sel_for_phase, |d, item_id| {
+                                                            d.cursor_pointer().on_click(
+                                                                cx.listener(move |_, _, _, cx| {
+                                                                    cx.emit(AnalyticsEvent::SeekPreview {
+                                                                        item_id,
+                                                                        time_secs: t_secs,
+                                                                    });
+                                                                }),
+                                                            )
+                                                        })
                                                     })),
                                             )
                                         })
@@ -3386,18 +3517,29 @@ impl Render for AnalyticsView {
                                             .children(filtered_events.iter().enumerate().take(25).map(
                                                 |(idx, e)| {
                                                     let start_t = e.start_secs;
+                                                    let end_t = e.end_secs;
+                                                    let ev_fps = self
+                                                        .selected_item()
+                                                        .and_then(|i| i.fps)
+                                                        .unwrap_or(25.0);
                                                     let span = e
                                                         .end_secs
                                                         .map(|end| {
                                                             format!(
-                                                                "{} → {} ({:.2}s)",
+                                                                "{} ({}) → {} ({}) · {:.2}s",
+                                                                format_timecode(e.start_secs, ev_fps),
                                                                 format_duration(e.start_secs),
+                                                                format_timecode(end, ev_fps),
                                                                 format_duration(end),
                                                                 e.duration_secs()
                                                             )
                                                         })
                                                         .unwrap_or_else(|| {
-                                                            format_duration(e.start_secs)
+                                                            format!(
+                                                                "{} ({})",
+                                                                format_timecode(e.start_secs, ev_fps),
+                                                                format_duration(e.start_secs)
+                                                            )
                                                         });
                                                     let tag_col = match e.kind {
                                                         VideoEventKind::BlackFrame => rgb(0xf87171),
@@ -3414,29 +3556,10 @@ impl Render for AnalyticsView {
                                                         .bg(design::surface::SUBSURFACE)
                                                         .border(design::HAIRLINE)
                                                         .border_color(design::ring::SUBTLE)
-                                                        .when(sel_for_ev.is_some(), |d| {
-                                                            d.hover(|s| {
-                                                                s.bg(design::surface::CAPSULE_HOVER)
-                                                            })
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(
-                                                                move |_, _, _, cx| {
-                                                                    if let Some(item_id) =
-                                                                        sel_for_ev
-                                                                    {
-                                                                        cx.emit(
-                                                                            AnalyticsEvent::SeekPreview {
-                                                                                item_id,
-                                                                                time_secs: start_t,
-                                                                            },
-                                                                        );
-                                                                    }
-                                                                },
-                                                            ))
-                                                        })
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
+                                                        .gap_2()
                                                         .text_xs()
                                                         .child(
                                                             div()
@@ -3458,11 +3581,46 @@ impl Render for AnalyticsView {
                                                                         .child(span),
                                                                 ),
                                                         )
-                                                        .when(sel_for_ev.is_some(), |d| {
+                                                        .when_some(sel_for_ev, |d, item_id| {
                                                             d.child(
                                                                 div()
-                                                                    .text_color(rgb(0x93c5fd))
-                                                                    .child("Preview →"),
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        Button::new(SharedString::from(format!(
+                                                                            "an-ev-start-{idx}"
+                                                                        )))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label(if end_t.is_some() {
+                                                                            "Start →"
+                                                                        } else {
+                                                                            "Preview →"
+                                                                        })
+                                                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                                                            cx.emit(AnalyticsEvent::SeekPreview {
+                                                                                item_id,
+                                                                                time_secs: start_t,
+                                                                            });
+                                                                        })),
+                                                                    )
+                                                                    .when_some(end_t, |r, et| {
+                                                                        r.child(
+                                                                            Button::new(SharedString::from(format!(
+                                                                                "an-ev-end-{idx}"
+                                                                            )))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .label("End →")
+                                                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                                                cx.emit(AnalyticsEvent::SeekPreview {
+                                                                                    item_id,
+                                                                                    time_secs: et,
+                                                                                });
+                                                                            })),
+                                                                        )
+                                                                    }),
                                                             )
                                                         })
                                                 },
@@ -3665,7 +3823,28 @@ impl Render for AnalyticsView {
 
 /// Downsamples windowed audio peak samples into `(height_fraction_0_to_1, is_clipped, is_hot)` bars
 /// on a `-60 dBFS .. 0 dBFS` meter scale, preserving the loudest peak per bucket.
+#[cfg(test)]
 fn downsample_audio_peak_bars(report: &AudioPeakReport, max_bars: usize) -> Vec<(f32, bool, bool)> {
+    downsample_audio_peak_bars_timed(report, max_bars)
+        .into_iter()
+        .map(|(_, frac, clipped, hot)| (frac, clipped, hot))
+        .collect()
+}
+
+/// Downsamples stereo phase samples into `<= max_bars` values in `-1.0..=1.0`, preserving local minima
+/// so out-of-phase dips remain clearly visible.
+#[cfg(test)]
+fn downsample_phase_bars(samples: &[(f64, f64)], max_bars: usize) -> Vec<f64> {
+    downsample_phase_bars_timed(samples, max_bars)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect()
+}
+
+fn downsample_audio_peak_bars_timed(
+    report: &AudioPeakReport,
+    max_bars: usize,
+) -> Vec<(f64, f32, bool, bool)> {
     if report.samples.is_empty() || max_bars == 0 {
         return Vec::new();
     }
@@ -3677,21 +3856,23 @@ fn downsample_audio_peak_bars(report: &AudioPeakReport, max_bars: usize) -> Vec<
             let end = (((i + 1) as f64 * step).ceil() as usize)
                 .max(start + 1)
                 .min(report.samples.len());
-            let max_peak = report.samples[start..end]
-                .iter()
-                .map(|s| s.peak_dbfs)
-                .fold(-96.0_f64, f64::max);
+            let mut max_peak = -96.0_f64;
+            let mut peak_t = report.samples[start].time_secs;
+            for s in &report.samples[start..end] {
+                if s.peak_dbfs >= max_peak {
+                    max_peak = s.peak_dbfs;
+                    peak_t = s.time_secs;
+                }
+            }
             let frac = (((max_peak + 60.0) / 60.0).clamp(0.05, 1.0)) as f32;
             let clipped = max_peak >= report.clip_threshold_dbfs;
             let hot = !clipped && max_peak >= -6.0;
-            (frac, clipped, hot)
+            (peak_t, frac, clipped, hot)
         })
         .collect()
 }
 
-/// Downsamples stereo phase samples into `<= max_bars` values in `-1.0..=1.0`, preserving local minima
-/// so out-of-phase dips remain clearly visible.
-fn downsample_phase_bars(samples: &[(f64, f64)], max_bars: usize) -> Vec<f64> {
+fn downsample_phase_bars_timed(samples: &[(f64, f64)], max_bars: usize) -> Vec<(f64, f64)> {
     if samples.is_empty() || max_bars == 0 {
         return Vec::new();
     }
@@ -3703,11 +3884,15 @@ fn downsample_phase_bars(samples: &[(f64, f64)], max_bars: usize) -> Vec<f64> {
             let end = (((i + 1) as f64 * step).ceil() as usize)
                 .max(start + 1)
                 .min(samples.len());
-            samples[start..end]
-                .iter()
-                .map(|&(_, p)| p)
-                .fold(1.0_f64, f64::min)
-                .clamp(-1.0, 1.0)
+            let mut min_p = 1.0_f64;
+            let mut min_t = samples[start].0;
+            for &(t, p) in &samples[start..end] {
+                if p <= min_p {
+                    min_p = p;
+                    min_t = t;
+                }
+            }
+            (min_t, min_p.clamp(-1.0, 1.0))
         })
         .collect()
 }

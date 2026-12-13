@@ -289,6 +289,7 @@ pub fn run_tool_diagnostics(binaries: &MediaBinaries) -> Vec<ToolDiagnostic> {
         ("raw2bmx", "BMX raw2bmx", binaries.raw2bmx.as_deref(), Some("--version")),
         ("yt-dlp", "yt-dlp", binaries.yt_dlp.as_deref(), Some("--version")),
         ("yt-dlp-rs", "yt-dlp-rs", binaries.yt_dlp_rs.as_deref(), Some("--version")),
+        ("deno", "Deno JS Runtime", binaries.deno.as_deref(), Some("--version")),
         ("whisper", "Whisper CLI", binaries.whisper.as_deref(), Some("--help")),
         ("rclone", "rclone", binaries.rclone.as_deref(), Some("--version")),
         ("tesseract", "Tesseract OCR", binaries.tesseract.as_deref(), Some("--version")),
@@ -758,7 +759,7 @@ mod tests {
     fn diagnoses_live_binaries_and_formats_report() {
         let bins = MediaBinaries::discover();
         let tools = run_tool_diagnostics(&bins);
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         let models = run_model_diagnostics(&AppSettings::default(), &bins);
         assert_eq!(models.len(), 3);
         let report = format_diagnostics_report(&tools, &models);

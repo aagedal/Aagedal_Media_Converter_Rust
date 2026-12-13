@@ -1892,6 +1892,7 @@ fn dispatch_tool(
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    source_metadata: meta.as_ref(),
                 },
                 dims,
                 duration,
@@ -2240,6 +2241,8 @@ fn dispatch_tool(
                     .get("live_from_start")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                deno_path: binaries.deno.clone(),
+                growing_file_recording: settings.ytdlp_growing_file_recording,
                 ..Default::default()
             };
             let (saved, engine) = run_download_routed_with_policy(
@@ -3248,6 +3251,7 @@ fn dispatch_tool(
                         .and_then(|v| v.frame_rate.as_ref())
                         .map(|f| f.as_f64()),
                     source_subtitle_codecs,
+                    source_metadata: meta.as_ref(),
                     ..Default::default()
                 },
                 dims,
@@ -3674,6 +3678,7 @@ fn dispatch_tool(
                                     .and_then(|v| v.frame_rate.as_ref())
                                     .map(|f| f.as_f64()),
                                 stream_copy_end_cut,
+                                source_metadata: meta.as_ref(),
                                 ..Default::default()
                             },
                             dims,

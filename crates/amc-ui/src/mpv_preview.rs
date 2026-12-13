@@ -9,10 +9,10 @@ use amc_core::{
 use amc_media::{
     MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track_with_channels,
     extract_audio_spectrum_track, extract_filmstrip_png, extract_playback_lufs_timeline,
-    extract_waveform_png, probe_keyframes,
+    extract_waveform_png_with_scale, probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::{Frame, RgbaImage};
@@ -404,6 +404,11 @@ pub enum MpvPreviewEvent {
         item_id: QueueItemId,
         fps: f64,
     },
+    WaveformLogScaleChanged(bool),
+    ExportGainChanged {
+        item_id: QueueItemId,
+        gain_db: f64,
+    },
 }
 
 /// Renders a compact broadcast stereo L/R dBFS VU meter with peak-hold ticks.
@@ -588,6 +593,11 @@ pub struct MpvPreviewView {
     crop_drag: Option<(CropDragMode, Point<Pixels>, CropRect)>,
     crop_alt_active: bool,
     compact_timeline: bool,
+    waveform_log_scale: bool,
+    apply_gain_to_export: bool,
+    export_gain_db: f64,
+    loudness_active: bool,
+    last_ffmpeg_path: Option<PathBuf>,
     has_alpha: bool,
     is_stream_copy: bool,
     capturing_screenshot: bool,
@@ -652,6 +662,11 @@ impl MpvPreviewView {
             crop_drag: None,
             crop_alt_active: false,
             compact_timeline: false,
+            waveform_log_scale: false,
+            apply_gain_to_export: false,
+            export_gain_db: 0.0,
+            loudness_active: false,
+            last_ffmpeg_path: None,
             has_alpha: false,
             is_stream_copy: false,
             capturing_screenshot: false,
@@ -711,6 +726,73 @@ impl MpvPreviewView {
         self.capturing_screenshot = false;
         self.last_screenshot_path = Some(path);
         cx.notify();
+    }
+
+    pub fn set_waveform_log_scale(&mut self, log_scale: bool, cx: &mut Context<Self>) {
+        if self.waveform_log_scale == log_scale {
+            return;
+        }
+        self.waveform_log_scale = log_scale;
+        self.reextract_waveform(cx);
+        cx.notify();
+    }
+
+    pub fn set_export_gain_state(
+        &mut self,
+        gain_db: f64,
+        loudness_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_gain_db = gain_db.clamp(-24.0, 12.0);
+        self.apply_gain_to_export = !loudness_active && self.export_gain_db.abs() > 0.05;
+        self.loudness_active = loudness_active;
+        self.sync_mpv_export_gain();
+        cx.notify();
+    }
+
+    fn sync_mpv_export_gain(&self) {
+        let effective_vol = if self.apply_gain_to_export && !self.loudness_active {
+            // Map dB gain onto mpv 0..150% volume scale relative to current base volume
+            let lin = 10.0_f64.powf(self.export_gain_db / 20.0);
+            (self.volume_pct * lin).clamp(0.0, 150.0)
+        } else {
+            self.volume_pct
+        };
+        if let Some(player) = &self.player
+            && let Ok(p) = player.lock()
+        {
+            let _ = p.set_volume(effective_vol);
+        }
+    }
+
+    fn reextract_waveform(&mut self, cx: &mut Context<Self>) {
+        let (Some(ff_wave), Some(clip_wave), Some(item_id)) = (
+            self.last_ffmpeg_path.clone(),
+            self.loaded_file.clone(),
+            self.active_item_id,
+        ) else {
+            return;
+        };
+        let log_scale = self.waveform_log_scale;
+        cx.spawn(async move |this, cx| {
+            let wave = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_waveform_png_with_scale(&ff_wave, &clip_wave, 760, 48, log_scale, 1.0)
+                        .ok()
+                        .and_then(|png| png_bytes_to_render_image(&png))
+                })
+                .await;
+            if let Some(img) = wave {
+                let _ = this.update(cx, |view, cx| {
+                    if view.active_item_id == Some(item_id) {
+                        view.waveform = Some(img);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_capturing_screenshot(&mut self, capturing: bool, cx: &mut Context<Self>) {
@@ -843,11 +925,20 @@ impl MpvPreviewView {
 
             let clip_wave = path.to_path_buf();
             let ff_wave = ffmpeg.clone();
+            self.last_ffmpeg_path = Some(ffmpeg.clone());
+            let wave_log_scale = self.waveform_log_scale;
             cx.spawn(async move |this, cx| {
                 let wave = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_waveform_png(&ff_wave, &clip_wave, 760, 48)
+                        extract_waveform_png_with_scale(
+                            &ff_wave,
+                            &clip_wave,
+                            760,
+                            48,
+                            wave_log_scale,
+                            1.0,
+                        )
                             .ok()
                             .and_then(|png| png_bytes_to_render_image(&png))
                     })
@@ -2731,6 +2822,52 @@ impl Render for MpvPreviewView {
                                         .opacity(alpha)
                                         .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
                                 )
+                                // Horizontal Export Volume Gain overlay line (Swift VolumeLineLayer parity)
+                                .when(self.apply_gain_to_export && !self.loudness_active, |w| {
+                                    // Map -24..+12 dB to top fraction 0.90..0.10 (0 dB ~ 0.37)
+                                    let norm = ((self.export_gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
+                                    let top_frac = (0.90 - norm * 0.80) as f32;
+                                    let clipping = self.export_gain_db > 0.05;
+                                    w.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .top(relative(top_frac))
+                                            .h(px(2.0))
+                                            .bg(if clipping {
+                                                rgba(0xfbbf24ee)
+                                            } else {
+                                                rgba(0x38bdf8ee)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right_2()
+                                            .top(relative((top_frac - 0.14).max(0.02)))
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(if clipping {
+                                                rgba(0xf59e0bdd)
+                                            } else {
+                                                rgba(0x0284c7dd)
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if clipping {
+                                                rgb(0x111216)
+                                            } else {
+                                                rgb(0xffffff)
+                                            })
+                                            .child(if clipping {
+                                                format!("{:+.1} dB ⚠", self.export_gain_db)
+                                            } else {
+                                                format!("{:+.1} dB", self.export_gain_db)
+                                            }),
+                                    )
+                                })
                             })
                         },
                     )
@@ -3302,6 +3439,98 @@ impl Render for MpvPreviewView {
                                             })),
                                     )
                                 })
+                            })
+                            // Waveform Log dB scale toggle (Swift PreviewTrimControls parity)
+                            .child({
+                                let b = Button::new("mpv-wave-log-scale")
+                                    .xsmall()
+                                    .label(if self.waveform_log_scale { "Log dB" } else { "Lin" })
+                                    .tooltip("Toggle logarithmic dB vs linear waveform vertical scale");
+                                let b = if self.waveform_log_scale {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.waveform_log_scale;
+                                    this.waveform_log_scale = next;
+                                    this.reextract_waveform(cx);
+                                    cx.emit(MpvPreviewEvent::WaveformLogScaleChanged(next));
+                                    cx.notify();
+                                }))
+                            })
+                            // Apply Export Audio Gain toggle & +/-1 dB controls (Swift PreviewTrimControls parity)
+                            .child({
+                                let gain_on = self.apply_gain_to_export && !self.loudness_active;
+                                let b = Button::new("mpv-export-gain-toggle")
+                                    .xsmall()
+                                    .disabled(self.loudness_active)
+                                    .label(if gain_on {
+                                        format!("Gain {:+.1}dB", self.export_gain_db)
+                                    } else {
+                                        "Gain".to_string()
+                                    })
+                                    .tooltip(if self.loudness_active {
+                                        "Disabled while Loudness Normalization is active"
+                                    } else {
+                                        "Apply audio gain line to export & live preview"
+                                    });
+                                let b = if gain_on { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.loudness_active {
+                                        return;
+                                    }
+                                    this.apply_gain_to_export = !this.apply_gain_to_export;
+                                    let emitted = if this.apply_gain_to_export {
+                                        this.export_gain_db
+                                    } else {
+                                        0.0
+                                    };
+                                    this.sync_mpv_export_gain();
+                                    if let Some(id) = this.active_item_id {
+                                        cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                            item_id: id,
+                                            gain_db: emitted,
+                                        });
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                            .when(self.apply_gain_to_export && !self.loudness_active, |el| {
+                                el.child(
+                                    Button::new("mpv-gain-dec")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("−1dB")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_gain_db = (this.export_gain_db - 1.0).clamp(-24.0, 12.0);
+                                            this.sync_mpv_export_gain();
+                                            if let Some(id) = this.active_item_id {
+                                                cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                                    item_id: id,
+                                                    gain_db: this.export_gain_db,
+                                                });
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mpv-gain-inc")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("+1dB")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_gain_db = (this.export_gain_db + 1.0).clamp(-24.0, 12.0);
+                                            this.sync_mpv_export_gain();
+                                            if let Some(id) = this.active_item_id {
+                                                cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                                    item_id: id,
+                                                    gain_db: this.export_gain_db,
+                                                });
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
                             }),
                     )
                     .child({
@@ -3436,8 +3665,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("X−")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(-16, 0, 0, 0, cx);
+                                        .tooltip("Nudge X −16px (Shift+Click: −2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(-step, 0, 0, 0, cx);
                                         })),
                                 )
                                 .child(
@@ -3445,8 +3676,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("X+")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(16, 0, 0, 0, cx);
+                                        .tooltip("Nudge X +16px (Shift+Click: +2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(step, 0, 0, 0, cx);
                                         })),
                                 )
                                 .child(
@@ -3454,8 +3687,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("Y−")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(0, -16, 0, 0, cx);
+                                        .tooltip("Nudge Y −16px (Shift+Click: −2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(0, -step, 0, 0, cx);
                                         })),
                                 )
                                 .child(
@@ -3463,8 +3698,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("Y+")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(0, 16, 0, 0, cx);
+                                        .tooltip("Nudge Y +16px (Shift+Click: +2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(0, step, 0, 0, cx);
                                         })),
                                 )
                                 .child(
@@ -3472,8 +3709,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("W−")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(0, 0, -16, 0, cx);
+                                        .tooltip("Shrink width −16px (Shift+Click: −2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(0, 0, -step, 0, cx);
                                         })),
                                 )
                                 .child(
@@ -3481,8 +3720,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("W+")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(0, 0, 16, 0, cx);
+                                        .tooltip("Expand width +16px (Shift+Click: +2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(0, 0, step, 0, cx);
                                         })),
                                 )
                                 .child(
@@ -3490,8 +3731,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("H−")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(0, 0, 0, -16, cx);
+                                        .tooltip("Shrink height −16px (Shift+Click: −2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(0, 0, 0, -step, cx);
                                         })),
                                 )
                                 .child(
@@ -3499,8 +3742,10 @@ impl Render for MpvPreviewView {
                                         .ghost()
                                         .xsmall()
                                         .label("H+")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.adjust_crop_pixels(0, 0, 0, 16, cx);
+                                        .tooltip("Expand height +16px (Shift+Click: +2px)")
+                                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                            let step = if ev.modifiers().shift { 2 } else { 16 };
+                                            this.adjust_crop_pixels(0, 0, 0, step, cx);
                                         })),
                                 )
                             },
