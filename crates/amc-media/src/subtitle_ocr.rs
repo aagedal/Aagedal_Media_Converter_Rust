@@ -47,6 +47,42 @@ pub struct SubtitleOcrResult {
     pub format: BitmapSubtitleFormat,
 }
 
+/// Maps an ISO 639-1 / ISO 639-2 / BCP-47 subtitle stream language tag to a Tesseract traineddata code.
+pub fn map_stream_language_to_tesseract(raw: &str) -> Option<&'static str> {
+    let base = raw
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "en" | "eng" => Some("eng"),
+        "no" | "nb" | "nn" | "nor" | "nob" | "nno" => Some("nor"),
+        "sv" | "swe" => Some("swe"),
+        "da" | "dan" => Some("dan"),
+        "de" | "deu" | "ger" => Some("deu"),
+        "fr" | "fra" | "fre" => Some("fra"),
+        "es" | "spa" => Some("spa"),
+        "it" | "ita" => Some("ita"),
+        "pt" | "por" => Some("por"),
+        "nl" | "nld" | "dut" => Some("nld"),
+        "pl" | "pol" => Some("pol"),
+        "fi" | "fin" => Some("fin"),
+        "ru" | "rus" => Some("rus"),
+        "ja" | "jpn" => Some("jpn"),
+        "ko" | "kor" => Some("kor"),
+        "zh" | "zho" | "chi" => Some("chi_sim"),
+        "ar" | "ara" => Some("ara"),
+        "tr" | "tur" => Some("tur"),
+        "cs" | "ces" | "cze" => Some("ces"),
+        "hu" | "hun" => Some("hun"),
+        "el" | "ell" | "gre" => Some("ell"),
+        "uk" | "ukr" => Some("ukr"),
+        "is" | "isl" | "ice" => Some("isl"),
+        _ => None,
+    }
+}
+
 /// Lists embedded PGS / VOBSUB bitmap subtitle tracks in a container via `ffprobe`.
 pub fn list_bitmap_subtitle_tracks(
     ffprobe_path: &Path,
@@ -121,9 +157,9 @@ where
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let (format, mut frames) = if ext == "sup" {
+    let (format, mut frames, detected_stream_lang) = if ext == "sup" {
         let bytes = fs::read(input)?;
-        (BitmapSubtitleFormat::Pgs, parse_pgs_sup(&bytes)?)
+        (BitmapSubtitleFormat::Pgs, parse_pgs_sup(&bytes)?, None)
     } else if ext == "idx" {
         let idx_text = fs::read_to_string(input)?;
         let sub_path = input.with_extension("sub");
@@ -136,6 +172,7 @@ where
         (
             BitmapSubtitleFormat::VobSub,
             parse_vobsub_idx_sub(&idx_text, &sub_bytes)?,
+            None,
         )
     } else {
         let ffmpeg = ffmpeg_path.ok_or_else(|| {
@@ -196,7 +233,11 @@ where
                     ));
                 }
                 let bytes = fs::read(&sup_out)?;
-                (BitmapSubtitleFormat::Pgs, parse_pgs_sup(&bytes)?)
+                (
+                    BitmapSubtitleFormat::Pgs,
+                    parse_pgs_sup(&bytes)?,
+                    chosen.language.clone(),
+                )
             }
             BitmapSubtitleFormat::VobSub => {
                 // Use mkvextract if available and source is Matroska, otherwise report clear guidance.
@@ -216,6 +257,7 @@ where
                         (
                             BitmapSubtitleFormat::VobSub,
                             parse_vobsub_idx_sub(&idx_text, &sub_bytes)?,
+                            chosen.language.clone(),
                         )
                     } else {
                         return Err(SubtitleOcrError::ExtractFailed(
@@ -245,7 +287,18 @@ where
     }
 
     let total = frames.len();
-    let lang = if config.language.trim().is_empty() {
+    // Auto-override OCR language from embedded subtitle stream metadata when installed in Tesseract
+    // (mirrors Swift `TesseractSettingsView` stream-language auto-detection).
+    let auto_lang = detected_stream_lang
+        .as_deref()
+        .and_then(map_stream_language_to_tesseract)
+        .filter(|code| {
+            let installed = list_tesseract_languages(tesseract_path);
+            installed.is_empty() || installed.iter().any(|l| l == code)
+        });
+    let lang = if let Some(detected) = auto_lang {
+        detected
+    } else if config.language.trim().is_empty() {
         "eng"
     } else {
         config.language.trim()
@@ -428,6 +481,32 @@ pub fn find_tesseract_tessdata_dir(tesseract_path: Option<&Path>) -> Option<Path
     None
 }
 
+/// Returns the user-writable tessdata directory fallback (`~/.local/share/AagedalMediaConverter/tessdata`
+/// or similar platform data dir), creating it on demand when revealed.
+pub fn user_tesseract_tessdata_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        .map(|d| d.data_local_dir().join("tessdata"))
+}
+
+/// Returns the first version line reported by `tesseract --version`.
+pub fn tesseract_version_string(tesseract_path: &Path) -> Option<String> {
+    let out = Command::new(tesseract_path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
 /// Lists installed Tesseract language packs (`tesseract --list-langs`).
 pub fn list_tesseract_languages(tesseract_path: &Path) -> Vec<String> {
     let Ok(out) = Command::new(tesseract_path)
@@ -469,5 +548,15 @@ mod tests {
         };
         let png = encode_frame_for_ocr_png(&frame).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn maps_iso_subtitle_languages_to_tesseract_codes() {
+        assert_eq!(map_stream_language_to_tesseract("en-US"), Some("eng"));
+        assert_eq!(map_stream_language_to_tesseract("nob"), Some("nor"));
+        assert_eq!(map_stream_language_to_tesseract("ger"), Some("deu"));
+        assert_eq!(map_stream_language_to_tesseract("fre"), Some("fra"));
+        assert_eq!(map_stream_language_to_tesseract("zh-Hans"), Some("chi_sim"));
+        assert_eq!(map_stream_language_to_tesseract("und"), None);
     }
 }

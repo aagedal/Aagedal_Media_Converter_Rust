@@ -285,6 +285,45 @@ pub struct PresetStatsRow {
     pub output_bytes: u64,
 }
 
+/// Preserved monthly aggregate folded from entries pruned by retention policy
+/// (ported from Swift `EncodeStatistics.MonthlyRollup`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MonthlyRollup {
+    /// Calendar month key (`YYYY-MM`).
+    pub month: String,
+    pub succeeded_jobs: usize,
+    pub failed_jobs: usize,
+    pub cancelled_jobs: usize,
+    pub interrupted_jobs: usize,
+    pub total_input_bytes: u64,
+    pub total_output_bytes: u64,
+    pub total_media_duration_secs: f64,
+    pub total_encode_duration_secs: f64,
+}
+
+impl MonthlyRollup {
+    pub fn total_jobs(&self) -> usize {
+        self.succeeded_jobs + self.failed_jobs + self.cancelled_jobs + self.interrupted_jobs
+    }
+
+    pub fn fold_entry(&mut self, entry: &EncodeHistoryEntry) {
+        match entry.outcome {
+            EncodeOutcome::Succeeded => {
+                self.succeeded_jobs += 1;
+                self.total_input_bytes = self.total_input_bytes.saturating_add(entry.input_size_bytes);
+                self.total_output_bytes = self.total_output_bytes.saturating_add(entry.output_size_bytes);
+                if let Some(d) = entry.media_duration_secs {
+                    self.total_media_duration_secs += d.max(0.0);
+                }
+                self.total_encode_duration_secs += entry.encode_duration_secs.max(0.0);
+            }
+            EncodeOutcome::Failed => self.failed_jobs += 1,
+            EncodeOutcome::Cancelled => self.cancelled_jobs += 1,
+            EncodeOutcome::Interrupted => self.interrupted_jobs += 1,
+        }
+    }
+}
+
 /// Aggregate statistics derived from encode history (ported from Swift `EncodeStatistics.swift`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EncodeStatistics {
@@ -293,6 +332,8 @@ pub struct EncodeStatistics {
     pub failed_jobs: usize,
     pub cancelled_jobs: usize,
     pub interrupted_jobs: usize,
+    #[serde(default)]
+    pub unexpected_exits: usize,
     pub total_input_bytes: u64,
     pub total_output_bytes: u64,
     pub total_media_duration_secs: f64,
@@ -348,6 +389,35 @@ impl EncodeStatistics {
         let mut device_map: BTreeMap<String, (usize, u64)> = BTreeMap::new();
         let mut timeline_map: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
         let bucket_monthly = matches!(period, StatisticsPeriod::Year1 | StatisticsPeriod::AllTime);
+        // Zero-fill calendar day/month buckets for bounded periods so idle days aren't skipped
+        match period {
+            StatisticsPeriod::Days7 => {
+                for offset in (0..7u64).rev() {
+                    let day_key = format_utc_timestamp(now_utc.saturating_sub(offset * 86_400));
+                    if let Some(k) = day_key.get(..10) {
+                        timeline_map.entry(k.to_string()).or_insert((0, 0, 0));
+                    }
+                }
+            }
+            StatisticsPeriod::Days30 => {
+                for offset in (0..30u64).rev() {
+                    let day_key = format_utc_timestamp(now_utc.saturating_sub(offset * 86_400));
+                    if let Some(k) = day_key.get(..10) {
+                        timeline_map.entry(k.to_string()).or_insert((0, 0, 0));
+                    }
+                }
+            }
+            StatisticsPeriod::Year1 => {
+                for offset in (0..12u64).rev() {
+                    let month_ts = now_utc.saturating_sub(offset * 30 * 86_400);
+                    let month_key = format_utc_timestamp(month_ts);
+                    if let Some(k) = month_key.get(..7) {
+                        timeline_map.entry(k.to_string()).or_insert((0, 0, 0));
+                    }
+                }
+            }
+            StatisticsPeriod::Days90 | StatisticsPeriod::AllTime => {}
+        }
 
         for entry in filtered {
             let ts_str = format_utc_timestamp(entry.timestamp_utc);
@@ -463,9 +533,9 @@ impl EncodeStatistics {
                 other,
             })
             .collect();
-        // Cap displayed timeline buckets to the most recent 24 buckets
-        if stats.timeline.len() > 24 {
-            let start = stats.timeline.len() - 24;
+        // Cap displayed timeline buckets to the most recent 30 buckets
+        if stats.timeline.len() > 30 {
+            let start = stats.timeline.len() - 30;
             stats.timeline = stats.timeline[start..].to_vec();
         }
         stats
@@ -494,6 +564,22 @@ impl EncodeStatistics {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EncodeHistoryStore {
     pub entries: Vec<EncodeHistoryEntry>,
+    /// Preserved monthly totals folded from pruned entries (never lost on retention pruning).
+    #[serde(default)]
+    pub monthly_rollups: Vec<MonthlyRollup>,
+    /// Active encodes persisted on start so unexpected crashes are recovered as `Interrupted`.
+    #[serde(default)]
+    pub in_progress_entries: Vec<EncodeHistoryEntry>,
+    /// Whether the previous application session exited cleanly (`true` on clean shutdown).
+    #[serde(default = "default_true_flag")]
+    pub last_session_ended_cleanly: bool,
+    /// Number of unexpected/unclean app exits observed across sessions.
+    #[serde(default)]
+    pub unexpected_exits: usize,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 impl EncodeHistoryStore {
@@ -544,17 +630,103 @@ impl EncodeHistoryStore {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.monthly_rollups.clear();
+        self.in_progress_entries.clear();
+        self.unexpected_exits = 0;
     }
 
-    /// Removes entries older than `retention_days` (0 = keep forever). Returns number removed.
+    /// Persists a newly started encode so that if the process crashes or is killed mid-encode,
+    /// the next startup recovers it as `EncodeOutcome::Interrupted`.
+    pub fn begin_encode(&mut self, entry: EncodeHistoryEntry) -> Uuid {
+        let id = entry.id;
+        self.in_progress_entries.retain(|e| e.id != id);
+        self.in_progress_entries.push(entry);
+        id
+    }
+
+    /// Completes a previously started encode, moving it from `in_progress_entries` into `entries`.
+    pub fn complete_encode(&mut self, pending_id: Uuid, final_entry: EncodeHistoryEntry) {
+        self.in_progress_entries.retain(|e| e.id != pending_id);
+        self.record(final_entry);
+    }
+
+    /// Recovers any encodes left in `in_progress_entries` from a crashed previous session,
+    /// marking them `EncodeOutcome::Interrupted`, and marks the new session as active (`ended_cleanly = false`).
+    /// Returns the number of recovered interrupted encodes.
+    pub fn recover_interrupted_on_startup(&mut self) -> usize {
+        let pending = std::mem::take(&mut self.in_progress_entries);
+        let recovered = pending.len();
+        if !self.last_session_ended_cleanly || recovered > 0 {
+            self.unexpected_exits = self.unexpected_exits.saturating_add(1);
+        }
+        for mut e in pending {
+            e.outcome = EncodeOutcome::Interrupted;
+            if e.error_message.is_none() {
+                e.error_message = Some("Interrupted by unexpected app termination".to_string());
+            }
+            self.record(e);
+        }
+        self.last_session_ended_cleanly = false;
+        recovered
+    }
+
+    /// Marks the current session as cleanly exited (called during graceful shutdown).
+    pub fn mark_clean_exit(&mut self) {
+        self.last_session_ended_cleanly = true;
+    }
+
+    /// Persists a relinked source path across matching history entries. Returns how many entries updated.
+    pub fn relink_source_path(&mut self, old_path: &Path, new_path: &Path) -> usize {
+        let mut updated = 0usize;
+        for entry in &mut self.entries {
+            if entry.source_path == old_path {
+                entry.source_path = new_path.to_path_buf();
+                updated += 1;
+            }
+            for sp in &mut entry.source_paths {
+                if sp == old_path {
+                    *sp = new_path.to_path_buf();
+                }
+            }
+        }
+        updated
+    }
+
+    /// Removes entries older than `retention_days` (0 = keep forever), folding pruned entries into
+    /// `monthly_rollups` so lifetime totals remain intact. Returns number of pruned entries.
     pub fn prune_by_retention_days(&mut self, retention_days: u32, now_utc: u64) -> usize {
         if retention_days == 0 {
             return 0;
         }
         let cutoff = now_utc.saturating_sub(retention_days as u64 * 86_400);
-        let before = self.entries.len();
-        self.entries.retain(|e| e.timestamp_utc >= cutoff);
-        before - self.entries.len()
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let mut pruned_count = 0usize;
+        let mut rollup_map: BTreeMap<String, MonthlyRollup> = self
+            .monthly_rollups
+            .drain(..)
+            .map(|r| (r.month.clone(), r))
+            .collect();
+        for entry in self.entries.drain(..) {
+            if entry.timestamp_utc >= cutoff {
+                kept.push(entry);
+            } else {
+                let month = format_utc_timestamp(entry.timestamp_utc)
+                    .get(..7)
+                    .unwrap_or("Unknown")
+                    .to_string();
+                let rollup = rollup_map
+                    .entry(month.clone())
+                    .or_insert_with(|| MonthlyRollup {
+                        month,
+                        ..Default::default()
+                    });
+                rollup.fold_entry(&entry);
+                pruned_count += 1;
+            }
+        }
+        self.entries = kept;
+        self.monthly_rollups = rollup_map.into_values().collect();
+        pruned_count
     }
 
     /// Returns distinct machine/device labels present in this store.
@@ -572,7 +744,7 @@ impl EncodeHistoryStore {
     }
 
     pub fn statistics(&self) -> EncodeStatistics {
-        EncodeStatistics::from_entries(&self.entries)
+        self.statistics_filtered(StatisticsPeriod::AllTime, None)
     }
 
     pub fn statistics_filtered(
@@ -580,7 +752,28 @@ impl EncodeHistoryStore {
         period: StatisticsPeriod,
         device_filter: Option<&str>,
     ) -> EncodeStatistics {
-        EncodeStatistics::from_entries_filtered(&self.entries, period, device_filter, now_utc_secs())
+        let mut stats = EncodeStatistics::from_entries_filtered(
+            &self.entries,
+            period,
+            device_filter,
+            now_utc_secs(),
+        );
+        stats.unexpected_exits = self.unexpected_exits;
+        // Fold preserved monthly rollups into All-Time unfiltered lifetime totals
+        if period == StatisticsPeriod::AllTime && device_filter.is_none() {
+            for r in &self.monthly_rollups {
+                stats.total_jobs += r.total_jobs();
+                stats.succeeded_jobs += r.succeeded_jobs;
+                stats.failed_jobs += r.failed_jobs;
+                stats.cancelled_jobs += r.cancelled_jobs;
+                stats.interrupted_jobs += r.interrupted_jobs;
+                stats.total_input_bytes = stats.total_input_bytes.saturating_add(r.total_input_bytes);
+                stats.total_output_bytes = stats.total_output_bytes.saturating_add(r.total_output_bytes);
+                stats.total_media_duration_secs += r.total_media_duration_secs;
+                stats.total_encode_duration_secs += r.total_encode_duration_secs;
+            }
+        }
+        stats
     }
 
     pub fn export_json(&self) -> String {
@@ -592,10 +785,33 @@ impl EncodeHistoryStore {
     }
 
     pub fn export_csv(&self) -> String {
+        self.export_csv_filtered(StatisticsPeriod::AllTime, None)
+    }
+
+    /// Exports per-encode CSV filtered by period & device with UTF-8 BOM for Excel compatibility.
+    pub fn export_csv_filtered(
+        &self,
+        period: StatisticsPeriod,
+        device_filter: Option<&str>,
+    ) -> String {
+        let cutoff = period.cutoff_utc(now_utc_secs());
         let mut out = String::from(
-            "timestamp_utc,outcome,preset,source_path,output_path,input_bytes,output_bytes,media_duration_s,encode_duration_s,speed_x,error\n",
+            "\u{FEFF}timestamp_utc,outcome,preset,source_path,output_path,input_bytes,output_bytes,media_duration_s,encode_duration_s,speed_x,error\n",
         );
-        for e in &self.entries {
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| cutoff.is_none_or(|c| e.timestamp_utc >= c))
+            .filter(|e| {
+                device_filter.is_none_or(|dev| {
+                    e.machine_name
+                        .as_deref()
+                        .or(e.device_id.as_deref())
+                        .unwrap_or("This Machine")
+                        == dev
+                })
+            })
+        {
             let output_str = e
                 .output_path
                 .as_ref()
@@ -629,8 +845,22 @@ impl EncodeHistoryStore {
     }
 
     pub fn export_markdown_report(&self) -> String {
-        let stats = self.statistics();
-        let mut md = String::from("# Aagedal Media Converter — Encode Statistics Report\n\n");
+        self.export_markdown_report_filtered(StatisticsPeriod::AllTime, None)
+    }
+
+    pub fn export_markdown_report_filtered(
+        &self,
+        period: StatisticsPeriod,
+        device_filter: Option<&str>,
+    ) -> String {
+        let stats = self.statistics_filtered(period, device_filter);
+        let mut md = format!(
+            "# Aagedal Media Converter — Encode Statistics Report ({}{})\n\n",
+            period.label(),
+            device_filter
+                .map(|d| format!(" · {d}"))
+                .unwrap_or_default()
+        );
         md.push_str(&format!(
             "- **Total Encodes**: {} ({} succeeded, {} failed, {} cancelled)\n",
             stats.total_jobs, stats.succeeded_jobs, stats.failed_jobs, stats.cancelled_jobs
@@ -690,8 +920,16 @@ impl EncodeHistoryStore {
     /// Exports long-format summary statistics CSV (`section,key,value,completed,failed,other`)
     /// matching Swift `EncodeStatisticsExport.summaryCSV`, with RFC 4180 + formula-injection safety.
     pub fn export_summary_csv(&self) -> String {
-        let stats = self.statistics();
-        let mut out = String::from("section,key,value,completed,failed,other\r\n");
+        self.export_summary_csv_filtered(StatisticsPeriod::AllTime, None)
+    }
+
+    pub fn export_summary_csv_filtered(
+        &self,
+        period: StatisticsPeriod,
+        device_filter: Option<&str>,
+    ) -> String {
+        let stats = self.statistics_filtered(period, device_filter);
+        let mut out = String::from("\u{FEFF}section,key,value,completed,failed,other\r\n");
         let mut add = |section: &str, key: &str, val: &str| {
             out.push_str(&format!(
                 "{},{},{},,,\r\n",
@@ -701,6 +939,10 @@ impl EncodeHistoryStore {
             ));
         };
         add("report", "generated_at", &format_utc_timestamp(now_utc_secs()));
+        add("report", "period", period.label());
+        if let Some(dev) = device_filter {
+            add("report", "device", dev);
+        }
         add("overview", "encodes", &stats.total_jobs.to_string());
         add("overview", "succeeded", &stats.succeeded_jobs.to_string());
         add("overview", "failed", &stats.failed_jobs.to_string());
@@ -749,7 +991,15 @@ impl EncodeHistoryStore {
     /// Generates a self-contained printable HTML/SVG encode statistics report (printable directly
     /// to PDF from any browser on Linux/macOS, porting Swift `EncodeStatisticsPDF.swift`).
     pub fn export_report_html(&self) -> String {
-        let stats = self.statistics();
+        self.export_report_html_filtered(StatisticsPeriod::AllTime, None)
+    }
+
+    pub fn export_report_html_filtered(
+        &self,
+        period: StatisticsPeriod,
+        device_filter: Option<&str>,
+    ) -> String {
+        let stats = self.statistics_filtered(period, device_filter);
         let generated = format_utc_timestamp(now_utc_secs());
         let saved = stats.net_bytes_saved();
         let saved_str = if saved >= 0 {
@@ -1625,6 +1875,53 @@ mod tests {
         let removed = store.prune_by_retention_days(30, now);
         assert_eq!(removed, 1);
         assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.monthly_rollups.len(), 1);
+        // Lifetime all-time stats retain pruned entry via monthly_rollups!
+        let stats_with_rollup = store.statistics_filtered(StatisticsPeriod::AllTime, None);
+        assert_eq!(stats_with_rollup.total_jobs, 2);
+        assert_eq!(stats_with_rollup.interrupted_jobs, 1);
+
+        // Crash recovery turns unfinished in_progress_entries into Interrupted & increments unexpected_exits
+        let pending_id = store.begin_encode(EncodeHistoryEntry {
+            id: Uuid::new_v4(),
+            timestamp_utc: now,
+            source_path: PathBuf::from("/media/crashed.mov"),
+            output_path: None,
+            preset_name: "H.265".into(),
+            outcome: EncodeOutcome::Interrupted,
+            input_size_bytes: 500,
+            output_size_bytes: 0,
+            media_duration_secs: None,
+            encode_duration_secs: 0.0,
+            error_message: None,
+            device_id: None,
+            machine_name: None,
+            source_paths: Vec::new(),
+            is_merge: false,
+            package_metadata: None,
+            source_url: None,
+            session_id: None,
+            source_facts: None,
+            recipe: None,
+        });
+        assert_eq!(store.in_progress_entries.len(), 1);
+        assert_eq!(pending_id, store.in_progress_entries[0].id);
+        let recovered = store.recover_interrupted_on_startup();
+        assert_eq!(recovered, 1);
+        assert_eq!(store.unexpected_exits, 1);
+        assert!(store.in_progress_entries.is_empty());
+
+        // Filtered CSV starts with UTF-8 BOM and respects period
+        let csv_7d = store.export_summary_csv_filtered(StatisticsPeriod::Days7, None);
+        assert!(csv_7d.starts_with('\u{FEFF}'));
+        assert!(csv_7d.contains(StatisticsPeriod::Days7.label()));
+
+        // Persisted relink updates source_path in entries
+        let relinked_cnt = store.relink_source_path(
+            Path::new("/media/crashed.mov"),
+            Path::new("/moved/crashed.mov"),
+        );
+        assert_eq!(relinked_cnt, 1);
 
         // Sibling relinking
         let dir = tempfile::tempdir().unwrap();

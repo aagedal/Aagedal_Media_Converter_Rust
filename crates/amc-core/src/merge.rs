@@ -639,13 +639,18 @@ pub struct TimelineLocation {
     pub clip_offset: f64,
 }
 
-/// A user-placed timeline marker with sequence timestamp and optional label.
+/// A user-placed timeline marker with sequence timestamp, optional source-relative anchor
+/// (`clip_id` + `source_time` so markers follow clips across reorder/trim/split), and label.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineMarker {
     pub id: Uuid,
     pub sequence_time: f64,
     pub label: String,
     pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_id: Option<QueueItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_time: Option<f64>,
 }
 
 impl TimelineMarker {
@@ -655,7 +660,48 @@ impl TimelineMarker {
             sequence_time: sequence_time.max(0.0),
             label: label.into(),
             color: "cyan".to_string(),
+            clip_id: None,
+            source_time: None,
         }
+    }
+
+    pub fn anchored(
+        clip_id: QueueItemId,
+        source_time: f64,
+        sequence_time: f64,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            sequence_time: sequence_time.max(0.0),
+            label: label.into(),
+            color: "cyan".to_string(),
+            clip_id: Some(clip_id),
+            source_time: Some(source_time.max(0.0)),
+        }
+    }
+
+    /// Recomputes `sequence_time` from `(clip_id, source_time)` when anchored so the marker
+    /// survives clip reordering and trimming. Returns `false` if the anchor was trimmed away.
+    pub fn resync_to_clips(&mut self, clips: &[MergeClip]) -> bool {
+        let (Some(cid), Some(src_t)) = (self.clip_id, self.source_time) else {
+            return true;
+        };
+        let mut cursor = 0.0_f64;
+        for clip in clips {
+            let eff = clip.effective_duration();
+            if clip.id == cid {
+                let trim_in = clip.trim.start.unwrap_or(0.0);
+                let trim_out = trim_in + eff;
+                if src_t + 0.02 >= trim_in && src_t - 0.02 <= trim_out {
+                    self.sequence_time = (cursor + (src_t - trim_in).clamp(0.0, eff)).max(0.0);
+                    return true;
+                }
+                return false;
+            }
+            cursor += eff;
+        }
+        false
     }
 }
 

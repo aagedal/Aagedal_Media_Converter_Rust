@@ -150,8 +150,11 @@ pub struct MergeView {
     clips: Vec<MergeClip>,
     editing_group_id: Option<EncodingGroupId>,
     selected_clip_id: Option<QueueItemId>,
+    selected_clip_ids: HashSet<QueueItemId>,
     history: TimelineEditHistory,
     markers: Vec<TimelineMarker>,
+    editing_marker_idx: Option<usize>,
+    marker_label_input: Entity<InputState>,
     range_in: Option<f64>,
     range_out: Option<f64>,
     track_visuals: TrackVisualStyle,
@@ -230,6 +233,22 @@ impl MergeView {
             st.set_value("merged_timeline", window, cx);
             st
         });
+        let marker_label_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Marker note / label…")
+        });
+        let marker_sub = cx.subscribe_in(&marker_label_input, window, |this, state, ev, _, cx| {
+            if matches!(ev, gpui_kit::component::input::InputEvent::PressEnter { .. })
+                && let Some(midx) = this.editing_marker_idx.take()
+            {
+                let text = state.read(cx).value().trim().to_string();
+                if let Some(m) = this.markers.get_mut(midx)
+                    && !text.is_empty()
+                {
+                    m.label = text;
+                }
+                cx.notify();
+            }
+        });
         let stem_sub = cx.subscribe_in(&output_stem_input, window, |_, _, ev, _, cx| {
             if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
                 cx.notify();
@@ -249,8 +268,11 @@ impl MergeView {
             clips: Vec::new(),
             editing_group_id: None,
             selected_clip_id: None,
+            selected_clip_ids: HashSet::new(),
             history: TimelineEditHistory::new(40),
             markers: Vec::new(),
+            editing_marker_idx: None,
+            marker_label_input,
             range_in: None,
             range_out: None,
             track_visuals: TrackVisualStyle::StripAndWave,
@@ -291,7 +313,7 @@ impl MergeView {
             notice: None,
             conformance_dialog_step: None,
             conformance_dialog_ref_idx: 0,
-            _subscriptions: vec![stem_sub],
+            _subscriptions: vec![stem_sub, marker_sub],
         };
 
         if view.player.is_some() {
@@ -1013,13 +1035,112 @@ impl MergeView {
         }
     }
 
+    fn resync_markers_to_clips(&mut self) {
+        let clips = &self.clips;
+        self.markers.retain_mut(|m| m.resync_to_clips(clips));
+    }
+
+    fn delete_selected_clips(&mut self, cx: &mut Context<Self>) {
+        if self.clips.is_empty() {
+            return;
+        }
+        let mut to_remove: HashSet<QueueItemId> = self.selected_clip_ids.clone();
+        if to_remove.is_empty()
+            && let Some(id) = self.selected_clip_id
+        {
+            to_remove.insert(id);
+        }
+        if to_remove.is_empty() {
+            return;
+        }
+        self.history.push_snapshot(&self.clips);
+        let removed_count = self.clips.iter().filter(|c| to_remove.contains(&c.id)).count();
+        self.clips.retain(|c| !to_remove.contains(&c.id));
+        self.selected_clip_ids.clear();
+        self.selected_clip_id = self.clips.first().map(|c| c.id);
+        self.resync_markers_to_clips();
+        self.notice = Some(format!("Removed {removed_count} clip(s) from timeline."));
+        if self.clips.is_empty() {
+            self.pause_playback(cx);
+            self.current_frame = None;
+            self.playhead = 0.0;
+            cx.notify();
+        } else {
+            let target = self
+                .playhead
+                .min(StitchingTimeline::total_duration(&self.clips));
+            self.seek_sequence(target, false, cx);
+        }
+    }
+
+    fn reset_all_trims(&mut self, cx: &mut Context<Self>) {
+        let targets: HashSet<QueueItemId> = if !self.selected_clip_ids.is_empty() {
+            self.selected_clip_ids.clone()
+        } else {
+            self.clips.iter().map(|c| c.id).collect()
+        };
+        let any_trimmed = self
+            .clips
+            .iter()
+            .any(|c| targets.contains(&c.id) && (c.trim.start.is_some() || c.trim.end.is_some()));
+        if !any_trimmed {
+            return;
+        }
+        self.history.push_snapshot(&self.clips);
+        for c in &mut self.clips {
+            if targets.contains(&c.id) {
+                c.trim = TrimPlan::default();
+            }
+        }
+        self.resync_markers_to_clips();
+        self.notice = Some(if !self.selected_clip_ids.is_empty() {
+            format!("Reset trims on {} selected clip(s).", self.selected_clip_ids.len())
+        } else {
+            "Reset trims on all timeline clips.".into()
+        });
+        cx.notify();
+    }
+
+    fn sort_clips(&mut self, mode: u8, cx: &mut Context<Self>) {
+        if self.clips.len() < 2 {
+            return;
+        }
+        self.history.push_snapshot(&self.clips);
+        match mode {
+            0 => self.clips.sort_by(|a, b| {
+                a.file_name()
+                    .to_ascii_lowercase()
+                    .cmp(&b.file_name().to_ascii_lowercase())
+            }),
+            1 => self.clips.sort_by(|a, b| {
+                b.file_name()
+                    .to_ascii_lowercase()
+                    .cmp(&a.file_name().to_ascii_lowercase())
+            }),
+            _ => self
+                .clips
+                .sort_by(|a, b| a.effective_duration().total_cmp(&b.effective_duration())),
+        }
+        self.resync_markers_to_clips();
+        self.notice = Some(match mode {
+            0 => "Sorted timeline clips A → Z.".into(),
+            1 => "Sorted timeline clips Z → A.".into(),
+            _ => "Sorted timeline clips by duration.".into(),
+        });
+        cx.notify();
+    }
+
     fn add_marker_at_playhead(&mut self, cx: &mut Context<Self>) {
         if self.clips.is_empty() {
             return;
         }
         let n = self.markers.len() + 1;
-        self.markers
-            .push(TimelineMarker::new(self.playhead, format!("Marker {n}")));
+        let marker = if let Some(loc) = StitchingTimeline::location_at(&self.clips, self.playhead) {
+            TimelineMarker::anchored(loc.clip_id, loc.source_time, self.playhead, format!("Marker {n}"))
+        } else {
+            TimelineMarker::new(self.playhead, format!("Marker {n}"))
+        };
+        self.markers.push(marker);
         self.notice = Some(format!(
             "Added Marker {n} at {}",
             format_timecode(self.playhead, self.sequence_fps())
@@ -1475,6 +1596,8 @@ impl MergeView {
                 let total = StitchingTimeline::total_duration(&self.clips);
                 if normalized_range(self.range_in, self.range_out, total).is_some() {
                     self.delete_selected_range(cx);
+                } else if !self.selected_clip_ids.is_empty() || self.selected_clip_id.is_some() {
+                    self.delete_selected_clips(cx);
                 } else {
                     return;
                 }
@@ -2113,6 +2236,48 @@ impl Render for MergeView {
                                                         this.reset_selected_trim(cx);
                                                     })),
                                             )
+                                            .when(self.clips.len() > 1, |row| {
+                                                row.child(
+                                                    Button::new("tl-reset-all-trims")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if self.selected_clip_ids.len() > 1 {
+                                                            format!("Reset Trims ({})", self.selected_clip_ids.len())
+                                                        } else {
+                                                            "Reset All Trims".into()
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.reset_all_trims(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("tl-sort-az")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Sort A→Z")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.sort_clips(0, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("tl-sort-za")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Z→A")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.sort_clips(1, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("tl-sort-dur")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Dur")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.sort_clips(2, cx);
+                                                        })),
+                                                )
+                                            })
                                             .child(
                                                 Button::new("tl-range-in")
                                                     .ghost()
@@ -2417,6 +2582,26 @@ impl Render for MergeView {
                                                             index: idx,
                                                             label: format!("#{} {}", idx + 1, clip.file_name()),
                                                         };
+                                                        let clip_id_click = clip.id;
+                                                        let is_multi_sel =
+                                                            self.selected_clip_ids.contains(&clip.id);
+                                                        let clip_fps =
+                                                            clip.fps.unwrap_or(seq_fps).max(1.0);
+                                                        let trim_in_frames = clip
+                                                            .trim
+                                                            .start
+                                                            .filter(|&s| s > 0.01)
+                                                            .map(|s| (s * clip_fps).round() as u64);
+                                                        let trim_out_frames = clip
+                                                            .trim
+                                                            .end
+                                                            .zip(clip.source_duration)
+                                                            .and_then(|(e, total_s)| {
+                                                                let rem = total_s - e;
+                                                                (rem > 0.01).then(|| {
+                                                                    (rem * clip_fps).round() as u64
+                                                                })
+                                                            });
                                                         div()
                                                             .id(SharedString::from(format!("tl-clip-{}", clip.id)))
                                                             .relative()
@@ -2426,7 +2611,7 @@ impl Render for MergeView {
                                                             .rounded(px(5.0))
                                                             .bg(rgba(color))
                                                             .border_2()
-                                                            .border_color(if is_sel {
+                                                            .border_color(if is_sel || is_multi_sel {
                                                                 rgb(0xffffff)
                                                             } else {
                                                                 rgb(0x111216)
@@ -2435,6 +2620,31 @@ impl Render for MergeView {
                                                             .flex()
                                                             .flex_col()
                                                             .justify_center()
+                                                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                                                if ev.modifiers().control || ev.modifiers().platform {
+                                                                    if !this.selected_clip_ids.remove(&clip_id_click) {
+                                                                        this.selected_clip_ids.insert(clip_id_click);
+                                                                    }
+                                                                    this.selected_clip_id = Some(clip_id_click);
+                                                                    cx.notify();
+                                                                } else if ev.modifiers().shift {
+                                                                    if let Some(anchor_id) = this.selected_clip_id
+                                                                        && let Some(a) = this.clips.iter().position(|c| c.id == anchor_id)
+                                                                        && let Some(b) = this.clips.iter().position(|c| c.id == clip_id_click)
+                                                                    {
+                                                                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                                                        for c in &this.clips[lo..=hi] {
+                                                                            this.selected_clip_ids.insert(c.id);
+                                                                        }
+                                                                    }
+                                                                    this.selected_clip_id = Some(clip_id_click);
+                                                                    cx.notify();
+                                                                } else {
+                                                                    this.selected_clip_ids.clear();
+                                                                    this.selected_clip_id = Some(clip_id_click);
+                                                                    cx.notify();
+                                                                }
+                                                            }))
                                                             .on_drag(drag_payload, |d, _, _, cx| {
                                                                 let label = d.label.clone();
                                                                 cx.new(|_| TimelineClipGhost { label })
@@ -2535,7 +2745,15 @@ impl Render for MergeView {
                                                                             .text_xs()
                                                                             .text_color(rgba(0xffffffcc))
                                                                             .truncate()
-                                                                            .child(format_duration(clip.effective_duration())),
+                                                                            .child({
+                                                                                let base = format_duration(clip.effective_duration());
+                                                                                match (trim_in_frames, trim_out_frames) {
+                                                                                    (Some(li), Some(ro)) => format!("-{li}f · {base} · -{ro}f"),
+                                                                                    (Some(li), None) => format!("-{li}f · {base}"),
+                                                                                    (None, Some(ro)) => format!("{base} · -{ro}f"),
+                                                                                    (None, None) => base,
+                                                                                }
+                                                                            }),
                                                                     ),
                                                             )
                                                     }))
@@ -2656,6 +2874,40 @@ impl Render for MergeView {
                                                                 div()
                                                                     .id(SharedString::from(
                                                                         format!(
+                                                                            "tl-marker-edit-{midx}"
+                                                                        ),
+                                                                    ))
+                                                                    .text_xs()
+                                                                    .text_color(theme_muted)
+                                                                    .hover(|s| {
+                                                                        s.text_color(rgb(0xfde68a))
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation()
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if let Some(m) = this.markers.get(midx) {
+                                                                                let cur = m.label.clone();
+                                                                                this.editing_marker_idx = Some(midx);
+                                                                                this.marker_label_input.update(cx, |inp, cx| {
+                                                                                    inp.set_value(cur, window, cx);
+                                                                                    inp.focus(window, cx);
+                                                                                });
+                                                                                cx.notify();
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                    .child("✎"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(
+                                                                        format!(
                                                                             "tl-marker-del-{midx}"
                                                                         ),
                                                                     ))
@@ -2684,6 +2936,58 @@ impl Render for MergeView {
                                                     },
                                                 )),
                                         )
+                                        .when_some(self.editing_marker_idx, |box_el, midx| {
+                                            box_el.child(
+                                                div()
+                                                    .w_full()
+                                                    .mt_1()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(0xfde68a))
+                                                            .child(format!("Edit Marker #{}:", midx + 1)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(240.0))
+                                                            .child(Input::new(&self.marker_label_input).small()),
+                                                    )
+                                                    .child(
+                                                        Button::new("tl-marker-edit-save")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Save")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let text = this
+                                                                    .marker_label_input
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if let Some(m) = this.markers.get_mut(midx)
+                                                                    && !text.is_empty()
+                                                                {
+                                                                    m.label = text;
+                                                                }
+                                                                this.editing_marker_idx = None;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("tl-marker-edit-cancel")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.editing_marker_idx = None;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            )
+                                        })
                                     }),
                             ),
                     )

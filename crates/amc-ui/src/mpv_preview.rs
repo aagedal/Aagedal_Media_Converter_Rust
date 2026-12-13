@@ -1,4 +1,5 @@
 use crate::design;
+use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
     KeyframeIndex, METER_FLOOR_DB, MediaAdjustments, PlaybackLoudnessSnapshot, QueueItemId,
@@ -47,12 +48,44 @@ impl TimelineLayer {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TimelineDragMode {
     None,
     Scrub,
     TrimIn,
     TrimOut,
+    /// Cmd/Ctrl+drag anywhere on the timeline paints a new In/Out range from `anchor_secs`.
+    PaintRange { anchor_secs: f64 },
+    /// Shift+drag inside the active trim region slides the entire window preserving duration.
+    SlideWindow {
+        anchor_secs: f64,
+        orig_start: f64,
+        orig_end: f64,
+    },
+    /// Alt/Option+drag on either trim handle symmetrically scales In & Out around `center_secs`.
+    SymmetricTrim { center_secs: f64 },
+}
+
+/// Generates a cached subtle studio checkerboard `RenderImage` for alpha-channel video backdrops.
+pub(crate) fn alpha_checkerboard_image() -> Arc<RenderImage> {
+    static CACHE: std::sync::OnceLock<Arc<RenderImage>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let w = 256u32;
+            let h = 144u32;
+            let tile = 8u32;
+            let mut img = RgbaImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let light = ((x / tile) + (y / tile)) % 2 == 0;
+                    // BGRA byte order expected by GPUI RenderImage
+                    let c = if light { 0x30 } else { 0x20 };
+                    img.put_pixel(x, y, image::Rgba([c, c, c, 0xff]));
+                }
+            }
+            Arc::new(RenderImage::new(smallvec![Frame::new(img)]))
+        })
+        .clone()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,18 +180,59 @@ fn apply_crop_drag(
     dy: f64,
     src_aspect: f64,
 ) -> CropRect {
-    apply_crop_drag_with_lock(mode, start, dx, dy, src_aspect, false)
+    apply_crop_drag_with_options(mode, start, dx, dy, src_aspect, false, false)
 }
 
-fn apply_crop_drag_with_lock(
+fn apply_crop_drag_with_options(
     mode: CropDragMode,
     start: &CropRect,
     dx: f64,
     dy: f64,
     src_aspect: f64,
     force_lock_aspect: bool,
+    center_scale: bool,
 ) -> CropRect {
     const MIN_DIM: f64 = 0.08;
+    // Alt/Option+drag symmetrically scales around the starting crop rect center.
+    if center_scale && mode != CropDragMode::Move {
+        let cx = start.x + start.width * 0.5;
+        let cy = start.y + start.height * 0.5;
+        let max_half_w = cx.min(1.0 - cx).max(MIN_DIM * 0.5);
+        let max_half_h = cy.min(1.0 - cy).max(MIN_DIM * 0.5);
+        let sign_x = match mode {
+            CropDragMode::ResizeNW | CropDragMode::ResizeSW | CropDragMode::ResizeW => -1.0,
+            CropDragMode::ResizeNE | CropDragMode::ResizeSE | CropDragMode::ResizeE => 1.0,
+            _ => 0.0,
+        };
+        let sign_y = match mode {
+            CropDragMode::ResizeNW | CropDragMode::ResizeNE | CropDragMode::ResizeN => -1.0,
+            CropDragMode::ResizeSW | CropDragMode::ResizeSE | CropDragMode::ResizeS => 1.0,
+            _ => 0.0,
+        };
+        let mut half_w = (start.width * 0.5 + sign_x * dx).clamp(MIN_DIM * 0.5, max_half_w);
+        let mut half_h = (start.height * 0.5 + sign_y * dy).clamp(MIN_DIM * 0.5, max_half_h);
+        let locked_ratio = start.preset.and_then(|p| p.ratio()).or_else(|| {
+            force_lock_aspect.then(|| (start.width / start.height.max(0.001)) * src_aspect)
+        });
+        let mut next = start.clone();
+        if let Some(target_ratio) = locked_ratio {
+            let norm_ratio = target_ratio / src_aspect.max(0.01);
+            if sign_x != 0.0 {
+                half_h = (half_w / norm_ratio).clamp(MIN_DIM * 0.5, max_half_h);
+                half_w = (half_h * norm_ratio).clamp(MIN_DIM * 0.5, max_half_w);
+            } else {
+                half_w = (half_h * norm_ratio).clamp(MIN_DIM * 0.5, max_half_w);
+                half_h = (half_w / norm_ratio).clamp(MIN_DIM * 0.5, max_half_h);
+            }
+        } else {
+            next.preset = None;
+        }
+        next.x = (cx - half_w).clamp(0.0, 1.0 - MIN_DIM);
+        next.y = (cy - half_h).clamp(0.0, 1.0 - MIN_DIM);
+        next.width = (half_w * 2.0).clamp(MIN_DIM, 1.0 - next.x);
+        next.height = (half_h * 2.0).clamp(MIN_DIM, 1.0 - next.y);
+        return next;
+    }
     let mut next = start.clone();
     match mode {
         CropDragMode::Move => {
@@ -325,6 +399,10 @@ pub enum MpvPreviewEvent {
     TakeScreenshot {
         item_id: QueueItemId,
         timestamp_secs: f64,
+    },
+    ImageSequenceFpsChanged {
+        item_id: QueueItemId,
+        fps: f64,
     },
 }
 
@@ -508,6 +586,13 @@ pub struct MpvPreviewView {
     selected_subtitle_track: Option<usize>,
     timeline_drag: TimelineDragMode,
     crop_drag: Option<(CropDragMode, Point<Pixels>, CropRect)>,
+    crop_alt_active: bool,
+    compact_timeline: bool,
+    has_alpha: bool,
+    is_stream_copy: bool,
+    capturing_screenshot: bool,
+    is_image_sequence: bool,
+    image_sequence_fps: f64,
     peak_hold_l_db: f32,
     peak_hold_r_db: f32,
     timeline_layer: TimelineLayer,
@@ -565,6 +650,13 @@ impl MpvPreviewView {
             selected_subtitle_track: None,
             timeline_drag: TimelineDragMode::None,
             crop_drag: None,
+            crop_alt_active: false,
+            compact_timeline: false,
+            has_alpha: false,
+            is_stream_copy: false,
+            capturing_screenshot: false,
+            is_image_sequence: false,
+            image_sequence_fps: 25.0,
             peak_hold_l_db: METER_FLOOR_DB,
             peak_hold_r_db: METER_FLOOR_DB,
             timeline_layer: TimelineLayer::Both,
@@ -616,8 +708,33 @@ impl MpvPreviewView {
     }
 
     pub fn set_last_screenshot_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.capturing_screenshot = false;
         self.last_screenshot_path = Some(path);
         cx.notify();
+    }
+
+    pub fn set_capturing_screenshot(&mut self, capturing: bool, cx: &mut Context<Self>) {
+        self.capturing_screenshot = capturing;
+        cx.notify();
+    }
+
+    pub fn set_preview_flags(
+        &mut self,
+        has_alpha: bool,
+        is_stream_copy: bool,
+        is_image_sequence: bool,
+        image_sequence_fps: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.has_alpha = has_alpha;
+        self.is_stream_copy = is_stream_copy;
+        self.is_image_sequence = is_image_sequence;
+        self.image_sequence_fps = image_sequence_fps.clamp(1.0, 240.0);
+        cx.notify();
+    }
+
+    pub fn current_position_secs(&self) -> f64 {
+        self.state.position.max(0.0)
     }
 
     pub fn sync_adjustments(&self, adjustments: Option<&MediaAdjustments>) {
@@ -871,8 +988,14 @@ impl MpvPreviewView {
     fn finish_timeline_drag(&mut self, cx: &mut Context<Self>) {
         let mode = self.timeline_drag;
         self.timeline_drag = TimelineDragMode::None;
-        if matches!(mode, TimelineDragMode::TrimIn | TimelineDragMode::TrimOut)
-            && let Some(item_id) = self.active_item_id
+        if matches!(
+            mode,
+            TimelineDragMode::TrimIn
+                | TimelineDragMode::TrimOut
+                | TimelineDragMode::PaintRange { .. }
+                | TimelineDragMode::SlideWindow { .. }
+                | TimelineDragMode::SymmetricTrim { .. }
+        ) && let Some(item_id) = self.active_item_id
         {
             let trim = self.trim.clone();
             self.apply_trim(item_id, trim, cx);
@@ -905,6 +1028,50 @@ impl MpvPreviewView {
                     Some(new_out)
                 };
                 self.seek_absolute(new_out, cx);
+            }
+            TimelineDragMode::PaintRange { anchor_secs } => {
+                let (lo, hi) = if target >= anchor_secs {
+                    (anchor_secs, target.max((anchor_secs + 0.1).min(dur)))
+                } else {
+                    (target.min((anchor_secs - 0.1).max(0.0)), anchor_secs)
+                };
+                self.trim.start = if lo <= 0.02 { None } else { Some(lo) };
+                self.trim.end = if hi >= dur - 0.02 { None } else { Some(hi) };
+                self.seek_absolute(target, cx);
+            }
+            TimelineDragMode::SlideWindow {
+                anchor_secs,
+                orig_start,
+                orig_end,
+            } => {
+                let span = (orig_end - orig_start).clamp(0.1, dur);
+                let delta = target - anchor_secs;
+                let new_start = (orig_start + delta).clamp(0.0, (dur - span).max(0.0));
+                let new_end = (new_start + span).min(dur);
+                self.trim.start = if new_start <= 0.02 {
+                    None
+                } else {
+                    Some(new_start)
+                };
+                self.trim.end = if new_end >= dur - 0.02 {
+                    None
+                } else {
+                    Some(new_end)
+                };
+                self.seek_absolute(new_start, cx);
+            }
+            TimelineDragMode::SymmetricTrim { center_secs } => {
+                let max_half = center_secs.min(dur - center_secs).max(0.05);
+                let half = (target - center_secs).abs().clamp(0.05, max_half);
+                let new_in = (center_secs - half).clamp(0.0, dur);
+                let new_out = (center_secs + half).clamp((new_in + 0.1).min(dur), dur);
+                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
+                self.trim.end = if new_out >= dur - 0.02 {
+                    None
+                } else {
+                    Some(new_out)
+                };
+                self.seek_absolute(target, cx);
             }
         }
     }
@@ -949,6 +1116,7 @@ impl MpvPreviewView {
     }
 
     fn finish_crop_drag(&mut self, cx: &mut Context<Self>) {
+        self.crop_alt_active = false;
         if self.crop_drag.take().is_some()
             && let Some(item_id) = self.active_item_id
         {
@@ -1807,6 +1975,31 @@ impl MpvPreviewView {
                                 .text_color(rgb(0xfde68a))
                                 .child(dim_label),
                         )
+                        // Center crosshair shown while Alt/Option center-scaling
+                        .when(self.crop_alt_active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(relative(0.5))
+                                    .top(relative(0.5))
+                                    .ml(px(-8.0))
+                                    .mt(px(-0.5))
+                                    .w(px(16.0))
+                                    .h(px(1.0))
+                                    .bg(rgb(0xfbbf24)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(relative(0.5))
+                                    .top(relative(0.5))
+                                    .ml(px(-0.5))
+                                    .mt(px(-8.0))
+                                    .w(px(1.0))
+                                    .h(px(16.0))
+                                    .bg(rgb(0xfbbf24)),
+                            )
+                        })
                         // 4 corner resize handles
                         .child(
                             div()
@@ -2233,14 +2426,16 @@ impl Render for MpvPreviewView {
                                 let dy = (f32::from(ev.position.y - start_pos.y) / pic_h) as f64;
                                 let (sw, sh) = this.source_dimensions.unwrap_or((1920, 1080));
                                 let src_aspect = (sw.max(1) as f64) / (sh.max(1) as f64);
-                                let updated = apply_crop_drag_with_lock(
+                                let updated = apply_crop_drag_with_options(
                                     mode,
                                     &start_crop,
                                     dx,
                                     dy,
                                     src_aspect,
                                     ev.modifiers.shift,
+                                    ev.modifiers.alt,
                                 );
+                                this.crop_alt_active = ev.modifiers.alt && mode != CropDragMode::Move;
                                 this.crop = Some(updated);
                                 cx.notify();
                             }))
@@ -2266,8 +2461,41 @@ impl Render for MpvPreviewView {
                                 .absolute()
                                 .inset_0(),
                             )
+                            .when(self.has_alpha && self.current_frame.is_some(), |el| {
+                                el.child(
+                                    img(alpha_checkerboard_image())
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            })
                             .when_some(self.current_frame.clone(), |el, frame| {
                                 el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                            })
+                            .when(self.capturing_screenshot, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg(rgba(0x09090b99))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded(design::radius::MD)
+                                                .bg(design::surface::MEDIA_OVERLAY)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::ring::STRONG)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xf5f5f5))
+                                                .child("Capturing Still…"),
+                                        ),
+                                )
                             })
                             .when(self.current_frame.is_none(), |el| {
                                 let msg = if let Some(err) = &self.init_error {
@@ -2397,7 +2625,7 @@ impl Render for MpvPreviewView {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(52.0))
+                    .h(px(if self.compact_timeline { 22.0 } else { 52.0 }))
                     .rounded(design::radius::SM)
                     .overflow_hidden()
                     .bg(design::surface::WELL)
@@ -2411,12 +2639,35 @@ impl Render for MpvPreviewView {
                             let bounds_cell = timeline_bounds_click.clone();
                             move |this, ev: &MouseDownEvent, window, cx| {
                                 this.focus_handle.focus(window, cx);
-                                this.timeline_drag = TimelineDragMode::Scrub;
                                 let bounds = bounds_cell.get();
                                 let w = f32::from(bounds.size.width).max(1.0);
                                 let rel_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x))
                                     .clamp(0.0, w);
                                 let frac = (rel_x / w) as f64;
+                                let dur = this.state.duration.max(0.0);
+                                let anchor = frac * dur;
+                                if dur > 0.0 && (ev.modifiers.control || ev.modifiers.platform) {
+                                    this.timeline_drag = TimelineDragMode::PaintRange {
+                                        anchor_secs: anchor,
+                                    };
+                                } else if dur > 0.0
+                                    && ev.modifiers.shift
+                                    && (this.trim.start.is_some() || this.trim.end.is_some())
+                                {
+                                    let orig_start = this.trim.start.unwrap_or(0.0);
+                                    let orig_end = this.trim.end.unwrap_or(dur);
+                                    if anchor >= orig_start && anchor <= orig_end {
+                                        this.timeline_drag = TimelineDragMode::SlideWindow {
+                                            anchor_secs: anchor,
+                                            orig_start,
+                                            orig_end,
+                                        };
+                                    } else {
+                                        this.timeline_drag = TimelineDragMode::Scrub;
+                                    }
+                                } else {
+                                    this.timeline_drag = TimelineDragMode::Scrub;
+                                }
                                 this.update_timeline_drag(frac, cx);
                             }
                         }),
@@ -2557,10 +2808,19 @@ impl Render for MpvPreviewView {
                                 .justify_center()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
+                                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                         this.focus_handle.focus(window, cx);
                                         cx.stop_propagation();
-                                        this.timeline_drag = TimelineDragMode::TrimIn;
+                                        let dur = this.state.duration.max(0.0);
+                                        if ev.modifiers.alt && dur > 0.0 {
+                                            let s = this.trim.start.unwrap_or(0.0);
+                                            let e = this.trim.end.unwrap_or(dur);
+                                            this.timeline_drag = TimelineDragMode::SymmetricTrim {
+                                                center_secs: (s + e) * 0.5,
+                                            };
+                                        } else {
+                                            this.timeline_drag = TimelineDragMode::TrimIn;
+                                        }
                                         cx.notify();
                                     }),
                                 )
@@ -2599,10 +2859,19 @@ impl Render for MpvPreviewView {
                                 .justify_center()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
+                                    cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                         this.focus_handle.focus(window, cx);
                                         cx.stop_propagation();
-                                        this.timeline_drag = TimelineDragMode::TrimOut;
+                                        let dur = this.state.duration.max(0.0);
+                                        if ev.modifiers.alt && dur > 0.0 {
+                                            let s = this.trim.start.unwrap_or(0.0);
+                                            let e = this.trim.end.unwrap_or(dur);
+                                            this.timeline_drag = TimelineDragMode::SymmetricTrim {
+                                                center_secs: (s + e) * 0.5,
+                                            };
+                                        } else {
+                                            this.timeline_drag = TimelineDragMode::TrimOut;
+                                        }
                                         cx.notify();
                                     }),
                                 )
@@ -2867,21 +3136,39 @@ impl Render for MpvPreviewView {
                                         cx.notify();
                                     })),
                             )
+                            .child({
+                                let b = Button::new("mpv-timeline-compact")
+                                    .xsmall()
+                                    .label(if self.compact_timeline { "Full Bar" } else { "Compact" })
+                                    .tooltip("Toggle compact timeline height for extra crop viewport space");
+                                let b = if self.compact_timeline { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.compact_timeline = !this.compact_timeline;
+                                    cx.notify();
+                                }))
+                            })
                             .when_some(self.active_item_id, |el, id| {
                                 el.child(
                                     Button::new("mpv-snapshot")
                                         .outline()
                                         .xsmall()
-                                        .label("Snap")
+                                        .label(if self.capturing_screenshot {
+                                            "Capturing…"
+                                        } else {
+                                            "Snap"
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let ts = this.state.position.max(0.0);
+                                            this.capturing_screenshot = true;
                                             cx.emit(MpvPreviewEvent::TakeScreenshot {
                                                 item_id: id,
                                                 timestamp_secs: ts,
                                             });
+                                            cx.notify();
                                         })),
                                 )
                                 .when_some(self.last_screenshot_path.clone(), |row, still_path| {
+                                    let drag_path = still_path.clone();
                                     row.child(
                                         Button::new("mpv-reveal-still")
                                             .ghost()
@@ -2892,6 +3179,12 @@ impl Render for MpvPreviewView {
                                                 crate::reveal_path_on_disk(&still_path);
                                             }),
                                     )
+                                    .child(render_draggable_file_chip(
+                                        "mpv-drag-still",
+                                        drag_path,
+                                        "Drag Still".to_string(),
+                                        None,
+                                    ))
                                 })
                                 .child(
                                     Button::new("mpv-fullscreen")
@@ -3212,6 +3505,68 @@ impl Render for MpvPreviewView {
                                 )
                             },
                         )
+                    })
+                    .when(
+                        self.is_stream_copy
+                            && self.crop.as_ref().is_some_and(|c| !c.is_full_frame()),
+                        |el| {
+                            el.child(
+                                div()
+                                    .ml_2()
+                                    .px_2()
+                                    .py(px(1.0))
+                                    .rounded(design::radius::XS)
+                                    .bg(rgba(0xf59e0b22))
+                                    .border(design::HAIRLINE)
+                                    .border_color(rgba(0xf59e0b88))
+                                    .text_xs()
+                                    .text_color(rgb(0xfcd34d))
+                                    .child("⚠ Crop requires re-encoding (ignored in Stream Copy)"),
+                            )
+                        },
+                    )
+                    .when(self.is_image_sequence, |el| {
+                        let cur_fps = self.image_sequence_fps;
+                        let item_id_opt = self.active_item_id;
+                        el.child(
+                            div()
+                                .ml_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme_muted)
+                                        .child("Seq FPS:"),
+                                )
+                                .children([23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0].into_iter().map(
+                                    move |fps| {
+                                        let active = (cur_fps - fps).abs() < 0.05;
+                                        let lbl = if (fps - fps.round()).abs() < 0.01 {
+                                            format!("{:.0}", fps)
+                                        } else {
+                                            format!("{fps:.2}")
+                                        };
+                                        let b = Button::new(SharedString::from(format!(
+                                            "mpv-seqfps-{lbl}"
+                                        )))
+                                        .xsmall()
+                                        .label(lbl);
+                                        let b = if active { b.primary() } else { b.ghost() };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.image_sequence_fps = fps;
+                                            if let Some(iid) = item_id_opt {
+                                                cx.emit(MpvPreviewEvent::ImageSequenceFpsChanged {
+                                                    item_id: iid,
+                                                    fps,
+                                                });
+                                            }
+                                            cx.notify();
+                                        }))
+                                    },
+                                )),
+                        )
                     }),
             )
     }
@@ -3296,5 +3651,24 @@ mod tests {
         let edge_e = apply_crop_drag(CropDragMode::ResizeE, &free, -0.2, 0.0, 16.0 / 9.0);
         assert!((edge_e.width - 0.6).abs() < 1e-6);
         assert!((edge_e.height - 0.8).abs() < 1e-6);
+
+        // Alt/Option center-scaling preserves crop center symmetrically
+        let centered = apply_crop_drag_with_options(
+            CropDragMode::ResizeSE,
+            &free,
+            -0.1,
+            -0.1,
+            16.0 / 9.0,
+            false,
+            true,
+        );
+        let orig_cx = free.x + free.width * 0.5;
+        let orig_cy = free.y + free.height * 0.5;
+        let new_cx = centered.x + centered.width * 0.5;
+        let new_cy = centered.y + centered.height * 0.5;
+        assert!((orig_cx - new_cx).abs() < 1e-6);
+        assert!((orig_cy - new_cy).abs() < 1e-6);
+        assert!((centered.width - 0.6).abs() < 1e-6);
+        assert!((centered.height - 0.6).abs() < 1e-6);
     }
 }

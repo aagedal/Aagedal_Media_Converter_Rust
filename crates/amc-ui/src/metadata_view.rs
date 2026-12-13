@@ -255,8 +255,8 @@ pub fn render_metadata_viewer(
     let on_toggle_extra = Rc::new(callbacks.on_toggle_extra_target);
     let on_toggle_diffs = callbacks.on_toggle_diffs_only;
     let on_toggle_section = Rc::new(callbacks.on_toggle_section);
-    let on_expand_all = callbacks.on_expand_all;
-    let on_collapse_all = callbacks.on_collapse_all;
+    let on_expand_all = Rc::new(callbacks.on_expand_all);
+    let on_collapse_all = Rc::new(callbacks.on_collapse_all);
     let on_copy_json = callbacks.on_copy_json;
     let on_copy_text = Rc::new(callbacks.on_copy_text);
     let on_export_report = Rc::new(callbacks.on_export_report);
@@ -408,6 +408,36 @@ pub fn render_metadata_viewer(
                         .flex()
                         .items_center()
                         .gap_2()
+                        .when(state.mode == MetadataMode::Single && left_resolved.is_some(), |el| {
+                            let single_secs: Vec<String> = vec![
+                                "Container".into(),
+                                "C2PA Content Credentials".into(),
+                                "Camera & Production".into(),
+                                "Attachments".into(),
+                                "Chapters".into(),
+                                "Container Tags".into(),
+                            ];
+                            let all_collapsed = single_secs
+                                .iter()
+                                .all(|s| state.collapsed_sections.contains(s));
+                            let exp_cb = on_expand_all.clone();
+                            let col_cb = on_collapse_all.clone();
+                            el.child(if all_collapsed {
+                                Button::new("meta-single-expand-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Expand All")
+                                    .on_click(move |_, w, cx| exp_cb(w, cx))
+                            } else {
+                                Button::new("meta-single-collapse-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Collapse All")
+                                    .on_click(move |_, w, cx| {
+                                        col_cb(single_secs.clone(), w, cx)
+                                    })
+                            })
+                        })
                         .when(state.mode == MetadataMode::Compare, |el| {
                             let btn = Button::new("meta-diffs-only")
                                 .xsmall()
@@ -648,6 +678,8 @@ pub fn render_metadata_viewer(
                                 &target.name,
                                 target.meta,
                                 &search_q,
+                                &state.collapsed_sections,
+                                on_toggle_section.clone(),
                                 fg,
                                 muted,
                                 border,
@@ -699,7 +731,71 @@ pub fn render_metadata_viewer(
         )
 }
 
-fn section_card(title: &str, _border: Hsla, muted: Hsla, content: AnyElement) -> AnyElement {
+fn render_highlighted_text(text: &str, query: &str, color: Hsla) -> AnyElement {
+    if query.is_empty() {
+        return div().text_color(color).child(text.to_string()).into_any_element();
+    }
+    let lower_text = text.to_ascii_lowercase();
+    let lower_q = query.to_ascii_lowercase();
+    if !lower_text.contains(&lower_q) {
+        return div().text_color(color).child(text.to_string()).into_any_element();
+    }
+    let mut parts: Vec<AnyElement> = Vec::new();
+    let mut cursor = 0usize;
+    let qlen = lower_q.len();
+    while cursor < text.len() {
+        if let Some(rel) = lower_text[cursor..].find(&lower_q) {
+            let start = cursor + rel;
+            let end = (start + qlen).min(text.len());
+            if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                if start > cursor {
+                    parts.push(
+                        div()
+                            .text_color(color)
+                            .child(text[cursor..start].to_string())
+                            .into_any_element(),
+                    );
+                }
+                parts.push(
+                    div()
+                        .px(px(2.0))
+                        .rounded(px(2.0))
+                        .bg(rgba(0xf59e0b55))
+                        .text_color(rgb(0xfef08a))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(text[start..end].to_string())
+                        .into_any_element(),
+                );
+                cursor = end;
+                continue;
+            }
+        }
+        parts.push(
+            div()
+                .text_color(color)
+                .child(text[cursor..].to_string())
+                .into_any_element(),
+        );
+        break;
+    }
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .children(parts)
+        .into_any_element()
+}
+
+fn section_card_collapsible(
+    title: &str,
+    collapsed: &BTreeSet<String>,
+    on_toggle: &Rc<dyn Fn(String, &mut Window, &mut App)>,
+    muted: Hsla,
+    content: AnyElement,
+) -> AnyElement {
+    let key = title.to_string();
+    let is_collapsed = collapsed.contains(title);
+    let cb = on_toggle.clone();
     div()
         .w_full()
         .p_3()
@@ -713,12 +809,27 @@ fn section_card(title: &str, _border: Hsla, muted: Hsla, content: AnyElement) ->
         .gap_2()
         .child(
             div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child(title.to_uppercase()),
+                .id(SharedString::from(format!("meta-single-sec-{title}")))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .cursor_pointer()
+                .on_click(move |_, w, cx| cb(key.clone(), w, cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(if is_collapsed { "▸" } else { "▾" }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(title.to_uppercase()),
+                ),
         )
-        .child(content)
+        .when(!is_collapsed, |el| el.child(content))
         .into_any_element()
 }
 
@@ -759,27 +870,32 @@ fn kv_grid_filtered(
                     .justify_between()
                     .gap_4()
                     .text_xs()
-                    .child(div().text_color(muted).child(k.to_string()))
+                    .child(render_highlighted_text(k, query, muted))
                     .child(
                         div()
-                            .text_color(fg)
                             .font_family(mono.clone())
-                            .child(v),
+                            .child(render_highlighted_text(&v, query, fg)),
                     )
             }))
             .into_any_element(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_single_metadata(
     name: &str,
     meta: &MediaMetadata,
     query: &str,
+    collapsed: &BTreeSet<String>,
+    on_toggle_section: Rc<dyn Fn(String, &mut Window, &mut App)>,
     fg: Hsla,
     muted: Hsla,
     border: Hsla,
     mono: SharedString,
 ) -> AnyElement {
+    let section_card = |title: &str, _b: Hsla, m: Hsla, content: AnyElement| -> AnyElement {
+        section_card_collapsible(title, collapsed, &on_toggle_section, m, content)
+    };
     let mut sections: Vec<AnyElement> = Vec::new();
 
     // 1. Container & C2PA
@@ -1733,11 +1849,19 @@ fn render_multi_compare_metadata(
                                 div()
                                     .w(px(155.0))
                                     .flex_shrink_0()
-                                    .text_color(if row.differs { fg } else { muted })
                                     .truncate()
-                                    .child(row.label.clone()),
+                                    .child(render_highlighted_text(
+                                        &row.label,
+                                        query,
+                                        if row.differs { fg } else { muted },
+                                    )),
                             )
                             .children(row.values.iter().enumerate().map(|(ci, val)| {
+                                let val_color = if row.differs && ci > 0 {
+                                    Hsla::from(rgb(0xbfdbfe))
+                                } else {
+                                    fg
+                                };
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -1748,13 +1872,8 @@ fn render_multi_compare_metadata(
                                     .border(design::HAIRLINE)
                                     .border_color(cell_border)
                                     .font_family(mono.clone())
-                                    .text_color(if row.differs && ci > 0 {
-                                        Hsla::from(rgb(0xbfdbfe))
-                                    } else {
-                                        fg
-                                    })
                                     .truncate()
-                                    .child(val.clone())
+                                    .child(render_highlighted_text(val, query, val_color))
                             }))
                             .child(
                                 Button::new(SharedString::from(format!("mc-copy-{sidx}-{ridx}")))
@@ -1768,6 +1887,55 @@ fn render_multi_compare_metadata(
                     }))
                 })
         }))
+        .when(
+            targets
+                .iter()
+                .any(|t| matches!(t.meta.c2pa, C2paStatus::Present { .. })),
+            |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded(design::radius::LG)
+                    .bg(design::surface::CARD)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::DEFAULT)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("C2PA Content Credentials detected — verify signatures online:"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("mc-c2pa-verify-cc")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Content Credentials Verify ↗")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url("https://contentcredentials.org/verify");
+                                    }),
+                            )
+                            .child(
+                                Button::new("mc-c2pa-verify-sony")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Sony Authenticity ↗")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url("https://creatorscloud.sony.net/cameraauthenticity/");
+                                    }),
+                            ),
+                    ),
+            )
+        })
         .into_any_element()
 }
 

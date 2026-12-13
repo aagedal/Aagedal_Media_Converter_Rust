@@ -54,6 +54,9 @@ pub struct FileNameProcessingSettings {
     pub counter_padding: u8,
     #[serde(default = "default_next_counter")]
     pub next_counter: u64,
+    /// Optional `{date}` token format override (`None` defaults to `YYYY-MM-DD`).
+    #[serde(default)]
+    pub date_format: Option<crate::settings::CommentDateFormat>,
 }
 
 fn default_true() -> bool {
@@ -79,6 +82,7 @@ impl Default for FileNameProcessingSettings {
             include_preset_suffix: true,
             counter_padding: default_counter_padding(),
             next_counter: default_next_counter(),
+            date_format: None,
         }
     }
 }
@@ -236,7 +240,11 @@ pub fn render_filename_stem_full(
     } else {
         ""
     };
-    let date = current_utc_date();
+    let raw_date = current_utc_date();
+    let date = processing
+        .date_format
+        .map(|fmt| fmt.format_ymd(&raw_date))
+        .unwrap_or(raw_date);
     let res = resolution.unwrap_or("");
     let fps = framerate.unwrap_or("");
     let comment_clean = comment.map(str::trim).unwrap_or("");

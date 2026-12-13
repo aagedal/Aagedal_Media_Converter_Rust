@@ -34,6 +34,7 @@ pub struct GroupCardCallbacks {
     pub on_toggle_concat: GroupAction,
     pub on_toggle_sequential: GroupAction,
     pub on_toggle_upload: GroupAction,
+    pub on_cancel_upload: GroupAction,
     pub on_toggle_transcription: GroupAction,
     pub on_toggle_analytics: GroupAction,
     pub on_open_timeline: GroupAction,
@@ -193,6 +194,7 @@ pub fn render_group_card(
     let on_toggle_concat = callbacks.on_toggle_concat;
     let on_toggle_sequential = callbacks.on_toggle_sequential;
     let on_toggle_upload = callbacks.on_toggle_upload;
+    let on_cancel_upload = callbacks.on_cancel_upload;
     let on_toggle_transcription = callbacks.on_toggle_transcription;
     let on_toggle_analytics = callbacks.on_toggle_analytics;
     let on_open_timeline = callbacks.on_open_timeline;
@@ -451,21 +453,40 @@ pub fn render_group_card(
                                                 .text_color(theme.muted_foreground)
                                                 .child("→"),
                                         )
-                                        .child(
+                                        .child({
+                                            let existing_concat =
+                                                will_overwrite_concat.then(|| expected_out.clone());
                                             div()
+                                                .id(SharedString::from(format!("grp-out-lbl-{gid}")))
                                                 .text_sm()
                                                 .text_color(if will_overwrite_concat {
                                                     rgb(0xfbbf24)
                                                 } else {
                                                     rgb(0x93c5fd)
                                                 })
+                                                .when(will_overwrite_concat, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.underline())
+                                                        .tooltip(design::tooltip(
+                                                            "Output already exists — click to reveal existing file",
+                                                        ))
+                                                })
+                                                .when_some(existing_concat, |el, existing| {
+                                                    el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::reveal_path_on_disk(&existing);
+                                                    })
+                                                })
                                                 .truncate()
                                                 .child(if will_overwrite_concat {
                                                     format!("⚠ {out_label}")
                                                 } else {
                                                     out_label
-                                                }),
-                                        ),
+                                                })
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -931,6 +952,18 @@ pub fn render_group_card(
                                                             as f32,
                                                     ),
                                                 ),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "grp-up-cancel-{gid}"
+                                                )))
+                                                .danger()
+                                                .xsmall()
+                                                .label("Cancel Upload")
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_cancel_upload(gid, window, cx);
+                                                }),
                                             )
                                         }),
                                 )

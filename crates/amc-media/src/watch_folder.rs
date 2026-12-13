@@ -66,6 +66,10 @@ impl PendingWatchFile {
 pub struct WatchPollOptions {
     pub include_subfolders: bool,
     pub retention_days: u32,
+    /// Minimum seconds a file's size/mtime must remain unchanged before importing.
+    pub settling_secs: u64,
+    /// Skip files whose modification time is older than this many days (`0` = disabled).
+    pub ignore_older_days: u32,
 }
 
 impl Default for WatchPollOptions {
@@ -73,6 +77,8 @@ impl Default for WatchPollOptions {
         Self {
             include_subfolders: false,
             retention_days: 7,
+            settling_secs: 0,
+            ignore_older_days: 0,
         }
     }
 }
@@ -314,6 +320,8 @@ impl WatchFolderScanner {
         );
 
         let now = now_unix_secs();
+        let ignore_cutoff = (options.ignore_older_days > 0)
+            .then(|| now.saturating_sub(u64::from(options.ignore_older_days).saturating_mul(86_400)));
         let mut present_keys = HashSet::new();
         let mut seen_this_poll = HashSet::new();
         let mut ready = Vec::new();
@@ -327,6 +335,11 @@ impl WatchFolderScanner {
                 continue;
             };
             if fp.size == 0 {
+                continue;
+            }
+            if let Some(cutoff) = ignore_cutoff
+                && fp.modified_secs.is_some_and(|mtime| mtime < cutoff)
+            {
                 continue;
             }
 
@@ -347,20 +360,24 @@ impl WatchFolderScanner {
 
             seen_this_poll.insert(path.clone());
             match self.pending.get(&path).copied() {
-                Some((prev_fp, _, _, _)) if prev_fp == fp => {
-                    self.pending.remove(&path);
-                    self.ledger.insert(
-                        key,
-                        LedgerEntry {
-                            size: fp.size,
-                            modified_secs: fp.modified_secs,
-                            modified_nanos: fp.modified_nanos,
-                            imported_at_utc: now,
-                            missing_since_utc: None,
-                        },
-                    );
-                    ledger_dirty = true;
-                    ready.push(path);
+                Some((prev_fp, _, first_seen, last_changed)) if prev_fp == fp => {
+                    if now.saturating_sub(last_changed) >= options.settling_secs {
+                        self.pending.remove(&path);
+                        self.ledger.insert(
+                            key,
+                            LedgerEntry {
+                                size: fp.size,
+                                modified_secs: fp.modified_secs,
+                                modified_nanos: fp.modified_nanos,
+                                imported_at_utc: now,
+                                missing_since_utc: None,
+                            },
+                        );
+                        ledger_dirty = true;
+                        ready.push(path);
+                    } else {
+                        self.pending.insert(path, (fp, false, first_seen, last_changed));
+                    }
                 }
                 Some((_, _, first_seen, _)) => {
                     // Size or mtime still changing -> mark as actively copying/growing
@@ -398,6 +415,46 @@ impl WatchFolderScanner {
         }
         ready.sort();
         ready
+    }
+
+    /// Safely removes watch-folder source files that were already imported into the ledger and
+    /// are older than `max_age_days`, strictly skipping any path present in `protected_paths`.
+    pub fn cleanup_old_watch_sources(
+        &mut self,
+        dir: &Path,
+        max_age_days: u32,
+        protected_paths: &HashSet<PathBuf>,
+    ) -> usize {
+        if max_age_days == 0 || !dir.is_dir() {
+            return 0;
+        }
+        let dir_prefix = normalize_key(dir);
+        let protected_canon: HashSet<PathBuf> =
+            protected_paths.iter().map(|p| normalize_key(p)).collect();
+        let cutoff = now_unix_secs().saturating_sub(u64::from(max_age_days).saturating_mul(86_400));
+        let mut to_delete = Vec::new();
+        for (key, entry) in &self.ledger {
+            if !key.starts_with(&dir_prefix) || protected_canon.contains(key) {
+                continue;
+            }
+            if entry.imported_at_utc <= cutoff
+                && entry.modified_secs.is_none_or(|mtime| mtime <= cutoff)
+                && key.is_file()
+            {
+                to_delete.push(key.clone());
+            }
+        }
+        let mut removed = 0usize;
+        for key in to_delete {
+            if fs::remove_file(&key).is_ok() {
+                self.ledger.remove(&key);
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.save_ledger();
+        }
+        removed
     }
 }
 
@@ -638,6 +695,7 @@ mod tests {
         let opts = WatchPollOptions {
             include_subfolders: true,
             retention_days: 7,
+            ..Default::default()
         };
 
         // First instance imports clip from subfolder and skips output_dir even though nested
@@ -711,5 +769,50 @@ mod tests {
         assert_eq!(real_report.skipped_unowned, 1);
         assert!(!owned.exists(), "owned old encode should be removed");
         assert!(foreign.is_file(), "unowned user file must NEVER be removed");
+    }
+
+    #[test]
+    fn respects_settling_secs_and_cleanup_old_watch_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("settle.mp4");
+        fs::write(&clip, b"payload").unwrap();
+
+        let mut scanner = WatchFolderScanner::new();
+        let opts = WatchPollOptions {
+            settling_secs: 60,
+            ..Default::default()
+        };
+        assert!(scanner.poll_with_options(dir.path(), None, opts).is_empty());
+        // Still within 60s settling window -> remains pending
+        assert!(scanner.poll_with_options(dir.path(), None, opts).is_empty());
+        assert_eq!(scanner.pending_files().len(), 1);
+
+        // Zero settling_secs promotes immediately on next poll
+        let immediate = WatchPollOptions {
+            settling_secs: 0,
+            ..Default::default()
+        };
+        let ready = scanner.poll_with_options(dir.path(), None, immediate);
+        assert_eq!(ready, vec![clip.clone()]);
+
+        // Backdate ledger entry and verify protected vs eligible cleanup
+        let key = normalize_key(&clip);
+        if let Some(entry) = scanner.ledger.get_mut(&key) {
+            entry.imported_at_utc = 1;
+            entry.modified_secs = Some(1);
+        }
+        let mut protected = HashSet::new();
+        protected.insert(clip.clone());
+        assert_eq!(
+            scanner.cleanup_old_watch_sources(dir.path(), 1, &protected),
+            0
+        );
+        assert!(clip.exists());
+
+        assert_eq!(
+            scanner.cleanup_old_watch_sources(dir.path(), 1, &HashSet::new()),
+            1
+        );
+        assert!(!clip.exists());
     }
 }

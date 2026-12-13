@@ -16,8 +16,9 @@ use amc_core::{
     UploadProfile, UploadSidecarKind, Vp9BitDepth, Vp9Container, Vp9Speed, WHISPER_LANGUAGES,
     WavBitDepth, WaveformAnimationState, WaveformColor, WaveformResolution, WaveformStyle,
     WhisperModel, XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpFilenameRestrictionMode,
-    YtDlpQuality, format_bytes, is_non_text_tesseract_model, render_filename_stem_full,
-    render_simulated_waveform_preview_rgba, step_timecode, tesseract_language_display_name,
+    YtDlpQuality, format_bytes, format_utc_timestamp, is_non_text_tesseract_model,
+    parse_filezilla_sites, render_filename_stem_full, render_simulated_waveform_preview_rgba,
+    step_timecode, tesseract_language_display_name,
 };
 use amc_media::{
     CancelFlag, CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries,
@@ -27,7 +28,7 @@ use amc_media::{
     find_local_wav2vec2_model, find_tesseract_tessdata_dir, format_diagnostics_report,
     list_installed_whisper_models, list_tesseract_languages, probe_ffmpeg_capabilities,
     probe_mcp_server, probe_tool_version, run_model_diagnostics, run_tool_diagnostics,
-    test_rclone_connection, whisper_models_dir,
+    test_rclone_connection, user_tesseract_tessdata_dir, whisper_models_dir,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -358,6 +359,13 @@ pub struct SettingsView {
     loud_tp_input: Entity<InputState>,
     rclone_remote_input: Entity<InputState>,
     rclone_path_input: Entity<InputState>,
+    rc_prof_name_input: Entity<InputState>,
+    rc_prof_server_input: Entity<InputState>,
+    rc_prof_port_input: Entity<InputState>,
+    rc_prof_user_input: Entity<InputState>,
+    rc_prof_pass_input: Entity<InputState>,
+    rc_prof_path_input: Entity<InputState>,
+    rc_prof_extra_input: Entity<InputState>,
     whisper_vocab_input: Entity<InputState>,
     ytdlp_cookie_profile_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -487,6 +495,84 @@ impl SettingsView {
             s.set_value(settings.rclone.remote_path.clone(), window, cx);
             s
         });
+        let init_prof = settings.rclone.active_profile().cloned();
+        let rc_prof_name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Profile name");
+            if let Some(p) = &init_prof {
+                s.set_value(p.name.clone(), window, cx);
+            }
+            s
+        });
+        let rc_prof_server_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Host / Remote / Bucket");
+            if let Some(p) = &init_prof {
+                let v = match p.backend {
+                    UploadBackendType::S3 => p.s3_bucket.clone().unwrap_or_default(),
+                    UploadBackendType::RcloneRemote => p.remote_name.clone(),
+                    _ => p.server.clone(),
+                };
+                s.set_value(v, window, cx);
+            }
+            s
+        });
+        let rc_prof_port_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Port / Region");
+            if let Some(p) = &init_prof {
+                let v = if p.backend == UploadBackendType::S3 {
+                    p.s3_region.clone().unwrap_or_default()
+                } else {
+                    p.port.to_string()
+                };
+                s.set_value(v, window, cx);
+            }
+            s
+        });
+        let rc_prof_user_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Username / Access Key ID");
+            if let Some(p) = &init_prof {
+                let v = if p.backend == UploadBackendType::S3 {
+                    p.s3_access_key_id.clone().unwrap_or_default()
+                } else {
+                    p.username.clone()
+                };
+                s.set_value(v, window, cx);
+            }
+            s
+        });
+        let rc_prof_pass_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Password / Secret Access Key")
+                .masked(true);
+            if let Some(p) = &init_prof {
+                let v = if p.backend == UploadBackendType::S3 {
+                    p.s3_secret_access_key.clone().unwrap_or_default()
+                } else {
+                    p.password.clone().unwrap_or_default()
+                };
+                s.set_value(v, window, cx);
+            }
+            s
+        });
+        let rc_prof_path_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Remote path (e.g. /deliveries)");
+            if let Some(p) = &init_prof {
+                s.set_value(p.remote_path.clone(), window, cx);
+            }
+            s
+        });
+        let rc_prof_extra_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("SSH key / SMB share / S3 endpoint");
+            if let Some(p) = &init_prof {
+                let v = match p.backend {
+                    UploadBackendType::Sftp => p.sftp_key_file.clone().unwrap_or_default(),
+                    UploadBackendType::Smb => p.smb_share.clone().unwrap_or_default(),
+                    UploadBackendType::S3 => p.s3_endpoint.clone().unwrap_or_default(),
+                    UploadBackendType::Ftp | UploadBackendType::RcloneRemote => String::new(),
+                };
+                s.set_value(v, window, cx);
+            }
+            s
+        });
 
         let sub_search = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -510,7 +596,11 @@ impl SettingsView {
                     return;
                 }
                 if matches!(event, InputEvent::Change) {
-                    this.settings.filename_template = state.read(cx).value().to_string();
+                    let val = state.read(cx).value().to_string();
+                    if val.trim() != amc_core::DEFAULT_FILENAME_TEMPLATE && !val.trim().is_empty() {
+                        this.settings.filename_custom_template_enabled = true;
+                    }
+                    this.settings.filename_template = val;
                     this.commit(cx);
                 }
             },
@@ -688,6 +778,109 @@ impl SettingsView {
                     this.commit(cx);
                 }
             });
+        let sub_rcp_name =
+            cx.subscribe_in(&rc_prof_name_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs
+                    && matches!(event, InputEvent::Change)
+                    && let Some(p) = this.settings.rclone.active_profile_mut()
+                {
+                    p.name = state.read(cx).value().to_string();
+                    this.commit(cx);
+                }
+            });
+        let sub_rcp_server =
+            cx.subscribe_in(&rc_prof_server_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs
+                    && matches!(event, InputEvent::Change)
+                    && let Some(p) = this.settings.rclone.active_profile_mut()
+                {
+                    let val = state.read(cx).value().trim().to_string();
+                    match p.backend {
+                        UploadBackendType::S3 => {
+                            p.s3_bucket = (!val.is_empty()).then_some(val);
+                        }
+                        UploadBackendType::RcloneRemote => {
+                            p.remote_name = val;
+                        }
+                        _ => {
+                            p.server = val;
+                        }
+                    }
+                    this.commit(cx);
+                }
+            });
+        let sub_rcp_port =
+            cx.subscribe_in(&rc_prof_port_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs
+                    && matches!(event, InputEvent::Change)
+                    && let Some(p) = this.settings.rclone.active_profile_mut()
+                {
+                    let val = state.read(cx).value().trim().to_string();
+                    if p.backend == UploadBackendType::S3 {
+                        p.s3_region = (!val.is_empty()).then_some(val);
+                    } else if let Ok(port) = val.parse::<u16>() {
+                        p.port = port;
+                    }
+                    this.commit(cx);
+                }
+            });
+        let sub_rcp_user =
+            cx.subscribe_in(&rc_prof_user_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs
+                    && matches!(event, InputEvent::Change)
+                    && let Some(p) = this.settings.rclone.active_profile_mut()
+                {
+                    let val = state.read(cx).value().trim().to_string();
+                    if p.backend == UploadBackendType::S3 {
+                        p.s3_access_key_id = (!val.is_empty()).then_some(val);
+                    } else {
+                        p.username = val;
+                    }
+                    this.commit(cx);
+                }
+            });
+        let sub_rcp_pass =
+            cx.subscribe_in(&rc_prof_pass_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs
+                    && matches!(event, InputEvent::Change)
+                    && let Some(p) = this.settings.rclone.active_profile_mut()
+                {
+                    let val = state.read(cx).value().to_string();
+                    if p.backend == UploadBackendType::S3 {
+                        p.s3_secret_access_key = (!val.is_empty()).then_some(val);
+                    } else {
+                        p.password = (!val.is_empty()).then_some(val);
+                    }
+                    this.commit(cx);
+                }
+            });
+        let sub_rcp_path =
+            cx.subscribe_in(&rc_prof_path_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs
+                    && matches!(event, InputEvent::Change)
+                    && let Some(p) = this.settings.rclone.active_profile_mut()
+                {
+                    p.remote_path = state.read(cx).value().trim().to_string();
+                    this.commit(cx);
+                }
+            });
+        let sub_rcp_extra =
+            cx.subscribe_in(&rc_prof_extra_input, window, |this, state, event, _, cx| {
+                if !this.syncing_inputs
+                    && matches!(event, InputEvent::Change)
+                    && let Some(p) = this.settings.rclone.active_profile_mut()
+                {
+                    let val = state.read(cx).value().trim().to_string();
+                    let opt = (!val.is_empty()).then_some(val);
+                    match p.backend {
+                        UploadBackendType::Sftp => p.sftp_key_file = opt,
+                        UploadBackendType::Smb => p.smb_share = opt,
+                        UploadBackendType::S3 => p.s3_endpoint = opt,
+                        UploadBackendType::Ftp | UploadBackendType::RcloneRemote => {}
+                    }
+                    this.commit(cx);
+                }
+            });
         let whisper_vocab_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("Optional names, acronyms, domain terms (prompt)…");
@@ -794,6 +987,13 @@ impl SettingsView {
             loud_tp_input,
             rclone_remote_input,
             rclone_path_input,
+            rc_prof_name_input,
+            rc_prof_server_input,
+            rc_prof_port_input,
+            rc_prof_user_input,
+            rc_prof_pass_input,
+            rc_prof_path_input,
+            rc_prof_extra_input,
             whisper_vocab_input,
             ytdlp_cookie_profile_input,
             _subscriptions: vec![
@@ -817,6 +1017,13 @@ impl SettingsView {
                 sub_tp,
                 sub_rc_rem,
                 sub_rc_path,
+                sub_rcp_name,
+                sub_rcp_server,
+                sub_rcp_port,
+                sub_rcp_user,
+                sub_rcp_pass,
+                sub_rcp_path,
+                sub_rcp_extra,
             ],
         };
         view.refresh_versions(cx);
@@ -1120,6 +1327,59 @@ impl SettingsView {
             .update(cx, |i, cx| i.set_value(rc_rem, window, cx));
         self.rclone_path_input
             .update(cx, |i, cx| i.set_value(rc_path, window, cx));
+        if let Some(p) = self.settings.rclone.active_profile().cloned() {
+            let (srv, port_s, usr, pwd, extra) = match p.backend {
+                UploadBackendType::S3 => (
+                    p.s3_bucket.unwrap_or_default(),
+                    p.s3_region.unwrap_or_default(),
+                    p.s3_access_key_id.unwrap_or_default(),
+                    p.s3_secret_access_key.unwrap_or_default(),
+                    p.s3_endpoint.unwrap_or_default(),
+                ),
+                UploadBackendType::RcloneRemote => (
+                    p.remote_name,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+                UploadBackendType::Sftp => (
+                    p.server,
+                    p.port.to_string(),
+                    p.username,
+                    p.password.unwrap_or_default(),
+                    p.sftp_key_file.unwrap_or_default(),
+                ),
+                UploadBackendType::Smb => (
+                    p.server,
+                    p.port.to_string(),
+                    p.username,
+                    p.password.unwrap_or_default(),
+                    p.smb_share.unwrap_or_default(),
+                ),
+                UploadBackendType::Ftp => (
+                    p.server,
+                    p.port.to_string(),
+                    p.username,
+                    p.password.unwrap_or_default(),
+                    String::new(),
+                ),
+            };
+            self.rc_prof_name_input
+                .update(cx, |i, cx| i.set_value(p.name, window, cx));
+            self.rc_prof_server_input
+                .update(cx, |i, cx| i.set_value(srv, window, cx));
+            self.rc_prof_port_input
+                .update(cx, |i, cx| i.set_value(port_s, window, cx));
+            self.rc_prof_user_input
+                .update(cx, |i, cx| i.set_value(usr, window, cx));
+            self.rc_prof_pass_input
+                .update(cx, |i, cx| i.set_value(pwd, window, cx));
+            self.rc_prof_path_input
+                .update(cx, |i, cx| i.set_value(p.remote_path, window, cx));
+            self.rc_prof_extra_input
+                .update(cx, |i, cx| i.set_value(extra, window, cx));
+        }
         let w_vocab = self.settings.whisper_vocabulary.clone();
         self.whisper_vocab_input
             .update(cx, |i, cx| i.set_value(w_vocab, window, cx));
@@ -1494,10 +1754,12 @@ impl SettingsView {
             .settings
             .default_preset
             .output_extension(&self.settings.preset_options, None);
-        let proc = &self.settings.filename_processing;
-        let sample_stem = if proc.replace_spaces_with_underscores
-            || proc.convert_scandinavian_chars
-            || proc.remove_special_chars
+        let eff_proc = self.settings.effective_filename_processing();
+        let eff_tpl = self.settings.effective_filename_template();
+        let sample_stem = if eff_proc.enabled
+            && (eff_proc.replace_spaces_with_underscores
+                || eff_proc.convert_scandinavian_chars
+                || eff_proc.effective_special_char_mode() != SpecialCharRemovalMode::Off)
         {
             "Ålesund Båt (Øst)!"
         } else {
@@ -1506,15 +1768,15 @@ impl SettingsView {
         let preview_name = format!(
             "{}.{ext}",
             render_filename_stem_full(
-                &self.settings.filename_template,
+                eff_tpl,
                 sample_stem,
                 &suffix,
                 suffix.trim_start_matches('_'),
                 Some("1080p"),
                 Some("25p"),
                 Some("Note"),
-                Some(proc.next_counter),
-                proc,
+                Some(eff_proc.next_counter),
+                &eff_proc,
             )
         );
 
@@ -3311,16 +3573,22 @@ impl SettingsView {
                                         .xsmall()
                                         .label("Reveal Backups")
                                         .on_click(|_, _, _| {
-                                            if let Some(cfg_dir) = AppSettings::config_path()
-                                                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                                            {
-                                                let _ = std::fs::create_dir_all(&cfg_dir);
-                                                crate::reveal_path_on_disk(&cfg_dir);
+                                            if let Some(backup_dir) = AppSettings::backups_dir() {
+                                                let _ = std::fs::create_dir_all(&backup_dir);
+                                                crate::reveal_path_on_disk(&backup_dir);
                                             }
                                         }),
                                 ),
                         ),
                 )
+                .when_some(self.settings.settings_last_synced_utc, |el, ts| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("Last synced: {}", format_utc_timestamp(ts))),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -5854,7 +6122,7 @@ impl SettingsView {
                                             .bg(design::chip::BLUE.bg)
                                             .border(design::HAIRLINE)
                                             .border_color(design::chip::BLUE.border)
-                                            .font_family(mono)
+                                            .font_family(mono.clone())
                                             .text_xs()
                                             .text_color(design::chip::BLUE.fg)
                                             .child(badge_text),
@@ -8339,7 +8607,7 @@ impl SettingsView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_family(mono)
+                                        .font_family(mono.clone())
                                         .text_color(fg)
                                         .child(folder_str),
                                 ),
@@ -8915,6 +9183,7 @@ impl SettingsView {
                         let b = if is_act { b.primary() } else { b.ghost() };
                         b.on_click(cx.listener(move |this, _, _, cx| {
                             this.settings.rclone.active_profile_id = Some(pid);
+                            this.pending_sync_inputs = true;
                             this.commit(cx);
                         }))
                         .into_any_element()
@@ -8929,10 +9198,72 @@ impl SettingsView {
                                 let pid = prof.id;
                                 this.settings.rclone.profiles.push(prof);
                                 this.settings.rclone.active_profile_id = Some(pid);
+                                this.pending_sync_inputs = true;
                                 this.commit(cx);
                             }))
                             .into_any_element()
                     }))
+                    .chain(std::iter::once(
+                        Button::new("si-rc-fz-import")
+                            .outline()
+                            .xsmall()
+                            .label("Import FileZilla XML…")
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                cx.spawn(async move |this, cx| {
+                                    let picked = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            rfd::FileDialog::new()
+                                                .set_title("Import FileZilla XML (sitemanager.xml)")
+                                                .add_filter("FileZilla XML", &["xml"])
+                                                .pick_file()
+                                        })
+                                        .await;
+                                    let Some(path) = picked else {
+                                        return;
+                                    };
+                                    let parsed = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let raw = std::fs::read_to_string(&path)
+                                                .map_err(|e| e.to_string())?;
+                                            parse_filezilla_sites(&raw)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |view, cx| match parsed {
+                                        Ok(sites) => {
+                                            let mut imported = 0usize;
+                                            let mut last_id = None;
+                                            for site in sites.iter().filter(|s| s.status.can_import()) {
+                                                let prof = UploadProfile::from_filezilla_site(site);
+                                                last_id = Some(prof.id);
+                                                view.settings.rclone.profiles.push(prof);
+                                                imported += 1;
+                                            }
+                                            if let Some(pid) = last_id {
+                                                view.settings.rclone.active_profile_id = Some(pid);
+                                                view.pending_sync_inputs = true;
+                                            }
+                                            view.rclone_test_status = Some(if imported > 0 {
+                                                Ok(format!(
+                                                    "Imported {imported} FileZilla profile(s)."
+                                                ))
+                                            } else {
+                                                Err("No importable FTP/SFTP sites found in XML."
+                                                    .into())
+                                            });
+                                            view.commit(cx);
+                                        }
+                                        Err(err) => {
+                                            view.rclone_test_status = Some(Err(err));
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }))
+                            .into_any_element(),
+                    ))
                     .collect(),
                     cx,
                 ))
@@ -9010,16 +9341,213 @@ impl SettingsView {
                             .child(msg),
                     )
                 })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(div().w(px(150.0)).text_xs().text_color(muted).child("Remote & Folder"))
-                        .child(div().w(px(180.0)).child(Input::new(&self.rclone_remote_input).small()))
-                        .child(div().text_sm().text_color(muted).child(":"))
-                        .child(div().flex_1().child(Input::new(&self.rclone_path_input).small())),
-                )
+                .when(self.settings.rclone.active_profile().is_none(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().w(px(150.0)).text_xs().text_color(muted).child("Remote & Folder"))
+                            .child(div().w(px(180.0)).child(Input::new(&self.rclone_remote_input).small()))
+                            .child(div().text_sm().text_color(muted).child(":"))
+                            .child(div().flex_1().child(Input::new(&self.rclone_path_input).small())),
+                    )
+                })
+                .when_some(self.settings.rclone.active_profile().cloned(), |el, prof| {
+                    let bt = prof.backend;
+                    let pid = prof.id;
+                    let is_s3 = bt == UploadBackendType::S3;
+                    let is_ftp = bt == UploadBackendType::Ftp;
+                    let is_sftp = bt == UploadBackendType::Sftp;
+                    let is_smb = bt == UploadBackendType::Smb;
+                    let is_rc = bt == UploadBackendType::RcloneRemote;
+                    let sftp_key = prof
+                        .sftp_key_file
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let sftp_using_key = !sftp_key.is_empty();
+                    let sftp_key_valid =
+                        !sftp_key.is_empty() && std::path::Path::new(&sftp_key).is_file();
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(120.0)).text_xs().text_color(muted).child("Profile Name"))
+                                    .child(div().flex_1().child(Input::new(&self.rc_prof_name_input).small()))
+                                    .child(
+                                        Button::new("si-rcprof-del")
+                                            .danger()
+                                            .xsmall()
+                                            .label("Delete Profile")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.rclone.profiles.retain(|p| p.id != pid);
+                                                this.settings.rclone.active_profile_id =
+                                                    this.settings.rclone.profiles.first().map(|p| p.id);
+                                                this.pending_sync_inputs = true;
+                                                this.commit(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(120.0))
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(if is_s3 {
+                                                "Bucket & Region"
+                                            } else if is_rc {
+                                                "rclone Remote"
+                                            } else {
+                                                "Server & Port"
+                                            }),
+                                    )
+                                    .child(div().flex_1().child(Input::new(&self.rc_prof_server_input).small()))
+                                    .when(!is_rc, |el| {
+                                        el.child(div().w(px(110.0)).child(Input::new(&self.rc_prof_port_input).small()))
+                                    })
+                                    .when(is_ftp, |el| {
+                                        let ftps = prof.use_ftps;
+                                        let b = Button::new("si-rcprof-ftps")
+                                            .xsmall()
+                                            .label(if ftps { "FTPS: On" } else { "FTPS: Off" });
+                                        let b = if ftps { b.primary() } else { b.outline() };
+                                        el.child(b.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(p) = this.settings.rclone.active_profile_mut() {
+                                                p.use_ftps = !p.use_ftps;
+                                                this.commit(cx);
+                                            }
+                                        })))
+                                    }),
+                            )
+                            .when(is_sftp, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().w(px(120.0)).text_xs().text_color(muted).child("SFTP Auth"))
+                                        .child({
+                                            let b = Button::new("si-sftp-pass").xsmall().label("Password");
+                                            let b = if !sftp_using_key { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(p) = this.settings.rclone.active_profile_mut() {
+                                                    p.sftp_key_file = None;
+                                                    this.pending_sync_inputs = true;
+                                                    this.commit(cx);
+                                                }
+                                            }))
+                                        })
+                                        .child({
+                                            let b = Button::new("si-sftp-key").xsmall().label("SSH Key File");
+                                            let b = if sftp_using_key { b.primary() } else { b.ghost() };
+                                            b.on_click(cx.listener(|_this, _, _, cx| {
+                                                cx.spawn(async move |this, cx| {
+                                                    let picked = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            rfd::FileDialog::new()
+                                                                .set_title("Select SSH Private Key")
+                                                                .pick_file()
+                                                        })
+                                                        .await;
+                                                    if let Some(path) = picked {
+                                                        let _ = this.update(cx, |view, cx| {
+                                                            if let Some(p) = view.settings.rclone.active_profile_mut() {
+                                                                p.sftp_key_file = Some(path.to_string_lossy().into_owned());
+                                                                view.pending_sync_inputs = true;
+                                                                view.commit(cx);
+                                                            }
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                            }))
+                                        })
+                                        .when(sftp_using_key, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if sftp_key_valid {
+                                                        rgb(0x86efac)
+                                                    } else {
+                                                        rgb(0xfcd34d)
+                                                    })
+                                                    .child(if sftp_key_valid {
+                                                        "Key found"
+                                                    } else {
+                                                        "Key file not found"
+                                                    }),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(!is_rc, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(120.0))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(if is_s3 { "Access / Secret" } else { "User & Password" }),
+                                        )
+                                        .child(div().flex_1().child(Input::new(&self.rc_prof_user_input).small()))
+                                        .child(div().flex_1().child(Input::new(&self.rc_prof_pass_input).small())),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(120.0)).text_xs().text_color(muted).child("Remote Path"))
+                                    .child(div().flex_1().child(Input::new(&self.rc_prof_path_input).small())),
+                            )
+                            .when(is_sftp || is_smb || is_s3, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(120.0))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(if is_sftp {
+                                                    "SSH Key Path"
+                                                } else if is_smb {
+                                                    "SMB Share"
+                                                } else {
+                                                    "S3 Endpoint"
+                                                }),
+                                        )
+                                        .child(div().flex_1().child(Input::new(&self.rc_prof_extra_input).small())),
+                                )
+                            }),
+                    )
+                })
                 .child(self.pill_row(
                     "Retry Attempts",
                     (0u8..=5)
@@ -9600,9 +10128,9 @@ impl SettingsView {
                         .chain(std::iter::once({
                             let fast = self.settings.whisper_faster_transcription;
                             let b = Button::new("si-wfast").xsmall().label(if fast {
-                                "Faster 20s Chunks: On"
+                                "Faster 30s Chunks: On"
                             } else {
-                                "Faster 20s Chunks: Off"
+                                "Faster 30s Chunks: Off"
                             });
                             let b = if fast { b.primary() } else { b.outline() };
                             b.on_click(cx.listener(|this, _, _, cx| {
@@ -9912,7 +10440,7 @@ impl SettingsView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_family(mono)
+                                        .font_family(mono.clone())
                                         .text_color(if self.cached_w2v_model.is_some() {
                                             Hsla::from(rgb(0x86efac))
                                         } else {
@@ -9957,17 +10485,42 @@ impl SettingsView {
             cx,
         );
 
+        let tess_status_label = match self.binaries.tesseract.as_deref() {
+            Some(bin) => {
+                let ver = self
+                    .versions
+                    .tesseract
+                    .as_deref()
+                    .unwrap_or("installed");
+                format!("Tesseract: {ver} ({})", bin.display())
+            }
+            None => "Tesseract not found on PATH — configure path in Tools & Diagnostics".into(),
+        };
+        let tess_ok = self.binaries.tesseract.is_some();
         let ocr_card = self.section_box(
             "Bitmap Subtitle OCR (Tesseract)",
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .text_color(if tess_ok { rgb(0x86efac) } else { rgb(0xfcd34d) })
+                        .child(tess_status_label),
+                )
                 .child(self.pill_row(
                     "Default OCR Language",
                     {
-                        let langs: Vec<String> = if !self.cached_tesseract_langs.is_empty() {
-                            self.cached_tesseract_langs.clone()
+                        let filtered_cached: Vec<String> = self
+                            .cached_tesseract_langs
+                            .iter()
+                            .filter(|c| !is_non_text_tesseract_model(c))
+                            .cloned()
+                            .collect();
+                        let langs: Vec<String> = if !filtered_cached.is_empty() {
+                            filtered_cached
                         } else {
                             OCR_LANGS.iter().map(|(c, _)| (*c).to_string()).collect()
                         };
@@ -10000,21 +10553,23 @@ impl SettingsView {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("Used by PGS/DVD bitmap OCR in the Subtitles workspace, queue context menu, and MCP ocr_bitmap_subtitles tool."),
+                                .child("Used by PGS/DVD bitmap OCR when the subtitle stream does not declare an installed language."),
                         )
-                        .when_some(
-                            find_tesseract_tessdata_dir(self.binaries.tesseract.as_deref()),
-                            |el, dir| {
-                                el.child(
-                                    Button::new("si-ocr-tessdata")
-                                        .outline()
-                                        .xsmall()
-                                        .label("Reveal Tessdata Folder")
-                                        .on_click(cx.listener(move |_, _, _, _| {
-                                            crate::reveal_path_on_disk(&dir);
-                                        })),
-                                )
-                            },
+                        .child(
+                            Button::new("si-ocr-tessdata")
+                                .outline()
+                                .xsmall()
+                                .label("Reveal Tessdata Folder")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    let dir = find_tesseract_tessdata_dir(
+                                        this.binaries.tesseract.as_deref(),
+                                    )
+                                    .or_else(user_tesseract_tessdata_dir);
+                                    if let Some(d) = dir {
+                                        let _ = std::fs::create_dir_all(&d);
+                                        crate::reveal_path_on_disk(&d);
+                                    }
+                                })),
                         ),
                 )
                 .into_any_element(),
