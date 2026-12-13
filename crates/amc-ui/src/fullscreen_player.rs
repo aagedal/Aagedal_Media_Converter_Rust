@@ -51,6 +51,8 @@ pub struct FullscreenPlaylistItem {
     pub subtitle_track_count: usize,
     pub audio_track_labels: Vec<String>,
     pub subtitle_track_labels: Vec<String>,
+    pub has_alpha: bool,
+    pub bit_depth: u8,
 }
 
 pub struct FullscreenPlayerView {
@@ -243,6 +245,36 @@ impl FullscreenPlayerView {
 
     /// Extracts filmstrip, waveform, stereo audio meter, and session LUFS for the current clip
     /// (guarded by `expected_item_id` so playlist steps never race with stale extractions).
+    fn retry_playback(&mut self, cx: &mut Context<Self>) {
+        self.init_error = None;
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            let _ = guard.load_file_at(&self.path, self.trim.start);
+        } else {
+            match MpvPlayer::new() {
+                Ok(mut p) => {
+                    if let Err(err) = p.load_file_at(&self.path, self.trim.start) {
+                        self.init_error = Some(err.to_string());
+                    } else {
+                        let _ = p.set_volume(self.volume_pct);
+                        let _ = p.set_muted(self.muted);
+                        if let Some(adj) = &self.adjustments {
+                            p.apply_media_adjustments(adj);
+                        }
+                        self.player = Some(Arc::new(Mutex::new(p)));
+                        self.start_render_loop(cx);
+                    }
+                }
+                Err(err) => {
+                    self.init_error = Some(err.to_string());
+                }
+            }
+        }
+        self.spawn_clip_assets(cx);
+        cx.notify();
+    }
+
     fn spawn_clip_assets(&mut self, cx: &mut Context<Self>) {
         let Some(ffmpeg) = self.ffmpeg_path.clone() else {
             return;
@@ -998,6 +1030,8 @@ impl FullscreenPlayerView {
         self.audio_track_labels = entry.audio_track_labels;
         self.subtitle_track_count = entry.subtitle_track_count;
         self.subtitle_track_labels = entry.subtitle_track_labels;
+        self.has_alpha = entry.has_alpha;
+        self.bit_depth = entry.bit_depth;
         self.open_track_menu = None;
         self.selected_audio_track = None;
         self.selected_subtitle_track = None;
@@ -1331,7 +1365,13 @@ impl Render for FullscreenPlayerView {
             self.source_fps,
             self.source_timecode.as_deref(),
         );
-        let dur_tc = format_timecode(dur, self.source_fps);
+        let dur_tc = match self.timecode_mode {
+            TimecodeDisplayMode::Frames => {
+                format!("{} f", (dur.max(0.0) * self.source_fps.max(1.0)).round() as u64)
+            }
+            TimecodeDisplayMode::Elapsed => format!("{dur:.2}s"),
+            _ => format_timecode(dur, self.source_fps),
+        };
         let play_label = if self.state.paused { "Play" } else { "Pause" };
         let speed_badge = if !self.state.paused
             && (self.state.reverse || (self.state.speed - 1.0).abs() > 0.05)
@@ -1380,17 +1420,343 @@ impl Render for FullscreenPlayerView {
             .on_mouse_move(cx.listener(|this, _, _, cx| {
                 this.wake_controls(cx);
             }))
-            .flex()
-            .flex_col()
             .relative()
-            // Top Studio Title Bar (auto-hides during playback)
+            // Full-bleed Video Canvas (never reflows when floating HUD bars auto-hide)
+            .child(
+                div()
+                    .id("fs-video-canvas")
+                    .size_full()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0x050608))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            if ev.click_count >= 2 {
+                                window.remove_window();
+                            } else {
+                                this.toggle_pause(cx);
+                            }
+                        }),
+                    )
+                    // Bounds recorder for exact picture-rect alignment of checkerboard & crop box
+                    .child({
+                        let canvas_bounds_ref = self.canvas_bounds.clone();
+                        canvas(
+                            move |bounds, _, _| {
+                                canvas_bounds_ref.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    })
+                    .when(self.has_alpha && self.current_frame.is_some(), |el| {
+                        if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
+                            el.child(
+                                img(alpha_checkerboard_image())
+                                    .absolute()
+                                    .left(px(pl))
+                                    .top(px(pt))
+                                    .w(px(pw))
+                                    .h(px(ph))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        } else {
+                            el.child(
+                                img(alpha_checkerboard_image())
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        }
+                    })
+                    .when_some(self.current_frame.clone(), |el, frame| {
+                        el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                    })
+                    // Active crop bounding-box preview overlay aligned to exact video picture rect
+                    .when_some(self.crop.clone().filter(|c| !c.is_full_frame()), |el, c| {
+                        let x = c.x.clamp(0.0, 0.99) as f32;
+                        let y = c.y.clamp(0.0, 0.99) as f32;
+                        let w = c.width.clamp(0.01, 1.0 - x as f64) as f32;
+                        let h = c.height.clamp(0.01, 1.0 - y as f64) as f32;
+                        if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(pl + x * pw))
+                                    .top(px(pt + y * ph))
+                                    .w(px(w * pw))
+                                    .h(px(h * ph))
+                                    .border_2()
+                                    .border_color(rgb(0x38bdf8))
+                                    .rounded(px(2.0)),
+                            )
+                        } else {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(relative(x))
+                                    .top(relative(y))
+                                    .w(relative(w))
+                                    .h(relative(h))
+                                    .border_2()
+                                    .border_color(rgb(0x38bdf8))
+                                    .rounded(px(2.0)),
+                            )
+                        }
+                    })
+                    .when(self.current_frame.is_none(), |el| {
+                        if let Some(err) = self.init_error.clone() {
+                            el.child(
+                                div()
+                                    .p_5()
+                                    .max_w(px(460.0))
+                                    .rounded(design::radius::LG)
+                                    .bg(design::surface::POPOVER)
+                                    .border(design::HAIRLINE)
+                                    .border_color(design::ring::DANGER)
+                                    .shadow(design::shadow::modal())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xfca5a5))
+                                            .child("Playback Error"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(err),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("fs-err-retry")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Retry")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.retry_playback(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("fs-err-close")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Close")
+                                                    .on_click(cx.listener(|_, _, window, _| {
+                                                        window.remove_window();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                        } else {
+                            el.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Decoding video…"),
+                            )
+                        }
+                    })
+                    // Large SMPTE Timecode HUD overlay
+                    .when(self.show_hud, |el| {
+                        let fs_lufs = self.session_lufs.as_ref().and_then(|tl| {
+                            let idx = ((self.state.position.max(0.0) * 10.0).floor() as usize)
+                                .min(tl.len().saturating_sub(1));
+                            tl.get(idx).map(|snap| {
+                                let fmt_v = |v: Option<f64>| {
+                                    v.map(|x| format!("{x:.1}"))
+                                        .unwrap_or_else(|| "-∞".to_string())
+                                };
+                                format!(
+                                    "Session LUFS · M {} · S {} · I {}",
+                                    fmt_v(snap.momentary_lufs),
+                                    fmt_v(snap.short_term_lufs),
+                                    fmt_v(snap.integrated_lufs)
+                                )
+                            })
+                        });
+                        el.child(
+                            div()
+                                .id("fs-hud-timecode")
+                                .absolute()
+                                .top(if bars_shown { px(52.0) } else { px(16.0) })
+                                .right_4()
+                                .px_4()
+                                .py_2()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::MEDIA_OVERLAY)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::STRONG)
+                                .hover(|s| s.border_color(design::ring::SELECTED))
+                                .cursor_pointer()
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.timecode_mode = this.timecode_mode.next();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(rgb(0xf8fafc))
+                                        .child(tc.clone()),
+                                )
+                                .when_some(fs_lufs, |hud, lufs_text| {
+                                    hud.child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_color(rgb(0x38bdf8))
+                                            .child(lufs_text),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "{} / {}  (Dur {dur_tc})",
+                                            format_duration(self.state.position),
+                                            format_duration(dur)
+                                        )),
+                                ),
+                        )
+                    })
+                    // Floating timecode jump prompt overlay (Swift parity)
+                    .when(self.tc_jump_active, |el| {
+                        let buf_display = if self.tc_jump_buffer.is_empty() {
+                            "Type timecode, ±sec, or f<frame>…".to_string()
+                        } else {
+                            self.tc_jump_buffer.clone()
+                        };
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(if bars_shown { px(52.0) } else { px(16.0) })
+                                .left_1_2()
+                                .px_4()
+                                .py_2()
+                                .rounded(design::radius::MD)
+                                .bg(design::surface::MEDIA_OVERLAY)
+                                .border_2()
+                                .border_color(rgb(0x38bdf8))
+                                .shadow(design::shadow::popover())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x38bdf8))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("JUMP TO:"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(rgb(0xf8fafc))
+                                        .child(buf_display),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("[Enter / Esc]"),
+                                ),
+                        )
+                    })
+                    // Floating JKL speed badge stays visible even when HUD is hidden (Swift parity)
+                    .when_some(speed_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(if bars_shown { px(52.0) } else { px(16.0) })
+                                .left_4()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(rgba(0xf59e0bdd))
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0x111216))
+                                .child(badge),
+                        )
+                    })
+                    // Trailing-edge 60px Cursor-Hide Zone (Swift FullscreenCursorHideZone parity)
+                    .child(
+                        div()
+                            .id("fs-cursor-hide-zone")
+                            .absolute()
+                            .top_12()
+                            .bottom_12()
+                            .right_0()
+                            .w(px(60.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(bars_shown && !self.controls_pinned, |el| {
+                                el.rounded_l(design::radius::MD)
+                                    .border_l(design::HAIRLINE)
+                                    .border_t(design::HAIRLINE)
+                                    .border_b(design::HAIRLINE)
+                                    .border_color(rgba(0xffffff22))
+                                    .bg(rgba(0x00000028))
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(rgba(0xffffff55))
+                                            .child("Hide\nHUD"),
+                                    )
+                            })
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.cursor_hide_zone_active != *hovered {
+                                    this.cursor_hide_zone_active = *hovered;
+                                    if !*hovered {
+                                        this.controls_visible = true;
+                                        this.last_activity_at = Instant::now();
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            // Floating Top Studio Title Bar overlay (auto-hides without resizing video canvas)
             .when(bars_shown, |root| root.child(
                 div()
                     .id("fs-top-bar")
-                    .w_full()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
                     .px_5()
                     .py_2()
-                    .bg(design::surface::PLAYER_BAR)
+                    .bg(rgba(0x131316d9))
                     .border_b(design::HAIRLINE)
                     .border_color(design::ring::DEFAULT)
                     .shadow(design::shadow::bar_bottom())
@@ -1540,283 +1906,17 @@ impl Render for FullscreenPlayerView {
                             ),
                     ),
             ))
-            // Full Video Canvas (single-click toggles Play/Pause, double-click closes fullscreen)
-            .child(
-                div()
-                    .id("fs-video-canvas")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(0x050608))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                            if ev.click_count >= 2 {
-                                window.remove_window();
-                            } else {
-                                this.toggle_pause(cx);
-                            }
-                        }),
-                    )
-                    // Bounds recorder for exact picture-rect alignment of checkerboard & crop box
-                    .child({
-                        let canvas_bounds_ref = self.canvas_bounds.clone();
-                        canvas(
-                            move |bounds, _, _| {
-                                canvas_bounds_ref.set(bounds);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0()
-                    })
-                    .when(self.has_alpha && self.current_frame.is_some(), |el| {
-                        if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
-                            el.child(
-                                img(alpha_checkerboard_image())
-                                    .absolute()
-                                    .left(px(pl))
-                                    .top(px(pt))
-                                    .w(px(pw))
-                                    .h(px(ph))
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                        } else {
-                            el.child(
-                                img(alpha_checkerboard_image())
-                                    .absolute()
-                                    .inset_0()
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                        }
-                    })
-                    .when_some(self.current_frame.clone(), |el, frame| {
-                        el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
-                    })
-                    // Active crop bounding-box preview overlay aligned to exact video picture rect
-                    .when_some(self.crop.clone().filter(|c| !c.is_full_frame()), |el, c| {
-                        let x = c.x.clamp(0.0, 0.99) as f32;
-                        let y = c.y.clamp(0.0, 0.99) as f32;
-                        let w = c.width.clamp(0.01, 1.0 - x as f64) as f32;
-                        let h = c.height.clamp(0.01, 1.0 - y as f64) as f32;
-                        if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .left(px(pl + x * pw))
-                                    .top(px(pt + y * ph))
-                                    .w(px(w * pw))
-                                    .h(px(h * ph))
-                                    .border_2()
-                                    .border_color(rgb(0x38bdf8))
-                                    .rounded(px(2.0)),
-                            )
-                        } else {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .left(relative(x))
-                                    .top(relative(y))
-                                    .w(relative(w))
-                                    .h(relative(h))
-                                    .border_2()
-                                    .border_color(rgb(0x38bdf8))
-                                    .rounded(px(2.0)),
-                            )
-                        }
-                    })
-                    .when(self.current_frame.is_none(), |el| {
-                        let msg = self
-                            .init_error
-                            .clone()
-                            .unwrap_or_else(|| "Decoding video…".to_string());
-                        el.child(div().text_sm().text_color(theme.muted_foreground).child(msg))
-                    })
-                    // Large SMPTE Timecode HUD overlay
-                    .when(self.show_hud, |el| {
-                        let fs_lufs = self.session_lufs.as_ref().and_then(|tl| {
-                            let idx = ((self.state.position.max(0.0) * 10.0).floor() as usize)
-                                .min(tl.len().saturating_sub(1));
-                            tl.get(idx).map(|snap| {
-                                let fmt_v = |v: Option<f64>| {
-                                    v.map(|x| format!("{x:.1}"))
-                                        .unwrap_or_else(|| "-∞".to_string())
-                                };
-                                format!(
-                                    "Session LUFS · M {} · S {} · I {}",
-                                    fmt_v(snap.momentary_lufs),
-                                    fmt_v(snap.short_term_lufs),
-                                    fmt_v(snap.integrated_lufs)
-                                )
-                            })
-                        });
-                        el.child(
-                            div()
-                                .id("fs-hud-timecode")
-                                .absolute()
-                                .top_4()
-                                .right_4()
-                                .px_4()
-                                .py_2()
-                                .rounded(design::radius::MD)
-                                .bg(design::surface::MEDIA_OVERLAY)
-                                .border(design::HAIRLINE)
-                                .border_color(design::ring::STRONG)
-                                .hover(|s| s.border_color(design::ring::SELECTED))
-                                .cursor_pointer()
-                                .shadow(design::shadow::popover())
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.timecode_mode = this.timecode_mode.next();
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_2xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_color(rgb(0xf8fafc))
-                                        .child(tc.clone()),
-                                )
-                                .when_some(fs_lufs, |hud, lufs_text| {
-                                    hud.child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_color(rgb(0x38bdf8))
-                                            .child(lufs_text),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "{} / {}  (TC Dur {dur_tc})",
-                                            format_duration(self.state.position),
-                                            format_duration(dur)
-                                        )),
-                                ),
-                        )
-                    })
-                    // Floating timecode jump prompt overlay (Swift parity)
-                    .when(self.tc_jump_active, |el| {
-                        let buf_display = if self.tc_jump_buffer.is_empty() {
-                            "Type timecode, ±sec, or f<frame>…".to_string()
-                        } else {
-                            self.tc_jump_buffer.clone()
-                        };
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_4()
-                                .left_1_2()
-                                .px_4()
-                                .py_2()
-                                .rounded(design::radius::MD)
-                                .bg(design::surface::MEDIA_OVERLAY)
-                                .border_2()
-                                .border_color(rgb(0x38bdf8))
-                                .shadow(design::shadow::popover())
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0x38bdf8))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("JUMP TO:"),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_color(rgb(0xf8fafc))
-                                        .child(buf_display),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("[Enter / Esc]"),
-                                ),
-                        )
-                    })
-                    // Floating JKL speed badge stays visible even when HUD is hidden (Swift parity)
-                    .when_some(speed_badge, |el, badge| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_4()
-                                .left_4()
-                                .px_3()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(rgba(0xf59e0bdd))
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0x111216))
-                                .child(badge),
-                        )
-                    })
-                    // Trailing-edge 60px Cursor-Hide Zone (Swift FullscreenCursorHideZone parity)
-                    .child(
-                        div()
-                            .id("fs-cursor-hide-zone")
-                            .absolute()
-                            .top_12()
-                            .bottom_12()
-                            .right_0()
-                            .w(px(60.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(bars_shown && !self.controls_pinned, |el| {
-                                el.rounded_l(design::radius::MD)
-                                    .border_l(design::HAIRLINE)
-                                    .border_t(design::HAIRLINE)
-                                    .border_b(design::HAIRLINE)
-                                    .border_color(rgba(0xffffff22))
-                                    .bg(rgba(0x00000028))
-                                    .child(
-                                        div()
-                                            .px_1()
-                                            .text_center()
-                                            .text_xs()
-                                            .text_color(rgba(0xffffff55))
-                                            .child("Hide\nHUD"),
-                                    )
-                            })
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                if this.cursor_hide_zone_active != *hovered {
-                                    this.cursor_hide_zone_active = *hovered;
-                                    if !*hovered {
-                                        this.controls_visible = true;
-                                        this.last_activity_at = Instant::now();
-                                    }
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            // Bottom Transport + Waveform/Filmstrip Timeline Deck (auto-hides during playback)
+            // Floating Bottom Transport + Waveform/Filmstrip Timeline Deck overlay
             .when(bars_shown, |root| root.child(
                 div()
                     .id("fs-bottom-bar")
-                    .w_full()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
                     .px_5()
                     .py_3()
-                    .bg(design::surface::PLAYER_BAR)
+                    .bg(rgba(0x131316e6))
                     .border_t(design::HAIRLINE)
                     .border_color(design::ring::DEFAULT)
                     .shadow(design::shadow::bar_top())
@@ -2025,10 +2125,22 @@ impl Render for FullscreenPlayerView {
                                         .justify_center()
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
+                                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                                 this.focus_handle.focus(window, cx);
                                                 cx.stop_propagation();
-                                                this.timeline_drag = TimelineDragMode::TrimIn;
+                                                if ev.modifiers.alt {
+                                                    let cur_in = this.trim.start.unwrap_or(0.0);
+                                                    let cur_out = this
+                                                        .trim
+                                                        .end
+                                                        .unwrap_or(this.state.duration.max(0.1));
+                                                    this.timeline_drag =
+                                                        TimelineDragMode::SymmetricTrim {
+                                                            center_secs: (cur_in + cur_out) * 0.5,
+                                                        };
+                                                } else {
+                                                    this.timeline_drag = TimelineDragMode::TrimIn;
+                                                }
                                                 cx.notify();
                                             }),
                                         )
@@ -2061,10 +2173,22 @@ impl Render for FullscreenPlayerView {
                                         .justify_center()
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
+                                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                                                 this.focus_handle.focus(window, cx);
                                                 cx.stop_propagation();
-                                                this.timeline_drag = TimelineDragMode::TrimOut;
+                                                if ev.modifiers.alt {
+                                                    let cur_in = this.trim.start.unwrap_or(0.0);
+                                                    let cur_out = this
+                                                        .trim
+                                                        .end
+                                                        .unwrap_or(this.state.duration.max(0.1));
+                                                    this.timeline_drag =
+                                                        TimelineDragMode::SymmetricTrim {
+                                                            center_secs: (cur_in + cur_out) * 0.5,
+                                                        };
+                                                } else {
+                                                    this.timeline_drag = TimelineDragMode::TrimOut;
+                                                }
                                                 cx.notify();
                                             }),
                                         )

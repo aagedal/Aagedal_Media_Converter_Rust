@@ -1223,6 +1223,14 @@ impl MergeView {
         }
         self.history
             .push_snapshot_with_markers(&self.clips, &self.markers);
+        let mtime_of = |p: &std::path::Path| -> u64 {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| m.created().ok().or_else(|| m.modified().ok()))
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
         match mode {
             0 => self.clips.sort_by(|a, b| {
                 a.file_name()
@@ -1234,15 +1242,23 @@ impl MergeView {
                     .to_ascii_lowercase()
                     .cmp(&a.file_name().to_ascii_lowercase())
             }),
-            _ => self
+            2 => self
                 .clips
                 .sort_by(|a, b| a.effective_duration().total_cmp(&b.effective_duration())),
+            3 => self
+                .clips
+                .sort_by(|a, b| mtime_of(&a.path).cmp(&mtime_of(&b.path))),
+            _ => self
+                .clips
+                .sort_by(|a, b| mtime_of(&b.path).cmp(&mtime_of(&a.path))),
         }
         self.resync_markers_to_clips();
         self.notice = Some(match mode {
             0 => "Sorted timeline clips A → Z.".into(),
             1 => "Sorted timeline clips Z → A.".into(),
-            _ => "Sorted timeline clips by duration.".into(),
+            2 => "Sorted timeline clips by duration.".into(),
+            3 => "Sorted timeline clips by date (oldest first).".into(),
+            _ => "Sorted timeline clips by date (newest first).".into(),
         });
         cx.notify();
     }
@@ -2490,6 +2506,26 @@ impl Render for MergeView {
                                                         .label("Dur")
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.sort_clips(2, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("tl-sort-date-asc")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Old→New")
+                                                        .tooltip("Sort clips by file creation/modified date (oldest first)")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.sort_clips(3, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("tl-sort-date-desc")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("New→Old")
+                                                        .tooltip("Sort clips by file creation/modified date (newest first)")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.sort_clips(4, cx);
                                                         })),
                                                 )
                                             })

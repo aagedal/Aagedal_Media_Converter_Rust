@@ -114,7 +114,7 @@ impl FileNameProcessingSettings {
                         continue;
                     }
                     'Æ' => {
-                        out.push_str("Ae");
+                        out.push_str("AE");
                         continue;
                     }
                     'ø' => {
@@ -130,7 +130,7 @@ impl FileNameProcessingSettings {
                         continue;
                     }
                     'Å' => {
-                        out.push_str("Aa");
+                        out.push_str("AA");
                         continue;
                     }
                     _ => {}
@@ -143,7 +143,11 @@ impl FileNameProcessingSettings {
             match mode {
                 SpecialCharRemovalMode::Off => {}
                 SpecialCharRemovalMode::Loose => {
-                    if !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' ')) {
+                    // Swift Loose mode keeps Unicode letters and safe punctuation,
+                    // stripping only OS-forbidden characters (`/\:*?"<>|`) and controls.
+                    if ch.is_control()
+                        || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    {
                         continue;
                     }
                 }
@@ -155,9 +159,9 @@ impl FileNameProcessingSettings {
             }
             out.push(ch);
         }
-        let trimmed = out.trim();
+        let trimmed = out.trim().trim_matches(|c| c == '_' || c == '-');
         if trimmed.is_empty() {
-            stem.to_string()
+            "unnamed".to_string()
         } else {
             trimmed.to_string()
         }
@@ -367,7 +371,7 @@ mod tests {
             enabled: true,
             replace_spaces_with_underscores: true,
             convert_scandinavian_chars: true,
-            remove_special_chars: true,
+            special_char_mode: SpecialCharRemovalMode::Strict,
             include_preset_suffix: false,
             counter_padding: 4,
             next_counter: 7,
@@ -384,6 +388,18 @@ mod tests {
             Some(7),
             &proc,
         );
-        assert_eq!(s, "Aalesund_Baat__Fjord_Ost_0007_50p");
+        assert_eq!(s, "AAlesund_Baat__Fjord_Ost_0007_50p");
+
+        // Loose mode keeps safe punctuation while stripping OS-forbidden characters.
+        let loose = FileNameProcessingSettings {
+            enabled: true,
+            special_char_mode: SpecialCharRemovalMode::Loose,
+            ..Default::default()
+        };
+        assert_eq!(
+            loose.sanitize_source_stem("Clip (Take 1) : Final?"),
+            "Clip (Take 1)  Final"
+        );
+        assert_eq!(loose.sanitize_source_stem("___---"), "unnamed");
     }
 }

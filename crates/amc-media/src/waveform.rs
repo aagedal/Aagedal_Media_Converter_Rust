@@ -86,6 +86,29 @@ pub fn extract_waveform_png_for_channel_scaled(
     log_scale: bool,
     gain_scale: f32,
 ) -> Result<Vec<u8>, WaveformError> {
+    extract_waveform_png_for_stream_scaled(
+        ffmpeg_path,
+        input,
+        None,
+        channel_index,
+        width,
+        height,
+        log_scale,
+        gain_scale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_waveform_png_for_stream_scaled(
+    ffmpeg_path: &Path,
+    input: &Path,
+    audio_stream_index: Option<usize>,
+    channel_index: Option<u32>,
+    width: u32,
+    height: u32,
+    log_scale: bool,
+    gain_scale: f32,
+) -> Result<Vec<u8>, WaveformError> {
     let w = width.clamp(120, 2048);
     let h = height.clamp(24, 512);
     let channel_stage = match channel_index {
@@ -99,8 +122,12 @@ pub fn extract_waveform_png_for_channel_scaled(
         String::new()
     };
     let scale_mode = if log_scale { "log" } else { "sqrt" };
+    let input_pad = match audio_stream_index {
+        Some(idx) => format!("[0:a:{idx}]"),
+        None => String::new(),
+    };
     let filter = format!(
-        "{channel_stage}{gain_stage},showwavespic=s={w}x{h}:colors=0x38bdf8:scale={scale_mode}"
+        "{input_pad}{channel_stage}{gain_stage},showwavespic=s={w}x{h}:colors=0x38bdf8:scale={scale_mode}"
     );
 
     let output = Command::new(ffmpeg_path)

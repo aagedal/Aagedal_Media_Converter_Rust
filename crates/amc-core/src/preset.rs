@@ -2,6 +2,7 @@ use crate::av2::Av2Settings;
 use crate::cinema::{DcpResolution, ImageSequenceFormat, ImfProfile};
 use crate::loudness::LoudnessConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -90,6 +91,64 @@ impl ExportPreset {
             Self::Custom10 => Some(9),
             _ => None,
         }
+    }
+
+    /// Stable persistence key used for per-preset settings maps (e.g. metadata preservation).
+    pub fn settings_key(self) -> &'static str {
+        match self {
+            Self::VideoLoop => "video_loop",
+            Self::VideoLoopWithSound => "video_loop_with_sound",
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+            Self::Av1 => "av1",
+            Self::Av2 => "av2",
+            Self::Vp9 => "vp9",
+            Self::ProRes => "prores",
+            Self::DnxHr => "dnxhr",
+            Self::CineForm => "cineform",
+            Self::LosslessFfv1 => "lossless_ffv1",
+            Self::TvHevc => "tv_hevc",
+            Self::TvAvcIntra => "tv_avc_intra",
+            Self::XdcamHd422 => "xdcam_hd422",
+            Self::Proxy => "proxy",
+            Self::StreamCopy => "stream_copy",
+            Self::AudioOnly => "audio_only",
+            Self::AnimatedStill => "animated_still",
+            Self::WaveformVideo => "waveform_video",
+            Self::ImageSequence => "image_sequence",
+            Self::Dcp => "dcp",
+            Self::Imf => "imf",
+            Self::Custom1 => "custom_1",
+            Self::Custom2 => "custom_2",
+            Self::Custom3 => "custom_3",
+            Self::Custom4 => "custom_4",
+            Self::Custom5 => "custom_5",
+            Self::Custom6 => "custom_6",
+            Self::Custom7 => "custom_7",
+            Self::Custom8 => "custom_8",
+            Self::Custom9 => "custom_9",
+            Self::Custom10 => "custom_10",
+        }
+    }
+
+    /// Whether this preset supports multi-generation recursive re-encoding (Swift `supportsRecursiveEncoding`).
+    pub fn supports_recursive_encoding(self) -> bool {
+        matches!(
+            self,
+            Self::LosslessFfv1
+                | Self::H264
+                | Self::H265
+                | Self::Av1
+                | Self::ProRes
+                | Self::Proxy
+                | Self::TvHevc
+                | Self::TvAvcIntra
+                | Self::AudioOnly
+                | Self::DnxHr
+                | Self::CineForm
+                | Self::XdcamHd422
+                | Self::Vp9
+        )
     }
 
     pub fn resolved_display_name(self, options: &PresetOptions) -> String {
@@ -1833,6 +1892,9 @@ pub struct PresetOptions {
     #[serde(default)]
     pub animated_still: AnimatedStillOptions,
     pub preserve_metadata: bool,
+    /// Optional per-preset metadata preservation overrides keyed by `ExportPreset::settings_key()`.
+    #[serde(default)]
+    pub preserve_metadata_overrides: BTreeMap<String, bool>,
     #[serde(default = "CustomPresetSlot::defaults")]
     pub custom_slots: Vec<CustomPresetSlot>,
     #[serde(default)]
@@ -1843,6 +1905,18 @@ pub struct PresetOptions {
     pub waveform_color: WaveformColor,
     #[serde(default)]
     pub waveform_gradient_color: Option<WaveformColor>,
+    /// Optional custom 6-digit hex color (`#RRGGBB`) for waveform foreground.
+    #[serde(default)]
+    pub waveform_custom_fg_hex: Option<String>,
+    /// Optional custom 6-digit hex color (`#RRGGBB`) for waveform foreground gradient end.
+    #[serde(default)]
+    pub waveform_custom_fg_gradient_hex: Option<String>,
+    /// Optional custom 6-digit hex color (`#RRGGBB`) for waveform solid background.
+    #[serde(default)]
+    pub waveform_custom_bg_hex: Option<String>,
+    /// Optional custom 6-digit hex color (`#RRGGBB`) for waveform background gradient end.
+    #[serde(default)]
+    pub waveform_custom_bg_gradient_hex: Option<String>,
     #[serde(default)]
     pub waveform_transparent: bool,
     #[serde(default)]
@@ -1871,11 +1945,75 @@ pub struct PresetOptions {
     pub dcp_fps: u32,
     #[serde(default = "default_dcp_bitrate_mbps")]
     pub dcp_max_bitrate_mbps: u32,
+    /// Keep intermediate JP2 / PCM files alongside finished DCP package.
+    #[serde(default)]
+    pub dcp_keep_intermediate_files: bool,
     #[serde(default)]
     pub imf_profile: ImfProfile,
+    /// Keep intermediate essence files alongside finished IMF package.
+    #[serde(default)]
+    pub imf_keep_intermediate_files: bool,
+}
+
+/// Parses a 6-digit hex RGB color string (`#RRGGBB` or `RRGGBB`) into `(r, g, b)`.
+pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+    Some((r, g, b))
 }
 
 impl PresetOptions {
+    /// Returns whether original container/stream metadata should be preserved for `preset`.
+    /// Checks per-preset override first, then falls back to global `preserve_metadata`.
+    pub fn preserves_metadata_for(&self, preset: ExportPreset) -> bool {
+        self.preserve_metadata_overrides
+            .get(preset.settings_key())
+            .copied()
+            .unwrap_or(self.preserve_metadata)
+    }
+
+    /// Sets a per-preset metadata preservation override.
+    pub fn set_preserve_metadata_for(&mut self, preset: ExportPreset, preserve: bool) {
+        self.preserve_metadata_overrides
+            .insert(preset.settings_key().to_string(), preserve);
+    }
+
+    /// Resolved foreground RGB color for Waveform Video (custom hex override or enum preset).
+    pub fn effective_waveform_fg_rgb(&self) -> (u8, u8, u8) {
+        self.waveform_custom_fg_hex
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or_else(|| self.waveform_color.rgb())
+    }
+
+    /// Resolved optional foreground gradient end RGB color for Waveform Video.
+    pub fn effective_waveform_fg_gradient_rgb(&self) -> Option<(u8, u8, u8)> {
+        self.waveform_custom_fg_gradient_hex
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .or_else(|| self.waveform_gradient_color.map(WaveformColor::rgb))
+    }
+
+    /// Resolved background RGB color for Waveform Video (defaults to `#0A0B0F`).
+    pub fn effective_waveform_bg_rgb(&self) -> (u8, u8, u8) {
+        self.waveform_custom_bg_hex
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or((10, 11, 15))
+    }
+
+    /// Resolved optional background gradient end RGB color for Waveform Video.
+    pub fn effective_waveform_bg_gradient_rgb(&self) -> Option<(u8, u8, u8)> {
+        self.waveform_custom_bg_gradient_hex
+            .as_deref()
+            .and_then(parse_hex_rgb)
+    }
+
     /// Ensures all 10 custom preset slots exist (backwards compatibility for saved 5-slot configs).
     pub fn ensure_custom_slots(&mut self) {
         let defaults = CustomPresetSlot::defaults();
@@ -2005,11 +2143,16 @@ impl Default for PresetOptions {
             animated_still_format: AnimatedStillFormat::Gif,
             animated_still: AnimatedStillOptions::default(),
             preserve_metadata: true,
+            preserve_metadata_overrides: BTreeMap::new(),
             custom_slots: CustomPresetSlot::defaults(),
             loudness: LoudnessConfig::default(),
             waveform_style: WaveformStyle::default(),
             waveform_color: WaveformColor::default(),
             waveform_gradient_color: None,
+            waveform_custom_fg_hex: None,
+            waveform_custom_fg_gradient_hex: None,
+            waveform_custom_bg_hex: None,
+            waveform_custom_bg_gradient_hex: None,
             waveform_transparent: false,
             waveform_resolution: WaveformResolution::default(),
             waveform_opacity: default_waveform_opacity(),
@@ -2023,7 +2166,9 @@ impl Default for PresetOptions {
             dcp_resolution: DcpResolution::default(),
             dcp_fps: default_dcp_fps(),
             dcp_max_bitrate_mbps: default_dcp_bitrate_mbps(),
+            dcp_keep_intermediate_files: false,
             imf_profile: ImfProfile::default(),
+            imf_keep_intermediate_files: false,
         }
     }
 }

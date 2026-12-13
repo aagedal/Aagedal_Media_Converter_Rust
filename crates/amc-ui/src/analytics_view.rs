@@ -113,6 +113,8 @@ pub struct AnalyticsView {
     video_event_black_pix_th: f64,
     video_event_freeze_min_dur: f64,
     video_event_scene_threshold: f64,
+    show_all_silence: bool,
+    show_all_video_events: bool,
 
     // Selective report export modal (Swift `AnalysisReportExportView` parity)
     show_export_modal: bool,
@@ -197,6 +199,8 @@ impl AnalyticsView {
             video_event_black_pix_th: 0.10,
             video_event_freeze_min_dur: 1.0,
             video_event_scene_threshold: 12.0,
+            show_all_silence: false,
+            show_all_video_events: false,
             show_export_modal: false,
             export_include_loudness: true,
             export_include_silence: true,
@@ -1470,16 +1474,20 @@ impl Render for AnalyticsView {
                                             let target_line_bottom = ((target_i + 48.0) / 48.0).clamp(0.0, 1.0) as f32;
                                             let last_time = samples.last().map(|s| s.time_secs).unwrap_or(0.0);
                                             let seek_item_id = self.selected_item_id;
-                                            let bars: Vec<(usize, f64, f64, f32)> = (0..bar_count)
+                                            let bars: Vec<(usize, f64, f64, f32, Option<f32>)> = (0..bar_count)
                                                 .map(|i| {
                                                     let idx = ((i as f32 * step).floor() as usize)
                                                         .min(samples.len() - 1);
                                                     let s = &samples[idx];
                                                     let h = ((s.momentary_lufs + 48.0) / 48.0)
                                                         .clamp(0.04, 1.0) as f32;
-                                                    (i, s.time_secs, s.momentary_lufs, h)
+                                                    let st_h = s.short_term_lufs.map(|st| {
+                                                        ((st + 48.0) / 48.0).clamp(0.04, 1.0) as f32
+                                                    });
+                                                    (i, s.time_secs, s.momentary_lufs, h, st_h)
                                                 })
                                                 .collect();
+                                            let has_short_term = bars.iter().any(|b| b.4.is_some());
                                             el.child(
                                                 div()
                                                     .mt_1()
@@ -1493,7 +1501,11 @@ impl Render for AnalyticsView {
                                                             .justify_between()
                                                             .text_xs()
                                                             .text_color(theme_muted)
-                                                            .child("Momentary Loudness Over Time (EBU R128 · click to seek preview)")
+                                                            .child(if has_short_term {
+                                                                "Momentary (bars) + Short-Term 3s (cyan dots) Loudness Over Time (click to seek)"
+                                                            } else {
+                                                                "Momentary Loudness Over Time (EBU R128 · click to seek preview)"
+                                                            })
                                                             .child(format!("{} samples · 0:00 – {}", samples.len(), format_duration(last_time))),
                                                     )
                                                     .child(
@@ -1510,7 +1522,7 @@ impl Render for AnalyticsView {
                                                             .flex()
                                                             .items_end()
                                                             .gap(px(1.5))
-                                                            .children(bars.into_iter().map(|(i, t, lufs, h)| {
+                                                            .children(bars.into_iter().map(|(i, t, lufs, h, st_h)| {
                                                                 let color = if lufs > target_i + 3.0 {
                                                                     rgb(0xf87171)
                                                                 } else if lufs > target_i + 1.0 {
@@ -1521,9 +1533,10 @@ impl Render for AnalyticsView {
                                                                 div()
                                                                     .id(SharedString::from(format!("an-lufs-bar-{i}")))
                                                                     .flex_1()
-                                                                    .h(relative(h))
-                                                                    .rounded(px(1.5))
-                                                                    .bg(color)
+                                                                    .h_full()
+                                                                    .relative()
+                                                                    .flex()
+                                                                    .items_end()
                                                                     .cursor_pointer()
                                                                     .when_some(seek_item_id, |el, id| {
                                                                         el.on_click(cx.listener(move |_, _, _, cx| {
@@ -1532,6 +1545,25 @@ impl Render for AnalyticsView {
                                                                                 time_secs: t,
                                                                             });
                                                                         }))
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .h(relative(h))
+                                                                            .rounded(px(1.5))
+                                                                            .bg(color),
+                                                                    )
+                                                                    .when_some(st_h, |col, sth| {
+                                                                        col.child(
+                                                                            div()
+                                                                                .absolute()
+                                                                                .left_0()
+                                                                                .right_0()
+                                                                                .bottom(relative(sth))
+                                                                                .h(px(2.5))
+                                                                                .rounded(px(1.0))
+                                                                                .bg(rgb(0x38bdf8)),
+                                                                        )
                                                                     })
                                                             }))
                                                             // Horizontal Target LUFS reference line
@@ -1777,7 +1809,16 @@ impl Render for AnalyticsView {
                                                         )
                                                     }),
                                             )
-                                            .children(intervals.iter().enumerate().take(16).map(
+                                            .children(
+                                                intervals
+                                                    .iter()
+                                                    .enumerate()
+                                                    .take(if self.show_all_silence {
+                                                        intervals.len()
+                                                    } else {
+                                                        16
+                                                    })
+                                                    .map(
                                                 |(idx, seg)| {
                                                     let start_t = seg.start;
                                                     let end_lbl = seg
@@ -1834,7 +1875,25 @@ impl Render for AnalyticsView {
                                                                 .child(format!("Duration: {dur_lbl}")),
                                                         )
                                                 },
-                                            )),
+                                            ))
+                                            .when(intervals.len() > 16, |list| {
+                                                let total = intervals.len();
+                                                let showing_all = self.show_all_silence;
+                                                list.child(
+                                                    Button::new("an-sil-toggle-all")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if showing_all {
+                                                            "Show First 16".to_string()
+                                                        } else {
+                                                            format!("Show All {total} Intervals")
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_all_silence = !this.show_all_silence;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
                                     )
                                 }
                             }),
@@ -2095,6 +2154,25 @@ impl Render for AnalyticsView {
                                     }
                                     _ => "> 80 is visually transparent".into(),
                                 };
+                                let psnr_sub = match (q.psnr_y, q.psnr_u, q.psnr_v) {
+                                    (Some(y), Some(u), Some(v)) => {
+                                        let fmt_p = |x: f64| {
+                                            if x.is_infinite() {
+                                                "∞".to_string()
+                                            } else {
+                                                format!("{x:.1}")
+                                            }
+                                        };
+                                        let range = match (q.psnr_min, q.psnr_max) {
+                                            (Some(mn), Some(mx)) => {
+                                                format!(" · {}-{}", fmt_p(mn), fmt_p(mx))
+                                            }
+                                            _ => String::new(),
+                                        };
+                                        format!("Y {} U {} V {}{range}", fmt_p(y), fmt_p(u), fmt_p(v))
+                                    }
+                                    _ => "> 40 dB is very high".into(),
+                                };
                                 el.child(
                                     div()
                                         .flex()
@@ -2103,7 +2181,7 @@ impl Render for AnalyticsView {
                                         .child(self.metric_tile(
                                             "PSNR (Average)",
                                             psnr_str,
-                                            "> 40 dB is very high".into(),
+                                            psnr_sub,
                                             Some(rgb(0x93c5fd)),
                                             cx,
                                         ))
@@ -2597,9 +2675,25 @@ impl Render for AnalyticsView {
                                         (i, idx, bucket.start_secs, h, enc_h, bucket.keyframe_count)
                                     })
                                     .collect();
-                                let selected_readout = sel_idx.and_then(|idx| br.buckets.get(idx)).map(|b| {
+                                let selected_readout = sel_idx.and_then(|sel_i| br.buckets.get(sel_i).map(|b| (sel_i, b))).map(|(sel_i, b)| {
+                                    let enc_part = enc_opt
+                                        .as_ref()
+                                        .and_then(|enc| {
+                                            if enc.buckets.is_empty() || br.buckets.is_empty() {
+                                                return None;
+                                            }
+                                            let e_idx = ((sel_i as f64 / br.buckets.len() as f64)
+                                                * enc.buckets.len() as f64)
+                                                .floor()
+                                                .min((enc.buckets.len() - 1) as f64)
+                                                as usize;
+                                            enc.buckets
+                                                .get(e_idx)
+                                                .map(|eb| format!(" · Encoded: {}", format_bitrate(eb.bitrate_bps)))
+                                        })
+                                        .unwrap_or_default();
                                     format!(
-                                        "Selected {} · Source: {} · {} KF",
+                                        "Selected {} · Source: {}{enc_part} · {} KF",
                                         format_duration(b.start_secs),
                                         format_bitrate(b.bitrate_bps),
                                         b.keyframe_count
@@ -3423,21 +3517,21 @@ impl Render for AnalyticsView {
                                         .child(self.metric_tile(
                                             "Black Frames",
                                             format!("{}", ev.count_kind(VideoEventKind::BlackFrame)),
-                                            "blackdetect >= 0.25s".into(),
+                                            format!("blackdetect >= {:.2}s", self.video_event_black_min_dur),
                                             Some(rgb(0xf87171)),
                                             cx,
                                         ))
                                         .child(self.metric_tile(
                                             "Freeze Frames",
                                             format!("{}", ev.count_kind(VideoEventKind::FreezeFrame)),
-                                            "freezedetect >= 1.0s".into(),
+                                            format!("freezedetect >= {:.1}s", self.video_event_freeze_min_dur),
                                             Some(rgb(0xfbbf24)),
                                             cx,
                                         ))
                                         .child(self.metric_tile(
                                             "Scene Cuts",
                                             format!("{}", ev.count_kind(VideoEventKind::SceneCut)),
-                                            "scdet threshold 12.0".into(),
+                                            format!("scdet threshold {:.1}", self.video_event_scene_threshold),
                                             Some(rgb(0x60a5fa)),
                                             cx,
                                         )),
@@ -3535,7 +3629,16 @@ impl Render for AnalyticsView {
                                             .flex()
                                             .flex_col()
                                             .gap_1()
-                                            .children(filtered_events.iter().enumerate().take(25).map(
+                                            .children(
+                                                filtered_events
+                                                    .iter()
+                                                    .enumerate()
+                                                    .take(if self.show_all_video_events {
+                                                        filtered_events.len()
+                                                    } else {
+                                                        25
+                                                    })
+                                                    .map(
                                                 |(idx, e)| {
                                                     let start_t = e.start_secs;
                                                     let end_t = e.end_secs;
@@ -3645,7 +3748,26 @@ impl Render for AnalyticsView {
                                                             )
                                                         })
                                                 },
-                                            )),
+                                            ))
+                                            .when(filtered_events.len() > 25, |list| {
+                                                let total = filtered_events.len();
+                                                let showing_all = self.show_all_video_events;
+                                                list.child(
+                                                    Button::new("an-ev-toggle-all")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if showing_all {
+                                                            "Show First 25".to_string()
+                                                        } else {
+                                                            format!("Show All {total} Events")
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_all_video_events =
+                                                                !this.show_all_video_events;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
                                     )
                                 })
                             }),

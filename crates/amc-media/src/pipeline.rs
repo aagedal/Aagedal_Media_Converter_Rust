@@ -5,9 +5,10 @@ use crate::bmx::rewrap_mxf_in_place_with_mca;
 use crate::converter::CancelFlag;
 use crate::probe::{probe_file, probe_file_native};
 use amc_core::{
-    AudioRoutingConfig, ExportPreset, MediaMetadata, McaInputStream, PresetOptions,
-    build_mca_labels_file, compute_mxf_temporal_offsets, parse_framecrc_packets,
-    renumber_mxf_mpeg2_first_gop, validate_timecode, write_mxf_index_temporal_offsets,
+    AudioRoutingConfig, AudioTrackMcaOverride, ExportPreset, McaChannelDefaults, McaInputStream,
+    McaStandardSoundfield, MediaMetadata, PresetOptions, build_mca_labels_file_with_defaults,
+    compute_mxf_temporal_offsets, parse_framecrc_packets, renumber_mxf_mpeg2_first_gop,
+    validate_timecode, write_mxf_index_temporal_offsets,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -71,6 +72,17 @@ pub fn build_mxf_mca_labels_for_output(
     source_meta: Option<&MediaMetadata>,
     audio_routing: Option<&AudioRoutingConfig>,
 ) -> Option<String> {
+    build_mxf_mca_labels_for_output_with_defaults(output_path, source_meta, audio_routing, None)
+}
+
+/// Builds a temporary BBC `bmxtranswrap --track-mca-labels` text payload honoring per-track
+/// soundfield/audio-element overrides and opt-in per-channel-count defaults.
+pub fn build_mxf_mca_labels_for_output_with_defaults(
+    output_path: &Path,
+    source_meta: Option<&MediaMetadata>,
+    audio_routing: Option<&AudioRoutingConfig>,
+    mca_defaults: Option<&McaChannelDefaults>,
+) -> Option<String> {
     let is_mxf = output_path
         .extension()
         .and_then(|e| e.to_str())
@@ -90,6 +102,7 @@ pub fn build_mxf_mca_labels_for_output(
                 channels: 2,
                 channel_layout: Some("stereo".into()),
                 explicit_soundfield: None,
+                audio_element: None,
             });
         } else {
             for route in routing.enabled_tracks() {
@@ -105,10 +118,33 @@ pub fn build_mxf_mca_labels_for_output(
                             Some(2) => Some("stereo".to_string()),
                             _ => src.channel_layout.clone(),
                         };
+                        let explicit_soundfield = match route.mca_override {
+                            AudioTrackMcaOverride::Auto => None,
+                            AudioTrackMcaOverride::Mono => Some(McaStandardSoundfield::Mono),
+                            AudioTrackMcaOverride::Stereo => Some(McaStandardSoundfield::Stereo),
+                            AudioTrackMcaOverride::DualMono => Some(McaStandardSoundfield::DualMono),
+                            AudioTrackMcaOverride::LtRt => Some(McaStandardSoundfield::LtRt),
+                            AudioTrackMcaOverride::Surround51 => {
+                                Some(McaStandardSoundfield::Surround51)
+                            }
+                            AudioTrackMcaOverride::Surround71 => {
+                                Some(McaStandardSoundfield::Surround71)
+                            }
+                            AudioTrackMcaOverride::Clear => {
+                                streams.push(McaInputStream {
+                                    channels: ch,
+                                    channel_layout: Some("none".into()),
+                                    explicit_soundfield: None,
+                                    audio_element: None,
+                                });
+                                continue;
+                            }
+                        };
                         streams.push(McaInputStream {
                             channels: ch,
                             channel_layout: layout,
-                            explicit_soundfield: None,
+                            explicit_soundfield,
+                            audio_element: route.mca_audio_element,
                         });
                     }
                 }
@@ -122,13 +158,14 @@ pub fn build_mxf_mca_labels_for_output(
                     channels: ch,
                     channel_layout: src.channel_layout.clone(),
                     explicit_soundfield: None,
+                    audio_element: None,
                 });
             }
         }
     }
 
     let total_tracks: usize = streams.iter().map(|s| s.channels).sum();
-    build_mca_labels_file(&streams, total_tracks)
+    build_mca_labels_file_with_defaults(&streams, total_tracks, mca_defaults)
 }
 
 /// Runs post-encode broadcast MXF fixups (XDCAM MPEG-2 open-GOP first-GOP renumbering, MXF index
@@ -143,6 +180,42 @@ pub fn apply_post_encode_mxf_processing<F>(
     output_path: &Path,
     source_meta: Option<&MediaMetadata>,
     audio_routing: Option<&AudioRoutingConfig>,
+    timecode_override: Option<&str>,
+    clip_title: Option<&str>,
+    cancel: CancelFlag,
+    on_progress: F,
+) -> Result<Option<String>, crate::bmx::BmxError>
+where
+    F: FnMut(f64),
+{
+    apply_post_encode_mxf_processing_with_mca_defaults(
+        ffmpeg_path,
+        bmxtranswrap_path,
+        preset,
+        options,
+        output_path,
+        source_meta,
+        audio_routing,
+        None,
+        timecode_override,
+        clip_title,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Same as [`apply_post_encode_mxf_processing`], additionally applying optional per-channel-count
+/// default MCA labels (e.g. from `AppSettings::avc_intra_mca_defaults`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_post_encode_mxf_processing_with_mca_defaults<F>(
+    ffmpeg_path: Option<&Path>,
+    bmxtranswrap_path: Option<&Path>,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    output_path: &Path,
+    source_meta: Option<&MediaMetadata>,
+    audio_routing: Option<&AudioRoutingConfig>,
+    mca_defaults: Option<&McaChannelDefaults>,
     timecode_override: Option<&str>,
     clip_title: Option<&str>,
     cancel: CancelFlag,
@@ -207,7 +280,12 @@ where
         .filter(|s| !s.is_empty())
         .or(fallback_stem.as_deref());
 
-    let mca_labels = build_mxf_mca_labels_for_output(output_path, source_meta, audio_routing);
+    let mca_labels = build_mxf_mca_labels_for_output_with_defaults(
+        output_path,
+        source_meta,
+        audio_routing,
+        mca_defaults,
+    );
 
     // Try with MCA labels first; if bmxtranswrap rejects MCA labels on this track layout,
     // gracefully fall back to rewrapping without MCA labels while surfacing a warning.

@@ -7,9 +7,10 @@ use amc_core::{
     format_duration, format_timecode, offset_timecode_by_seconds, parse_timecode_jump,
 };
 use amc_media::{
-    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track_with_channels,
-    extract_audio_spectrum_track, extract_filmstrip_png, extract_playback_lufs_timeline,
-    extract_waveform_png_with_scale, probe_keyframes,
+    MpvFrame, MpvPlayer, MpvState, extract_audio_meter_track_for_stream,
+    extract_audio_spectrum_track_for_stream, extract_filmstrip_png,
+    extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_scaled,
+    probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -22,6 +23,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewTrackMenu {
+    Audio,
+    Subtitle,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimelineLayer {
@@ -586,12 +593,19 @@ pub struct MpvPreviewView {
     muted: bool,
     volume_pct: f64,
     audio_track_count: usize,
+    audio_track_labels: Vec<String>,
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
+    subtitle_track_labels: Vec<String>,
     selected_subtitle_track: Option<usize>,
+    open_track_menu: Option<PreviewTrackMenu>,
     timeline_drag: TimelineDragMode,
+    gain_dragging: bool,
+    waveform_display_zoom: f32,
+    crop_editing: bool,
     crop_drag: Option<(CropDragMode, Point<Pixels>, CropRect)>,
     crop_alt_active: bool,
+    display_aspect_ratio: Option<f64>,
     compact_timeline: bool,
     waveform_log_scale: bool,
     apply_gain_to_export: bool,
@@ -655,12 +669,19 @@ impl MpvPreviewView {
             muted: false,
             volume_pct: 100.0,
             audio_track_count: 0,
+            audio_track_labels: Vec::new(),
             selected_audio_track: None,
             subtitle_track_count: 0,
+            subtitle_track_labels: Vec::new(),
             selected_subtitle_track: None,
+            open_track_menu: None,
             timeline_drag: TimelineDragMode::None,
+            gain_dragging: false,
+            waveform_display_zoom: 1.0,
+            crop_editing: false,
             crop_drag: None,
             crop_alt_active: false,
+            display_aspect_ratio: None,
             compact_timeline: false,
             waveform_log_scale: false,
             apply_gain_to_export: false,
@@ -774,21 +795,24 @@ impl MpvPreviewView {
         };
         let log_scale = self.waveform_log_scale;
         let gain_scale = if self.apply_gain_to_export && !self.loudness_active {
-            10.0_f64.powf(self.export_gain_db / 20.0).clamp(0.1, 8.0)
+            10.0_f64.powf(self.export_gain_db / 20.0).clamp(0.1, 8.0) as f32
         } else {
-            1.0
+            self.waveform_display_zoom.clamp(1.0, 16.0)
         };
+        let audio_stream_index = self.selected_audio_track.map(|n| n.saturating_sub(1));
         cx.spawn(async move |this, cx| {
             let wave = cx
                 .background_executor()
                 .spawn(async move {
-                    extract_waveform_png_with_scale(
+                    extract_waveform_png_for_stream_scaled(
                         &ff_wave,
                         &clip_wave,
+                        audio_stream_index,
+                        None,
                         760,
                         48,
                         log_scale,
-                        gain_scale as f32,
+                        gain_scale,
                     )
                     .ok()
                     .and_then(|png| png_bytes_to_render_image(&png))
@@ -804,6 +828,167 @@ impl MpvPreviewView {
             }
         })
         .detach();
+    }
+
+    /// Re-extracts waveform, stereo audio meter, FFT spectrum, and playback LUFS timeline for
+    /// the currently selected audio stream (Swift `PreviewPlayerController` track switching parity).
+    fn reextract_audio_assets(&mut self, cx: &mut Context<Self>) {
+        self.reextract_waveform(cx);
+        let (Some(ffmpeg), Some(clip_path), Some(item_id)) = (
+            self.last_ffmpeg_path.clone(),
+            self.loaded_file.clone(),
+            self.active_item_id,
+        ) else {
+            return;
+        };
+        let audio_stream_index = self.selected_audio_track.map(|n| n.saturating_sub(1));
+
+        let ff_meter = ffmpeg.clone();
+        let path_meter = clip_path.clone();
+        cx.spawn(async move |this, cx| {
+            let track = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_audio_meter_track_for_stream(
+                        &ff_meter,
+                        &path_meter,
+                        audio_stream_index,
+                        Some(2),
+                        50,
+                    )
+                    .ok()
+                })
+                .await;
+            if let Some(meter) = track {
+                let _ = this.update(cx, |view, cx| {
+                    if view.active_item_id == Some(item_id) {
+                        view.audio_meter = Some(meter);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        let ff_spec = ffmpeg.clone();
+        let path_spec = clip_path.clone();
+        cx.spawn(async move |this, cx| {
+            let spec = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_audio_spectrum_track_for_stream(
+                        &ff_spec,
+                        &path_spec,
+                        audio_stream_index,
+                        SPECTRUM_BANDS,
+                        15.0,
+                    )
+                    .ok()
+                })
+                .await;
+            if let Some(spectrum) = spec {
+                let _ = this.update(cx, |view, cx| {
+                    if view.active_item_id == Some(item_id) {
+                        view.audio_spectrum = Some(spectrum);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let lufs = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_playback_lufs_timeline_for_stream(
+                        &ffmpeg,
+                        &clip_path,
+                        audio_stream_index,
+                        Some(2),
+                    )
+                    .ok()
+                })
+                .await;
+            if let Some(timeline) = lufs {
+                let _ = this.update(cx, |view, cx| {
+                    if view.active_item_id == Some(item_id) {
+                        view.session_lufs = Some(timeline);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_track_labels(
+        &mut self,
+        audio_labels: Vec<String>,
+        subtitle_labels: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.audio_track_labels = audio_labels;
+        self.subtitle_track_labels = subtitle_labels;
+        self.open_track_menu = None;
+        cx.notify();
+    }
+
+    pub fn set_display_aspect_ratio(&mut self, dar: Option<f64>, cx: &mut Context<Self>) {
+        self.display_aspect_ratio = dar.filter(|v| v.is_finite() && *v > 0.1 && *v < 10.0);
+        cx.notify();
+    }
+
+    fn select_audio_track(&mut self, track: Option<usize>, cx: &mut Context<Self>) {
+        self.selected_audio_track = track;
+        self.open_track_menu = None;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_audio_track(track);
+        }
+        self.reextract_audio_assets(cx);
+        cx.notify();
+    }
+
+    fn select_subtitle_track(&mut self, track: Option<usize>, cx: &mut Context<Self>) {
+        self.selected_subtitle_track = track;
+        self.open_track_menu = None;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_subtitle_track(track);
+        }
+        cx.notify();
+    }
+
+    fn retry_mpv_load(&mut self, cx: &mut Context<Self>) {
+        self.init_error = None;
+        let path = self.loaded_file.clone();
+        if self.player.is_none() {
+            match MpvPlayer::new() {
+                Ok(p) => {
+                    self.player = Some(Arc::new(Mutex::new(p)));
+                    self.start_render_loop(cx);
+                }
+                Err(e) => {
+                    self.init_error = Some(e.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let (Some(player), Some(clip)) = (&self.player, path)
+            && let Ok(mut guard) = player.lock()
+        {
+            if let Err(err) = guard.load_file_at(&clip, self.trim.start) {
+                self.init_error = Some(err.to_string());
+            } else {
+                let _ = guard.set_volume(self.volume_pct);
+                let _ = guard.set_muted(self.muted);
+            }
+        }
+        cx.notify();
     }
 
     pub fn set_capturing_screenshot(&mut self, capturing: bool, cx: &mut Context<Self>) {
@@ -938,20 +1123,23 @@ impl MpvPreviewView {
             let ff_wave = ffmpeg.clone();
             self.last_ffmpeg_path = Some(ffmpeg.clone());
             let wave_log_scale = self.waveform_log_scale;
+            let wave_zoom = self.waveform_display_zoom;
             cx.spawn(async move |this, cx| {
                 let wave = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_waveform_png_with_scale(
+                        extract_waveform_png_for_stream_scaled(
                             &ff_wave,
                             &clip_wave,
+                            None,
+                            None,
                             760,
                             48,
                             wave_log_scale,
-                            1.0,
+                            wave_zoom,
                         )
-                            .ok()
-                            .and_then(|png| png_bytes_to_render_image(&png))
+                        .ok()
+                        .and_then(|png| png_bytes_to_render_image(&png))
                     })
                     .await;
 
@@ -975,8 +1163,14 @@ impl MpvPreviewView {
                 let track = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_audio_meter_track_with_channels(&ffmpeg, &clip_meter, Some(2), 50)
-                            .ok()
+                        extract_audio_meter_track_for_stream(
+                            &ffmpeg,
+                            &clip_meter,
+                            None,
+                            Some(2),
+                            50,
+                        )
+                        .ok()
                     })
                     .await;
 
@@ -995,8 +1189,14 @@ impl MpvPreviewView {
                 let spec = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_audio_spectrum_track(&ffmpeg_spec, &clip_spec, SPECTRUM_BANDS, 15.0)
-                            .ok()
+                        extract_audio_spectrum_track_for_stream(
+                            &ffmpeg_spec,
+                            &clip_spec,
+                            None,
+                            SPECTRUM_BANDS,
+                            15.0,
+                        )
+                        .ok()
                     })
                     .await;
 
@@ -1015,7 +1215,13 @@ impl MpvPreviewView {
                 let lufs = cx
                     .background_executor()
                     .spawn(async move {
-                        extract_playback_lufs_timeline(&ffmpeg_lufs, &clip_lufs, Some(2)).ok()
+                        extract_playback_lufs_timeline_for_stream(
+                            &ffmpeg_lufs,
+                            &clip_lufs,
+                            None,
+                            Some(2),
+                        )
+                        .ok()
                     })
                     .await;
 
@@ -1205,7 +1411,10 @@ impl MpvPreviewView {
 
     fn picture_rect_in_viewport(&self, vp_w: f32, vp_h: f32) -> (f32, f32, f32, f32) {
         let (src_w, src_h) = self.source_dimensions.unwrap_or((1920, 1080));
-        let src_aspect = (src_w.max(1) as f32) / (src_h.max(1) as f32);
+        let src_aspect = self
+            .display_aspect_ratio
+            .map(|d| d as f32)
+            .unwrap_or_else(|| (src_w.max(1) as f32) / (src_h.max(1) as f32));
         let vp_aspect = vp_w.max(1.0) / vp_h.max(1.0);
         let (pic_w, pic_h) = if src_aspect > vp_aspect {
             (vp_w, vp_w / src_aspect)
@@ -1437,43 +1646,6 @@ impl MpvPreviewView {
         {
             let _ = guard.set_muted(self.muted);
             let _ = guard.set_volume(self.volume_pct);
-        }
-        cx.notify();
-    }
-
-    fn cycle_audio_track(&mut self, cx: &mut Context<Self>) {
-        if self.audio_track_count <= 1 {
-            return;
-        }
-        let next = match self.selected_audio_track {
-            None => Some(1),
-            Some(n) if n < self.audio_track_count => Some(n + 1),
-            _ => None,
-        };
-        self.selected_audio_track = next;
-        if let Some(player) = &self.player
-            && let Ok(guard) = player.lock()
-        {
-            let _ = guard.set_audio_track(next);
-        }
-        self.reextract_waveform(cx);
-        cx.notify();
-    }
-
-    fn cycle_subtitle_track(&mut self, cx: &mut Context<Self>) {
-        if self.subtitle_track_count == 0 {
-            return;
-        }
-        let next = match self.selected_subtitle_track {
-            None => Some(1),
-            Some(n) if n < self.subtitle_track_count => Some(n + 1),
-            _ => None,
-        };
-        self.selected_subtitle_track = next;
-        if let Some(player) = &self.player
-            && let Ok(guard) = player.lock()
-        {
-            let _ = guard.set_subtitle_track(next);
         }
         cx.notify();
     }
@@ -1775,24 +1947,20 @@ impl MpvPreviewView {
                 self.tc_jump_buffer.clear();
                 cx.notify();
             }
-            // Crop shortcuts matching Swift PreviewPlayerView (C toggle crop, R reset crop, +/- scale)
+            // Crop shortcuts matching Swift PreviewPlayerView (C toggles non-destructive crop edit mode, R resets crop, +/- scale)
             "c" if !shift => {
                 if self.crop.is_some() {
-                    if let Some(item_id) = self.active_item_id {
-                        self.crop = None;
-                        cx.emit(MpvPreviewEvent::CropChanged {
-                            item_id,
-                            crop: None,
-                        });
-                        cx.notify();
-                    }
+                    self.crop_editing = !self.crop_editing;
+                    cx.notify();
                 } else {
+                    self.crop_editing = true;
                     self.select_crop_aspect(CropAspectPreset::Ratio16x9, cx);
                 }
             }
             "r" if !shift && self.crop.is_some() => {
                 if let Some(item_id) = self.active_item_id {
                     self.crop = None;
+                    self.crop_editing = false;
                     cx.emit(MpvPreviewEvent::CropChanged {
                         item_id,
                         crop: None,
@@ -2640,23 +2808,81 @@ impl Render for MpvPreviewView {
                                 )
                             })
                             .when(self.current_frame.is_none(), |el| {
-                                let msg = if let Some(err) = &self.init_error {
-                                    format!("libmpv unavailable: {err}")
-                                } else if self.loaded_file.is_some() {
-                                    "Decoding preview frame...".to_string()
+                                let is_ivf = self
+                                    .loaded_file
+                                    .as_ref()
+                                    .and_then(|p| p.extension())
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("ivf"));
+                                if let Some(err) = &self.init_error {
+                                    el.child(
+                                        div()
+                                            .p_4()
+                                            .max_w(px(460.0))
+                                            .rounded(design::radius::MD)
+                                            .bg(design::surface::POPOVER)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::DANGER)
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xfca5a5))
+                                                    .child("Preview Unavailable"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_center()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child(err.clone()),
+                                            )
+                                            .child(
+                                                Button::new("mpv-retry-btn")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Retry")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.retry_mpv_load(cx);
+                                                    })),
+                                            ),
+                                    )
+                                } else if is_ivf {
+                                    el.child(
+                                        div()
+                                            .px_5()
+                                            .py_3()
+                                            .max_w(px(520.0))
+                                            .rounded(design::radius::MD)
+                                            .bg(design::surface::SUBSURFACE)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::DEFAULT)
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Raw AV2 / IVF streams cannot be decoded by libmpv directly. Use Metadata or Export to Matroska (.mkv) to inspect."),
+                                    )
                                 } else {
-                                    "Click Preview on any queued clip to load libmpv".to_string()
-                                };
-                                el.child(
-                                    div()
-                                        .w_full()
-                                        .max_w(px(620.0))
-                                        .px_6()
-                                        .text_center()
-                                        .text_xs()
-                                        .text_color(theme_muted)
-                                        .child(msg),
-                                )
+                                    let msg = if self.loaded_file.is_some() {
+                                        "Decoding preview frame..."
+                                    } else {
+                                        "Click Preview on any queued clip to load libmpv"
+                                    };
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(620.0))
+                                            .px_6()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child(msg),
+                                    )
+                                }
                             })
                             .when_some(crop_overlay, |el, overlay| el.child(overlay))
                             .when_some(speed_badge, |el, badge| {
@@ -2815,6 +3041,35 @@ impl Render for MpvPreviewView {
                         }),
                     )
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        if this.gain_dragging {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.gain_dragging = false;
+                                this.reextract_waveform(cx);
+                                cx.notify();
+                                return;
+                            }
+                            let bounds = timeline_bounds_click.get();
+                            let h = f32::from(bounds.size.height).max(1.0);
+                            let rel_y =
+                                (f32::from(ev.position.y) - f32::from(bounds.origin.y)).clamp(0.0, h);
+                            let frac = (rel_y / h) as f64;
+                            // Inverse of top_frac = 0.90 - norm * 0.80, snapped to 0.5 dB steps
+                            let norm = ((0.90 - frac) / 0.80).clamp(0.0, 1.0);
+                            let raw_db = -24.0 + norm * 36.0;
+                            let snapped = (raw_db * 2.0).round() / 2.0;
+                            if (snapped - this.export_gain_db).abs() > 0.01 {
+                                this.export_gain_db = snapped.clamp(-24.0, 12.0);
+                                this.sync_mpv_export_gain();
+                                if let Some(id) = this.active_item_id {
+                                    cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                        item_id: id,
+                                        gain_db: this.export_gain_db,
+                                    });
+                                }
+                                cx.notify();
+                            }
+                            return;
+                        }
                         if this.timeline_drag == TimelineDragMode::None {
                             return;
                         }
@@ -2832,12 +3087,22 @@ impl Render for MpvPreviewView {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            if this.gain_dragging {
+                                this.gain_dragging = false;
+                                this.reextract_waveform(cx);
+                                cx.notify();
+                            }
                             this.finish_timeline_drag(cx);
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            if this.gain_dragging {
+                                this.gain_dragging = false;
+                                this.reextract_waveform(cx);
+                                cx.notify();
+                            }
                             this.finish_timeline_drag(cx);
                         }),
                     )
@@ -2873,7 +3138,7 @@ impl Render for MpvPreviewView {
                                         .opacity(alpha)
                                         .child(img(wave).size_full().object_fit(ObjectFit::Fill)),
                                 )
-                                // Horizontal Export Volume Gain overlay line (Swift VolumeLineLayer parity)
+                                // Interactive Horizontal Export Volume Gain overlay line (drag vertically in 0.5 dB steps; double-click resets to 0 dB)
                                 .when(self.apply_gain_to_export && !self.loudness_active, |w| {
                                     // Map -24..+12 dB to top fraction 0.90..0.10 (0 dB ~ 0.37)
                                     let norm = ((self.export_gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
@@ -2881,16 +3146,45 @@ impl Render for MpvPreviewView {
                                     let clipping = self.export_gain_db > 0.05;
                                     w.child(
                                         div()
+                                            .id("mpv-gain-line-drag")
                                             .absolute()
                                             .left_0()
                                             .right_0()
-                                            .top(relative(top_frac))
-                                            .h(px(2.0))
-                                            .bg(if clipping {
-                                                rgba(0xfbbf24ee)
-                                            } else {
-                                                rgba(0x38bdf8ee)
-                                            }),
+                                            .top(relative((top_frac - 0.06).max(0.0)))
+                                            .h(px(12.0))
+                                            .cursor_ns_resize()
+                                            .flex()
+                                            .items_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if ev.click_count >= 2 {
+                                                        this.export_gain_db = 0.0;
+                                                        this.sync_mpv_export_gain();
+                                                        this.reextract_waveform(cx);
+                                                        if let Some(id) = this.active_item_id {
+                                                            cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                                                item_id: id,
+                                                                gain_db: 0.0,
+                                                            });
+                                                        }
+                                                    } else {
+                                                        this.gain_dragging = true;
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(2.0))
+                                                    .bg(if clipping {
+                                                        rgba(0xfbbf24ee)
+                                                    } else {
+                                                        rgba(0x38bdf8ee)
+                                                    }),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -3260,32 +3554,142 @@ impl Render for MpvPreviewView {
                             )
                             .when(self.audio_track_count > 1, |el| {
                                 let label = match self.selected_audio_track {
-                                    None => format!("A:Auto/{}", self.audio_track_count),
-                                    Some(n) => format!("A:{n}/{}", self.audio_track_count),
+                                    None => format!("A:Auto/{} ▾", self.audio_track_count),
+                                    Some(n) => format!("A:{n}/{} ▾", self.audio_track_count),
                                 };
+                                let menu_open = self.open_track_menu == Some(PreviewTrackMenu::Audio);
+                                let btn = Button::new("mpv-audio-track").xsmall().label(label);
+                                let btn = if menu_open { btn.primary() } else { btn.ghost() };
                                 el.child(
-                                    Button::new("mpv-audio-track")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cycle_audio_track(cx);
-                                        })),
+                                    div()
+                                        .relative()
+                                        .child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_track_menu =
+                                                if this.open_track_menu == Some(PreviewTrackMenu::Audio) {
+                                                    None
+                                                } else {
+                                                    Some(PreviewTrackMenu::Audio)
+                                                };
+                                            cx.notify();
+                                        })))
+                                        .when(menu_open, |wrap| {
+                                            let labels = self.audio_track_labels.clone();
+                                            let count = self.audio_track_count;
+                                            let sel = self.selected_audio_track;
+                                            wrap.child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(28.0))
+                                                    .left_0()
+                                                    .min_w(px(180.0))
+                                                    .p_1()
+                                                    .rounded(design::radius::MD)
+                                                    .bg(design::surface::POPOVER)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::STRONG)
+                                                    .shadow(design::shadow::popover())
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        Button::new("mpv-aud-opt-auto")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(if sel.is_none() { "✓ Auto (Default)" } else { "Auto (Default)" })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.select_audio_track(None, cx);
+                                                            })),
+                                                    )
+                                                    .children((1..=count).map(|idx| {
+                                                        let name = labels
+                                                            .get(idx - 1)
+                                                            .cloned()
+                                                            .unwrap_or_else(|| format!("Track #{idx}"));
+                                                        let text = if sel == Some(idx) {
+                                                            format!("✓ {name}")
+                                                        } else {
+                                                            name
+                                                        };
+                                                        Button::new(SharedString::from(format!("mpv-aud-opt-{idx}")))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(text)
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.select_audio_track(Some(idx), cx);
+                                                            }))
+                                                    })),
+                                            )
+                                        }),
                                 )
                             })
                             .when(self.subtitle_track_count > 0, |el| {
                                 let label = match self.selected_subtitle_track {
-                                    None => "Sub:Off".to_string(),
-                                    Some(n) => format!("Sub:{n}/{}", self.subtitle_track_count),
+                                    None => "Sub:Off ▾".to_string(),
+                                    Some(n) => format!("Sub:{n}/{} ▾", self.subtitle_track_count),
                                 };
+                                let menu_open = self.open_track_menu == Some(PreviewTrackMenu::Subtitle);
+                                let btn = Button::new("mpv-sub-track").xsmall().label(label);
+                                let btn = if menu_open { btn.primary() } else { btn.ghost() };
                                 el.child(
-                                    Button::new("mpv-sub-track")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cycle_subtitle_track(cx);
-                                        })),
+                                    div()
+                                        .relative()
+                                        .child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_track_menu =
+                                                if this.open_track_menu == Some(PreviewTrackMenu::Subtitle) {
+                                                    None
+                                                } else {
+                                                    Some(PreviewTrackMenu::Subtitle)
+                                                };
+                                            cx.notify();
+                                        })))
+                                        .when(menu_open, |wrap| {
+                                            let labels = self.subtitle_track_labels.clone();
+                                            let count = self.subtitle_track_count;
+                                            let sel = self.selected_subtitle_track;
+                                            wrap.child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(28.0))
+                                                    .left_0()
+                                                    .min_w(px(180.0))
+                                                    .p_1()
+                                                    .rounded(design::radius::MD)
+                                                    .bg(design::surface::POPOVER)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::STRONG)
+                                                    .shadow(design::shadow::popover())
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        Button::new("mpv-sub-opt-off")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(if sel.is_none() { "✓ Off" } else { "Off" })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.select_subtitle_track(None, cx);
+                                                            })),
+                                                    )
+                                                    .children((1..=count).map(|idx| {
+                                                        let name = labels
+                                                            .get(idx - 1)
+                                                            .cloned()
+                                                            .unwrap_or_else(|| format!("Sub #{idx}"));
+                                                        let text = if sel == Some(idx) {
+                                                            format!("✓ {name}")
+                                                        } else {
+                                                            name
+                                                        };
+                                                        Button::new(SharedString::from(format!("mpv-sub-opt-{idx}")))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(text)
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.select_subtitle_track(Some(idx), cx);
+                                                            }))
+                                                    })),
+                                            )
+                                        }),
                                 )
                             })
                             .child({
@@ -3548,6 +3952,25 @@ impl Render for MpvPreviewView {
                                     cx.notify();
                                 }))
                             })
+                            .when(!(self.apply_gain_to_export && !self.loudness_active), |el| {
+                                let z = self.waveform_display_zoom;
+                                let btn = Button::new("mpv-wave-zoom")
+                                    .xsmall()
+                                    .label(format!("Wave {z:.0}×"))
+                                    .tooltip("Display-only waveform vertical zoom (1×–16×, does not affect exported audio)");
+                                let btn = if z > 1.01 { btn.outline() } else { btn.ghost() };
+                                el.child(btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.waveform_display_zoom = match this.waveform_display_zoom as u32 {
+                                        1 => 2.0,
+                                        2 => 4.0,
+                                        4 => 8.0,
+                                        8 => 16.0,
+                                        _ => 1.0,
+                                    };
+                                    this.reextract_waveform(cx);
+                                    cx.notify();
+                                })))
+                            })
                             .when(self.apply_gain_to_export && !self.loudness_active, |el| {
                                 el.child(
                                     Button::new("mpv-gain-dec")
@@ -3719,6 +4142,15 @@ impl Render for MpvPreviewView {
                                 let px_y = (c.y * sh as f64).round() as i32;
                                 let px_w = (c.width * sw as f64).round() as i32;
                                 let px_h = (c.height * sh as f64).round() as i32;
+                                let anamorphic = self.display_aspect_ratio.is_some_and(|dar| {
+                                    let sar = (sw.max(1) as f64) / (sh.max(1) as f64);
+                                    (dar - sar).abs() > 0.03
+                                });
+                                let dims_label = if anamorphic {
+                                    format!("X:{px_x} Y:{px_y} · {px_w}×{px_h} (square px)")
+                                } else {
+                                    format!("X:{px_x} Y:{px_y} · {px_w}×{px_h}")
+                                };
                                 row.child(
                                     div()
                                         .ml_2()
@@ -3731,7 +4163,7 @@ impl Render for MpvPreviewView {
                                         .text_xs()
                                         .font_family(theme_mono.clone())
                                         .text_color(rgb(0xfde68a))
-                                        .child(format!("X:{px_x} Y:{px_y} · {px_w}×{px_h}")),
+                                        .child(dims_label),
                                 )
                                 .child(
                                     Button::new("crop-x-dec")

@@ -316,6 +316,7 @@ fn encode_cinema_audio_mxf<F>(
     trim: &TrimPlan,
     eff_dur: f64,
     is_imf: bool,
+    keep_intermediate_files: bool,
     cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<(), ConversionError>
@@ -324,7 +325,15 @@ where
 {
     if let Ok(raw2bmx) = which::which("raw2bmx") {
         let scratch = tempfile::tempdir()?;
-        let wav_path = scratch.path().join("audio_24bit_48k.wav");
+        let wav_path = if keep_intermediate_files
+            && let Some(pkg_dir) = a_mxf.parent()
+        {
+            let inter_dir = pkg_dir.join("intermediates");
+            let _ = std::fs::create_dir_all(&inter_dir);
+            inter_dir.join("audio_24bit_48k.wav")
+        } else {
+            scratch.path().join("audio_24bit_48k.wav")
+        };
         let mut w_args = vec![
             "-hide_banner".into(),
             "-y".into(),
@@ -494,6 +503,7 @@ where
             trim,
             eff_dur,
             false,
+            config.keep_intermediate_files,
             cancel,
             &mut on_progress,
         ) {
@@ -623,6 +633,7 @@ where
             trim,
             eff_dur,
             true,
+            config.keep_intermediate_files,
             cancel,
             &mut on_progress,
         ) {

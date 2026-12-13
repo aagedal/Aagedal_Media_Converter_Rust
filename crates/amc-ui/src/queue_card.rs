@@ -323,6 +323,19 @@ pub fn render_queue_card(
     }
     let progress_caption = if let Some(err) = &item.error_message {
         err.clone()
+    } else if item.status == ConversionStatus::Converting
+        && let (Some(cur), Some(total)) =
+            (item.recursive_current_generation, item.recursive_generations)
+    {
+        if !progress_meta.is_empty() {
+            format!(
+                "Gen {cur}/{total} ({:.0}%)  •  {}",
+                item.progress * 100.0,
+                progress_meta.join(" · ")
+            )
+        } else {
+            format!("Gen {cur}/{total} ({:.0}%)", item.progress * 100.0)
+        }
     } else if !progress_meta.is_empty() {
         format!(
             "{:.0}%  •  {}",
@@ -797,7 +810,15 @@ pub fn render_queue_card(
 
     let status_pill_text = match item.status {
         ConversionStatus::Waiting => "WAITING".to_string(),
-        ConversionStatus::Converting => format!("CONVERTING {:.0}%", progress_pct),
+        ConversionStatus::Converting => {
+            if let (Some(cur), Some(total)) =
+                (item.recursive_current_generation, item.recursive_generations)
+            {
+                format!("GEN {cur}/{total} · {:.0}%", progress_pct)
+            } else {
+                format!("CONVERTING {:.0}%", progress_pct)
+            }
+        }
         ConversionStatus::Done => "DONE".to_string(),
         ConversionStatus::Failed => "FAILED".to_string(),
         ConversionStatus::Cancelled => "CANCELLED".to_string(),
@@ -1349,6 +1370,18 @@ pub fn render_queue_card(
                         .when_some(preset_override_badge, |el, label| {
                             el.child(chip_pill(design::chip::CYAN, label))
                         })
+                        .when_some(
+                            item.recursive_generations.filter(|&n| n >= 2),
+                            |el, gens| {
+                                let txt = match item.recursive_current_generation {
+                                    Some(cur) if item.status == ConversionStatus::Converting => {
+                                        format!("×{gens} (Gen {cur}/{gens})")
+                                    }
+                                    _ => format!("×{gens} Gen"),
+                                };
+                                el.child(chip_pill(design::chip::AMBER, txt))
+                            },
+                        )
                         .when_some(trim_badge, |el, label| {
                             el.child(chip_pill(design::chip::AMBER, label))
                         })

@@ -1108,19 +1108,24 @@ impl SettingsView {
         } else {
             (180u32, 180u32)
         };
+        let (fg_r, fg_g, fg_b) = opts.effective_waveform_fg_rgb();
+        let (bg_r, bg_g, bg_b) = opts.effective_waveform_bg_rgb();
         let cfg = NativeWaveformRenderConfig {
             style: opts.waveform_style,
             width: pw,
             height: ph,
-            fps: opts.waveform_fps.clamp(24, 60),
+            fps: opts.waveform_fps.clamp(15, 60),
             band_count: opts.waveform_bands.clamp(8, 128),
             normalize: opts.waveform_normalize,
-            foreground: Rgb::from_waveform_color(opts.waveform_color),
+            foreground: Rgb::new(fg_r, fg_g, fg_b),
             foreground_gradient_end: opts
-                .waveform_gradient_color
-                .map(Rgb::from_waveform_color),
-            background: Rgb::new(0x0b, 0x0f, 0x17),
-            background_gradient_end: Some(Rgb::new(0x11, 0x18, 0x27)),
+                .effective_waveform_fg_gradient_rgb()
+                .map(|(r, g, b)| Rgb::new(r, g, b)),
+            background: Rgb::new(bg_r, bg_g, bg_b),
+            background_gradient_end: opts
+                .effective_waveform_bg_gradient_rgb()
+                .map(|(r, g, b)| Rgb::new(r, g, b))
+                .or(Some(Rgb::new(0x11, 0x18, 0x27))),
             transparent_background: opts.waveform_transparent,
             opacity: opts.waveform_opacity.clamp(0.1, 1.0),
         };
@@ -2783,9 +2788,9 @@ impl SettingsView {
                                     let b = Button::new("s-post-analytics-export")
                                         .xsmall()
                                         .label(if on {
-                                            "Save Analytics HTML Sidecar: On"
+                                            "Save Analytics Sidecar: On"
                                         } else {
-                                            "Save Analytics HTML Sidecar: Off"
+                                            "Save Analytics Sidecar: Off"
                                         });
                                     let b = if on { b.primary() } else { b.ghost() };
                                     b.on_click(cx.listener(|this, _, _, cx| {
@@ -2793,6 +2798,32 @@ impl SettingsView {
                                             !this.settings.post_conversion.auto_analytics_export_report;
                                         this.commit(cx);
                                     }))
+                                })
+                                .when(post.auto_analytics_export_report, |row| {
+                                    let cur_fmt = post.auto_analytics_export_format;
+                                    row.children(
+                                        amc_core::AnalyticsAutoExportFormat::ALL
+                                            .iter()
+                                            .copied()
+                                            .map(|fmt| {
+                                                let b = Button::new(SharedString::from(format!(
+                                                    "s-post-anfmt-{fmt:?}"
+                                                )))
+                                                .xsmall()
+                                                .label(fmt.label());
+                                                let b = if cur_fmt == fmt {
+                                                    b.primary()
+                                                } else {
+                                                    b.outline()
+                                                };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings
+                                                        .post_conversion
+                                                        .auto_analytics_export_format = fmt;
+                                                    this.commit(cx);
+                                                }))
+                                            }),
+                                    )
                                 }),
                         )
                         .child(
@@ -5261,6 +5292,98 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                let mca_def = &self.settings.avc_intra_mca_defaults;
+                detail_rows.push(
+                    form_row(
+                        "Default MCA Labels",
+                        vec![
+                            {
+                                let cur = mca_def.ch1;
+                                let b = Button::new("pmd-mca-1ch").xsmall().label(if cur.is_some() {
+                                    "1ch: Mono"
+                                } else {
+                                    "1ch: Auto"
+                                });
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.avc_intra_mca_defaults.ch1 =
+                                        if this.settings.avc_intra_mca_defaults.ch1.is_some() {
+                                            None
+                                        } else {
+                                            Some(amc_core::McaStandardSoundfield::Mono)
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            {
+                                let cur = mca_def.ch2;
+                                let lbl = match cur {
+                                    Some(amc_core::McaStandardSoundfield::Stereo) => "2ch: Stereo",
+                                    Some(amc_core::McaStandardSoundfield::DualMono) => "2ch: Dual Mono",
+                                    Some(amc_core::McaStandardSoundfield::LtRt) => "2ch: Lt-Rt",
+                                    _ => "2ch: Auto",
+                                };
+                                let b = Button::new("pmd-mca-2ch").xsmall().label(lbl);
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    use amc_core::McaStandardSoundfield as Sf;
+                                    this.settings.avc_intra_mca_defaults.ch2 = match this
+                                        .settings
+                                        .avc_intra_mca_defaults
+                                        .ch2
+                                    {
+                                        None => Some(Sf::Stereo),
+                                        Some(Sf::Stereo) => Some(Sf::DualMono),
+                                        Some(Sf::DualMono) => Some(Sf::LtRt),
+                                        _ => None,
+                                    };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            {
+                                let cur = mca_def.ch6;
+                                let b = Button::new("pmd-mca-6ch").xsmall().label(if cur.is_some() {
+                                    "6ch: 5.1"
+                                } else {
+                                    "6ch: Auto"
+                                });
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.avc_intra_mca_defaults.ch6 =
+                                        if this.settings.avc_intra_mca_defaults.ch6.is_some() {
+                                            None
+                                        } else {
+                                            Some(amc_core::McaStandardSoundfield::Surround51)
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            {
+                                let cur = mca_def.ch8;
+                                let b = Button::new("pmd-mca-8ch").xsmall().label(if cur.is_some() {
+                                    "8ch: 7.1"
+                                } else {
+                                    "8ch: Auto"
+                                });
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.avc_intra_mca_defaults.ch8 =
+                                        if this.settings.avc_intra_mca_defaults.ch8.is_some() {
+                                            None
+                                        } else {
+                                            Some(amc_core::McaStandardSoundfield::Surround71)
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                        ],
+                    )
+                    .into_any_element(),
+                );
                 detail_rows.push(
                     form_row(
                         "MXF Wrapper",
@@ -5335,6 +5458,98 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
+                    )
+                    .into_any_element(),
+                );
+                let mca_def = &self.settings.avc_intra_mca_defaults;
+                detail_rows.push(
+                    form_row(
+                        "Default MCA Labels",
+                        vec![
+                            {
+                                let cur = mca_def.ch1;
+                                let b = Button::new("pmd-mca-1ch").xsmall().label(if cur.is_some() {
+                                    "1ch: Mono"
+                                } else {
+                                    "1ch: Auto"
+                                });
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.avc_intra_mca_defaults.ch1 =
+                                        if this.settings.avc_intra_mca_defaults.ch1.is_some() {
+                                            None
+                                        } else {
+                                            Some(amc_core::McaStandardSoundfield::Mono)
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            {
+                                let cur = mca_def.ch2;
+                                let lbl = match cur {
+                                    Some(amc_core::McaStandardSoundfield::Stereo) => "2ch: Stereo",
+                                    Some(amc_core::McaStandardSoundfield::DualMono) => "2ch: Dual Mono",
+                                    Some(amc_core::McaStandardSoundfield::LtRt) => "2ch: Lt-Rt",
+                                    _ => "2ch: Auto",
+                                };
+                                let b = Button::new("pmd-mca-2ch").xsmall().label(lbl);
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    use amc_core::McaStandardSoundfield as Sf;
+                                    this.settings.avc_intra_mca_defaults.ch2 = match this
+                                        .settings
+                                        .avc_intra_mca_defaults
+                                        .ch2
+                                    {
+                                        None => Some(Sf::Stereo),
+                                        Some(Sf::Stereo) => Some(Sf::DualMono),
+                                        Some(Sf::DualMono) => Some(Sf::LtRt),
+                                        _ => None,
+                                    };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            {
+                                let cur = mca_def.ch6;
+                                let b = Button::new("pmd-mca-6ch").xsmall().label(if cur.is_some() {
+                                    "6ch: 5.1"
+                                } else {
+                                    "6ch: Auto"
+                                });
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.avc_intra_mca_defaults.ch6 =
+                                        if this.settings.avc_intra_mca_defaults.ch6.is_some() {
+                                            None
+                                        } else {
+                                            Some(amc_core::McaStandardSoundfield::Surround51)
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                            {
+                                let cur = mca_def.ch8;
+                                let b = Button::new("pmd-mca-8ch").xsmall().label(if cur.is_some() {
+                                    "8ch: 7.1"
+                                } else {
+                                    "8ch: Auto"
+                                });
+                                let b = if cur.is_some() { b.primary() } else { b.outline() };
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings.avc_intra_mca_defaults.ch8 =
+                                        if this.settings.avc_intra_mca_defaults.ch8.is_some() {
+                                            None
+                                        } else {
+                                            Some(amc_core::McaStandardSoundfield::Surround71)
+                                        };
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            },
+                        ],
                     )
                     .into_any_element(),
                 );
@@ -5882,8 +6097,39 @@ impl SettingsView {
                 );
                 detail_rows.push(
                     form_row(
+                        "Background Theme",
+                        [
+                            ("Obsidian", None, None),
+                            ("Midnight", Some("#0F172A"), Some("#1E293B")),
+                            ("Deep Teal", Some("#042F2E"), Some("#0F172A")),
+                            ("Studio Carbon", Some("#18181B"), Some("#27272A")),
+                            ("Pure Black", Some("#000000"), None),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (lbl, bg_hex, grad_hex))| {
+                            let active = opts.waveform_custom_bg_hex.as_deref() == bg_hex
+                                && opts.waveform_custom_bg_gradient_hex.as_deref() == grad_hex;
+                            let b = Button::new(("pmd-wfbg-theme", i)).xsmall().label(lbl);
+                            let b = if active { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_custom_bg_hex =
+                                    bg_hex.map(str::to_string);
+                                this.settings.preset_options.waveform_custom_bg_gradient_hex =
+                                    grad_hex.map(str::to_string);
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
                         "Frame Rate",
-                        [24u32, 30, 60]
+                        [15u32, 24, 30, 60]
                             .into_iter()
                             .map(|fps| {
                                 let b = Button::new(SharedString::from(format!("pmd-wffps-{fps}")))
@@ -5990,6 +6236,12 @@ impl SettingsView {
                                     this.settings.preset_options.waveform_color = d.waveform_color;
                                     this.settings.preset_options.waveform_gradient_color =
                                         d.waveform_gradient_color;
+                                    this.settings.preset_options.waveform_custom_fg_hex = None;
+                                    this.settings.preset_options.waveform_custom_fg_gradient_hex =
+                                        None;
+                                    this.settings.preset_options.waveform_custom_bg_hex = None;
+                                    this.settings.preset_options.waveform_custom_bg_gradient_hex =
+                                        None;
                                     this.settings.preset_options.waveform_resolution =
                                         d.waveform_resolution;
                                     this.settings.preset_options.waveform_transparent =
@@ -6161,6 +6413,27 @@ impl SettingsView {
                     )
                     .into_any_element(),
                 );
+                detail_rows.push(
+                    form_row(
+                        "Intermediate Files",
+                        vec![{
+                            let keep = opts.dcp_keep_intermediate_files;
+                            let b = Button::new("pmd-dcp-keep-inter").xsmall().label(if keep {
+                                "Keep Intermediate WAV/Essence: On"
+                            } else {
+                                "Keep Intermediate WAV/Essence: Off"
+                            });
+                            let b = if keep { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.preset_options.dcp_keep_intermediate_files =
+                                    !this.settings.preset_options.dcp_keep_intermediate_files;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        }],
+                    )
+                    .into_any_element(),
+                );
             }
             ExportPreset::Imf => {
                 detail_rows.push(
@@ -6185,6 +6458,27 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Intermediate Files",
+                        vec![{
+                            let keep = opts.imf_keep_intermediate_files;
+                            let b = Button::new("pmd-imf-keep-inter").xsmall().label(if keep {
+                                "Keep Intermediate WAV/Essence: On"
+                            } else {
+                                "Keep Intermediate WAV/Essence: Off"
+                            });
+                            let b = if keep { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.preset_options.imf_keep_intermediate_files =
+                                    !this.settings.preset_options.imf_keep_intermediate_files;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        }],
                     )
                     .into_any_element(),
                 );
@@ -6227,6 +6521,60 @@ impl SettingsView {
                 );
             }
         }
+
+        // Per-preset metadata preservation override (Swift `PresetSettingsView` parity).
+        let meta_override = opts
+            .preserve_metadata_overrides
+            .get(selected.settings_key())
+            .copied();
+        let global_meta_lbl = if opts.preserve_metadata {
+            "Default (Preserve)"
+        } else {
+            "Default (Strip)"
+        };
+        detail_rows.push(
+            form_row(
+                "Original Metadata",
+                [
+                    (None, global_meta_lbl),
+                    (Some(true), "Preserve"),
+                    (Some(false), "Strip"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (val, lbl))| {
+                    let active = meta_override == val;
+                    let b = Button::new(SharedString::from(format!(
+                        "pmd-meta-{}-{i}",
+                        selected.settings_key()
+                    )))
+                    .xsmall()
+                    .label(lbl);
+                    let b = if active { b.primary() } else { b.outline() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        let key = selected.settings_key().to_string();
+                        match val {
+                            Some(v) => {
+                                this.settings
+                                    .preset_options
+                                    .preserve_metadata_overrides
+                                    .insert(key, v);
+                            }
+                            None => {
+                                this.settings
+                                    .preset_options
+                                    .preserve_metadata_overrides
+                                    .remove(&key);
+                            }
+                        }
+                        this.commit(cx);
+                    }))
+                    .into_any_element()
+                })
+                .collect(),
+            )
+            .into_any_element(),
+        );
 
         let suffix = selected.file_suffix(opts);
         let ext = selected.output_extension(opts, None);
@@ -9101,40 +9449,146 @@ impl SettingsView {
                 )
                 .child(self.pill_row(
                     "Ignore Files Older Than",
-                    [(0u32, "Off"), (1, "1d"), (3, "3d"), (7, "7d"), (30, "30d")]
-                        .into_iter()
-                        .map(|(days, lbl)| {
-                            let active = self.settings.watch_folder_ignore_older_days == days;
-                            let b = Button::new(SharedString::from(format!("sw-ign-{days}")))
-                                .xsmall()
-                                .label(lbl);
-                            let b = if active { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.watch_folder_ignore_older_days = days;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
+                    {
+                        let ign_unit = self.settings.watch_folder_ignore_older_unit;
+                        let ign_val = if self.settings.watch_folder_ignore_older_value > 0 {
+                            self.settings.watch_folder_ignore_older_value
+                        } else if ign_unit == amc_core::WatchFolderDurationUnit::Days {
+                            self.settings.watch_folder_ignore_older_days
+                        } else {
+                            0
+                        };
+                        let vals: &[u32] = match ign_unit {
+                            amc_core::WatchFolderDurationUnit::Minutes => &[0, 15, 30, 60, 120],
+                            amc_core::WatchFolderDurationUnit::Hours => &[0, 1, 6, 12, 24, 48],
+                            amc_core::WatchFolderDurationUnit::Days => &[0, 1, 3, 7, 30],
+                        };
+                        vals.iter()
+                            .copied()
+                            .map(|v| {
+                                let active = ign_val == v;
+                                let lbl = if v == 0 {
+                                    "Off".to_string()
+                                } else {
+                                    format!("{v}{}", ign_unit.short_label())
+                                };
+                                let b = Button::new(SharedString::from(format!("sw-ign-{v}")))
+                                    .xsmall()
+                                    .label(lbl);
+                                let b = if active { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.watch_folder_ignore_older_value = v;
+                                    if this.settings.watch_folder_ignore_older_unit
+                                        == amc_core::WatchFolderDurationUnit::Days
+                                    {
+                                        this.settings.watch_folder_ignore_older_days = v;
+                                    } else {
+                                        this.settings.watch_folder_ignore_older_days = 0;
+                                    }
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .chain(amc_core::WatchFolderDurationUnit::ALL.iter().copied().map(
+                                |u| {
+                                    let b = Button::new(SharedString::from(format!(
+                                        "sw-ign-u-{u:?}"
+                                    )))
+                                    .xsmall()
+                                    .label(u.label());
+                                    let b = if ign_unit == u {
+                                        b.outline()
+                                    } else {
+                                        b.ghost()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.watch_folder_ignore_older_unit = u;
+                                        if this.settings.watch_folder_ignore_older_value == 0
+                                            && this.settings.watch_folder_ignore_older_days > 0
+                                        {
+                                            this.settings.watch_folder_ignore_older_value =
+                                                this.settings.watch_folder_ignore_older_days;
+                                            this.settings.watch_folder_ignore_older_days = 0;
+                                        }
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                },
+                            ))
+                            .collect()
+                    },
                     cx,
                 ))
                 .child(self.pill_row(
                     "Auto-Delete Source After",
-                    [(0u32, "Never"), (1, "1d"), (7, "7d"), (14, "14d"), (30, "30d")]
-                        .into_iter()
-                        .map(|(days, lbl)| {
-                            let active = self.settings.watch_folder_delete_source_days == days;
-                            let b = Button::new(SharedString::from(format!("sw-delsrc-{days}")))
-                                .xsmall()
-                                .label(lbl);
-                            let b = if active { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.watch_folder_delete_source_days = days;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
+                    {
+                        let del_unit = self.settings.watch_folder_delete_source_unit;
+                        let del_val = if self.settings.watch_folder_delete_source_value > 0 {
+                            self.settings.watch_folder_delete_source_value
+                        } else if del_unit == amc_core::WatchFolderDurationUnit::Days {
+                            self.settings.watch_folder_delete_source_days
+                        } else {
+                            0
+                        };
+                        let vals: &[u32] = match del_unit {
+                            amc_core::WatchFolderDurationUnit::Minutes => &[0, 30, 60, 120],
+                            amc_core::WatchFolderDurationUnit::Hours => &[0, 1, 6, 24, 48],
+                            amc_core::WatchFolderDurationUnit::Days => &[0, 1, 7, 14, 30],
+                        };
+                        vals.iter()
+                            .copied()
+                            .map(|v| {
+                                let active = del_val == v;
+                                let lbl = if v == 0 {
+                                    "Never".to_string()
+                                } else {
+                                    format!("{v}{}", del_unit.short_label())
+                                };
+                                let b = Button::new(SharedString::from(format!("sw-delsrc-{v}")))
+                                    .xsmall()
+                                    .label(lbl);
+                                let b = if active { b.primary() } else { b.ghost() };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.watch_folder_delete_source_value = v;
+                                    if this.settings.watch_folder_delete_source_unit
+                                        == amc_core::WatchFolderDurationUnit::Days
+                                    {
+                                        this.settings.watch_folder_delete_source_days = v;
+                                    } else {
+                                        this.settings.watch_folder_delete_source_days = 0;
+                                    }
+                                    this.commit(cx);
+                                }))
+                                .into_any_element()
+                            })
+                            .chain(amc_core::WatchFolderDurationUnit::ALL.iter().copied().map(
+                                |u| {
+                                    let b = Button::new(SharedString::from(format!(
+                                        "sw-delsrc-u-{u:?}"
+                                    )))
+                                    .xsmall()
+                                    .label(u.label());
+                                    let b = if del_unit == u {
+                                        b.outline()
+                                    } else {
+                                        b.ghost()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.watch_folder_delete_source_unit = u;
+                                        if this.settings.watch_folder_delete_source_value == 0
+                                            && this.settings.watch_folder_delete_source_days > 0
+                                        {
+                                            this.settings.watch_folder_delete_source_value =
+                                                this.settings.watch_folder_delete_source_days;
+                                            this.settings.watch_folder_delete_source_days = 0;
+                                        }
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                },
+                            ))
+                            .collect()
+                    },
                     cx,
                 ))
                 .child(self.pill_row(

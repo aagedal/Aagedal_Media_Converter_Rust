@@ -50,6 +50,14 @@ where
         std::fs::create_dir_all(parent)?;
     }
 
+    let existed_before = command.output_path.exists();
+    let is_pattern_or_special = command
+        .output_path
+        .to_string_lossy()
+        .contains('%')
+        || command.output_path.as_os_str() == "-"
+        || command.output_path.is_dir();
+
     let mut child = Command::new(ffmpeg_path)
         .args(&command.args)
         .stdin(Stdio::null())
@@ -101,11 +109,16 @@ where
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancelled_during_run || (cancel.load(Ordering::Relaxed) && !status.success()) {
-        let _ = std::fs::remove_file(&command.output_path);
+        if !existed_before && !is_pattern_or_special {
+            let _ = std::fs::remove_file(&command.output_path);
+        }
         return Err(ConversionError::Cancelled);
     }
 
     if !status.success() {
+        if !existed_before && !is_pattern_or_special {
+            let _ = std::fs::remove_file(&command.output_path);
+        }
         let reason = extract_ffmpeg_error_reason(&stderr_text, status.code());
         return Err(ConversionError::FfmpegFailed {
             code: status.code(),
@@ -113,7 +126,73 @@ where
         });
     }
 
+    // Verify FFmpeg actually produced a non-empty output file (Swift `FFMPEGConverter+OutputFiles`).
+    if !is_pattern_or_special {
+        match std::fs::metadata(&command.output_path) {
+            Ok(meta) if meta.is_file() && meta.len() == 0 => {
+                if !existed_before {
+                    let _ = std::fs::remove_file(&command.output_path);
+                }
+                return Err(ConversionError::FfmpegFailed {
+                    code: status.code(),
+                    stderr: format!(
+                        "FFmpeg exited cleanly but produced an empty (0-byte) output file: {}",
+                        command.output_path.display()
+                    ),
+                });
+            }
+            Err(_) => {
+                return Err(ConversionError::FfmpegFailed {
+                    code: status.code(),
+                    stderr: format!(
+                        "FFmpeg exited cleanly but the expected output file was not created: {}",
+                        command.output_path.display()
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+
     Ok(())
+}
+
+/// Creates a unique `<stem>_generations` output directory for multi-generation recursive encoding
+/// (Swift `FFMPEGConverter.swift` recursive encoding).
+pub fn prepare_recursive_generation_dir(
+    output_dir: &Path,
+    stem: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let base_name = format!("{stem}_generations");
+    let primary = output_dir.join(&base_name);
+    if !primary.exists() {
+        std::fs::create_dir_all(&primary)?;
+        return Ok(primary);
+    }
+    for idx in 2..10_000 {
+        let candidate = output_dir.join(format!("{base_name}_{idx}"));
+        if !candidate.exists() {
+            std::fs::create_dir_all(&candidate)?;
+            return Ok(candidate);
+        }
+    }
+    std::fs::create_dir_all(&primary)?;
+    Ok(primary)
+}
+
+/// Returns the generation output path `<dir>/<stem>_gen001.<ext>` (3-digit zero-padded).
+pub fn recursive_generation_output_path(
+    gen_dir: &Path,
+    stem: &str,
+    generation: u32,
+    ext: &str,
+) -> std::path::PathBuf {
+    let clean_ext = ext.trim_start_matches('.');
+    if clean_ext.is_empty() {
+        gen_dir.join(format!("{stem}_gen{generation:03}"))
+    } else {
+        gen_dir.join(format!("{stem}_gen{generation:03}.{clean_ext}"))
+    }
 }
 
 /// Inspects video packets around `requested_end` via FFmpeg's `framecrc` muxer to find a clean
@@ -162,12 +241,28 @@ pub(crate) fn wait_child_cancellable(
     child: &mut std::process::Child,
     cancel: &CancelFlag,
 ) -> std::io::Result<std::process::ExitStatus> {
+    wait_child_cancellable_with_timeout(child, cancel, None).map(|(st, _)| st)
+}
+
+/// Same as `wait_child_cancellable`, plus an optional wall-clock timeout.
+/// Returns `(ExitStatus, timed_out)`.
+pub(crate) fn wait_child_cancellable_with_timeout(
+    child: &mut std::process::Child,
+    cancel: &CancelFlag,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<(std::process::ExitStatus, bool)> {
+    let started = std::time::Instant::now();
     let mut sigterm_sent_at: Option<std::time::Instant> = None;
+    let mut timed_out = false;
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(status);
+            return Ok((status, timed_out));
         }
-        if cancel.load(Ordering::Relaxed) {
+        let expired = timeout.is_some_and(|t| started.elapsed() >= t);
+        if expired {
+            timed_out = true;
+        }
+        if cancel.load(Ordering::Relaxed) || expired {
             match sigterm_sent_at {
                 None => {
                     terminate_pid(child.id());

@@ -156,10 +156,120 @@ pub fn check_conversion_preflight(
                 options.mxf_wrapper.label()
             ));
         }
+        ExportPreset::Dcp => {
+            if options.dcp_max_bitrate_mbps == 0 || options.dcp_fps == 0 {
+                return Err("Invalid DCP settings: frame rate and max bitrate must be greater than zero.".into());
+            }
+        }
+        ExportPreset::Imf => {
+            if options.imf_profile != amc_core::ImfProfile::App2eJ2k
+                && options.mxf_wrapper != MxfWrapperMode::FfmpegOnly
+                && binaries.bmxtranswrap.is_none()
+                && binaries.raw2bmx.is_none()
+            {
+                // Non-fatal fallback exists via FFmpeg; only enforce strict BMX when explicitly requested.
+                if !matches!(options.mxf_wrapper, MxfWrapperMode::AutoBmx) {
+                    return Err(format!(
+                        "{} requires `bmxtranswrap` or `raw2bmx` for strict MXF wrapping.",
+                        options.imf_profile.label()
+                    ));
+                }
+            }
+        }
         _ => {}
     }
 
     Ok(())
+}
+
+/// Moves a file or directory to the user's OS Trash (XDG Trash on Linux, `~/.Trash` on macOS),
+/// falling back to `std::fs::remove_file` only if moving to Trash is unavailable.
+pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trash_dir = std::path::PathBuf::from(home).join(".Trash");
+            if trash_dir.is_dir()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                let mut dest = trash_dir.join(name);
+                if dest.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    dest = trash_dir.join(format!("{ts}_{name}"));
+                }
+                if std::fs::rename(path, &dest).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Try `gio trash` first (standard Freedesktop Trash implementation that writes `.trashinfo` properly).
+        if let Ok(status) = Command::new("gio")
+            .arg("trash")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+        {
+            return Ok(());
+        }
+        // Pure-Rust Freedesktop Trash fallback (`$XDG_DATA_HOME/Trash/files` + `info/*.trashinfo`).
+        let data_home = std::env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+            });
+        if let Some(base) = data_home {
+            let files_dir = base.join("Trash/files");
+            let info_dir = base.join("Trash/info");
+            if std::fs::create_dir_all(&files_dir).is_ok()
+                && std::fs::create_dir_all(&info_dir).is_ok()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                let mut dest_name = name.to_string();
+                let mut dest = files_dir.join(&dest_name);
+                if dest.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    dest_name = format!("{ts}_{name}");
+                    dest = files_dir.join(&dest_name);
+                }
+                if std::fs::rename(path, &dest).is_ok() {
+                    let orig = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    let info_content = format!(
+                        "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n",
+                        orig.display()
+                    );
+                    let _ = std::fs::write(
+                        info_dir.join(format!("{dest_name}.trashinfo")),
+                        info_content,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 // ============================================================================

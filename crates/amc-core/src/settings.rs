@@ -1,6 +1,7 @@
 use crate::capture::CaptureSettings;
 use crate::filename::{DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings};
 use crate::metadata_edit::{MetadataSidecarFormat, TimecodeMode};
+use crate::mxf_broadcast::McaChannelDefaults;
 use crate::preset::{ExportPreset, PresetOptions};
 use crate::screenshot::ScreenshotSettings;
 use crate::shortcuts::ShortcutMap;
@@ -327,6 +328,72 @@ impl PreviewCacheCleanupPolicy {
 }
 
 /// Post-conversion automation settings (Swift `PostConversionSettings.swift`).
+/// Unit for watch folder age thresholds (ported from Swift `WatchFolderDurationUnit.swift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WatchFolderDurationUnit {
+    Minutes,
+    Hours,
+    #[default]
+    Days,
+}
+
+impl WatchFolderDurationUnit {
+    pub const ALL: &'static [Self] = &[Self::Minutes, Self::Hours, Self::Days];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minutes => "Minutes",
+            Self::Hours => "Hours",
+            Self::Days => "Days",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Minutes => "min",
+            Self::Hours => "hr",
+            Self::Days => "d",
+        }
+    }
+
+    pub fn seconds_multiplier(self) -> u64 {
+        match self {
+            Self::Minutes => 60,
+            Self::Hours => 3_600,
+            Self::Days => 86_400,
+        }
+    }
+}
+
+/// Auto-export report format for post-conversion quality analytics (`AnalyticsSettingsView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AnalyticsAutoExportFormat {
+    #[default]
+    Html,
+    Json,
+    Markdown,
+}
+
+impl AnalyticsAutoExportFormat {
+    pub const ALL: &'static [Self] = &[Self::Html, Self::Json, Self::Markdown];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Html => "HTML (Charts)",
+            Self::Json => "JSON",
+            Self::Markdown => "Markdown",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Json => "json",
+            Self::Markdown => "md",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostConversionSettings {
     #[serde(default)]
@@ -355,9 +422,12 @@ pub struct PostConversionSettings {
     /// Enabled quality metrics for post-conversion analytics (`psnr`, `xpsnr`, `ssim`, `vmaf`, `ssimulacra2`).
     #[serde(default = "default_auto_analytics_metrics")]
     pub auto_analytics_metrics: Vec<String>,
-    /// Export an HTML/JSON quality analytics sidecar next to the encoded output when auto-analytics finishes.
+    /// Export an HTML/JSON/Markdown quality analytics sidecar next to the encoded output when auto-analytics finishes.
     #[serde(default)]
     pub auto_analytics_export_report: bool,
+    /// Format used when `auto_analytics_export_report` is enabled.
+    #[serde(default)]
+    pub auto_analytics_export_format: AnalyticsAutoExportFormat,
     /// Automatically enable Whisper subtitle generation on newly added queue items.
     #[serde(default)]
     pub auto_transcribe_default: bool,
@@ -386,6 +456,7 @@ impl Default for PostConversionSettings {
             auto_analytics_default: false,
             auto_analytics_metrics: default_auto_analytics_metrics(),
             auto_analytics_export_report: false,
+            auto_analytics_export_format: AnalyticsAutoExportFormat::Html,
             auto_transcribe_default: false,
             embed_generated_subtitles: false,
         }
@@ -1019,12 +1090,27 @@ pub struct AppSettings {
     /// Keep the system awake while Watch Folder mode is active.
     #[serde(default)]
     pub watch_folder_keep_awake: bool,
-    /// Ignore watch-folder files older than N days (`0` = disabled).
+    /// Ignore watch-folder files older than N days (`0` = disabled, legacy fallback).
     #[serde(default)]
     pub watch_folder_ignore_older_days: u32,
-    /// Auto-delete watch-folder source files older than N days (`0` = disabled).
+    /// Flexible value for ignoring old watch-folder files (`0` = disabled; pairs with `watch_folder_ignore_older_unit`).
+    #[serde(default)]
+    pub watch_folder_ignore_older_value: u32,
+    /// Unit for `watch_folder_ignore_older_value` (Minutes / Hours / Days).
+    #[serde(default)]
+    pub watch_folder_ignore_older_unit: WatchFolderDurationUnit,
+    /// Auto-delete watch-folder source files older than N days (`0` = disabled, legacy fallback).
     #[serde(default)]
     pub watch_folder_delete_source_days: u32,
+    /// Flexible value for auto-deleting old watch-folder sources (`0` = disabled; pairs with `watch_folder_delete_source_unit`).
+    #[serde(default)]
+    pub watch_folder_delete_source_value: u32,
+    /// Unit for `watch_folder_delete_source_value` (Minutes / Hours / Days).
+    #[serde(default)]
+    pub watch_folder_delete_source_unit: WatchFolderDurationUnit,
+    /// Opt-in per-channel-count default MCA soundfields for broadcast MXF exports (AVC-Intra / XDCAM).
+    #[serde(default)]
+    pub avc_intra_mca_defaults: McaChannelDefaults,
     /// Compare analytics at source resolution instead of encoded resolution.
     #[serde(default)]
     pub analytics_comparison_use_source_res: bool,
@@ -1269,7 +1355,12 @@ impl Default for AppSettings {
             watch_folder_activate_on_launch: false,
             watch_folder_keep_awake: false,
             watch_folder_ignore_older_days: 0,
+            watch_folder_ignore_older_value: 0,
+            watch_folder_ignore_older_unit: WatchFolderDurationUnit::Hours,
             watch_folder_delete_source_days: 0,
+            watch_folder_delete_source_value: 0,
+            watch_folder_delete_source_unit: WatchFolderDurationUnit::Days,
+            avc_intra_mca_defaults: McaChannelDefaults::default(),
             analytics_comparison_use_source_res: false,
             analytics_ssimulacra2_max_frames: default_ssimulacra2_max_frames(),
             analytics_vmaf_model: default_vmaf_model(),
@@ -1300,6 +1391,30 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Effective watch-folder "ignore files older than" threshold in seconds (`0` = disabled).
+    /// Prefers `(watch_folder_ignore_older_value, watch_folder_ignore_older_unit)` when non-zero,
+    /// falling back to legacy `watch_folder_ignore_older_days`.
+    pub fn effective_watch_ignore_older_secs(&self) -> u64 {
+        if self.watch_folder_ignore_older_value > 0 {
+            u64::from(self.watch_folder_ignore_older_value)
+                .saturating_mul(self.watch_folder_ignore_older_unit.seconds_multiplier())
+        } else {
+            u64::from(self.watch_folder_ignore_older_days).saturating_mul(86_400)
+        }
+    }
+
+    /// Effective watch-folder "delete source files older than" threshold in seconds (`0` = disabled).
+    /// Prefers `(watch_folder_delete_source_value, watch_folder_delete_source_unit)` when non-zero,
+    /// falling back to legacy `watch_folder_delete_source_days`.
+    pub fn effective_watch_delete_source_secs(&self) -> u64 {
+        if self.watch_folder_delete_source_value > 0 {
+            u64::from(self.watch_folder_delete_source_value)
+                .saturating_mul(self.watch_folder_delete_source_unit.seconds_multiplier())
+        } else {
+            u64::from(self.watch_folder_delete_source_days).saturating_mul(86_400)
+        }
+    }
+
     /// Returns whether `preset` should be shown in the main preset picker, honoring both
     /// `hidden_presets` and `CustomPresetSlot::active` for custom slots.
     pub fn is_preset_visible(&self, preset: ExportPreset) -> bool {

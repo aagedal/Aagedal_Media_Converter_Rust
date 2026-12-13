@@ -511,6 +511,8 @@ pub struct DcpConfig {
     pub rating_label: String,
     #[serde(default = "default_audio_language")]
     pub audio_language: String,
+    #[serde(default)]
+    pub keep_intermediate_files: bool,
 }
 
 impl Default for DcpConfig {
@@ -525,6 +527,7 @@ impl Default for DcpConfig {
             annotation: String::new(),
             rating_label: String::new(),
             audio_language: default_audio_language(),
+            keep_intermediate_files: false,
         }
     }
 }
@@ -565,6 +568,8 @@ pub struct ImfConfig {
     pub annotation: String,
     #[serde(default = "default_audio_language")]
     pub audio_language: String,
+    #[serde(default)]
+    pub keep_intermediate_files: bool,
 }
 
 impl Default for ImfConfig {
@@ -576,6 +581,7 @@ impl Default for ImfConfig {
             issuer: default_package_issuer(),
             annotation: String::new(),
             audio_language: default_audio_language(),
+            keep_intermediate_files: false,
         }
     }
 }
