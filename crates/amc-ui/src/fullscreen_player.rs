@@ -1,7 +1,7 @@
 use crate::design;
 use crate::mpv_preview::{
-    TimecodeDisplayMode, TimelineDragMode, mpv_frame_to_render_image, png_bytes_to_render_image,
-    render_stereo_audio_meter,
+    TimecodeDisplayMode, TimelineDragMode, alpha_checkerboard_image, mpv_frame_to_render_image,
+    png_bytes_to_render_image, render_stereo_audio_meter,
 };
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments,
@@ -22,7 +22,13 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenTrackMenu {
+    Audio,
+    Subtitle,
+}
 
 pub type TrimSyncCallback = Arc<dyn Fn(QueueItemId, TrimPlan) + Send + Sync>;
 pub type PositionSyncCallback = Arc<dyn Fn(QueueItemId, f64) + Send + Sync>;
@@ -43,6 +49,8 @@ pub struct FullscreenPlaylistItem {
     pub source_timecode: Option<String>,
     pub audio_track_count: usize,
     pub subtitle_track_count: usize,
+    pub audio_track_labels: Vec<String>,
+    pub subtitle_track_labels: Vec<String>,
 }
 
 pub struct FullscreenPlayerView {
@@ -65,9 +73,17 @@ pub struct FullscreenPlayerView {
     bit_depth: u8,
     has_alpha: bool,
     audio_track_count: usize,
+    audio_track_labels: Vec<String>,
     selected_audio_track: Option<usize>,
     subtitle_track_count: usize,
+    subtitle_track_labels: Vec<String>,
     selected_subtitle_track: Option<usize>,
+    open_track_menu: Option<FullscreenTrackMenu>,
+    controls_visible: bool,
+    controls_pinned: bool,
+    last_activity_at: Instant,
+    volume_dragging: bool,
+    volume_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
     timeline_drag: TimelineDragMode,
     loop_enabled: bool,
     show_audio_meter: bool,
@@ -164,9 +180,17 @@ impl FullscreenPlayerView {
             bit_depth: 8,
             has_alpha: false,
             audio_track_count: 0,
+            audio_track_labels: Vec::new(),
             selected_audio_track: None,
             subtitle_track_count: 0,
+            subtitle_track_labels: Vec::new(),
             selected_subtitle_track: None,
+            open_track_menu: None,
+            controls_visible: true,
+            controls_pinned: false,
+            last_activity_at: Instant::now(),
+            volume_dragging: false,
+            volume_slider_bounds: Rc::new(Cell::new(Bounds::default())),
             timeline_drag: TimelineDragMode::None,
             loop_enabled: true,
             show_audio_meter: true,
@@ -368,10 +392,26 @@ impl FullscreenPlayerView {
                             return;
                         }
                     }
+                    // Auto-hide top/bottom bars after 3s of inactivity during active playback.
+                    let should_hide = !view.state.paused
+                        && !view.controls_pinned
+                        && !view.tc_jump_active
+                        && view.open_track_menu.is_none()
+                        && view.timeline_drag == TimelineDragMode::None
+                        && !view.volume_dragging
+                        && view.last_activity_at.elapsed() >= Duration::from_secs(3);
+                    let mut vis_changed = false;
+                    if should_hide && view.controls_visible {
+                        view.controls_visible = false;
+                        vis_changed = true;
+                    } else if view.state.paused && !view.controls_visible {
+                        view.controls_visible = true;
+                        vis_changed = true;
+                    }
                     if let Some(img) = frame {
                         view.current_frame = Some(img);
                         cx.notify();
-                    } else if state_changed || peak_changed {
+                    } else if state_changed || peak_changed || vis_changed {
                         cx.notify();
                     }
                 });
@@ -383,7 +423,17 @@ impl FullscreenPlayerView {
         self._poll_task = Some(task);
     }
 
+    fn wake_controls(&mut self, cx: &mut Context<Self>) {
+        self.last_activity_at = Instant::now();
+        if !self.controls_visible {
+            self.controls_visible = true;
+            cx.notify();
+        }
+    }
+
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        self.last_activity_at = Instant::now();
+        self.controls_visible = true;
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
@@ -526,6 +576,37 @@ impl FullscreenPlayerView {
                 };
                 self.seek_absolute(new_out, cx);
             }
+            TimelineDragMode::PaintRange { anchor_secs } => {
+                let (lo, hi) = if target >= anchor_secs {
+                    (anchor_secs, target.max((anchor_secs + 0.1).min(dur)))
+                } else {
+                    (target.min((anchor_secs - 0.1).max(0.0)), anchor_secs)
+                };
+                self.trim.start = if lo <= 0.02 { None } else { Some(lo) };
+                self.trim.end = if hi >= dur - 0.02 { None } else { Some(hi) };
+                self.seek_absolute(target, cx);
+            }
+            TimelineDragMode::SlideWindow {
+                anchor_secs,
+                orig_start,
+                orig_end,
+            } => {
+                let span = (orig_end - orig_start).clamp(0.1, dur);
+                let new_start = (orig_start + (target - anchor_secs)).clamp(0.0, (dur - span).max(0.0));
+                let new_end = (new_start + span).min(dur);
+                self.trim.start = if new_start <= 0.02 { None } else { Some(new_start) };
+                self.trim.end = if new_end >= dur - 0.02 { None } else { Some(new_end) };
+                self.seek_absolute(new_start, cx);
+            }
+            TimelineDragMode::SymmetricTrim { center_secs } => {
+                let max_half = center_secs.min(dur - center_secs).max(0.05);
+                let half = (target - center_secs).abs().clamp(0.05, max_half);
+                let new_in = (center_secs - half).clamp(0.0, dur);
+                let new_out = (center_secs + half).clamp((new_in + 0.1).min(dur), dur);
+                self.trim.start = if new_in <= 0.02 { None } else { Some(new_in) };
+                self.trim.end = if new_out >= dur - 0.02 { None } else { Some(new_out) };
+                self.seek_absolute(target, cx);
+            }
         }
     }
 
@@ -533,7 +614,14 @@ impl FullscreenPlayerView {
         let mode = self.timeline_drag;
         self.timeline_drag = TimelineDragMode::None;
         self.precision_scrub_anchor = None;
-        if matches!(mode, TimelineDragMode::TrimIn | TimelineDragMode::TrimOut) {
+        if matches!(
+            mode,
+            TimelineDragMode::TrimIn
+                | TimelineDragMode::TrimOut
+                | TimelineDragMode::PaintRange { .. }
+                | TimelineDragMode::SlideWindow { .. }
+                | TimelineDragMode::SymmetricTrim { .. }
+        ) {
             let trim = self.trim.clone();
             self.apply_trim(trim, cx);
         }
@@ -612,47 +700,82 @@ impl FullscreenPlayerView {
         self
     }
 
-    fn cycle_audio_track(&mut self, cx: &mut Context<Self>) {
-        if self.audio_track_count <= 1 {
-            return;
+    /// Sets named track labels for the Audio and Subtitle track dropdown menus.
+    pub fn with_track_labels(
+        mut self,
+        audio_labels: Vec<String>,
+        subtitle_labels: Vec<String>,
+    ) -> Self {
+        self.audio_track_labels = audio_labels;
+        self.subtitle_track_labels = subtitle_labels;
+        self
+    }
+
+    /// Seeks playback to an initial handoff playhead position (e.g. from the embedded Preview player).
+    pub fn with_initial_position(mut self, start_secs: Option<f64>) -> Self {
+        if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 0.05) {
+            self.state.position = secs;
+            if let Some(player) = &self.player
+                && let Ok(guard) = player.lock()
+            {
+                let _ = guard.seek_absolute(secs);
+            }
         }
-        let next = match self.selected_audio_track {
-            None => Some(1),
-            Some(n) if n < self.audio_track_count => Some(n + 1),
-            _ => None,
-        };
-        self.selected_audio_track = next;
+        self
+    }
+
+    fn select_audio_track(&mut self, track: Option<usize>, cx: &mut Context<Self>) {
+        self.selected_audio_track = track;
+        self.open_track_menu = None;
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_audio_track(next);
+            let _ = guard.set_audio_track(track);
         }
-        self.notice = Some(match next {
+        self.notice = Some(match track {
             None => "Audio Track: Auto".into(),
-            Some(n) => format!("Audio Track {n}/{}", self.audio_track_count),
+            Some(n) => self
+                .audio_track_labels
+                .get(n.saturating_sub(1))
+                .cloned()
+                .unwrap_or_else(|| format!("Audio Track {n}/{}", self.audio_track_count)),
         });
         cx.notify();
     }
 
-    fn cycle_subtitle_track(&mut self, cx: &mut Context<Self>) {
-        if self.subtitle_track_count == 0 {
-            return;
-        }
-        let next = match self.selected_subtitle_track {
-            None => Some(1),
-            Some(n) if n < self.subtitle_track_count => Some(n + 1),
-            _ => None,
-        };
-        self.selected_subtitle_track = next;
+    fn select_subtitle_track(&mut self, track: Option<usize>, cx: &mut Context<Self>) {
+        self.selected_subtitle_track = track;
+        self.open_track_menu = None;
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            let _ = guard.set_subtitle_track(next);
+            let _ = guard.set_subtitle_track(track);
         }
-        self.notice = Some(match next {
+        self.notice = Some(match track {
             None => "Subtitles: Off".into(),
-            Some(n) => format!("Subtitle Track {n}/{}", self.subtitle_track_count),
+            Some(n) => self
+                .subtitle_track_labels
+                .get(n.saturating_sub(1))
+                .cloned()
+                .unwrap_or_else(|| format!("Subtitle Track {n}/{}", self.subtitle_track_count)),
         });
+        cx.notify();
+    }
+
+    fn set_volume_pct(&mut self, pct: f64, cx: &mut Context<Self>) {
+        self.volume_pct = pct.clamp(0.0, 150.0);
+        if self.muted && self.volume_pct > 0.0 {
+            self.muted = false;
+        }
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_muted(self.muted);
+            let _ = guard.set_volume(self.volume_pct);
+        }
+        if let Some(cb) = &self.on_volume_sync {
+            cb(self.volume_pct, self.muted);
+        }
         cx.notify();
     }
 
@@ -810,7 +933,10 @@ impl FullscreenPlayerView {
         self.adjustments = entry.adjustments.clone();
         self.trim = entry.trim.clone();
         self.audio_track_count = entry.audio_track_count;
+        self.audio_track_labels = entry.audio_track_labels;
         self.subtitle_track_count = entry.subtitle_track_count;
+        self.subtitle_track_labels = entry.subtitle_track_labels;
+        self.open_track_menu = None;
         self.selected_audio_track = None;
         self.selected_subtitle_track = None;
         self.filmstrip = None;
@@ -885,6 +1011,7 @@ impl FullscreenPlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.wake_controls(cx);
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
@@ -1119,6 +1246,7 @@ impl FullscreenPlayerView {
 impl Render for FullscreenPlayerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let theme_muted = theme.muted_foreground;
         let dur = self.state.duration.max(0.0);
         let playhead_frac = if dur > 0.0 {
             (self.state.position / dur).clamp(0.0, 1.0) as f32
@@ -1157,6 +1285,9 @@ impl Render for FullscreenPlayerView {
 
         let bounds_paint = self.timeline_bounds.clone();
         let bounds_click = self.timeline_bounds.clone();
+        let vol_bounds_paint = self.volume_slider_bounds.clone();
+        let vol_bounds_click = self.volume_slider_bounds.clone();
+        let bars_shown = self.controls_visible || self.controls_pinned || self.state.paused;
         let live_meter = if self.show_audio_meter {
             self.audio_meter.as_ref().map(|meter| {
                 let sample = if !self.state.paused {
@@ -1183,10 +1314,14 @@ impl Render for FullscreenPlayerView {
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.wake_controls(cx);
+            }))
             .flex()
             .flex_col()
-            // Top Studio Title Bar
-            .child(
+            .relative()
+            // Top Studio Title Bar (auto-hides during playback)
+            .when(bars_shown, |root| root.child(
                 div()
                     .w_full()
                     .px_5()
@@ -1310,6 +1445,19 @@ impl Render for FullscreenPlayerView {
                                         cx.notify();
                                     })),
                             )
+                            .child({
+                                let pin = Button::new("fs-pin-controls")
+                                    .xsmall()
+                                    .label(if self.controls_pinned { "Pinned" } else { "Auto-Hide" })
+                                    .tooltip("Keep control bars visible during playback or auto-hide after 3s");
+                                let pin = if self.controls_pinned { pin.primary() } else { pin.ghost() };
+                                pin.on_click(cx.listener(|this, _, _, cx| {
+                                    this.controls_pinned = !this.controls_pinned;
+                                    this.controls_visible = true;
+                                    this.last_activity_at = Instant::now();
+                                    cx.notify();
+                                }))
+                            })
                             .child(
                                 Button::new("fs-close")
                                     .outline()
@@ -1320,7 +1468,7 @@ impl Render for FullscreenPlayerView {
                                     })),
                             ),
                     ),
-            )
+            ))
             // Full Video Canvas (single-click toggles Play/Pause, double-click closes fullscreen)
             .child(
                 div()
@@ -1344,6 +1492,15 @@ impl Render for FullscreenPlayerView {
                             }
                         }),
                     )
+                    .when(self.has_alpha && self.current_frame.is_some(), |el| {
+                        el.child(
+                            img(alpha_checkerboard_image())
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
                     .when_some(self.current_frame.clone(), |el, frame| {
                         el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                     })
@@ -1504,8 +1661,8 @@ impl Render for FullscreenPlayerView {
                         )
                     }),
             )
-            // Bottom Transport + Waveform/Filmstrip Timeline Deck
-            .child(
+            // Bottom Transport + Waveform/Filmstrip Timeline Deck (auto-hides during playback)
+            .when(bars_shown, |root| root.child(
                 div()
                     .w_full()
                     .px_5()
@@ -1537,19 +1694,50 @@ impl Render for FullscreenPlayerView {
                                     let bounds_cell = bounds_click.clone();
                                     move |this, ev: &MouseDownEvent, window, cx| {
                                         this.focus_handle.focus(window, cx);
-                                        this.timeline_drag = TimelineDragMode::Scrub;
                                         let bounds = bounds_cell.get();
                                         let w = f32::from(bounds.size.width).max(1.0);
                                         let rel_x = (f32::from(ev.position.x)
                                             - f32::from(bounds.origin.x))
                                         .clamp(0.0, w);
                                         let frac = (rel_x / w) as f64;
-                                        if ev.modifiers.alt {
-                                            this.precision_scrub_anchor =
-                                                Some((frac, this.state.position.max(0.0)));
-                                        } else {
+                                        let dur = this.state.duration.max(0.0);
+                                        let anchor = frac * dur;
+                                        if dur > 0.0
+                                            && (ev.modifiers.control || ev.modifiers.platform)
+                                        {
                                             this.precision_scrub_anchor = None;
+                                            this.timeline_drag = TimelineDragMode::PaintRange {
+                                                anchor_secs: anchor,
+                                            };
                                             this.update_timeline_drag(frac, cx);
+                                        } else if dur > 0.0
+                                            && ev.modifiers.shift
+                                            && (this.trim.start.is_some()
+                                                || this.trim.end.is_some())
+                                        {
+                                            let orig_start = this.trim.start.unwrap_or(0.0);
+                                            let orig_end = this.trim.end.unwrap_or(dur);
+                                            this.precision_scrub_anchor = None;
+                                            if anchor >= orig_start && anchor <= orig_end {
+                                                this.timeline_drag =
+                                                    TimelineDragMode::SlideWindow {
+                                                        anchor_secs: anchor,
+                                                        orig_start,
+                                                        orig_end,
+                                                    };
+                                            } else {
+                                                this.timeline_drag = TimelineDragMode::Scrub;
+                                            }
+                                            this.update_timeline_drag(frac, cx);
+                                        } else {
+                                            this.timeline_drag = TimelineDragMode::Scrub;
+                                            if ev.modifiers.alt {
+                                                this.precision_scrub_anchor =
+                                                    Some((frac, this.state.position.max(0.0)));
+                                            } else {
+                                                this.precision_scrub_anchor = None;
+                                                this.update_timeline_drag(frac, cx);
+                                            }
                                         }
                                     }
                                 }),
@@ -1839,53 +2027,123 @@ impl Render for FullscreenPlayerView {
                                                 this.toggle_mute(cx);
                                             })),
                                     )
-                                    .child(
-                                        Button::new("fs-vol-dn")
-                                            .ghost()
-                                            .small()
-                                            .label("−")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.adjust_volume(-10.0, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("fs-vol-up")
-                                            .ghost()
-                                            .small()
-                                            .label("+")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.adjust_volume(10.0, cx);
-                                            })),
-                                    )
+                                    .child({
+                                        let vol_frac = if self.muted {
+                                            0.0_f32
+                                        } else {
+                                            (self.volume_pct / 150.0).clamp(0.0, 1.0) as f32
+                                        };
+                                        let vb_click = vol_bounds_click.clone();
+                                        let vb_move = vol_bounds_click.clone();
+                                        div()
+                                            .id("fs-vol-slider")
+                                            .relative()
+                                            .w(px(76.0))
+                                            .h(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .tooltip(design::tooltip("Drag to set volume (0–150%)"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.volume_dragging = true;
+                                                    let b = vb_click.get();
+                                                    let w = f32::from(b.size.width).max(1.0);
+                                                    let rel = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w)
+                                                        .clamp(0.0, 1.0) as f64;
+                                                    this.set_volume_pct(rel * 150.0, cx);
+                                                }),
+                                            )
+                                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                                if !this.volume_dragging {
+                                                    return;
+                                                }
+                                                if ev.pressed_button != Some(MouseButton::Left) {
+                                                    this.volume_dragging = false;
+                                                    return;
+                                                }
+                                                let b = vb_move.get();
+                                                let w = f32::from(b.size.width).max(1.0);
+                                                let rel = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w)
+                                                    .clamp(0.0, 1.0) as f64;
+                                                this.set_volume_pct(rel * 150.0, cx);
+                                            }))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, _| {
+                                                    this.volume_dragging = false;
+                                                }),
+                                            )
+                                            .on_mouse_up_out(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, _| {
+                                                    this.volume_dragging = false;
+                                                }),
+                                            )
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        vol_bounds_paint.set(bounds);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(4.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(0xffffff28))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(vol_frac))
+                                                            .bg(if self.volume_pct > 100.0 {
+                                                                rgb(0xf59e0b)
+                                                            } else {
+                                                                rgb(0x38bdf8)
+                                                            }),
+                                                    ),
+                                            )
+                                    })
                                     .when(self.audio_track_count > 1, |el| {
                                         let lbl = match self.selected_audio_track {
-                                            None => format!("A:Auto/{}", self.audio_track_count),
+                                            None => format!("A:Auto ({})", self.audio_track_count),
                                             Some(n) => format!("A:{n}/{}", self.audio_track_count),
                                         };
-                                        el.child(
-                                            Button::new("fs-audio-track")
-                                                .ghost()
-                                                .small()
-                                                .label(lbl)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cycle_audio_track(cx);
-                                                })),
-                                        )
+                                        let open = self.open_track_menu == Some(FullscreenTrackMenu::Audio);
+                                        let b = Button::new("fs-audio-track").small().label(lbl);
+                                        let b = if open { b.primary() } else { b.ghost() };
+                                        el.child(b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_track_menu = if this.open_track_menu == Some(FullscreenTrackMenu::Audio) {
+                                                None
+                                            } else {
+                                                Some(FullscreenTrackMenu::Audio)
+                                            };
+                                            cx.notify();
+                                        })))
                                     })
                                     .when(self.subtitle_track_count > 0, |el| {
                                         let lbl = match self.selected_subtitle_track {
                                             None => "Sub:Off".to_string(),
                                             Some(n) => format!("Sub:{n}/{}", self.subtitle_track_count),
                                         };
-                                        el.child(
-                                            Button::new("fs-sub-track")
-                                                .ghost()
-                                                .small()
-                                                .label(lbl)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cycle_subtitle_track(cx);
-                                                })),
-                                        )
+                                        let open = self.open_track_menu == Some(FullscreenTrackMenu::Subtitle);
+                                        let b = Button::new("fs-sub-track").small().label(lbl);
+                                        let b = if open { b.primary() } else { b.ghost() };
+                                        el.child(b.on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_track_menu = if this.open_track_menu == Some(FullscreenTrackMenu::Subtitle) {
+                                                None
+                                            } else {
+                                                Some(FullscreenTrackMenu::Subtitle)
+                                            };
+                                            cx.notify();
+                                        })))
                                     })
                                     .child({
                                         let btn = Button::new("fs-loop").small().label(
@@ -1953,7 +2211,114 @@ impl Render for FullscreenPlayerView {
                                     }),
                             ),
                     ),
-            )
+            ))
+            // Floating Named Track Picker Popover (Audio or Subtitles)
+            .when_some(self.open_track_menu, |root, menu| {
+                let is_audio = menu == FullscreenTrackMenu::Audio;
+                let count = if is_audio {
+                    self.audio_track_count
+                } else {
+                    self.subtitle_track_count
+                };
+                let labels = if is_audio {
+                    self.audio_track_labels.clone()
+                } else {
+                    self.subtitle_track_labels.clone()
+                };
+                let active_sel = if is_audio {
+                    self.selected_audio_track
+                } else {
+                    self.selected_subtitle_track
+                };
+                root.child(
+                    div()
+                        .absolute()
+                        .bottom(px(136.0))
+                        .left(px(280.0))
+                        .min_w(px(230.0))
+                        .max_w(px(360.0))
+                        .p_2()
+                        .rounded(design::radius::MD)
+                        .bg(design::surface::PLAYER_BAR)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::STRONG)
+                        .shadow(design::shadow::popover())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme_muted)
+                                        .child(if is_audio {
+                                            "Audio Track"
+                                        } else {
+                                            "Subtitle Track"
+                                        }),
+                                )
+                                .child(
+                                    Button::new("fs-trk-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("✕")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_track_menu = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child({
+                            let is_none = active_sel.is_none();
+                            let b = Button::new("fs-trk-none")
+                                .xsmall()
+                                .label(if is_audio {
+                                    if is_none { "✓ Auto (Default)" } else { "Auto (Default)" }
+                                } else if is_none {
+                                    "✓ Off"
+                                } else {
+                                    "Off"
+                                });
+                            let b = if is_none { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                if is_audio {
+                                    this.select_audio_track(None, cx);
+                                } else {
+                                    this.select_subtitle_track(None, cx);
+                                }
+                            }))
+                        })
+                        .children((1..=count).map(move |idx| {
+                            let label = labels
+                                .get(idx - 1)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Track {idx}"));
+                            let is_act = active_sel == Some(idx);
+                            let text = if is_act {
+                                format!("✓ {label}")
+                            } else {
+                                label
+                            };
+                            let b = Button::new(SharedString::from(format!("fs-trk-{idx}")))
+                                .xsmall()
+                                .label(text);
+                            let b = if is_act { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                if is_audio {
+                                    this.select_audio_track(Some(idx), cx);
+                                } else {
+                                    this.select_subtitle_track(Some(idx), cx);
+                                }
+                            }))
+                        })),
+                )
+            })
     }
 }
 

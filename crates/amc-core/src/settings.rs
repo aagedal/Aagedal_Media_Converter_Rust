@@ -1073,6 +1073,9 @@ pub struct AppSettings {
     /// Persisted Fullscreen Player mute state.
     #[serde(default)]
     pub fullscreen_player_muted: bool,
+    /// UTC unix timestamp of the most recent successful settings sync.
+    #[serde(default)]
+    pub settings_last_synced_utc: Option<u64>,
     #[serde(default)]
     pub shortcuts: ShortcutMap,
 }
@@ -1233,6 +1236,7 @@ impl Default for AppSettings {
             default_waveform_video_enabled: false,
             fullscreen_player_volume: default_fullscreen_volume(),
             fullscreen_player_muted: false,
+            settings_last_synced_utc: None,
             shortcuts: ShortcutMap::default(),
         }
     }
@@ -1264,6 +1268,33 @@ impl AppSettings {
     pub fn config_path() -> Option<PathBuf> {
         ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
             .map(|dirs| dirs.config_dir().join("settings.toml"))
+    }
+
+    pub fn backups_dir() -> Option<PathBuf> {
+        ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+            .map(|dirs| dirs.config_dir().join("backups"))
+    }
+
+    /// Returns the effective filename template honoring `filename_processing_enabled` and
+    /// `filename_custom_template_enabled`.
+    pub fn effective_filename_template(&self) -> &str {
+        if self.filename_processing_enabled
+            && self.filename_custom_template_enabled
+            && !self.filename_template.trim().is_empty()
+        {
+            self.filename_template.as_str()
+        } else {
+            DEFAULT_FILENAME_TEMPLATE
+        }
+    }
+
+    /// Returns effective filename sanitization/counter/date-format rules honoring
+    /// `filename_processing_enabled` and `filename_date_format`.
+    pub fn effective_filename_processing(&self) -> FileNameProcessingSettings {
+        let mut proc = self.filename_processing.clone();
+        proc.enabled = self.filename_processing_enabled && proc.enabled;
+        proc.date_format = Some(self.filename_date_format);
+        proc
     }
 
     pub fn load() -> Self {
@@ -1405,6 +1436,10 @@ impl AppSettings {
             incoming.settings_sync_folder = Some(sync_folder.to_path_buf());
             incoming.encode_history_sync_enabled = self.encode_history_sync_enabled;
             incoming.preserve_machine_local_overrides_from(self);
+            incoming.settings_last_synced_utc = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs());
             *self = incoming;
             let _ = self.save();
             Ok(SettingsSyncOutcome::PulledFromSync {
@@ -1417,6 +1452,11 @@ impl AppSettings {
                 .map_err(|e| format!("Failed to serialize settings: {e}"))?;
             atomic_write_string(&remote_path, &json)
                 .map_err(|e| format!("Failed to write sync file: {e}"))?;
+            self.settings_last_synced_utc = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs());
+            let _ = self.save();
             Ok(SettingsSyncOutcome::PushedToSync { remote_path })
         }
     }

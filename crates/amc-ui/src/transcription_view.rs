@@ -1649,9 +1649,9 @@ impl Render for TranscriptionView {
                                         let btn = Button::new("wl-faster")
                                             .xsmall()
                                             .label(if fast {
-                                                "Faster 20s Chunks: On"
+                                                "Faster 30s Chunks: On"
                                             } else {
-                                                "Faster 20s Chunks: Off"
+                                                "Faster 30s Chunks: Off"
                                             });
                                         let btn = if fast { btn.primary() } else { btn.ghost() };
                                         btn.on_click(cx.listener(|this, _, _, cx| {

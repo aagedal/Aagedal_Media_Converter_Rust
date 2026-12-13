@@ -90,7 +90,7 @@ pub use cinema::{
 pub use cinema_validate::{
     DcpCompositionSummary, DcpValidationIssue, DcpValidationReport, DcpValidationSeverity,
     ImfPackageSummary, ImfTrackSummary, ImfValidationReport, parse_imf_package,
-    validate_dcp_directory, validate_imf_package,
+    validate_dcp_directory, validate_dcp_directory_with_progress, validate_imf_package,
 };
 pub use command::{
     CommandExtras, FfmpegCommand, FfmpegCommandBuilder, TrimPlan, resolve_output_path,
@@ -123,9 +123,9 @@ pub use filename::{
 pub use group::{EncodingGroup, EncodingGroupId, GroupSortMode};
 pub use history::{
     CategoryStatsRow, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts,
-    EncodeStatistics, LastSessionSnapshot, PresetStatsRow, SavedEncodingGroup, SavedQueueItem,
-    StatisticsPeriod, StatisticsTimelineBucket, SyncedHistoryDevice, format_utc_timestamp,
-    local_history_device_identity, now_utc_secs, relink_sibling_paths,
+    EncodeStatistics, LastSessionSnapshot, MonthlyRollup, PresetStatsRow, SavedEncodingGroup,
+    SavedQueueItem, StatisticsPeriod, StatisticsTimelineBucket, SyncedHistoryDevice,
+    format_utc_timestamp, local_history_device_identity, now_utc_secs, relink_sibling_paths,
 };
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
@@ -139,6 +139,7 @@ pub use loudness::{
 };
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
+    format_edl_timecode, non_overwriting_cuts_edl_path,
 };
 pub use merge::{
     ClipConformanceDiff, ConformanceReport, ConformanceTarget, MergeClip, MergeCompatibility,

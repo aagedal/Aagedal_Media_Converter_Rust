@@ -115,30 +115,99 @@ pub fn export_timeline_markers(
     }
 }
 
+fn is_drop_frame_rate(fps: f64) -> bool {
+    (fps - 29.97).abs() < 0.02 || (fps - 59.94).abs() < 0.04
+}
+
+/// Formats seconds into SMPTE timecode, using exact drop-frame (`;`) math for 29.97 / 59.94 fps.
+pub fn format_edl_timecode(secs: f64, fps: f64) -> String {
+    let clamped = secs.max(0.0);
+    if !is_drop_frame_rate(fps) {
+        return format_timecode(clamped, fps);
+    }
+    let nominal = if fps > 45.0 { 60u64 } else { 30u64 };
+    let drop_frames = if nominal == 60 { 4u64 } else { 2u64 };
+    let frames_per_min = nominal * 60 - drop_frames;
+    let frames_per_10min = nominal * 600 - drop_frames * 9;
+    let mut frame_num = (clamped * fps).round() as u64;
+    let d = frame_num / frames_per_10min;
+    let m = frame_num % frames_per_10min;
+    if m >= drop_frames {
+        frame_num += drop_frames * 9 * d + drop_frames * ((m - drop_frames) / frames_per_min);
+    } else {
+        frame_num += drop_frames * 9 * d;
+    }
+    let f = frame_num % nominal;
+    let s = (frame_num / nominal) % 60;
+    let min = (frame_num / (nominal * 60)) % 60;
+    let h = (frame_num / (nominal * 3600)) % 24;
+    format!("{h:02}:{min:02}:{s:02};{f:02}")
+}
+
+/// Returns a non-overwriting `.cuts.edl` sidecar path beside `media_output`.
+pub fn non_overwriting_cuts_edl_path(media_output: &std::path::Path) -> std::path::PathBuf {
+    let stem = media_output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let dir = media_output.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let primary = dir.join(format!("{stem}.cuts.edl"));
+    if !primary.exists() {
+        return primary;
+    }
+    for n in 2..=999u32 {
+        let candidate = dir.join(format!("{stem}_{n}.cuts.edl"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    primary
+}
+
 fn render_edl(markers: &[ExportMarkerRecord], title: &str, fps: f64) -> String {
-    let mut out = format!("TITLE: {}\nFCM: NON-DROP FRAME\n\n", title.trim());
+    let drop = is_drop_frame_rate(fps);
+    let fcm = if drop { "DROP FRAME" } else { "NON-DROP FRAME" };
+    let mut out = format!("TITLE: {}\r\nFCM: {fcm}\r\n\r\n", title.trim());
     let frame_step = 1.0 / fps.max(1.0);
-    for (idx, m) in markers.iter().enumerate() {
-        let rec_in = format_timecode(m.start_secs, fps);
-        let rec_out = format_timecode(
+
+    // Coalesce markers landing on the exact same timeline frame (Swift StitchMarkerExport parity)
+    let mut coalesced: Vec<ExportMarkerRecord> = Vec::with_capacity(markers.len());
+    for m in markers {
+        let m_frame = (m.start_secs * fps.max(1.0)).round() as u64;
+        if let Some(prev) = coalesced.last_mut() {
+            let p_frame = (prev.start_secs * fps.max(1.0)).round() as u64;
+            if p_frame == m_frame {
+                if !m.label.trim().is_empty() && !prev.label.contains(m.label.trim()) {
+                    prev.label = format!("{} / {}", prev.label, m.label.trim());
+                }
+                prev.is_manual = prev.is_manual || m.is_manual;
+                continue;
+            }
+        }
+        coalesced.push(m.clone());
+    }
+
+    for (idx, m) in coalesced.iter().take(999).enumerate() {
+        let rec_in = format_edl_timecode(m.start_secs, fps);
+        let rec_out = format_edl_timecode(
             m.start_secs + m.duration_secs.max(frame_step),
             fps,
         );
         let src_in = m
             .source_timecode
             .clone()
-            .unwrap_or_else(|| "00:00:00:00".into());
+            .unwrap_or_else(|| if drop { "00:00:00;00".into() } else { "00:00:00:00".into() });
         let color = if m.is_manual {
             "ResolveColorBlue"
         } else {
             "ResolveColorGreen"
         };
         out.push_str(&format!(
-            "{:03}  001      V     C        {src_in} {rec_out} {rec_in} {rec_out}\n",
+            "{:03}  001      V     C        {src_in} {rec_out} {rec_in} {rec_out}\r\n",
             idx + 1
         ));
         out.push_str(&format!(
-            "* FROM CLIP NAME: {}\n |C:{color} |M:{} |D:1\n\n",
+            "* FROM CLIP NAME: {}\r\n |C:{color} |M:{} |D:1\r\n\r\n",
             m.label, m.label
         ));
     }
@@ -209,8 +278,23 @@ fn render_fcpxml(markers: &[ExportMarkerRecord], title: &str, fps: f64, total_du
     out
 }
 
+fn ffmetadata_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '=' | ';' | '#' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn render_ffmetadata(markers: &[ExportMarkerRecord], title: &str, total_dur: f64) -> String {
-    let mut out = format!(";FFMETADATA1\ntitle={}\n\n", title.replace('\n', " "));
+    let mut out = format!(";FFMETADATA1\ntitle={}\n\n", ffmetadata_escape(title));
     for (idx, m) in markers.iter().enumerate() {
         let start_ms = (m.start_secs * 1000.0).round().max(0.0) as u64;
         let end_secs = if m.duration_secs > 0.001 {
@@ -223,7 +307,7 @@ fn render_ffmetadata(markers: &[ExportMarkerRecord], title: &str, total_dur: f64
         let end_ms = (end_secs * 1000.0).round().max(start_ms as f64 + 1.0) as u64;
         out.push_str(&format!(
             "[CHAPTER]\nTIMEBASE=1/1000\nSTART={start_ms}\nEND={end_ms}\ntitle={}\n\n",
-            m.label.replace('\n', " ")
+            ffmetadata_escape(&m.label)
         ));
     }
     out
@@ -337,5 +421,39 @@ mod tests {
         );
         assert!(ffmeta.contains(";FFMETADATA1"));
         assert!(ffmeta.contains("START=10000"));
+    }
+
+    #[test]
+    fn edl_uses_drop_frame_coalescing_crlf_and_ffmetadata_escaping() {
+        let clips = sample_clips();
+        // Two markers on the exact same frame coalesce into one event
+        let markers = vec![
+            TimelineMarker::new(60.0, "Scene=1; #A\\B"),
+            TimelineMarker::new(60.0, "Second Note"),
+        ];
+        let edl = export_timeline_markers(
+            &clips,
+            &markers,
+            MergeTransition::Cut,
+            "DF_TEST",
+            29.97,
+            MarkerExportFormat::Cmx3600Edl,
+        );
+        assert!(edl.contains("FCM: DROP FRAME\r\n"));
+        assert!(edl.contains("Scene=1; #A\\B / Second Note"));
+        // SMPTE 29.97 drop-frame boundary: frame 1799 is 00:00:59;29 and frame 1800 skips ;00/;01 -> 00:01:00;02
+        assert_eq!(format_edl_timecode(1799.0 / 29.97, 29.97), "00:00:59;29");
+        assert_eq!(format_edl_timecode(1800.0 / 29.97, 29.97), "00:01:00;02");
+
+        let ffmeta = export_timeline_markers(
+            &clips,
+            &markers,
+            MergeTransition::Cut,
+            "Title=With;Chars#1",
+            25.0,
+            MarkerExportFormat::FfmpegChapters,
+        );
+        assert!(ffmeta.contains(r"title=Title\=With\;Chars\#1"));
+        assert!(ffmeta.contains(r"title=Scene\=1\; \#A\\B"));
     }
 }

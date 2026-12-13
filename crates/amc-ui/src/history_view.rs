@@ -3,15 +3,21 @@ use amc_core::{
     CategoryStatsRow, DcpValidationReport, DcpValidationSeverity, EncodeHistoryEntry,
     EncodeHistoryStore, EncodeOutcome, ImfPackageSummary, LastSessionSnapshot, SavedEncodingGroup,
     SavedQueueItem, StatisticsPeriod, format_bytes, format_duration, format_utc_timestamp,
-    parse_imf_package, relink_sibling_paths, validate_dcp_directory,
+    parse_imf_package, relink_sibling_paths, validate_dcp_directory_with_progress,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +53,7 @@ pub enum HistoryEvent {
     RestoreSession(LastSessionSnapshot),
     DiscardSession,
     RevealPath(PathBuf),
+    RelinkSourcePaths(Vec<(PathBuf, PathBuf)>),
     RemoveEntry(Uuid),
     ClearHistory,
     Close,
@@ -70,6 +77,8 @@ pub struct HistoryView {
     dcp_report: Option<DcpValidationReport>,
     dcp_verify_hashes: bool,
     dcp_show_info: bool,
+    dcp_progress: Option<(f32, String)>,
+    dcp_cancel: Option<Arc<AtomicBool>>,
     imf_summary: Option<ImfPackageSummary>,
     cinema_busy: bool,
     confirm_clear_history: bool,
@@ -111,6 +120,8 @@ impl HistoryView {
             dcp_report: None,
             dcp_verify_hashes: true,
             dcp_show_info: true,
+            dcp_progress: None,
+            dcp_cancel: None,
             imf_summary: None,
             cinema_busy: false,
             confirm_clear_history: false,
@@ -171,14 +182,18 @@ impl HistoryView {
             let Some(located) = picked else { return };
             let siblings = relink_sibling_paths(&all_missing, &located);
             let _ = this.update(cx, |view, cx| {
+                let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
                 view.relinked_paths.insert(missing_path.clone(), located.clone());
+                pairs.push((missing_path.clone(), located.clone()));
                 let mut sibling_count = 0usize;
                 for (orig, found) in siblings {
                     if orig != missing_path {
                         sibling_count += 1;
                     }
+                    pairs.push((orig.clone(), found.clone()));
                     view.relinked_paths.insert(orig, found);
                 }
+                cx.emit(HistoryEvent::RelinkSourcePaths(pairs));
                 view.notice = Some(if sibling_count > 0 {
                     format!(
                         "Relinked {} and auto-matched {sibling_count} sibling file(s) in the same folder.",
@@ -270,22 +285,67 @@ impl HistoryView {
             dir
         };
         let verify_hashes = self.dcp_verify_hashes;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared_prog: Arc<Mutex<(f32, String)>> = Arc::new(Mutex::new((
+            0.02,
+            format!(
+                "Validating DCP ({})…",
+                target_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("folder")
+            ),
+        )));
         self.cinema_busy = true;
-        self.notice = Some(format!(
-            "Validating DCP package ({})…",
-            target_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("folder")
-        ));
+        self.dcp_cancel = Some(cancel.clone());
+        self.dcp_progress = Some((0.02, "Starting DCP validation…".into()));
+        self.notice = None;
         cx.notify();
+
+        let prog_poll = shared_prog.clone();
+        let cancel_bg = cancel.clone();
         cx.spawn(async move |this, cx| {
-            let report = cx
-                .background_executor()
-                .spawn(async move { validate_dcp_directory(&target_dir, verify_hashes) })
-                .await;
+            let done_flag = Arc::new(AtomicBool::new(false));
+            let done_poll = done_flag.clone();
+            let bg = cx.background_executor().spawn(async move {
+                let rep = validate_dcp_directory_with_progress(
+                    &target_dir,
+                    verify_hashes,
+                    &cancel_bg,
+                    |frac, msg| {
+                        if let Ok(mut g) = shared_prog.lock() {
+                            *g = (frac, msg);
+                        }
+                    },
+                );
+                done_flag.store(true, Ordering::Relaxed);
+                rep
+            });
+            let this_poll = this.clone();
+            let poll_task = cx.spawn(async move |cx| {
+                while !done_poll.load(Ordering::Relaxed) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let snap = prog_poll.lock().ok().map(|g| g.clone());
+                    if let Some((f, m)) = snap
+                        && this_poll
+                            .update(cx, |view, cx| {
+                                view.dcp_progress = Some((f, m));
+                                cx.notify();
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let report = bg.await;
+            drop(poll_task);
             let _ = this.update(cx, |view, cx| {
                 view.cinema_busy = false;
+                view.dcp_cancel = None;
+                view.dcp_progress = None;
                 view.notice = Some(report.summary_line());
                 view.dcp_report = Some(report);
                 cx.notify();
@@ -374,6 +434,28 @@ impl HistoryView {
                     || e.error_message
                         .as_deref()
                         .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
+                    || e.output_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                    || e.machine_name
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                    || e.source_facts.as_ref().is_some_and(|f| {
+                        f.video_codec
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                            || f.audio_codec
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                            || f.container
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                    })
+                    || e.package_metadata
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
             })
             .collect()
     }
@@ -1016,7 +1098,7 @@ impl HistoryView {
             .unwrap_or(1)
             .max(1);
 
-        let jobs_sub = if stats.interrupted_jobs > 0 {
+        let mut jobs_sub = if stats.interrupted_jobs > 0 {
             format!(
                 "{} done · {} fail · {} cancel · {} interrupted",
                 stats.succeeded_jobs,
@@ -1030,6 +1112,9 @@ impl HistoryView {
                 stats.succeeded_jobs, stats.failed_jobs, stats.cancelled_jobs
             )
         };
+        if stats.unexpected_exits > 0 {
+            jobs_sub.push_str(&format!(" · {} unexpected exit(s)", stats.unexpected_exits));
+        }
 
         div()
             .flex()
@@ -1058,12 +1143,28 @@ impl HistoryView {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("stats-export-encodes-csv")
+                                    .label("Encodes CSV")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let csv = this.store.export_csv_filtered(
+                                            this.stats_period,
+                                            this.stats_device_filter.as_deref(),
+                                        );
+                                        this.export_history_file("csv", csv, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("stats-export-summary-csv")
                                     .label("Summary CSV")
                                     .xsmall()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let csv = this.store.export_summary_csv();
+                                        let csv = this.store.export_summary_csv_filtered(
+                                            this.stats_period,
+                                            this.stats_device_filter.as_deref(),
+                                        );
                                         this.export_history_file("csv", csv, cx);
                                     })),
                             )
@@ -1073,7 +1174,10 @@ impl HistoryView {
                                     .xsmall()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let html = this.store.export_report_html();
+                                        let html = this.store.export_report_html_filtered(
+                                            this.stats_period,
+                                            this.stats_device_filter.as_deref(),
+                                        );
                                         this.export_history_file("html", html, cx);
                                     })),
                             )
@@ -1083,7 +1187,10 @@ impl HistoryView {
                                     .xsmall()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let md = this.store.export_markdown_report();
+                                        let md = this.store.export_markdown_report_filtered(
+                                            this.stats_period,
+                                            this.stats_device_filter.as_deref(),
+                                        );
                                         this.export_history_file("md", md, cx);
                                     })),
                             ),
@@ -1897,6 +2004,45 @@ impl HistoryView {
                                     ),
                             ),
                     )
+                    .when_some(self.dcp_progress.clone(), |el, (frac, status_msg)| {
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(6.0))
+                                .bg(design::surface::WELL)
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .child(format!("{status_msg} ({:.0}%)", frac * 100.0)),
+                                        )
+                                        .child(Progress::new("dcp-val-prog").value(frac * 100.0)),
+                                )
+                                .child(
+                                    Button::new("dcp-val-cancel")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(flag) = &this.dcp_cancel {
+                                                flag.store(true, Ordering::Relaxed);
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(self.dcp_report.clone(), |el, report| {
                         let valid = report.is_valid();
                         let text_export = report.to_plain_text();

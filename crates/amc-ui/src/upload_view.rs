@@ -1455,6 +1455,80 @@ impl Render for UploadView {
                                                             )))
                                                         }),
                                                 )
+                                                .when(backend == UploadBackendType::Sftp, |el| {
+                                                    let key_path_str = active_profile
+                                                        .as_ref()
+                                                        .and_then(|p| p.sftp_key_file.as_deref())
+                                                        .map(str::trim)
+                                                        .unwrap_or("")
+                                                        .to_string();
+                                                    let using_key = !key_path_str.is_empty();
+                                                    let key_status: Option<(bool, String)> =
+                                                        if key_path_str.is_empty() {
+                                                            None
+                                                        } else {
+                                                            let p = std::path::Path::new(&key_path_str);
+                                                            if p.is_file() {
+                                                                Some((true, "Key file found".into()))
+                                                            } else if p.is_dir() {
+                                                                Some((false, "Path is a directory, not a key file".into()))
+                                                            } else {
+                                                                Some((false, "Key file not found on disk".into()))
+                                                            }
+                                                        };
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(92.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme_muted)
+                                                                    .child("SFTP Auth:"),
+                                                            )
+                                                            .child({
+                                                                let b = Button::new("up-sftp-auth-pass")
+                                                                    .xsmall()
+                                                                    .label("Password");
+                                                                let b = if !using_key { b.primary() } else { b.ghost() };
+                                                                b.on_click(cx.listener(|this, _, window, cx| {
+                                                                    if let Some(p) = this.config.active_profile_mut() {
+                                                                        p.sftp_key_file = None;
+                                                                        this.syncing_inputs = true;
+                                                                        this.profile_extra1_input.update(cx, |i, cx| {
+                                                                            i.set_value(String::new(), window, cx);
+                                                                        });
+                                                                        this.syncing_inputs = false;
+                                                                        cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                                                                        cx.notify();
+                                                                    }
+                                                                }))
+                                                            })
+                                                            .child({
+                                                                let b = Button::new("up-sftp-auth-key")
+                                                                    .xsmall()
+                                                                    .label("SSH Key File");
+                                                                let b = if using_key { b.primary() } else { b.ghost() };
+                                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.pick_sftp_key_file(cx);
+                                                                }))
+                                                            })
+                                                            .when_some(key_status, |el, (ok, msg)| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(if ok {
+                                                                            rgb(0x86efac)
+                                                                        } else {
+                                                                            rgb(0xfcd34d)
+                                                                        })
+                                                                        .child(msg),
+                                                                )
+                                                            }),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .flex()

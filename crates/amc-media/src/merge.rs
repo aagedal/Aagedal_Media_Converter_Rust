@@ -362,6 +362,60 @@ where
     Ok(non_conforming.len())
 }
 
+/// Verifies via `mxf2raw --info` (when available) that an MXF clip uses intra-coded picture
+/// essence before attempting a trimmed BMX merge, avoiding Long-GOP B-frame corruption.
+pub fn is_mxf_intra_coded_for_trim(mxf2raw_path: Option<&Path>, mxf_path: &Path) -> bool {
+    let Some(bin) = mxf2raw_path else {
+        return true;
+    };
+    let Ok(out) = Command::new(bin)
+        .args(["--info"])
+        .arg(mxf_path)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return true;
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .to_ascii_lowercase();
+    if text.contains("longgop") || text.contains("long_gop") || text.contains("mpeg2lg") {
+        return false;
+    }
+    true
+}
+
+/// Updates a Sony NonRealTimeMeta (`M01.XML`) sidecar `<Duration value="..."/>` to match the
+/// merged frame count and strips stale `<BodyUmid*ChangeTable>` blocks (Swift `NativeMXFMerge`).
+pub fn update_sony_nrt_xml_for_merge(xml: &str, total_frames: u64) -> String {
+    let mut result = xml.to_string();
+    // Replace `<Duration value="1234"/>` with merged frame count
+    if let Some(dur_pos) = result.find("<Duration ")
+        && let Some(val_rel) = result[dur_pos..].find("value=\"")
+    {
+        let val_start = dur_pos + val_rel + "value=\"".len();
+        if let Some(val_end_rel) = result[val_start..].find('"') {
+            result.replace_range(val_start..val_start + val_end_rel, &total_frames.to_string());
+        }
+    }
+    // Strip stale `<BodyUmid...ChangeTable>...</BodyUmid...ChangeTable>` blocks
+    for tag in ["BodyUmidChangeTable", "BodyUmidValueChangeTable"] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        while let Some(s) = result.find(&open) {
+            if let Some(e_rel) = result[s..].find(&close) {
+                result.replace_range(s..s + e_rel + close.len(), "");
+            } else {
+                break;
+            }
+        }
+    }
+    result
+}
+
 fn try_bmx_native_mxf_merge<F>(
     bmxtranswrap_path: &Path,
     plan: &MergePlan,
@@ -375,9 +429,20 @@ where
     let _temp_dir: Option<tempfile::TempDir>;
     let segment_paths: Vec<PathBuf>;
 
-    // When any MXF clip has trim points, pre-rewrap every clip into a normalized OP1a
-    // temp segment so bmx's sequence reader sees consistent descriptors (Swift NativeMXFMerge).
+    // When any MXF clip has trim points, verify intra-coded essence via mxf2raw (when available)
+    // and pre-rewrap every clip into a normalized OP1a temp segment so bmx's sequence reader sees
+    // consistent descriptors without Long-GOP B-frame corruption (Swift NativeMXFMerge).
     if plan.has_any_trims() {
+        let mxf2raw = bmxtranswrap_path
+            .parent()
+            .map(|p| p.join("mxf2raw"))
+            .filter(|p| p.is_file())
+            .or_else(|| which::which("mxf2raw").ok());
+        for clip in &plan.clips {
+            if !is_mxf_intra_coded_for_trim(mxf2raw.as_deref(), &clip.path) {
+                return Ok(false);
+            }
+        }
         let dir = tempfile::Builder::new()
             .prefix("amc_mxf_trim_")
             .tempdir()?;
@@ -393,6 +458,11 @@ where
                 .arg("-p")
                 .arg("-t")
                 .arg("op1a")
+                .arg("--pass-anc")
+                .arg("all")
+                .arg("--no-reorder")
+                .arg("--no-precharge")
+                .arg("--no-rollout")
                 .arg("-o")
                 .arg(&seg_path);
             let fps = clip.fps.unwrap_or(25.0).max(1.0);
@@ -450,10 +520,23 @@ where
     cmd.arg("-p")
         .arg("-t")
         .arg("op1a")
+        .arg("--pass-anc")
+        .arg("all")
+        .arg("--no-reorder")
+        .arg("--no-precharge")
+        .arg("--no-rollout")
         .arg("--product")
         .arg("Aagedal Media Converter")
         .arg("-o")
         .arg(&plan.output_path);
+    if let Some(start_tc) = plan
+        .clips
+        .first()
+        .and_then(|c| c.start_timecode.as_deref())
+        .filter(|tc| !tc.trim().is_empty())
+    {
+        cmd.arg("-y").arg(start_tc.trim());
+    }
     if let Some(nrt_path) = &sony_nrt_sidecar {
         cmd.arg("--embed-xml").arg(nrt_path);
     }
@@ -474,12 +557,24 @@ where
     })?;
 
     if ok && plan.output_path.exists() {
-        // Also write companion `<stem>M01.XML` sidecar next to merged MXF when present.
+        // Write companion `<stem>M01.XML` sidecar next to merged MXF with updated merged `<Duration>`
         if let Some(nrt_src) = sony_nrt_sidecar
             && let Some(stem) = plan.output_path.file_stem().and_then(|s| s.to_str())
         {
             let sidecar_dst = plan.output_path.with_file_name(format!("{stem}M01.XML"));
-            let _ = std::fs::copy(&nrt_src, &sidecar_dst);
+            let fps = plan
+                .clips
+                .first()
+                .and_then(|c| c.fps)
+                .filter(|f| *f > 0.0)
+                .unwrap_or(25.0);
+            let merged_frames = (total_dur * fps).round().max(1.0) as u64;
+            if let Ok(raw_xml) = std::fs::read_to_string(&nrt_src) {
+                let updated = update_sony_nrt_xml_for_merge(&raw_xml, merged_frames);
+                let _ = std::fs::write(&sidecar_dst, updated);
+            } else {
+                let _ = std::fs::copy(&nrt_src, &sidecar_dst);
+            }
         }
         on_progress(FfmpegProgress {
             out_time_secs: total_dur,
@@ -824,5 +919,19 @@ mod tests {
             "expected embedded chapters in stitched MP4, got {:?}",
             merged_meta.chapters
         );
+    }
+
+    #[test]
+    fn updates_sony_nrt_xml_duration_and_strips_stale_umid_tables() {
+        let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+<NonRealTimeMeta>
+  <Duration value="250"/>
+  <BodyUmidChangeTable><Entry/></BodyUmidChangeTable>
+  <Device manufacturer="Sony"/>
+</NonRealTimeMeta>"#;
+        let updated = update_sony_nrt_xml_for_merge(sample, 1250);
+        assert!(updated.contains(r#"<Duration value="1250"/>"#));
+        assert!(!updated.contains("BodyUmidChangeTable"));
+        assert!(updated.contains("Sony"));
     }
 }

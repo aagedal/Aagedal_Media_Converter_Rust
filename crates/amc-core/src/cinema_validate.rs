@@ -144,6 +144,21 @@ impl DcpValidationReport {
 /// Validates a SMPTE / Interop DCP package directory natively in pure Rust
 /// (ported from Swift `DCPValidator.swift`).
 pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationReport {
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+    validate_dcp_directory_with_progress(dir, verify_hashes, &never_cancel, |_, _| {})
+}
+
+/// Validates a SMPTE / Interop DCP package directory with live `(fraction, status)` progress
+/// updates and cooperative cancellation (returning partial validation results when cancelled).
+pub fn validate_dcp_directory_with_progress<F>(
+    dir: &Path,
+    verify_hashes: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: F,
+) -> DcpValidationReport
+where
+    F: FnMut(f32, String),
+{
     let mut report = DcpValidationReport {
         directory: dir.to_path_buf(),
         issues: Vec::new(),
@@ -151,6 +166,7 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
         assets_checked: 0,
         hashes_verified: 0,
     };
+    on_progress(0.04, "Checking VOLINDEX and ASSETMAP…".to_string());
 
     if !dir.is_dir() {
         report.issues.push(DcpValidationIssue {
@@ -300,7 +316,23 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
         });
     }
 
+    let total_pkl_assets: usize = pkl_paths
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .map(|xml| extract_tag_blocks(&xml, "Asset").len())
+        .sum();
+    let mut pkl_assets_done = 0usize;
+
     for pkl_path in &pkl_paths {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            report.issues.push(DcpValidationIssue {
+                severity: DcpValidationSeverity::Warning,
+                code: "VALIDATION_CANCELLED".into(),
+                message: "Validation was cancelled by user; partial results shown.".into(),
+                file: None,
+            });
+            return report;
+        }
         let pkl_name = pkl_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -316,6 +348,15 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
         };
 
         for block in extract_tag_blocks(&pkl_xml, "Asset") {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                report.issues.push(DcpValidationIssue {
+                    severity: DcpValidationSeverity::Warning,
+                    code: "VALIDATION_CANCELLED".into(),
+                    message: "Validation was cancelled by user; partial results shown.".into(),
+                    file: None,
+                });
+                return report;
+            }
             let id = extract_tag_text(&block, "Id").unwrap_or_default();
             let expected_hash = extract_tag_text(&block, "Hash");
             let expected_size = extract_tag_text(&block, "Size")
@@ -328,12 +369,24 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
                     message: format!("PKL references asset {id} missing from ASSETMAP."),
                     file: Some(pkl_name.clone()),
                 });
+                pkl_assets_done += 1;
                 continue;
             };
             let asset_name = asset_path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let frac = 0.15
+                + 0.70 * (pkl_assets_done as f32 / total_pkl_assets.max(1) as f32);
+            on_progress(
+                frac,
+                if verify_hashes {
+                    format!("Verifying SHA-1: {asset_name}…")
+                } else {
+                    format!("Checking asset: {asset_name}…")
+                },
+            );
+            pkl_assets_done += 1;
 
             if let (Some(sz), Ok(meta)) = (expected_size, fs::metadata(asset_path))
                 && meta.len() != sz
@@ -381,6 +434,7 @@ pub fn validate_dcp_directory(dir: &Path, verify_hashes: bool) -> DcpValidationR
     }
 
     // 4. Parse CPLs
+    on_progress(0.88, "Inspecting CPL & MXF essence…".to_string());
     if cpl_paths.is_empty() {
         report.issues.push(DcpValidationIssue {
             severity: DcpValidationSeverity::Error,
@@ -1416,5 +1470,28 @@ mod tests {
         let bad_report = validate_imf_package(dir.path(), false);
         assert!(!bad_report.valid);
         assert!(bad_report.issues.iter().any(|i| i.code == "DANGLING_SOURCE_ENCODING"));
+    }
+
+    #[test]
+    fn dcp_validation_reports_progress_and_honors_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut ticks = Vec::new();
+        let _ = validate_dcp_directory_with_progress(dir.path(), false, &cancel, |f, msg| {
+            ticks.push((f, msg));
+        });
+        assert!(!ticks.is_empty());
+
+        // Pre-cancelled validation returns cleanly with partial issues
+        let pkl_path = dir.path().join("PKL.xml");
+        fs::write(&pkl_path, "<PackingList><AssetList><Asset><Id>a1</Id></Asset></AssetList></PackingList>").unwrap();
+        fs::write(
+            dir.path().join("ASSETMAP.xml"),
+            "<AssetMap><AssetList><Asset><Id>p1</Id><PackingList>true</PackingList><ChunkList><Chunk><Path>PKL.xml</Path></Chunk></ChunkList></Asset></AssetList></AssetMap>",
+        )
+        .unwrap();
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let partial = validate_dcp_directory_with_progress(dir.path(), true, &cancel, |_, _| {});
+        assert!(partial.issues.iter().any(|i| i.code == "VALIDATION_CANCELLED"));
     }
 }

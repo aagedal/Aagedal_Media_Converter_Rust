@@ -1,5 +1,6 @@
 use crate::design;
 use crate::icons::{AmcIcon, icon};
+use crate::mpv_preview::alpha_checkerboard_image;
 use amc_core::{
     ChannelDownmix, ConversionStatus, ExportPreset, FileNameProcessingSettings, FollowUpStatus,
     PresetOptions, QueueItem, QueueItemId, SubtitleConversionMethod, TimecodeMode, format_bytes,
@@ -12,12 +13,14 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub type QueueCardAction = Box<dyn Fn(QueueItemId, &mut Window, &mut App)>;
 pub type QueueCardSelectAction = Box<dyn Fn(QueueItemId, Modifiers, &mut Window, &mut App)>;
 pub type QueueCardContextMenuAction =
     Box<dyn Fn(QueueItemId, Point<Pixels>, &mut Window, &mut App)>;
+pub type QueueCardAltAction = Box<dyn Fn(QueueItemId, bool, &mut Window, &mut App)>;
 pub type QueueReorderAction = Box<dyn Fn(QueueItemId, QueueItemId, &mut Window, &mut App)>;
 
 /// Drag payload for dragging an encoded output file out of the app into Finder,
@@ -179,7 +182,7 @@ pub struct QueueCardCallbacks {
     pub on_toggle_date_tag: QueueCardAction,
     pub on_cancel_item: QueueCardAction,
     pub on_reencode_output: QueueCardAction,
-    pub on_reset: QueueCardAction,
+    pub on_reset: QueueCardAltAction,
     pub on_remove: QueueCardAction,
 }
 
@@ -249,6 +252,24 @@ pub fn render_queue_card(
         .metadata
         .as_ref()
         .is_none_or(|m| !m.video_streams.is_empty());
+    let has_alpha = item
+        .metadata
+        .as_ref()
+        .and_then(|m| m.primary_video())
+        .and_then(|v| v.pixel_format.as_deref())
+        .is_some_and(amc_core::pixel_format_has_alpha);
+    let eff_preset = item.effective_preset(global_preset);
+    let effective_dur_secs = {
+        let s = item.trim.start.unwrap_or(0.0);
+        item.trim
+            .end
+            .or_else(|| item.metadata.as_ref().and_then(|m| m.duration))
+            .map(|e| (e - s).max(0.0))
+    };
+    let videoloop_long_warning = matches!(
+        eff_preset,
+        ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
+    ) && effective_dur_secs.is_some_and(|d| d > 15.0);
     let trimmed_dur_label = if item.trim.start.is_some() || item.trim.end.is_some() {
         let s = item.trim.start.unwrap_or(0.0);
         item.trim
@@ -435,7 +456,7 @@ pub fn render_queue_card(
     let on_transcribe = callbacks.on_transcribe;
     let on_analytics = callbacks.on_analytics;
     let on_upload = callbacks.on_upload;
-    let on_metadata = callbacks.on_metadata;
+    let on_metadata = Rc::new(callbacks.on_metadata);
     let on_reveal = callbacks.on_reveal;
     let on_copy_path = callbacks.on_copy_path;
     let on_reorder = callbacks.on_reorder;
@@ -729,9 +750,9 @@ pub fn render_queue_card(
                                 .ghost()
                                 .xsmall()
                                 .label("Reset")
-                                .on_click(move |_, window, cx| {
+                                .on_click(move |ev: &ClickEvent, window, cx| {
                                     cx.stop_propagation();
-                                    on_reset(id, window, cx);
+                                    on_reset(id, ev.modifiers().alt, window, cx);
                                 }),
                         )
                     })
@@ -866,6 +887,15 @@ pub fn render_queue_card(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when(has_alpha && thumbnail.is_some(), |el| {
+                    el.child(
+                        img(alpha_checkerboard_image())
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                })
                 .when_some(thumbnail, |el, thumb| {
                     el.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
                 })
@@ -1141,9 +1171,12 @@ pub fn render_queue_card(
                         .justify_center()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_metadata(id, window, cx);
+                        .on_click({
+                            let on_meta_btn = on_metadata.clone();
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_meta_btn(id, window, cx);
+                            }
                         })
                         .tooltip(design::tooltip("Inspect & compare metadata"))
                         .child(icon(AmcIcon::Info, 13.0, rgb(0xe4e4e7))),
@@ -1289,6 +1322,16 @@ pub fn render_queue_card(
                         .when(is_interlaced, |el| {
                             el.child(chip_pill(design::chip::AMBER, "Interlaced".to_string()))
                         })
+                        .when(videoloop_long_warning, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("q-vloop-warn-{id}")))
+                                    .tooltip(design::tooltip(
+                                        "VideoLoop clip exceeds 15s and may not autoplay in messaging apps",
+                                    ))
+                                    .child(chip_pill(design::chip::AMBER, "⚠ >15s".to_string())),
+                            )
+                        })
                         .when_some(exported_size_label, |el, label| {
                             el.child(chip_pill(design::chip::GREEN, label))
                         })
@@ -1345,13 +1388,23 @@ pub fn render_queue_card(
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
-                        .child(
+                        .child({
+                            let on_meta_info = on_metadata.clone();
                             div()
+                                .id(SharedString::from(format!("q-info-line-{id}")))
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
+                                .hover(|s| s.text_color(rgb(0x93c5fd)).underline())
+                                .cursor_pointer()
                                 .truncate()
-                                .child(info_line),
-                        )
+                                .tooltip(design::tooltip("Click to open full Metadata Inspector"))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_meta_info(id, window, cx);
+                                })
+                                .child(info_line)
+                        })
                         .when(show_progress_row, |el| {
                             el.child(
                                 div()
@@ -1929,11 +1982,11 @@ pub fn render_queue_card(
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
-                                                .on_click(move |_, window, cx| {
+                                                .on_click(move |ev: &ClickEvent, window, cx| {
                                                     cx.stop_propagation();
-                                                    on_reset(id, window, cx);
+                                                    on_reset(id, ev.modifiers().alt, window, cx);
                                                 })
-                                                .tooltip(design::tooltip("Reset conversion status"))
+                                                .tooltip(design::tooltip("Reset conversion status (Alt+Click to toggle clearing edits)"))
                                                 .child(icon(
                                                     AmcIcon::ResetCircle,
                                                     15.0,

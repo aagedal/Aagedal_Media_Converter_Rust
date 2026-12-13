@@ -1365,11 +1365,8 @@ pub fn build_whisper_cpp_args_with_vad(
     args
 }
 
-/// Escapes a path value for a single-quoted FFmpeg filtergraph option (`af_whisper`).
-/// Inside `'...'`, FFmpeg Level-1 parsing treats all characters literally except `'` (`'\\\''` emits `\'`);
-/// Level-2 option parsing unescapes `\\`, `\:`, and `\'`.
-fn escape_ffmpeg_filter_value(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    /// Escape any arbitrary string for a single-quoted FFmpeg filtergraph option.
+fn escape_ffmpeg_filter_str(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
         match ch {
@@ -1380,6 +1377,13 @@ fn escape_ffmpeg_filter_value(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Escapes a path value for a single-quoted FFmpeg filtergraph option (`af_whisper`).
+/// Inside `'...'`, FFmpeg Level-1 parsing treats all characters literally except `'` (`'\\\''` emits `\'`);
+/// Level-2 option parsing unescapes `\\`, `\:`, and `\'`.
+fn escape_ffmpeg_filter_value(path: &Path) -> String {
+    escape_ffmpeg_filter_str(&path.to_string_lossy())
 }
 
 /// Builds an FFmpeg `af_whisper` audio filter string for built-in whisper.cpp transcription,
@@ -1414,8 +1418,19 @@ pub fn build_ffmpeg_whisper_filter_with_vad(
     if config.translate_to_english {
         flt.push_str(":translate=1");
     }
+    let prompt_clean = config
+        .vocabulary
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !prompt_clean.is_empty() {
+        let prompt_esc = escape_ffmpeg_filter_str(&prompt_clean);
+        flt.push_str(&format!(":initial_prompt='{prompt_esc}'"));
+    }
     if config.faster_transcription {
-        flt.push_str(":queue=20");
+        flt.push_str(":queue=30");
     }
     if config.vad_enabled
         && let Some(vad) = vad_model_path
@@ -1495,6 +1510,20 @@ mod tests {
         );
         assert!(flt_vad.contains("vad_model='/models/ggml-silero-v6.2.0.bin'"));
         assert!(flt_vad.contains("vad_threshold=0.50"));
+
+        let cfg_prompt = WhisperConfig {
+            language: "no".into(),
+            vocabulary: "Ålesund\nAagedal: Media".into(),
+            faster_transcription: true,
+            ..Default::default()
+        };
+        let flt_prompt = build_ffmpeg_whisper_filter(
+            Path::new("/models/ggml-base.bin"),
+            Path::new("/tmp/out.srt"),
+            &cfg_prompt,
+        );
+        assert!(flt_prompt.contains("initial_prompt='Ålesund Aagedal\\: Media'"));
+        assert!(flt_prompt.contains(":queue=30"));
     }
 
     #[test]
