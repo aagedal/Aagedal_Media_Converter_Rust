@@ -263,6 +263,16 @@ pub struct QualityFrameSample {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VideoQualityMetrics {
     pub psnr_avg: Option<f64>,
+    #[serde(default)]
+    pub psnr_y: Option<f64>,
+    #[serde(default)]
+    pub psnr_u: Option<f64>,
+    #[serde(default)]
+    pub psnr_v: Option<f64>,
+    #[serde(default)]
+    pub psnr_min: Option<f64>,
+    #[serde(default)]
+    pub psnr_max: Option<f64>,
     pub ssim_all: Option<f64>,
     pub vmaf: Option<f64>,
     #[serde(default)]
@@ -622,22 +632,52 @@ pub fn parse_silencedetect_stderr(stderr: &str) -> Vec<SilenceInterval> {
     intervals
 }
 
-/// Parses `PSNR ... average:XX.XX` from FFmpeg stderr.
-pub fn parse_psnr_stderr(stderr: &str) -> Option<f64> {
-    for line in stderr.lines().rev() {
-        if line.contains("PSNR")
-            && let Some(idx) = line.find("average:")
-        {
-            let tok = line[idx + "average:".len()..].split_whitespace().next()?;
-            if tok.eq_ignore_ascii_case("inf") {
-                return Some(f64::INFINITY);
-            }
-            if let Ok(v) = tok.parse::<f64>() {
-                return Some(v);
+/// Detailed PSNR breakdown parsed from FFmpeg's `PSNR y:... u:... v:... average:... min:... max:...` summary line.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PsnrSummary {
+    pub avg: Option<f64>,
+    pub y: Option<f64>,
+    pub u: Option<f64>,
+    pub v: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+/// Parses full PSNR breakdown (`y`, `u`, `v`, `average`, `min`, `max`) from FFmpeg stderr.
+pub fn parse_psnr_details_stderr(stderr: &str) -> PsnrSummary {
+    let parse_tok = |line: &str, key: &str| -> Option<f64> {
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix(key) {
+                if val.eq_ignore_ascii_case("inf") {
+                    return Some(f64::INFINITY);
+                }
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    return Some(v);
+                }
             }
         }
+        None
+    };
+    for line in stderr.lines().rev() {
+        if line.contains("PSNR") && line.contains("average:") {
+            return PsnrSummary {
+                avg: parse_tok(line, "average:"),
+                y: parse_tok(line, "y:"),
+                u: parse_tok(line, "u:"),
+                v: parse_tok(line, "v:"),
+                min: parse_tok(line, "min:"),
+                max: parse_tok(line, "max:"),
+            };
+        }
     }
-    None
+    PsnrSummary::default()
+}
+
+/// Parses `PSNR ... average:XX.XX` from FFmpeg stderr.
+pub fn parse_psnr_stderr(stderr: &str) -> Option<f64> {
+    parse_psnr_details_stderr(stderr).avg
 }
 
 /// Parses `SSIM ... All:0.987654` from FFmpeg stderr.

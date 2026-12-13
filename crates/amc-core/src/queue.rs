@@ -75,6 +75,13 @@ pub struct QueueItem {
     /// Dynamic collision index (`_2`, `_3`, ...) assigned when multiple items in an
     /// unmerged group would resolve to the same output path (Swift 4.8 `outputNameIndex`).
     pub output_name_index: Option<usize>,
+    /// Reserved sequential `{counter}` value captured when added to the queue
+    /// (Swift `ConversionPreparationSettings.customCounterValue`) so previews match exports.
+    pub custom_counter_value: Option<u64>,
+    /// Optional multi-generation recursive re-encoding count (`2..=100`, Swift `recursiveGenerations`).
+    pub recursive_generations: Option<u32>,
+    /// 1-based generation currently being encoded when `recursive_generations` is active.
+    pub recursive_current_generation: Option<u32>,
     pub preset_override: Option<ExportPreset>,
     pub trim: TrimPlan,
     pub crop: Option<CropRect>,
@@ -133,6 +140,9 @@ impl QueueItem {
             output_path: None,
             custom_output_stem: None,
             output_name_index: None,
+            custom_counter_value: None,
+            recursive_generations: None,
+            recursive_current_generation: None,
             preset_override: None,
             trim: TrimPlan::default(),
             crop: None,
@@ -253,6 +263,7 @@ impl QueueItem {
                     format!("{fps:.2}p")
                 }
             });
+        let effective_counter = counter.or(self.custom_counter_value);
         let base = resolve_output_path_with_processing(
             &self.source_path,
             output_dir,
@@ -262,7 +273,7 @@ impl QueueItem {
             self.custom_output_stem.as_deref(),
             self.comment.as_deref(),
             framerate.as_deref(),
-            counter,
+            effective_counter,
             processing,
             overwrite || self.output_name_index.is_some_and(|n| n >= 2),
         );
@@ -288,6 +299,7 @@ impl QueueItem {
         self.error_message = None;
         self.output_path = None;
         self.output_metadata = None;
+        self.recursive_current_generation = None;
         self.analytics_status = FollowUpStatus::Idle;
         self.subtitle_status = FollowUpStatus::Idle;
         self.upload_status = FollowUpStatus::Idle;

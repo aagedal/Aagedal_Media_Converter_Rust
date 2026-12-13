@@ -714,7 +714,8 @@ impl FfmpegCommandBuilder {
         let strip_meta = if preset.custom_slot_index().is_some() {
             metadata_edits.is_some_and(|e| e.strip_existing_metadata)
         } else {
-            !options.preserve_metadata || metadata_edits.is_some_and(|e| e.strip_existing_metadata)
+            !options.preserves_metadata_for(preset)
+                || metadata_edits.is_some_and(|e| e.strip_existing_metadata)
         };
         let output_ext = output
             .extension()
@@ -2849,6 +2850,7 @@ mod tests {
                 custom_title: None,
                 encoding: AudioTrackEncoding::Preset,
                 mca_override: crate::audio_routing::AudioTrackMcaOverride::Auto,
+                mca_audio_element: None,
             }],
             mixdown_to_stereo: false,
             mute_all: false,
@@ -3294,12 +3296,12 @@ mod tests {
         assert!(vf.contains("BorderStyle=3"));
         assert!(cmd_sub.args.windows(2).any(|w| w[0] == "-write_tmcd" && w[1] == "0"));
 
-        // 4. SpecialCharRemovalMode (Loose keeps Unicode, Strict strips non-ASCII) & CommentDateFormat
+        // 4. SpecialCharRemovalMode (Loose keeps Unicode & safe punctuation, Strict strips non-ASCII) & CommentDateFormat
         let loose = crate::filename::FileNameProcessingSettings {
             special_char_mode: crate::filename::SpecialCharRemovalMode::Loose,
             ..Default::default()
         };
-        assert_eq!(loose.sanitize_source_stem("Café! #1"), "Café 1");
+        assert_eq!(loose.sanitize_source_stem("Café! #1:bad?"), "Café! #1bad");
         let strict = crate::filename::FileNameProcessingSettings {
             special_char_mode: crate::filename::SpecialCharRemovalMode::Strict,
             ..Default::default()

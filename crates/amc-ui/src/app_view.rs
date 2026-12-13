@@ -43,9 +43,9 @@ use amc_core::{
 use amc_media::{
     CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions,
     PowerAssertionGuard, QualityMetricsSelection, WatchFolderScanner, WatchPollOptions,
-    analyze_loudness, apply_post_encode_mxf_processing, apply_preview_cache_policy,
+    analyze_loudness, apply_post_encode_mxf_processing_with_mca_defaults, apply_preview_cache_policy,
     capture_frame_screenshot,
-    check_conversion_preflight, cleanup_old_outputs_with_ledger, embed_subtitle_into_video,
+    check_conversion_preflight, embed_subtitle_into_video,
     extract_thumbnail_png, is_supported_media_file, measure_video_quality_with_selection,
     play_completion_sound, probe_file, probe_file_native, probe_file_with_bmx,
     probe_stream_copy_clean_end_cut, render_native_waveform_video_with_background,
@@ -278,6 +278,7 @@ pub struct ConverterAppView {
     tc_sheet_error: Option<String>,
     is_converting: bool,
     batch_started_at: Option<std::time::Instant>,
+    batch_start_progress: f64,
     last_window_title: String,
     cancel_flag: Option<CancelFlag>,
     active_item_cancel_flag: Option<(QueueItemId, CancelFlag)>,
@@ -397,12 +398,31 @@ impl ConverterAppView {
         }
     }
 
-    fn apply_default_item_flags(&self, item: &mut QueueItem) {
+    fn apply_default_item_flags(&mut self, item: &mut QueueItem) {
         item.include_date_tag = self.settings.comment_settings.include_date_tag_by_default;
         item.auto_analytics = self.settings.post_conversion.auto_analytics_default;
         item.auto_transcribe = self.settings.post_conversion.auto_transcribe_default;
         item.embed_subtitles = self.settings.post_conversion.embed_generated_subtitles;
         item.auto_upload = self.settings.rclone.upload_default_enabled;
+        if self
+            .settings
+            .effective_filename_template()
+            .contains("{counter}")
+            && item.custom_counter_value.is_none()
+        {
+            item.custom_counter_value =
+                Some(self.settings.filename_processing.reserve_counter());
+            self.save_settings_safely();
+        }
+        if self.selected_preset == ExportPreset::VideoLoop
+            && self.settings.videoloop_mute_by_default
+            && item.preset_override.is_none()
+        {
+            let routing = item
+                .audio_routing
+                .get_or_insert_with(AudioRoutingConfig::default);
+            routing.mute_all = true;
+        }
         match self.settings.default_timecode_mode {
             TimecodeMode::PreserveSource => {}
             TimecodeMode::Disable => {
@@ -1327,6 +1347,7 @@ impl ConverterAppView {
                             retention_days: this.settings.watch_folder_ledger_retention_days,
                             settling_secs: this.settings.watch_folder_settling_secs,
                             ignore_older_days: this.settings.watch_folder_ignore_older_days,
+                            ignore_older_secs: this.settings.effective_watch_ignore_older_secs(),
                         };
                         guard.seed_existing_with_options(
                             dir,
@@ -2134,6 +2155,7 @@ impl ConverterAppView {
                 retention_days: settings.watch_folder_ledger_retention_days,
                 settling_secs: settings.watch_folder_settling_secs,
                 ignore_older_days: settings.watch_folder_ignore_older_days,
+                ignore_older_secs: settings.effective_watch_ignore_older_secs(),
             };
             scanner.seed_existing_with_options(dir, Some(&settings.output_dir), opts);
         }
@@ -2172,6 +2194,7 @@ impl ConverterAppView {
             tc_sheet_error: None,
             is_converting: false,
             batch_started_at: None,
+            batch_start_progress: 0.0,
             last_window_title: "Aagedal Media Converter".to_string(),
             cancel_flag: None,
             active_item_cancel_flag: None,
@@ -2303,6 +2326,26 @@ impl ConverterAppView {
         if view.settings.output_cleanup_enabled {
             view.run_output_folder_cleanup(cx);
         }
+        // Swift `OutputFolderCleanupService`: re-check expired outputs hourly while running.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3600))
+                    .await;
+                let should_run = this
+                    .update(cx, |view, cx| {
+                        if view.settings.output_cleanup_enabled {
+                            view.run_output_folder_cleanup(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !should_run {
+                    break;
+                }
+            }
+        })
+        .detach();
         let cache_policy = view.settings.preview_cache_policy;
         cx.background_executor()
             .spawn(async move {
@@ -2439,6 +2482,7 @@ impl ConverterAppView {
                                 retention_days: view.settings.watch_folder_ledger_retention_days,
                                 settling_secs: view.settings.watch_folder_settling_secs,
                                 ignore_older_days: view.settings.watch_folder_ignore_older_days,
+                            ignore_older_secs: view.settings.effective_watch_ignore_older_secs(),
                             },
                             delete_days,
                             protected,
@@ -2525,6 +2569,7 @@ impl ConverterAppView {
                             retention_days: view.settings.watch_folder_ledger_retention_days,
                             settling_secs: view.settings.watch_folder_settling_secs,
                             ignore_older_days: view.settings.watch_folder_ignore_older_days,
+                            ignore_older_secs: view.settings.effective_watch_ignore_older_secs(),
                         };
                         guard.seed_existing_with_options(
                             &dir,
@@ -2564,6 +2609,7 @@ impl ConverterAppView {
                     retention_days: self.settings.watch_folder_ledger_retention_days,
                     settling_secs: self.settings.watch_folder_settling_secs,
                     ignore_older_days: self.settings.watch_folder_ignore_older_days,
+                    ignore_older_secs: self.settings.effective_watch_ignore_older_secs(),
                 };
                 guard.seed_existing_with_options(&dir, Some(&self.settings.output_dir), opts);
             }
@@ -2710,16 +2756,20 @@ impl ConverterAppView {
             let report = cx
                 .background_executor()
                 .spawn(async move {
-                    let ledger = amc_media::CompletedOutputLedger::load_from(
-                        &amc_media::CompletedOutputLedger::default_path(),
-                    );
-                    cleanup_old_outputs_with_ledger(&output_dir, days, &protected, Some(&ledger), false)
+                    amc_media::cleanup_old_outputs(&output_dir, days, &protected)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if report.removed_files > 0 {
+                if !report.errors.is_empty() {
                     view.status_notice = Some(format!(
-                        "Cleaned {} old output file(s) ({} reclaimed; {} queued protected).",
+                        "Output cleanup finished with {} error(s): {}",
+                        report.errors.len(),
+                        report.errors[0]
+                    ));
+                    cx.notify();
+                } else if report.removed_files > 0 {
+                    view.status_notice = Some(format!(
+                        "Moved {} old output file(s) to Trash ({} reclaimed; {} queued protected).",
                         report.removed_files,
                         format_bytes(report.reclaimed_bytes),
                         report.skipped_protected
@@ -2788,7 +2838,8 @@ impl ConverterAppView {
         let ssim2_bin = self.binaries.ssimulacra2.clone();
         let post = self.settings.post_conversion.clone();
         let selection = QualityMetricsSelection::from_metric_keys(&post.auto_analytics_metrics, 24);
-        let export_html = post.auto_analytics_export_report;
+        let export_report = post.auto_analytics_export_report;
+        let export_format = post.auto_analytics_export_format;
 
         if let Some(item) = self.find_item_mut(item_id) {
             item.analytics_status = FollowUpStatus::Running("Analyzing quality...".into());
@@ -2811,7 +2862,7 @@ impl ConverterAppView {
             );
             let outcome = match res {
                 Ok(metrics) => {
-                    if export_html {
+                    if export_report {
                         let file_name = output_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -2826,8 +2877,15 @@ impl ConverterAppView {
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .unwrap_or("output");
-                        let report_path = output_path.with_file_name(format!("{stem}_analytics.html"));
-                        let _ = amc_core::atomic_write_string(&report_path, &report.to_html());
+                        let ext = export_format.extension();
+                        let report_path =
+                            output_path.with_file_name(format!("{stem}_analytics.{ext}"));
+                        let content = match export_format {
+                            amc_core::AnalyticsAutoExportFormat::Html => report.to_html(),
+                            amc_core::AnalyticsAutoExportFormat::Json => report.to_json(),
+                            amc_core::AnalyticsAutoExportFormat::Markdown => report.to_markdown(),
+                        };
+                        let _ = amc_core::atomic_write_string(&report_path, &content);
                     }
                     let mut parts = Vec::new();
                     if let Some(v) = metrics.vmaf {
@@ -4060,40 +4118,43 @@ impl ConverterAppView {
         .detach();
     }
 
+    fn apply_videoloop_auto_mute_transition(
+        item: &mut QueueItem,
+        prev_preset: ExportPreset,
+        next_preset: ExportPreset,
+        mute_by_default: bool,
+    ) {
+        if item.status != ConversionStatus::Waiting || prev_preset == next_preset {
+            return;
+        }
+        if next_preset == ExportPreset::VideoLoop && mute_by_default {
+            let routing = item
+                .audio_routing
+                .get_or_insert_with(AudioRoutingConfig::default);
+            routing.mute_all = true;
+        } else if prev_preset == ExportPreset::VideoLoop
+            && let Some(r) = item.audio_routing.as_mut()
+            && r.mute_all
+        {
+            r.mute_all = false;
+        }
+    }
+
     fn select_preset(&mut self, preset: ExportPreset, cx: &mut Context<Self>) {
         let prev = self.selected_preset;
         self.selected_preset = preset;
         self.settings.default_preset = preset;
-        // Swift `PresetManager.applyAutoMuteTransition`: auto-mute waiting items (without
-        // custom per-item preset override or custom multi-track routing) when entering
-        // `VideoLoop`, and restore unmute when leaving `VideoLoop`.
+        let mute_default = self.settings.videoloop_mute_by_default;
         if prev != preset {
-            let entering_videoloop = preset == ExportPreset::VideoLoop;
-            let leaving_videoloop = prev == ExportPreset::VideoLoop;
-            if entering_videoloop || leaving_videoloop {
-                for item in self
-                    .items
-                    .iter_mut()
-                    .chain(self.groups.iter_mut().flat_map(|g| g.items.iter_mut()))
-                {
-                    if item.status != ConversionStatus::Waiting || item.preset_override.is_some() {
-                        continue;
-                    }
-                    if entering_videoloop {
-                        if item.audio_routing.is_none() {
-                            item.audio_routing = Some(AudioRoutingConfig {
-                                mute_all: true,
-                                ..Default::default()
-                            });
-                        }
-                    } else if leaving_videoloop
-                        && let Some(r) = &item.audio_routing
-                        && r.mute_all
-                        && r.tracks.is_empty()
-                    {
-                        item.audio_routing = None;
-                    }
+            for item in self
+                .items
+                .iter_mut()
+                .chain(self.groups.iter_mut().flat_map(|g| g.items.iter_mut()))
+            {
+                if item.preset_override.is_some() {
+                    continue;
                 }
+                Self::apply_videoloop_auto_mute_transition(item, prev, preset, mute_default);
             }
         }
         self.save_settings_safely();
@@ -4165,10 +4226,64 @@ impl ConverterAppView {
                 .is_enabled();
             let wave_log_scale = self.settings.trim_waveform_log_scale;
 
+            let audio_labels: Vec<String> = item
+                .metadata
+                .as_ref()
+                .map(|m| {
+                    m.audio_streams
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            format!(
+                                "#{} · {} · {}",
+                                i + 1,
+                                a.language.as_deref().unwrap_or("und"),
+                                a.codec.as_deref().unwrap_or("audio")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sub_labels: Vec<String> = item
+                .metadata
+                .as_ref()
+                .map(|m| {
+                    m.subtitle_streams
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            format!(
+                                "#{} · {} · {}",
+                                i + 1,
+                                s.language.as_deref().unwrap_or("und"),
+                                s.title
+                                    .as_deref()
+                                    .or(s.codec.as_deref())
+                                    .unwrap_or("sub")
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let display_aspect_ratio = item
+                .metadata
+                .as_ref()
+                .and_then(|m| m.primary_video())
+                .and_then(|v| {
+                    let dar = v
+                        .display_aspect_ratio
+                        .as_ref()
+                        .filter(|r| r.numerator > 0 && r.denominator > 0)
+                        .map(|r| r.numerator as f64 / r.denominator as f64);
+                    dar.map(|d| if v.is_quarter_turn_rotated() { 1.0 / d } else { d })
+                });
+
             self.mpv_preview.update(cx, |preview, cx| {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
                 preview.load_item(id, &path, fps, dims, dur, trim, crop, ffmpeg, ffprobe, cx);
                 preview.set_track_counts(audio_tracks, sub_tracks, cx);
+                preview.set_track_labels(audio_labels, sub_labels, cx);
+                preview.set_display_aspect_ratio(display_aspect_ratio, cx);
                 preview.set_media_context(source_tc, chapters, cx);
                 preview.set_preview_flags(has_alpha, is_stream_copy, is_img_seq, seq_fps, cx);
                 preview.sync_adjustments(adjustments.as_ref());
@@ -4349,6 +4464,22 @@ impl ConverterAppView {
                             .collect()
                     })
                     .unwrap_or_default(),
+                has_alpha: q
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.primary_video())
+                    .is_some_and(|v| {
+                        v.has_alpha
+                            || v.pixel_format
+                                .as_deref()
+                                .is_some_and(amc_core::pixel_format_has_alpha)
+                    }),
+                bit_depth: q
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.primary_video())
+                    .and_then(|v| v.bit_depth)
+                    .unwrap_or(8) as u8,
             })
             .collect();
         let playlist_idx_fs = playlist_fs
@@ -4785,6 +4916,8 @@ impl ConverterAppView {
         self.pending_quit_after_followups = false;
         self.is_converting = true;
         self.batch_started_at = Some(std::time::Instant::now());
+        self.batch_start_progress =
+            QueueState::overall_progress_with_groups(&self.items, &self.groups) * 100.0;
         // Resolve dynamic `_2`, `_3` collision indices for unmerged group items before encoding starts.
         for grp in &mut self.groups {
             let grp_preset = grp.effective_preset(self.selected_preset);
@@ -5227,15 +5360,29 @@ impl ConverterAppView {
                             };
 
                         let comment_settings = view.settings.comment_settings.clone();
+                        let existing_counter = view
+                            .find_item(next_id)
+                            .and_then(|i| i.custom_counter_value);
                         let counter = if tmpl.contains("{counter}") {
-                            let c = view.settings.filename_processing.reserve_counter();
-                            view.save_settings_safely();
-                            Some(c)
+                            if let Some(c) = existing_counter {
+                                Some(c)
+                            } else {
+                                let c = view.settings.filename_processing.reserve_counter();
+                                view.save_settings_safely();
+                                Some(c)
+                            }
                         } else {
                             None
                         };
                         let filename_processing = view.settings.effective_filename_processing();
                         let item = view.find_item_mut(next_id)?;
+                        if item.custom_counter_value.is_none() {
+                            item.custom_counter_value = counter;
+                        }
+                        let recursive_generations = item
+                            .recursive_generations
+                            .filter(|&n| n >= 2 && n <= 100);
+                        item.recursive_current_generation = recursive_generations.map(|_| 1);
                         let is_audio_only_item = item
                             .metadata
                             .as_ref()
@@ -5370,6 +5517,8 @@ impl ConverterAppView {
                             dcp_item_meta,
                             imf_item_meta,
                             waveform_bg_image,
+                            recursive_generations,
+                            settings_snapshot.avc_intra_mca_defaults.clone(),
                         ))
                     })
                     .ok()
@@ -5402,6 +5551,8 @@ impl ConverterAppView {
                     dcp_item_meta,
                     imf_item_meta,
                     waveform_bg_image,
+                    recursive_generations,
+                    mca_defaults_for_mxf,
                 )) = next_job
                 else {
                     break;
@@ -5553,6 +5704,8 @@ impl ConverterAppView {
                     && options.waveform_style.is_native()
                 {
                     let (w, h) = options.waveform_resolution.dimensions();
+                    let (fg_r, fg_g, fg_b) = options.effective_waveform_fg_rgb();
+                    let (bg_r, bg_g, bg_b) = options.effective_waveform_bg_rgb();
                     let wf_cfg = NativeWaveformRenderConfig {
                         style: options.waveform_style,
                         width: w,
@@ -5560,10 +5713,14 @@ impl ConverterAppView {
                         fps: options.waveform_fps.clamp(15, 60),
                         band_count: (options.waveform_bands as usize).clamp(8, 128),
                         normalize: options.waveform_normalize,
-                        foreground: Rgb::from_waveform_color(options.waveform_color),
+                        foreground: Rgb::new(fg_r, fg_g, fg_b),
                         foreground_gradient_end: options
-                            .waveform_gradient_color
-                            .map(Rgb::from_waveform_color),
+                            .effective_waveform_fg_gradient_rgb()
+                            .map(|(r, g, b)| Rgb::new(r, g, b)),
+                        background: Rgb::new(bg_r, bg_g, bg_b),
+                        background_gradient_end: options
+                            .effective_waveform_bg_gradient_rgb()
+                            .map(|(r, g, b)| Rgb::new(r, g, b)),
                         transparent_background: options.waveform_transparent,
                         opacity: options.waveform_opacity.clamp(0.1, 1.0),
                         ..Default::default()
@@ -5624,6 +5781,7 @@ impl ConverterAppView {
                                         annotation: resolved.annotation,
                                         rating_label: resolved.rating_label,
                                         audio_language: resolved.audio_language,
+                                        keep_intermediate_files: opts_clone.dcp_keep_intermediate_files,
                                     },
                                     &trim_clone,
                                     has_audio,
@@ -5648,6 +5806,7 @@ impl ConverterAppView {
                                         issuer: pkg_meta.issuer,
                                         annotation: resolved.annotation,
                                         audio_language: resolved.audio_language,
+                                        keep_intermediate_files: opts_clone.imf_keep_intermediate_files,
                                     },
                                     &trim_clone,
                                     has_audio,
@@ -5792,7 +5951,81 @@ impl ConverterAppView {
                     let opts_for_mxf = options.clone();
                     let meta_for_mxf = source_meta.clone();
                     let routing_for_mxf = audio_routing.clone();
+                    let recursive_gens = recursive_generations
+                        .filter(|&n| n >= 2 && preset.supports_recursive_encoding());
+                    let eff_gen_duration = trim.effective_duration(duration).or(duration);
                     cx.background_executor().spawn(async move {
+                        if let Some(total_gens) = recursive_gens {
+                            // Swift `FFMPEGConverter.swift` multi-generation recursive encoding:
+                            // creates `<stem>_generations/` and iteratively re-encodes `_gen001.._genNNN`,
+                            // stripping trim/crop/source edits after generation 1.
+                            let parent_dir = out_path_worker
+                                .parent()
+                                .unwrap_or_else(|| std::path::Path::new("."));
+                            let stem = out_path_worker
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("output");
+                            let ext = out_path_worker
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("mp4");
+                            let gen_dir = amc_media::prepare_recursive_generation_dir(parent_dir, stem)?;
+                            let mut current_out = amc_media::recursive_generation_output_path(&gen_dir, stem, 1, ext);
+
+                            // Generation 1 uses full user command targeted at `_gen001.<ext>`
+                            let mut gen1_cmd = cmd.clone();
+                            if let Some(last_arg) = gen1_cmd.args.last_mut() {
+                                *last_arg = current_out.to_string_lossy().into_owned();
+                            }
+                            gen1_cmd.output_path = current_out.clone();
+                            run_conversion(
+                                &ffmpeg_for_worker,
+                                &gen1_cmd,
+                                cancel_for_worker.clone(),
+                                |mut prog| {
+                                    prog.fraction = prog.fraction.clamp(0.0, 1.0) / total_gens as f64;
+                                    prog.finished = false;
+                                    let _ = tx.send(prog);
+                                },
+                            )?;
+
+                            for gen_idx in 2..=total_gens {
+                                let next_out = amc_media::recursive_generation_output_path(
+                                    &gen_dir, stem, gen_idx, ext,
+                                );
+                                let gen_cmd = FfmpegCommandBuilder::build_with_extras(
+                                    &current_out,
+                                    &next_out,
+                                    preset,
+                                    &opts_for_mxf,
+                                    &TrimPlan::default(),
+                                    &CommandExtras::default(),
+                                    dims,
+                                    eff_gen_duration,
+                                )
+                                .map_err(|e| ConversionError::FfmpegFailed {
+                                    code: None,
+                                    stderr: e.to_string(),
+                                })?;
+                                run_conversion(
+                                    &ffmpeg_for_worker,
+                                    &gen_cmd,
+                                    cancel_for_worker.clone(),
+                                    |mut prog| {
+                                        let base = (gen_idx - 1) as f64 / total_gens as f64;
+                                        prog.fraction =
+                                            (base + prog.fraction.clamp(0.0, 1.0) / total_gens as f64)
+                                                .clamp(0.0, 1.0);
+                                        prog.finished = gen_idx == total_gens && prog.finished;
+                                        let _ = tx.send(prog);
+                                    },
+                                )?;
+                                current_out = next_out;
+                            }
+                            return Ok(current_out);
+                        }
+
                         run_conversion(
                             &ffmpeg_for_worker,
                             &cmd,
@@ -5812,7 +6045,7 @@ impl ConverterAppView {
                         }
 
                         if is_mxf_output {
-                            let mxf_res = apply_post_encode_mxf_processing(
+                            let mxf_res = apply_post_encode_mxf_processing_with_mca_defaults(
                                 Some(&ffmpeg_for_worker),
                                 bmx_bin.as_deref(),
                                 preset,
@@ -5820,6 +6053,7 @@ impl ConverterAppView {
                                 &out_path_worker,
                                 meta_for_mxf.as_ref(),
                                 routing_for_mxf.as_ref(),
+                                Some(&mca_defaults_for_mxf),
                                 tc_override.as_deref(),
                                 clip_name.as_deref(),
                                 cancel_for_worker,
@@ -5867,6 +6101,14 @@ impl ConverterAppView {
                             let ok = poll_this.update(cx, |view, cx| {
                                 if let Some(item) = view.find_item_mut(item_id) {
                                     item.progress = p.fraction;
+                                    if let Some(total) =
+                                        item.recursive_generations.filter(|&n| n >= 2)
+                                    {
+                                        let cur = ((p.fraction.clamp(0.0, 0.9999) * total as f64)
+                                            .floor() as u32)
+                                            + 1;
+                                        item.recursive_current_generation = Some(cur.min(total));
+                                    }
                                     item.speed_label = p.speed_label();
                                     item.eta_label = p.eta_label();
                                     cx.notify();
@@ -10934,13 +11176,20 @@ impl ConverterAppView {
             .and_then(|m| m.primary_video())
             .and_then(|v| v.frame_rate.as_ref())
             .map(|r| r.as_f64());
-        match validate_timecode_with_fps(&raw, fps) {
+        // Sanitize non-timecode characters and auto-clamp out-of-range fields (Swift `TimecodeView.swift`).
+        let cleaned: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_digit() || matches!(c, ':' | ';'))
+            .take(11)
+            .collect();
+        let clamped = sanitize_and_clamp_timecode(&cleaned, fps).unwrap_or(cleaned);
+        match validate_timecode_with_fps(&clamped, fps) {
             Ok(()) => {
                 self.tc_sheet_error = None;
                 if let Some(it) = self.find_item_mut(item_id) {
                     let edits = it.metadata_edits.get_or_insert_with(MetadataEdits::default);
                     edits.timecode_mode = TimecodeMode::Manual;
-                    edits.timecode_override = Some(raw);
+                    edits.timecode_override = Some(clamped);
                 }
                 self.persist_last_session();
             }
@@ -11087,10 +11336,23 @@ impl ConverterAppView {
         cx: &mut Context<Self>,
     ) {
         let effective_override = preset.filter(|&p| p != self.selected_preset);
+        let global_preset = self.selected_preset;
+        let mute_default = self.settings.videoloop_mute_by_default;
         match target {
             PresetOverrideTarget::Item(id) => {
                 if let Some(item) = self.find_item_mut(id) {
+                    let prev_eff = item.effective_preset(global_preset);
                     item.preset_override = effective_override;
+                    let next_eff = item.effective_preset(global_preset);
+                    Self::apply_videoloop_auto_mute_transition(
+                        item,
+                        prev_eff,
+                        next_eff,
+                        mute_default,
+                    );
+                    if !next_eff.supports_recursive_encoding() {
+                        item.recursive_generations = None;
+                    }
                     let name = item.file_name();
                     self.status_notice = Some(match effective_override {
                         Some(p) => format!(
@@ -11103,7 +11365,19 @@ impl ConverterAppView {
             }
             PresetOverrideTarget::Group(gid) => {
                 if let Some(grp) = self.groups.iter_mut().find(|g| g.id == gid) {
+                    let prev_grp_eff = grp.effective_preset(global_preset);
                     grp.preset = effective_override;
+                    let next_grp_eff = grp.effective_preset(global_preset);
+                    for it in &mut grp.items {
+                        if it.preset_override.is_none() {
+                            Self::apply_videoloop_auto_mute_transition(
+                                it,
+                                prev_grp_eff,
+                                next_grp_eff,
+                                mute_default,
+                            );
+                        }
+                    }
                     let name = grp.name.clone();
                     self.status_notice = Some(match effective_override {
                         Some(p) => format!(
@@ -11119,7 +11393,18 @@ impl ConverterAppView {
                 let mut count = 0usize;
                 for item in &mut self.items {
                     if ids.contains(&item.id) && item.status != ConversionStatus::Converting {
+                        let prev_eff = item.effective_preset(global_preset);
                         item.preset_override = effective_override;
+                        let next_eff = item.effective_preset(global_preset);
+                        Self::apply_videoloop_auto_mute_transition(
+                            item,
+                            prev_eff,
+                            next_eff,
+                            mute_default,
+                        );
+                        if !next_eff.supports_recursive_encoding() {
+                            item.recursive_generations = None;
+                        }
                         count += 1;
                     }
                 }
@@ -12170,6 +12455,7 @@ impl ConverterAppView {
                                                                             custom_title: None,
                                                                             encoding: amc_core::AudioTrackEncoding::Preset,
                                                                             mca_override: amc_core::AudioTrackMcaOverride::Auto,
+                                                                            mca_audio_element: None,
                                                                         },
                                                                     );
                                                                 }
@@ -12241,6 +12527,9 @@ impl ConverterAppView {
                                         let sel_copy = sel_vec.clone();
                                         let sel_aac = sel_vec.clone();
                                         let sel_preset = sel_vec.clone();
+                                        let sel_aac128 = sel_vec.clone();
+                                        let sel_aac256 = sel_vec.clone();
+                                        let sel_aac320 = sel_vec.clone();
                                         let sel_rm = sel_vec;
                                         el.child(
                                             div()
@@ -12343,13 +12632,36 @@ impl ConverterAppView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .label("Copy")
+                                                                .tooltip("Copy audio stream (skipped for downmixed tracks)")
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     this.mutate_audio_routing(
                                                                         item_id,
                                                                         |r| {
                                                                             for &pos in &sel_copy {
-                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                if let Some(t) = r.tracks.get_mut(pos)
+                                                                                    && t.downmix == amc_core::ChannelDownmix::Original
+                                                                                {
                                                                                     t.encoding = AudioTrackEncoding::Copy;
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-aac128")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("128k")
+                                                                .tooltip("Set selected tracks to AAC 128k")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_aac128 {
+                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                    t.encoding = AudioTrackEncoding::Aac128;
                                                                                 }
                                                                             }
                                                                         },
@@ -12361,7 +12673,8 @@ impl ConverterAppView {
                                                             Button::new("ar-bulk-aac")
                                                                 .ghost()
                                                                 .xsmall()
-                                                                .label("AAC 192k")
+                                                                .label("192k")
+                                                                .tooltip("Set selected tracks to AAC 192k")
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     this.mutate_audio_routing(
                                                                         item_id,
@@ -12369,6 +12682,46 @@ impl ConverterAppView {
                                                                             for &pos in &sel_aac {
                                                                                 if let Some(t) = r.tracks.get_mut(pos) {
                                                                                     t.encoding = AudioTrackEncoding::Aac192;
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-aac256")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("256k")
+                                                                .tooltip("Set selected tracks to AAC 256k")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_aac256 {
+                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                    t.encoding = AudioTrackEncoding::Aac256;
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Button::new("ar-bulk-aac320")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("320k")
+                                                                .tooltip("Set selected tracks to AAC 320k")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.mutate_audio_routing(
+                                                                        item_id,
+                                                                        |r| {
+                                                                            for &pos in &sel_aac320 {
+                                                                                if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                    t.encoding = AudioTrackEncoding::Aac320;
                                                                                 }
                                                                             }
                                                                         },
@@ -12436,8 +12789,14 @@ impl ConverterAppView {
                                                     .map(|s| s.technical_details())
                                                     .unwrap_or_default();
                                                 let downmix_lbl = route.downmix.label();
+                                                let is_downmixed =
+                                                    route.downmix != amc_core::ChannelDownmix::Original;
                                                 let enc_lbl = route.encoding.label();
                                                 let mca_lbl = route.mca_override.label();
+                                                let mca_elem_lbl = route
+                                                    .mca_audio_element
+                                                    .map(|e| format!("El: {}", e.short_label()))
+                                                    .unwrap_or_else(|| "El: Auto".to_string());
                                                 let total_tracks = routing.tracks.len();
                                                 let is_row_selected = self
                                                     .audio_routing_selected_tracks
@@ -12574,7 +12933,14 @@ impl ConverterAppView {
                                                                             |r| {
                                                                                 r.cycle_downmix(
                                                                                     raw_pos,
-                                                                                )
+                                                                                );
+                                                                                // Copy codec is invalid when downmixing channels in FFmpeg
+                                                                                if let Some(t) = r.tracks.get_mut(raw_pos)
+                                                                                    && t.downmix != amc_core::ChannelDownmix::Original
+                                                                                    && t.encoding == AudioTrackEncoding::Copy
+                                                                                {
+                                                                                    t.encoding = AudioTrackEncoding::Preset;
+                                                                                }
                                                                             },
                                                                             cx,
                                                                         );
@@ -12588,6 +12954,11 @@ impl ConverterAppView {
                                                                 .ghost()
                                                                 .xsmall()
                                                                 .label(enc_lbl)
+                                                                .tooltip(if is_downmixed {
+                                                                    "Audio codec (Copy disabled while downmixed)"
+                                                                } else {
+                                                                    "Cycle per-track audio codec"
+                                                                })
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
                                                                         this.mutate_audio_routing(
@@ -12595,7 +12966,13 @@ impl ConverterAppView {
                                                                             |r| {
                                                                                 r.cycle_encoding(
                                                                                     raw_pos,
-                                                                                )
+                                                                                );
+                                                                                if let Some(t) = r.tracks.get_mut(raw_pos)
+                                                                                    && t.downmix != amc_core::ChannelDownmix::Original
+                                                                                    && t.encoding == AudioTrackEncoding::Copy
+                                                                                {
+                                                                                    t.encoding = t.encoding.next();
+                                                                                }
                                                                             },
                                                                             cx,
                                                                         );
@@ -12617,6 +12994,35 @@ impl ConverterAppView {
                                                                                 r.cycle_mca_override(
                                                                                     raw_pos,
                                                                                 )
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new(SharedString::from(
+                                                                    format!("ar-s-mca-el-{raw_pos}"),
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(mca_elem_lbl)
+                                                                .tooltip("Cycle broadcast MXF MCA Audio Element (MP / M&E / DX / AD / DVS)")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.mutate_audio_routing(
+                                                                            item_id,
+                                                                            |r| {
+                                                                                if let Some(t) = r.tracks.get_mut(raw_pos) {
+                                                                                    let all = amc_core::McaStandardAudioElement::ALL;
+                                                                                    t.mca_audio_element = match t.mca_audio_element {
+                                                                                        None => Some(all[0]),
+                                                                                        Some(cur) => {
+                                                                                            let idx = all.iter().position(|e| *e == cur).unwrap_or(0);
+                                                                                            all.get(idx + 1).copied()
+                                                                                        }
+                                                                                    };
+                                                                                }
                                                                             },
                                                                             cx,
                                                                         );
@@ -14588,15 +14994,38 @@ impl ConverterAppView {
         let source_path = item
             .map(|i| i.source_path.display().to_string())
             .unwrap_or_default();
-        let error_text = item
-            .and_then(|i| i.error_message.clone())
-            .unwrap_or_else(|| "Unknown conversion error.".to_string());
+        // Aggregate errors across all stages (conversion, subtitle, upload, analytics) matching Swift `QueueFailureDiagnostics`.
+        let mut stage_errors: Vec<String> = Vec::new();
+        if let Some(it) = item {
+            if let Some(err) = &it.error_message {
+                stage_errors.push(format!("[Conversion] {err}"));
+            }
+            if let FollowUpStatus::Failed(msg) = &it.subtitle_status {
+                stage_errors.push(format!("[Subtitles] {msg}"));
+            }
+            if let FollowUpStatus::Failed(msg) = &it.upload_status {
+                stage_errors.push(format!("[Upload] {msg}"));
+            }
+            if let FollowUpStatus::Failed(msg) = &it.analytics_status {
+                stage_errors.push(format!("[Analytics] {msg}"));
+            }
+        }
+        let error_text = if stage_errors.is_empty() {
+            "Unknown conversion error.".to_string()
+        } else {
+            stage_errors.join("\n\n")
+        };
         let eff_preset = item
             .map(|i| i.effective_preset(self.selected_preset))
             .unwrap_or(self.selected_preset);
         let preset_name = eff_preset.resolved_display_name(&self.settings.preset_options);
+        let redacted_error = redact_diagnostic_text(&error_text);
+        let redacted_path = redact_diagnostic_text(&source_path);
         let diag_report = format!(
-            "File: {file_name}\nPath: {source_path}\nPreset: {preset_name}\nError:\n{error_text}"
+            "Aagedal Media Converter v{} ({}/{})\nFile: {file_name}\nPath: {redacted_path}\nPreset: {preset_name}\nErrors:\n{redacted_error}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
         );
         let diag_copy = diag_report.clone();
 
@@ -14989,6 +15418,41 @@ impl ConverterAppView {
                             cx.notify();
                         }),
                     ));
+                    if eff_preset.supports_recursive_encoding() {
+                        let cur_gens = self
+                            .find_item(id)
+                            .and_then(|i| i.recursive_generations);
+                        let gen_lbl = match cur_gens {
+                            Some(n) => format!("Recursive Encode: ×{n} (cycle)"),
+                            None => "Recursive Encode: Off (cycle ×2–×100)".to_string(),
+                        };
+                        rows.push(menu_row(
+                            "ctx-recursive",
+                            gen_lbl,
+                            false,
+                            Box::new(move |this, _, cx| {
+                                if let Some(it) = this.find_item_mut(id) {
+                                    it.recursive_generations = match it.recursive_generations {
+                                        None => Some(2),
+                                        Some(2) => Some(3),
+                                        Some(3) => Some(5),
+                                        Some(5) => Some(10),
+                                        Some(10) => Some(25),
+                                        Some(25) => Some(50),
+                                        Some(50) => Some(100),
+                                        _ => None,
+                                    };
+                                    let msg = match it.recursive_generations {
+                                        Some(n) => format!("Recursive encoding set to ×{n} generations."),
+                                        None => "Recursive encoding disabled.".to_string(),
+                                    };
+                                    this.status_notice = Some(msg);
+                                }
+                                this.persist_last_session();
+                                cx.notify();
+                            }),
+                        ));
+                    }
                     rows.push(menu_row(
                         "ctx-timecode",
                         "Timecode Configuration…".into(),
@@ -18870,11 +19334,16 @@ impl Render for ConverterAppView {
                                     let current_num = (done_count + 1).min(total_batch.max(1));
                                     let queue_eta = self
                                         .batch_started_at
-                                        .filter(|_| overall > 2.0 && overall < 99.5)
-                                        .map(|started| {
+                                        .and_then(|started| {
                                             let elapsed = started.elapsed().as_secs_f64();
-                                            let rem = elapsed * ((100.0 - overall as f64) / overall as f64);
-                                            format!(" · Queue ~{}", format_duration(rem))
+                                            let gained = overall as f64 - self.batch_start_progress;
+                                            if elapsed > 5.0 && gained > 1.0 && overall < 99.5 {
+                                                let rem =
+                                                    elapsed * ((100.0 - overall as f64) / gained);
+                                                Some(format!(" · Queue ~{}", format_duration(rem)))
+                                            } else {
+                                                None
+                                            }
                                         })
                                         .unwrap_or_default();
                                     let clip_caption = if let Some(ac) = active_clip {
@@ -19176,6 +19645,65 @@ impl Render for ConverterAppView {
     }
 }
 
+/// Auto-clamps a sanitized SMPTE timecode (`HH:MM:SS:FF` or `HH:MM:SS;FF`) into valid field bounds
+/// and repairs invalid drop-frame `:00`/`:01` on non-10th minutes (Swift `TimecodeView.swift`).
+fn sanitize_and_clamp_timecode(raw: &str, fps: Option<f64>) -> Option<String> {
+    let drop_frame = raw.contains(';');
+    let parts: Vec<&str> = raw.split([':', ';']).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let hh = parts[0].parse::<u32>().ok()?.min(23);
+    let mm = parts[1].parse::<u32>().ok()?.min(59);
+    let ss = parts[2].parse::<u32>().ok()?.min(59);
+    let nominal_fps = fps
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .map(|f| f.round() as u32)
+        .unwrap_or(30)
+        .clamp(1, 120);
+    let mut ff = parts[3].parse::<u32>().ok()?.min(nominal_fps.saturating_sub(1));
+    if drop_frame && ss == 0 && (mm % 10 != 0) && ff < 2 {
+        ff = 2;
+    }
+    let sep = if drop_frame { ';' } else { ':' };
+    Some(format!("{hh:02}:{mm:02}:{ss:02}{sep}{ff:02}"))
+}
+
+/// Redacts local user home directory paths and HTTP(S) URLs from copied failure diagnostic reports
+/// (Swift `QueueFailureDiagnostics`).
+fn redact_diagnostic_text(raw: &str) -> String {
+    let mut out = raw.to_string();
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        out = out.replace(&home, "~");
+    }
+    // Redact query strings on URLs (potential auth tokens / cookies)
+    let mut redacted = String::with_capacity(out.len());
+    for word in out.split_inclusive(|c: char| c.is_whitespace()) {
+        if word.starts_with("http://") || word.starts_with("https://") {
+            if let Some(q_idx) = word.find('?') {
+                let trailing: String = word
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_whitespace())
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                redacted.push_str(&word[..q_idx]);
+                redacted.push_str("?<redacted>");
+                redacted.push_str(&trailing);
+            } else {
+                redacted.push_str(word);
+            }
+        } else {
+            redacted.push_str(word);
+        }
+    }
+    redacted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19221,5 +19749,26 @@ mod tests {
         assert_eq!(item.status, ConversionStatus::Waiting);
         assert!(item.trim.start.is_none());
         assert!(item.crop.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn sanitizes_and_clamps_timecode_and_redacts_diagnostics() {
+        assert_eq!(
+            sanitize_and_clamp_timecode("29:99:75:45", Some(25.0)).as_deref(),
+            Some("23:59:59:24")
+        );
+        // Drop-frame skips frames 00 and 01 on non-10th minutes
+        assert_eq!(
+            sanitize_and_clamp_timecode("01:01:00;00", Some(29.97)).as_deref(),
+            Some("01:01:00;02")
+        );
+        // 10th minutes keep frame 00
+        assert_eq!(
+            sanitize_and_clamp_timecode("01:10:00;00", Some(29.97)).as_deref(),
+            Some("01:10:00;00")
+        );
+        let red = redact_diagnostic_text("Download failed https://example.com/v?token=secret123 now");
+        assert!(red.contains("https://example.com/v?<redacted>"));
+        assert!(!red.contains("secret123"));
     }
 }

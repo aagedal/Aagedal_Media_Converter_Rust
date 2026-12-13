@@ -327,7 +327,13 @@ where
         cmd.arg(&png_path)
             .arg("stdout")
             .args(["-l", lang, "--psm", "6"]);
-        let out = run_cancellable_command(cmd, &cancel_flag)?;
+        // Enforce a 10s per-frame timeout so a wedged Tesseract invocation cannot hang the batch queue
+        // (Swift `TesseractOCREngine.swift`).
+        let out = run_cancellable_command_with_timeout(
+            cmd,
+            &cancel_flag,
+            Some(std::time::Duration::from_secs(10)),
+        )?;
 
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -447,8 +453,16 @@ fn resolve_tessdata_prefix_for_lang(tesseract_path: &Path, lang: &str) -> Option
 }
 
 fn run_cancellable_command(
+    cmd: Command,
+    cancel: &CancelFlag,
+) -> Result<std::process::Output, SubtitleOcrError> {
+    run_cancellable_command_with_timeout(cmd, cancel, None)
+}
+
+fn run_cancellable_command_with_timeout(
     mut cmd: Command,
     cancel: &CancelFlag,
+    timeout: Option<std::time::Duration>,
 ) -> Result<std::process::Output, SubtitleOcrError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(SubtitleOcrError::Cancelled);
@@ -474,11 +488,15 @@ fn run_cancellable_command(
         }
         buf
     });
-    let status = crate::converter::wait_child_cancellable(&mut child, cancel)?;
+    let (status, timed_out) =
+        crate::converter::wait_child_cancellable_with_timeout(&mut child, cancel, timeout)?;
     let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let mut stderr_bytes = err_handle.join().unwrap_or_default();
     if cancel.load(Ordering::Relaxed) {
         return Err(SubtitleOcrError::Cancelled);
+    }
+    if timed_out && !status.success() && stderr_bytes.is_empty() {
+        stderr_bytes = b"tesseract timed out on subtitle frame (>10s)".to_vec();
     }
     Ok(std::process::Output {
         status,

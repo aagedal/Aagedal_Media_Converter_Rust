@@ -52,6 +52,25 @@ pub fn ffmpeg_supports_whisper(ffmpeg_path: &Path) -> bool {
 }
 
 /// Parses `whisper.cpp` progress lines like `whisper_print_progress_callback: progress = 42%`.
+/// Parses FFmpeg stderr progress timestamps (`time=HH:MM:SS.xx`) into seconds.
+pub fn parse_ffmpeg_time_secs(line: &str) -> Option<f64> {
+    let idx = line.find("time=")?;
+    let rest = &line[idx + 5..];
+    let tok = rest.split_whitespace().next()?;
+    let parts: Vec<&str> = tok.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h = parts[0].parse::<f64>().ok()?;
+    let m = parts[1].parse::<f64>().ok()?;
+    let s = parts[2].parse::<f64>().ok()?;
+    if h.is_finite() && m.is_finite() && s.is_finite() && h >= 0.0 && m >= 0.0 && s >= 0.0 {
+        Some(h * 3600.0 + m * 60.0 + s)
+    } else {
+        None
+    }
+}
+
 pub fn parse_whisper_progress_line(line: &str) -> Option<f64> {
     let idx = line.find("progress =")?;
     let rest = line[idx + "progress =".len()..].trim();
@@ -577,6 +596,15 @@ where
         let (finished, watchdog) =
             crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
 
+        let expected_dur_secs = match (trim_start, config.trim_end) {
+            (Some(s), Some(e)) if e > s => Some(e - s),
+            (None, Some(e)) if e > 0.0 => Some(e),
+            _ => crate::probe::probe_file_native(input)
+                .ok()
+                .and_then(|m| m.duration)
+                .map(|d| (d - trim_start.unwrap_or(0.0)).max(0.1)),
+        };
+
         let mut stderr_tail = Vec::new();
         if let Some(err) = child.stderr.take() {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
@@ -584,7 +612,11 @@ where
                     let _ = child.kill();
                     break;
                 }
-                if let Some(p) = parse_whisper_progress_line(&line) {
+                let progress_opt = parse_whisper_progress_line(&line).or_else(|| {
+                    let total = expected_dur_secs.filter(|d| d.is_finite() && *d > 0.1)?;
+                    parse_ffmpeg_time_secs(&line).map(|t| (t / total).clamp(0.0, 0.99))
+                });
+                if let Some(p) = progress_opt {
                     on_progress(WhisperProgress {
                         fraction: 0.10 + p * 0.85,
                         stage: format!("Transcribing via FFmpeg ({:.0}%)…", p * 100.0),

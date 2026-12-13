@@ -130,9 +130,10 @@ pub use history::{
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, LoudnessTimelineSample,
-    MediaAnalysisReport, PlaybackLoudnessMeter, PlaybackLoudnessSnapshot, QualityFrameSample,
-    SilenceInterval, VideoQualityMetrics, downsample_loudness_timeline, downsample_quality_frames,
-    parse_ebur128_timeline_stderr, parse_loudnorm_json, parse_psnr_stats_file, parse_psnr_stderr,
+    MediaAnalysisReport, PlaybackLoudnessMeter, PlaybackLoudnessSnapshot, PsnrSummary,
+    QualityFrameSample, SilenceInterval, VideoQualityMetrics, downsample_loudness_timeline,
+    downsample_quality_frames, parse_ebur128_timeline_stderr, parse_loudnorm_json,
+    parse_psnr_details_stderr, parse_psnr_stats_file, parse_psnr_stderr,
     parse_silencedetect_stderr, parse_ssim_stats_file, parse_ssim_stderr,
     parse_ssimulacra2_score, parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr,
     suggest_non_silent_trim, summarize_ssimulacra2_scores,
@@ -163,9 +164,11 @@ pub use metadata_edit::{
     sidecar_path_for, step_timecode, validate_timecode, validate_timecode_with_fps,
 };
 pub use mxf_broadcast::{
-    FrameCrcPacket, McaInputStream, McaStandardSoundfield, StreamCopyEndCut,
-    build_mca_labels_file, compute_mxf_temporal_offsets, find_clean_stream_copy_end_cut,
-    parse_framecrc_packets, renumber_mxf_mpeg2_first_gop, write_mxf_index_temporal_offsets,
+    FrameCrcPacket, McaChannelDefaults, McaInputStream, McaStandardAudioElement,
+    McaStandardSoundfield, StreamCopyEndCut, build_mca_labels_file,
+    build_mca_labels_file_with_defaults, compute_mxf_temporal_offsets,
+    find_clean_stream_copy_end_cut, parse_framecrc_packets, renumber_mxf_mpeg2_first_gop,
+    write_mxf_index_temporal_offsets,
 };
 pub use subtitles::{
     SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnPosition, SubtitleBurnStyle,
@@ -196,7 +199,7 @@ pub use preset::{
     ProResProfile, ProxyCodec,
     ProxyResolutionLimit, StreamCopyContainer, TvFramerateMode, TvResolutionLimit, Vp9BitDepth,
     Vp9Container, Vp9Speed, WavBitDepth, WaveformColor, WaveformResolution, WaveformStyle,
-    XdcamAudioChannels, XdcamFormat, parse_preset_name, parse_shell_args,
+    XdcamAudioChannels, XdcamFormat, parse_hex_rgb, parse_preset_name, parse_shell_args,
 };
 pub use progress::{FfmpegProgress, FfmpegProgressParser, FrameStallTracker, parse_ffmpeg_out_time};
 pub use queue::{ConversionStatus, FollowUpStatus, QueueItem, QueueItemId, QueueState};
@@ -205,11 +208,12 @@ pub use screenshot::{
     ScreenshotSettings, db_to_meter_fraction, generate_frame_screenshot_path,
 };
 pub use settings::{
-    AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat, CommentSettings,
-    McpClientKind, OutputDestinationSettings, OutputSubfolderMode, PackageMetadataSettings,
-    PlayerTimecodeDisplayMode, PostConversionSettings, PreviewCacheCleanupPolicy,
-    SettingsSyncOutcome, UpdateCheckFrequency, YtDlpCookieSource, YtDlpFilenameRestrictionMode,
-    YtDlpQuality, atomic_write_string, default_capture_dir,
+    AnalyticsAutoExportFormat, AppSettings, CURRENT_SETTINGS_SCHEMA_VERSION, CommentDateFormat,
+    CommentSettings, McpClientKind, OutputDestinationSettings, OutputSubfolderMode,
+    PackageMetadataSettings, PlayerTimecodeDisplayMode, PostConversionSettings,
+    PreviewCacheCleanupPolicy, SettingsSyncOutcome, UpdateCheckFrequency, WatchFolderDurationUnit,
+    YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, atomic_write_string,
+    default_capture_dir,
 };
 pub use shortcuts::{
     KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,

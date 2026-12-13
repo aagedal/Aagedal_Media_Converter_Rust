@@ -47,6 +47,7 @@ const CARD_PRESETS: &[ExportPreset] = &[
     ExportPreset::H264,
     ExportPreset::H265,
     ExportPreset::Av1,
+    ExportPreset::Av2,
     ExportPreset::Vp9,
     ExportPreset::ProRes,
     ExportPreset::DnxHr,
@@ -59,6 +60,10 @@ const CARD_PRESETS: &[ExportPreset] = &[
     ExportPreset::VideoLoop,
     ExportPreset::VideoLoopWithSound,
     ExportPreset::AudioOnly,
+    ExportPreset::AnimatedStill,
+    ExportPreset::ImageSequence,
+    ExportPreset::Dcp,
+    ExportPreset::Imf,
 ];
 
 pub struct CameraCardImportView {
@@ -1227,6 +1232,30 @@ impl Render for CameraCardImportView {
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.import_selected_to_queue(cx);
                                                         })),
+                                                )
+                                                .when(
+                                                    self.concat_enabled
+                                                        && self.grouping_mode
+                                                            != CardGroupingMode::RecordingDayAndGaps
+                                                        && groups.iter().any(|g| {
+                                                            matches!(
+                                                                g.compatibility,
+                                                                MergeCompatibility::Incompatible { .. }
+                                                            )
+                                                        }),
+                                                    |row| {
+                                                        row.child(
+                                                            Button::new("card-auto-split-compat")
+                                                                .outline()
+                                                                .small()
+                                                                .label("Auto-Split Groups")
+                                                                .tooltip("Split incompatible clips by recording day, gaps, and format compatibility")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.grouping_mode = CardGroupingMode::RecordingDayAndGaps;
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    },
                                                 )
                                                 .child(
                                                     Button::new("card-import-groups-btn")

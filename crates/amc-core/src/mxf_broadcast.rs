@@ -10,6 +10,8 @@ use std::path::Path;
 pub enum McaStandardSoundfield {
     Mono,
     Stereo,
+    DualMono,
+    LtRt,
     Surround51,
     Surround71,
 }
@@ -18,6 +20,8 @@ impl McaStandardSoundfield {
     pub const ALL: &'static [Self] = &[
         Self::Mono,
         Self::Stereo,
+        Self::DualMono,
+        Self::LtRt,
         Self::Surround51,
         Self::Surround71,
     ];
@@ -25,7 +29,7 @@ impl McaStandardSoundfield {
     pub fn channel_count(self) -> usize {
         match self {
             Self::Mono => 1,
-            Self::Stereo => 2,
+            Self::Stereo | Self::DualMono | Self::LtRt => 2,
             Self::Surround51 => 6,
             Self::Surround71 => 8,
         }
@@ -35,6 +39,8 @@ impl McaStandardSoundfield {
         match self {
             Self::Mono => "Mono (M)",
             Self::Stereo => "Stereo (L, R)",
+            Self::DualMono => "Dual Mono (M1, M2)",
+            Self::LtRt => "Lt-Rt (Lt, Rt)",
             Self::Surround51 => "5.1 Surround (L, R, C, LFE, Ls, Rs)",
             Self::Surround71 => "7.1 Surround (L, R, C, LFE, Ls, Rs, Lss, Rss)",
         }
@@ -44,6 +50,8 @@ impl McaStandardSoundfield {
         match self {
             Self::Mono => "sgM",
             Self::Stereo => "sgST",
+            Self::DualMono => "sgDM",
+            Self::LtRt => "sgLtRt",
             Self::Surround51 => "sg51",
             Self::Surround71 => "sg71DS",
         }
@@ -53,6 +61,8 @@ impl McaStandardSoundfield {
         match self {
             Self::Mono => &["chM1"],
             Self::Stereo => &["chL", "chR"],
+            Self::DualMono => &["chM1", "chM2"],
+            Self::LtRt => &["chLt", "chRt"],
             Self::Surround51 => &["chL", "chR", "chC", "chLFE", "chLs", "chRs"],
             Self::Surround71 => &[
                 "chL", "chR", "chC", "chLFE", "chLs", "chRs", "chLss", "chRss",
@@ -68,6 +78,12 @@ impl McaStandardSoundfield {
         }
         if lower.contains("5.1") && channels == 6 {
             return Some(Self::Surround51);
+        }
+        if (lower.contains("dual") && lower.contains("mono")) && channels == 2 {
+            return Some(Self::DualMono);
+        }
+        if (lower.contains("ltrt") || lower.contains("lt-rt")) && channels == 2 {
+            return Some(Self::LtRt);
         }
         if lower.contains("stereo") && channels == 2 {
             return Some(Self::Stereo);
@@ -85,23 +101,124 @@ impl McaStandardSoundfield {
     }
 }
 
+/// SMPTE ST 377-4 / BBC bmx Audio Element (Group of Soundfield Groups, GOSG) labels
+/// (ported from Swift `MCAStandardAudioElement`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum McaStandardAudioElement {
+    MainProgram,
+    MusicAndEffects,
+    Dialog,
+    AudioDescription,
+    DescriptiveVideoService,
+}
+
+impl McaStandardAudioElement {
+    pub const ALL: &'static [Self] = &[
+        Self::MainProgram,
+        Self::MusicAndEffects,
+        Self::Dialog,
+        Self::AudioDescription,
+        Self::DescriptiveVideoService,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::MainProgram => "Main Program",
+            Self::MusicAndEffects => "Music & Effects",
+            Self::Dialog => "Dialog",
+            Self::AudioDescription => "Audio Description",
+            Self::DescriptiveVideoService => "Descriptive Video Service",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::MainProgram => "MP",
+            Self::MusicAndEffects => "M&E",
+            Self::Dialog => "DX",
+            Self::AudioDescription => "AD",
+            Self::DescriptiveVideoService => "DVS",
+        }
+    }
+
+    pub fn bmx_symbol(self) -> &'static str {
+        match self {
+            Self::MainProgram => "ggMPg",
+            Self::MusicAndEffects => "ggME",
+            Self::Dialog => "ggDcm",
+            Self::AudioDescription => "ggAD",
+            Self::DescriptiveVideoService => "ggDVS",
+        }
+    }
+
+    pub fn from_label(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .to_ascii_lowercase()
+            .replace('&', "and")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match norm.as_str() {
+            "mainprogram" | "mp" | "mpg" => Some(Self::MainProgram),
+            "musicandeffects" | "me" => Some(Self::MusicAndEffects),
+            "dialogcentricmix" | "dialog" | "dialogue" | "dx" | "dcm" => Some(Self::Dialog),
+            "audiodescription" | "ad" => Some(Self::AudioDescription),
+            "descriptivevideoservice" | "dvs" | "vin" => Some(Self::DescriptiveVideoService),
+            _ => None,
+        }
+    }
+}
+
+/// Opt-in per-channel-count default MCA soundfields for broadcast MXF exports
+/// (ported from Swift `AVCIntraMCADefaults`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McaChannelDefaults {
+    pub ch1: Option<McaStandardSoundfield>,
+    pub ch2: Option<McaStandardSoundfield>,
+    pub ch6: Option<McaStandardSoundfield>,
+    pub ch8: Option<McaStandardSoundfield>,
+}
+
+impl McaChannelDefaults {
+    pub fn soundfield_for_channels(&self, channels: usize) -> Option<McaStandardSoundfield> {
+        let candidate = match channels {
+            1 => self.ch1,
+            2 => self.ch2,
+            6 => self.ch6,
+            8 => self.ch8,
+            _ => None,
+        };
+        candidate.filter(|sf| sf.channel_count() == channels)
+    }
+}
+
 /// Per-input-stream descriptor used to generate `bmxtranswrap --track-mca-labels`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McaInputStream {
     pub channels: usize,
     pub channel_layout: Option<String>,
     pub explicit_soundfield: Option<McaStandardSoundfield>,
+    pub audio_element: Option<McaStandardAudioElement>,
 }
 
 /// Builds the text file consumed by `bmxtranswrap --track-mca-labels` for broadcast MXF
 /// exports (e.g. TV AVC-Intra MXF / XDCAM HD422).
 ///
-/// Each mono output audio track receives its SMPTE ST 377-4 channel label and soundfield
-/// group ID (`sg1`, `sg2`, ...). Tracks past `output_track_count` or streams whose channel
-/// count cannot fit cleanly are skipped without emitting partial soundfield groups.
+/// Each mono output audio track receives its SMPTE ST 377-4 channel label, soundfield
+/// group ID (`sg1`, `sg2`, ...), and optional audio element group-of-groups (`gosg1`, ...).
 pub fn build_mca_labels_file(
     input_streams: &[McaInputStream],
     output_track_count: usize,
+) -> Option<String> {
+    build_mca_labels_file_with_defaults(input_streams, output_track_count, None)
+}
+
+/// Builds the `--track-mca-labels` file honoring optional per-channel-count user defaults.
+pub fn build_mca_labels_file_with_defaults(
+    input_streams: &[McaInputStream],
+    output_track_count: usize,
+    mca_defaults: Option<&McaChannelDefaults>,
 ) -> Option<String> {
     if output_track_count == 0 || input_streams.is_empty() {
         return None;
@@ -110,15 +227,22 @@ pub fn build_mca_labels_file(
     let mut lines: Vec<String> = Vec::new();
     let mut output_track_index = 0usize;
     let mut soundfield_counter = 1usize;
+    let mut gosg_counter = 1usize;
     let mut emitted_any = false;
 
     for stream in input_streams {
         if output_track_index >= output_track_count {
             break;
         }
-        let soundfield = stream.explicit_soundfield.or_else(|| {
-            McaStandardSoundfield::from_layout(stream.channel_layout.as_deref(), stream.channels)
-        });
+        let soundfield = stream
+            .explicit_soundfield
+            .filter(|sf| sf.channel_count() == stream.channels)
+            .or_else(|| {
+                mca_defaults.and_then(|d| d.soundfield_for_channels(stream.channels))
+            })
+            .or_else(|| {
+                McaStandardSoundfield::from_layout(stream.channel_layout.as_deref(), stream.channels)
+            });
         let Some(sf) = soundfield else {
             output_track_index += stream.channels;
             continue;
@@ -131,6 +255,11 @@ pub fn build_mca_labels_file(
 
         let sg_id = format!("sg{soundfield_counter}");
         soundfield_counter += 1;
+        let gosg = stream.audio_element.map(|elem| {
+            let id = format!("gosg{gosg_counter}");
+            gosg_counter += 1;
+            (elem.bmx_symbol(), id)
+        });
 
         for (ch_idx, ch_sym) in symbols.iter().enumerate() {
             if emitted_any {
@@ -145,6 +274,13 @@ pub fn build_mca_labels_file(
                     "{}, id={sg_id}, repeat=false",
                     sf.soundfield_symbol()
                 ));
+            }
+            if let Some((sym, ref gid)) = gosg {
+                if ch_idx == 0 {
+                    lines.push(format!("{sym}, id={gid}"));
+                } else {
+                    lines.push(format!("{sym}, id={gid}, repeat=false"));
+                }
             }
             output_track_index += 1;
             emitted_any = true;
@@ -631,16 +767,18 @@ mod tests {
                 channels: 2,
                 channel_layout: Some("stereo".into()),
                 explicit_soundfield: None,
+                audio_element: Some(McaStandardAudioElement::MainProgram),
             },
             McaInputStream {
                 channels: 6,
                 channel_layout: Some("5.1(side)".into()),
                 explicit_soundfield: None,
+                audio_element: None,
             },
         ];
         let text = build_mca_labels_file(&streams, 8).unwrap();
-        assert!(text.contains("0\nchL\nsgST, id=sg1\n"));
-        assert!(text.contains("1\nchR\nsgST, id=sg1, repeat=false\n"));
+        assert!(text.contains("0\nchL\nsgST, id=sg1\nggMPg, id=gosg1\n"));
+        assert!(text.contains("1\nchR\nsgST, id=sg1, repeat=false\nggMPg, id=gosg1, repeat=false\n"));
         assert!(text.contains("2\nchL\nsg51, id=sg2\n"));
         assert!(text.contains("7\nchRs\nsg51, id=sg2, repeat=false\n"));
     }

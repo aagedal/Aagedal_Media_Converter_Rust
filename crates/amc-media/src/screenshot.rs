@@ -135,6 +135,17 @@ pub fn extract_audio_meter_track_with_channels(
     source_channels: Option<u32>,
     bucket_ms: u32,
 ) -> Result<AudioMeterTrack, ScreenshotError> {
+    extract_audio_meter_track_for_stream(ffmpeg_path, input, None, source_channels, bucket_ms)
+}
+
+/// Extracts a stereo dBFS audio meter track from a specific 0-based audio stream (`0:a:{idx}`).
+pub fn extract_audio_meter_track_for_stream(
+    ffmpeg_path: &Path,
+    input: &Path,
+    audio_stream_index: Option<usize>,
+    source_channels: Option<u32>,
+    bucket_ms: u32,
+) -> Result<AudioMeterTrack, ScreenshotError> {
     const SAMPLE_RATE: u32 = 8000;
     let af = match source_channels {
         Some(n) if n >= 2 => format!(
@@ -143,17 +154,21 @@ pub fn extract_audio_meter_track_with_channels(
         ),
         _ => format!("aresample={SAMPLE_RATE}:async=1:first_pts=0"),
     };
-    let out = Command::new(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-threads",
-            "1",
-            "-i",
-        ])
-        .arg(input)
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-threads",
+        "1",
+        "-i",
+    ])
+    .arg(input);
+    if let Some(idx) = audio_stream_index {
+        cmd.args(["-map", &format!("0:a:{idx}")]);
+    }
+    let out = cmd
         .args([
             "-vn",
             "-sn",
@@ -191,6 +206,15 @@ pub fn extract_playback_lufs_timeline(
     input: &Path,
     source_channels: Option<u32>,
 ) -> Result<Vec<amc_core::PlaybackLoudnessSnapshot>, ScreenshotError> {
+    extract_playback_lufs_timeline_for_stream(ffmpeg_path, input, None, source_channels)
+}
+
+pub fn extract_playback_lufs_timeline_for_stream(
+    ffmpeg_path: &Path,
+    input: &Path,
+    audio_stream_index: Option<usize>,
+    source_channels: Option<u32>,
+) -> Result<Vec<amc_core::PlaybackLoudnessSnapshot>, ScreenshotError> {
     const SAMPLE_RATE: u32 = 48_000;
     let af = match source_channels {
         Some(n) if n >= 2 => format!(
@@ -199,17 +223,21 @@ pub fn extract_playback_lufs_timeline(
         ),
         _ => format!("aresample={SAMPLE_RATE}:async=1:first_pts=0"),
     };
-    let out = Command::new(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-threads",
-            "1",
-            "-i",
-        ])
-        .arg(input)
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-threads",
+        "1",
+        "-i",
+    ])
+    .arg(input);
+    if let Some(idx) = audio_stream_index {
+        cmd.args(["-map", &format!("0:a:{idx}")]);
+    }
+    let out = cmd
         .args([
             "-vn",
             "-sn",
@@ -256,16 +284,30 @@ pub fn extract_audio_spectrum_track(
     band_count: usize,
     frames_per_sec: f64,
 ) -> Result<AudioSpectrumTrack, ScreenshotError> {
+    extract_audio_spectrum_track_for_stream(ffmpeg_path, input, None, band_count, frames_per_sec)
+}
+
+pub fn extract_audio_spectrum_track_for_stream(
+    ffmpeg_path: &Path,
+    input: &Path,
+    audio_stream_index: Option<usize>,
+    band_count: usize,
+    frames_per_sec: f64,
+) -> Result<AudioSpectrumTrack, ScreenshotError> {
     let sr = 48_000u32;
-    let output = Command::new(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-        ])
-        .arg(input)
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+    ])
+    .arg(input);
+    if let Some(idx) = audio_stream_index {
+        cmd.args(["-map", &format!("0:a:{idx}")]);
+    }
+    let output = cmd
         .args([
             "-vn",
             "-sn",

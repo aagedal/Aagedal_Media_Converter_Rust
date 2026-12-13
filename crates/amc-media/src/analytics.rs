@@ -4,7 +4,8 @@ use amc_core::{
     QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
     downsample_quality_frames, escape_ffmpeg_filter_path, parse_audio_peak_output,
     parse_audio_phase_output, parse_bitrate_packets_json, parse_ebur128_timeline_stderr,
-    parse_loudnorm_json, parse_psnr_stats_file, parse_psnr_stderr, parse_silencedetect_stderr,
+    parse_loudnorm_json, parse_psnr_details_stderr, parse_psnr_stats_file,
+    parse_silencedetect_stderr,
     parse_ssim_stats_file, parse_ssim_stderr, parse_ssimulacra2_score, parse_video_events_stderr,
     parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr, summarize_ssimulacra2_scores,
 };
@@ -448,11 +449,15 @@ pub fn measure_video_quality_with_selection(
         ];
 
         let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
-        metrics.psnr_avg = if selection.psnr {
-            parse_psnr_stderr(&stderr)
-        } else {
-            None
-        };
+        if selection.psnr {
+            let psnr = parse_psnr_details_stderr(&stderr);
+            metrics.psnr_avg = psnr.avg;
+            metrics.psnr_y = psnr.y;
+            metrics.psnr_u = psnr.u;
+            metrics.psnr_v = psnr.v;
+            metrics.psnr_min = psnr.min;
+            metrics.psnr_max = psnr.max;
+        }
         metrics.ssim_all = if selection.ssim {
             parse_ssim_stderr(&stderr)
         } else {

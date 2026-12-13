@@ -56,7 +56,8 @@ pub use cinema::{
     run_imf_package,
 };
 pub use converter::{
-    CancelFlag, ConversionError, ConversionEvent, probe_stream_copy_clean_end_cut, run_conversion,
+    CancelFlag, ConversionError, ConversionEvent, prepare_recursive_generation_dir,
+    probe_stream_copy_clean_end_cut, recursive_generation_output_path, run_conversion,
 };
 pub use diagnostics::{
     McpSelfTestReport, ModelDiagnostic, ReleaseUpdateCheck, ToolDiagnostic, available_disk_bytes,
@@ -72,8 +73,10 @@ pub use merge::{
 };
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use pipeline::{
-    apply_post_encode_mxf_processing, build_mxf_mca_labels_for_output, effective_output_target,
-    preset_is_directory_output, preset_supports_two_pass_loudness, probe_with_native_fallback,
+    apply_post_encode_mxf_processing, apply_post_encode_mxf_processing_with_mca_defaults,
+    build_mxf_mca_labels_for_output, build_mxf_mca_labels_for_output_with_defaults,
+    effective_output_target, preset_is_directory_output, preset_supports_two_pass_loudness,
+    probe_with_native_fallback,
 };
 pub use probe::{
     ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,
@@ -81,8 +84,10 @@ pub use probe::{
 };
 pub use screenshot::{
     ScreenshotError, build_pinned_channel_pan_filter, capture_frame_screenshot,
-    extract_audio_meter_track, extract_audio_meter_track_with_channels,
-    extract_audio_spectrum_track, extract_playback_lufs_timeline,
+    extract_audio_meter_track, extract_audio_meter_track_for_stream,
+    extract_audio_meter_track_with_channels, extract_audio_spectrum_track,
+    extract_audio_spectrum_track_for_stream, extract_playback_lufs_timeline,
+    extract_playback_lufs_timeline_for_stream,
 };
 pub use subtitle_ocr::{
     SubtitleOcrError, SubtitleOcrProgress, SubtitleOcrResult, encode_frame_for_ocr_png,
@@ -94,7 +99,7 @@ pub use system::{
     CompletedOutputLedger, CompletedOutputMarker, GrowingRecordingRegistry, PowerAssertionGuard,
     PreviewCacheCleanupReport, apply_preview_cache_policy, apply_preview_cache_policy_in_dir,
     check_conversion_preflight, clear_preview_cache, generate_chime_wav, measure_dir_bytes,
-    measure_preview_cache_bytes, play_completion_sound, preview_cache_dir,
+    measure_preview_cache_bytes, move_to_trash, play_completion_sound, preview_cache_dir,
     send_desktop_notification,
 };
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
@@ -103,8 +108,9 @@ pub use transcription::{
     delete_all_whisper_models, delete_whisper_model, download_whisper_model,
     embed_subtitle_into_video, extract_whisper_wav, extract_whisper_wav_track,
     ffmpeg_supports_whisper, find_local_whisper_model, find_local_whisper_model_by_variant,
-    list_installed_whisper_models, parse_whisper_progress_line, run_transcription,
-    subtitle_embed_codec_for_video, total_whisper_models_bytes, whisper_models_dir,
+    list_installed_whisper_models, parse_ffmpeg_time_secs, parse_whisper_progress_line,
+    run_transcription, subtitle_embed_codec_for_video, total_whisper_models_bytes,
+    whisper_models_dir,
 };
 pub use upload::{
     RcloneProgress, UploadError, build_profile_rclone_env, import_filezilla_server_to_rclone,
@@ -122,8 +128,8 @@ pub use wav2vec2::{
 };
 pub use waveform::{
     WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
-    extract_waveform_png_for_channel_scaled, extract_waveform_png_with_scale,
-    render_native_waveform_av2, render_native_waveform_video,
+    extract_waveform_png_for_channel_scaled, extract_waveform_png_for_stream_scaled,
+    extract_waveform_png_with_scale, render_native_waveform_av2, render_native_waveform_video,
     render_native_waveform_video_with_background,
 };
 pub use ytdlp::{

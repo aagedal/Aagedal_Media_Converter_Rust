@@ -409,14 +409,30 @@ pub fn render_metadata_viewer(
                         .items_center()
                         .gap_2()
                         .when(state.mode == MetadataMode::Single && left_resolved.is_some(), |el| {
-                            let single_secs: Vec<String> = vec![
-                                "Container".into(),
+                            let mut single_secs: Vec<String> = vec![
+                                "File & Container".into(),
+                                "Subtitles & Data Tracks".into(),
+                                "Chapters".into(),
                                 "C2PA Content Credentials".into(),
                                 "Camera & Production".into(),
-                                "Attachments".into(),
-                                "Chapters".into(),
+                                "XMP Metadata".into(),
                                 "Container Tags".into(),
                             ];
+                            if let Some(target) = left_resolved.as_ref() {
+                                let m = target.meta;
+                                for idx in 0..m.video_streams.len() {
+                                    single_secs.push(format!("Video Stream #{}", idx + 1));
+                                }
+                                for idx in 0..m.audio_streams.len() {
+                                    single_secs.push(format!("Audio Track #{}", idx + 1));
+                                }
+                                if !m.attachments.is_empty() {
+                                    single_secs.push(format!(
+                                        "Container Attachments ({})",
+                                        m.attachments.len()
+                                    ));
+                                }
+                            }
                             let all_collapsed = single_secs
                                 .iter()
                                 .all(|s| state.collapsed_sections.contains(s));
@@ -789,12 +805,13 @@ fn render_highlighted_text(text: &str, query: &str, color: Hsla) -> AnyElement {
 fn section_card_collapsible(
     title: &str,
     collapsed: &BTreeSet<String>,
+    force_expand: bool,
     on_toggle: &Rc<dyn Fn(String, &mut Window, &mut App)>,
     muted: Hsla,
     content: AnyElement,
 ) -> AnyElement {
     let key = title.to_string();
-    let is_collapsed = collapsed.contains(title);
+    let is_collapsed = !force_expand && collapsed.contains(title);
     let cb = on_toggle.clone();
     div()
         .w_full()
@@ -859,7 +876,8 @@ fn kv_grid_filtered(
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .children(filtered.into_iter().map(|(k, v)| {
+            .children(filtered.into_iter().enumerate().map(|(row_idx, (k, v))| {
+                let copy_text = format!("{k}: {v}");
                 div()
                     .px(if highlight { px(4.0) } else { px(0.0) })
                     .py(if highlight { px(2.0) } else { px(0.0) })
@@ -873,8 +891,28 @@ fn kv_grid_filtered(
                     .child(render_highlighted_text(k, query, muted))
                     .child(
                         div()
-                            .font_family(mono.clone())
-                            .child(render_highlighted_text(&v, query, fg)),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .child(render_highlighted_text(&v, query, fg)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "meta-kv-cp-{row_idx}-{k}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label("⎘")
+                                .tooltip("Copy field value")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                }),
+                            ),
                     )
             }))
             .into_any_element(),
@@ -893,8 +931,9 @@ fn render_single_metadata(
     border: Hsla,
     mono: SharedString,
 ) -> AnyElement {
+    let force_expand = !query.is_empty();
     let section_card = |title: &str, _b: Hsla, m: Hsla, content: AnyElement| -> AnyElement {
-        section_card_collapsible(title, collapsed, &on_toggle_section, m, content)
+        section_card_collapsible(title, collapsed, force_expand, &on_toggle_section, m, content)
     };
     let mut sections: Vec<AnyElement> = Vec::new();
 
@@ -1864,7 +1903,7 @@ fn render_multi_compare_metadata(
                                 };
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(150.0))
                                     .px_2()
                                     .py(px(2.0))
                                     .rounded(design::radius::XS)

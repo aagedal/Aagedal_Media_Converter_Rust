@@ -1,4 +1,5 @@
 use crate::metadata::AudioStream;
+use crate::mxf_broadcast::McaStandardAudioElement;
 use crate::preset::ExportPreset;
 use serde::{Deserialize, Serialize};
 
@@ -99,6 +100,8 @@ pub enum AudioTrackMcaOverride {
     Auto,
     Mono,
     Stereo,
+    DualMono,
+    LtRt,
     Surround51,
     Surround71,
     Clear,
@@ -109,6 +112,8 @@ impl AudioTrackMcaOverride {
         Self::Auto,
         Self::Mono,
         Self::Stereo,
+        Self::DualMono,
+        Self::LtRt,
         Self::Surround51,
         Self::Surround71,
         Self::Clear,
@@ -119,6 +124,8 @@ impl AudioTrackMcaOverride {
             Self::Auto => "MCA: Auto",
             Self::Mono => "MCA: Mono",
             Self::Stereo => "MCA: Stereo",
+            Self::DualMono => "MCA: Dual Mono",
+            Self::LtRt => "MCA: Lt-Rt",
             Self::Surround51 => "MCA: 5.1",
             Self::Surround71 => "MCA: 7.1",
             Self::Clear => "MCA: None",
@@ -129,7 +136,9 @@ impl AudioTrackMcaOverride {
         match self {
             Self::Auto => Self::Mono,
             Self::Mono => Self::Stereo,
-            Self::Stereo => Self::Surround51,
+            Self::Stereo => Self::DualMono,
+            Self::DualMono => Self::LtRt,
+            Self::LtRt => Self::Surround51,
             Self::Surround51 => Self::Surround71,
             Self::Surround71 => Self::Clear,
             Self::Clear => Self::Auto,
@@ -190,6 +199,8 @@ pub struct AudioTrackRoute {
     pub encoding: AudioTrackEncoding,
     #[serde(default)]
     pub mca_override: AudioTrackMcaOverride,
+    #[serde(default)]
+    pub mca_audio_element: Option<McaStandardAudioElement>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +227,7 @@ impl AudioRoutingConfig {
                     custom_title: None,
                     encoding: AudioTrackEncoding::Preset,
                     mca_override: AudioTrackMcaOverride::Auto,
+                    mca_audio_element: None,
                 })
                 .collect(),
             channel_operation: None,
@@ -240,6 +252,7 @@ impl AudioRoutingConfig {
                 || track.custom_title.is_some()
                 || track.encoding != AudioTrackEncoding::Preset
                 || track.mca_override != AudioTrackMcaOverride::Auto
+                || track.mca_audio_element.is_some()
             {
                 return true;
             }

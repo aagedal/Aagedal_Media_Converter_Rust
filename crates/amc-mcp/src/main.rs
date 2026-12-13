@@ -230,7 +230,8 @@ pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinar
                 "serverInfo": {
                     "name": "aagedal-media-converter-mcp",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": "Use `get_app_status` to check approved folders and available binaries, `list_media` to browse media files, `probe_media`/`inspect_media` to inspect streams, `plan_conversion` to preview output paths and FFmpeg commands, and `submit_conversion` + `wait_for_job` for non-blocking encodes."
             }))
         }
         "ping" => Ok(json!({})),
@@ -914,12 +915,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "wait_for_job",
-            "description": "Waits up to timeout_secs (default 30, max 300) for an asynchronous conversion job to reach a terminal state (done, failed, cancelled).",
+            "description": "Waits up to timeout_secs (default 30, max 300) for an asynchronous conversion job to reach a terminal state (done, failed, cancelled) or transition away from `known_state`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "UUID returned by submit_conversion" },
-                    "timeout_secs": { "type": "number", "description": "Maximum seconds to wait before returning current progress (default 30, range 0.1..=300)." }
+                    "timeout_secs": { "type": "number", "description": "Maximum seconds to wait before returning current progress (default 30, range 0.1..=300)." },
+                    "known_state": { "type": "string", "description": "Optional current state string (e.g. 'queued', 'running'); returns early as soon as the job transitions away from this state." }
                 },
                 "required": ["job_id"]
             }
@@ -1050,15 +1052,28 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_media",
-            "description": "List supported media files inside an approved source folder (or across all approved folders if `folder` is omitted) with pagination.",
+            "description": "List supported media files inside an approved source folder (or across all approved folders if `folder` is omitted) with optional filename/extension filtering and pagination.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string", "description": "Optional directory to scan (defaults to approved source folders or output_dir)." },
                     "recursive": { "type": "boolean", "description": "Scan subdirectories recursively (default false)." },
+                    "name_contains": { "type": "string", "description": "Optional case-insensitive substring filter on file names." },
+                    "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional list of file extensions to include (e.g. ['mov', 'mxf'])." },
                     "limit": { "type": "integer", "description": "Maximum number of files to return (default 50, max 200)." },
                     "offset": { "type": "integer", "description": "Number of sorted entries to skip for pagination (default 0)." }
                 }
+            }
+        },
+        {
+            "name": "inspect_media",
+            "description": "Alias for `probe_media` matching SwiftUI MCP naming: probes video/audio/subtitle streams, container metadata, duration, timecode, and C2PA status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to media file." }
+                },
+                "required": ["path"]
             }
         }
     ])
@@ -1127,6 +1142,13 @@ fn enforce_mcp_approved_folders(
         "subtitle_path",
         "replacement_audio_path",
         "folder",
+        // Write targets are also enforced against approved roots + output/download dirs
+        "output_dir",
+        "output_path",
+        "output_srt",
+        "output_file",
+        "destination_path",
+        "package_dir",
     ];
 
     let mut candidate_paths: Vec<String> = Vec::new();
@@ -1387,6 +1409,7 @@ fn build_mcp_mca_labels(
                     channels: a.channels.unwrap_or(2) as usize,
                     channel_layout: a.channel_layout.clone(),
                     explicit_soundfield: None,
+                    audio_element: None,
                 })
                 .collect()
         })
@@ -1575,7 +1598,7 @@ fn dispatch_tool(
             let remotes = list_rclone_remotes(rclone).map_err(|e| e.to_string())?;
             Ok(json!({ "remotes": remotes }))
         }
-        "probe_media" => {
+        "probe_media" | "inspect_media" => {
             let path = args
                 .get("path")
                 .and_then(Value::as_str)
@@ -4010,6 +4033,11 @@ fn dispatch_tool(
                 .and_then(Value::as_f64)
                 .unwrap_or(30.0)
                 .clamp(0.1, 300.0);
+            let known_state = args
+                .get("known_state")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
             let deadline =
                 std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout_secs);
             loop {
@@ -4026,10 +4054,19 @@ fn dispatch_tool(
                     snapshot.0,
                     McpJobState::Done | McpJobState::Failed | McpJobState::Cancelled
                 );
-                if is_terminal || std::time::Instant::now() >= deadline {
+                let state_changed = known_state.as_deref().is_some_and(|ks| {
+                    let cur = snapshot
+                        .1
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    !cur.is_empty() && cur != ks
+                });
+                if is_terminal || state_changed || std::time::Instant::now() >= deadline {
                     let mut payload = snapshot.1;
                     if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("timed_out".into(), json!(!is_terminal));
+                        obj.insert("timed_out".into(), json!(!is_terminal && !state_changed));
                     }
                     return Ok(payload);
                 }
@@ -4386,6 +4423,22 @@ fn dispatch_tool(
         }
         "list_media" => {
             let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let name_contains = args
+                .get("name_contains")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let ext_filter: Vec<String> = args
+                .get("extensions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -4414,6 +4467,26 @@ fn dispatch_tool(
                             stack.push(path);
                         }
                     } else if amc_media::is_supported_media_file(&path) {
+                        if let Some(ref needle) = name_contains {
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if !fname.contains(needle) {
+                                continue;
+                            }
+                        }
+                        if !ext_filter.is_empty() {
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if !ext_filter.iter().any(|allowed| allowed == &ext) {
+                                continue;
+                            }
+                        }
                         files.push(path);
                     }
                 }
@@ -4472,6 +4545,7 @@ mod tests {
         .unwrap();
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "aagedal-media-converter-mcp");
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
+        assert!(init_resp["result"]["instructions"].as_str().is_some_and(|s| !s.is_empty()));
 
         // 2. tools/list
         let list_resp = handle_request(
@@ -4481,7 +4555,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 52);
+        assert_eq!(tools.len(), 53);
         // Every array property in every MCP tool schema must declare `items` for strict JSON Schema validators
         for tool in tools {
             if let Some(props) = tool["inputSchema"]["properties"].as_object() {
@@ -5030,6 +5104,50 @@ mod tests {
         assert_eq!(
             listed["result"]["structuredContent"]["items"][0]["name"],
             "ok.mp4"
+        );
+
+        // 3. list_media supports name_contains + extensions filtering
+        let filtered_miss = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_media",
+                    "arguments": { "name_contains": "ok", "extensions": ["mov"] }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(filtered_miss["result"]["structuredContent"]["total"], 0);
+
+        // 4. Write targets (output_dir) outside approved folders are also denied
+        let write_blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_conversion",
+                    "arguments": {
+                        "input": allowed_file.to_string_lossy(),
+                        "output_dir": forbidden_dir.path().to_string_lossy(),
+                        "preset": "h264"
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(write_blocked["result"]["isError"], true);
+        assert!(
+            write_blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Access denied")
         );
     }
 }

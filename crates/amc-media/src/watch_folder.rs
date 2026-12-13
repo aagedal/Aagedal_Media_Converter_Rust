@@ -68,8 +68,10 @@ pub struct WatchPollOptions {
     pub retention_days: u32,
     /// Minimum seconds a file's size/mtime must remain unchanged before importing.
     pub settling_secs: u64,
-    /// Skip files whose modification time is older than this many days (`0` = disabled).
+    /// Skip files whose modification time is older than this many days (`0` = disabled, legacy).
     pub ignore_older_days: u32,
+    /// Skip files whose modification time is older than this many seconds (`0` = fall back to `ignore_older_days`).
+    pub ignore_older_secs: u64,
 }
 
 impl Default for WatchPollOptions {
@@ -79,6 +81,7 @@ impl Default for WatchPollOptions {
             retention_days: 7,
             settling_secs: 0,
             ignore_older_days: 0,
+            ignore_older_secs: 0,
         }
     }
 }
@@ -320,8 +323,13 @@ impl WatchFolderScanner {
         );
 
         let now = now_unix_secs();
-        let ignore_cutoff = (options.ignore_older_days > 0)
-            .then(|| now.saturating_sub(u64::from(options.ignore_older_days).saturating_mul(86_400)));
+        let effective_ignore_secs = if options.ignore_older_secs > 0 {
+            options.ignore_older_secs
+        } else {
+            u64::from(options.ignore_older_days).saturating_mul(86_400)
+        };
+        let ignore_cutoff = (effective_ignore_secs > 0)
+            .then(|| now.saturating_sub(effective_ignore_secs));
         let mut present_keys = HashSet::new();
         let mut seen_this_poll = HashSet::new();
         let mut ready = Vec::new();
@@ -500,20 +508,38 @@ pub struct OutputCleanupReport {
     pub reclaimed_bytes: u64,
     pub skipped_protected: usize,
     pub skipped_unowned: usize,
+    pub removed_paths: Vec<PathBuf>,
+    pub errors: Vec<String>,
 }
 
-/// Removes media files in `output_dir` older than `max_age_days` that were created by AMC
-/// (verified via `CompletedOutputLedger`), strictly skipping any file currently referenced
-/// in `protected_paths` (queued inputs or outputs) or externally modified/unowned files.
+/// Moves media files in `output_dir` older than `max_age_days` that were created by AMC
+/// (verified via `CompletedOutputLedger`) to the OS Trash, strictly skipping any file currently
+/// referenced in `protected_paths` (queued inputs or outputs) or externally modified/unowned files,
+/// and unregisters deleted outputs from the ownership ledger.
 pub fn cleanup_old_outputs(
     output_dir: &Path,
     max_age_days: u32,
     protected_paths: &HashSet<PathBuf>,
 ) -> OutputCleanupReport {
-    let ledger = crate::system::CompletedOutputLedger::load_from(
-        &crate::system::CompletedOutputLedger::default_path(),
+    let ledger_path = crate::system::CompletedOutputLedger::default_path();
+    let mut ledger = crate::system::CompletedOutputLedger::load_from(&ledger_path);
+    let report = cleanup_old_outputs_with_ledger(
+        output_dir,
+        max_age_days,
+        protected_paths,
+        Some(&ledger),
+        false,
     );
-    cleanup_old_outputs_with_ledger(output_dir, max_age_days, protected_paths, Some(&ledger), false)
+    if !report.removed_paths.is_empty() {
+        for removed in &report.removed_paths {
+            let key = normalize_key(removed).to_string_lossy().into_owned();
+            ledger.entries.remove(&key);
+            let raw_key = removed.to_string_lossy().into_owned();
+            ledger.entries.remove(&raw_key);
+        }
+        let _ = ledger.save_to(&ledger_path);
+    }
+    report
 }
 
 /// Configurable ownership-verified output folder cleanup supporting an explicit
@@ -559,8 +585,14 @@ fn cleanup_old_outputs_recursive(
     if depth > 8 {
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("Cannot read {}: {err}", dir.display()));
+            return;
+        }
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -608,9 +640,24 @@ fn cleanup_old_outputs_recursive(
                 continue;
             }
             let size = meta.len();
-            if dry_run || fs::remove_file(&path).is_ok() {
+            if dry_run {
                 report.removed_files += 1;
                 report.reclaimed_bytes += size;
+                report.removed_paths.push(path);
+            } else {
+                match crate::system::move_to_trash(&path) {
+                    Ok(()) => {
+                        report.removed_files += 1;
+                        report.reclaimed_bytes += size;
+                        report.removed_paths.push(path);
+                    }
+                    Err(err) => {
+                        report.errors.push(format!(
+                            "Failed to trash {}: {err}",
+                            path.display()
+                        ));
+                    }
+                }
             }
         }
     }
