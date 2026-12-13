@@ -292,8 +292,22 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
     displays
 }
 
-/// Discovers PulseAudio/PipeWire audio sources (monitors + microphones).
+/// Discovers PulseAudio/PipeWire audio sources on Linux or AVFoundation audio devices on macOS.
 pub fn discover_audio_devices(caps: &CaptureCapabilities) -> Vec<CaptureAudioDevice> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(ffmpeg) = &caps.ffmpeg
+            && let Ok(out) = Command::new(ffmpeg)
+                .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+                .output()
+        {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let devices = parse_avfoundation_audio_devices(&text);
+            if !devices.is_empty() {
+                return devices;
+            }
+        }
+    }
     if let Some(pactl) = &caps.pactl
         && let Ok(out) = Command::new(pactl)
             .args(["list", "short", "sources"])
@@ -303,6 +317,46 @@ pub fn discover_audio_devices(caps: &CaptureCapabilities) -> Vec<CaptureAudioDev
         return parse_pactl_sources(&String::from_utf8_lossy(&out.stdout));
     }
     Vec::new()
+}
+
+pub fn parse_avfoundation_audio_devices(stderr: &str) -> Vec<CaptureAudioDevice> {
+    let mut in_audio = false;
+    let mut out = Vec::new();
+    for line in stderr.lines() {
+        if line.contains("AVFoundation audio devices:") {
+            in_audio = true;
+            continue;
+        }
+        if line.contains("AVFoundation video devices:") {
+            in_audio = false;
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        if let Some(open) = line.rfind('[')
+            && let Some(close) = line[open + 1..].find(']')
+        {
+            let id = line[open + 1..open + 1 + close].trim();
+            if id.chars().all(|c| c.is_ascii_digit()) && !id.is_empty() {
+                let label = line[open + 1 + close + 1..].trim();
+                if !label.is_empty() {
+                    let lower = label.to_ascii_lowercase();
+                    let is_monitor = lower.contains("blackhole")
+                        || lower.contains("loopback")
+                        || lower.contains("soundflower")
+                        || lower.contains("system")
+                        || lower.contains("monitor");
+                    out.push(CaptureAudioDevice {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        is_monitor,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Launches the interactive Wayland crosshair region picker (`slurp`).
@@ -325,6 +379,31 @@ pub fn capture_preview_png(
     display: &CaptureDisplay,
     region: Option<CaptureRegion>,
 ) -> Result<Vec<u8>, CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = tempfile::Builder::new()
+            .prefix("amc_cap_prev_")
+            .suffix(".png")
+            .tempfile()?;
+        let mut cmd = Command::new("screencapture");
+        cmd.args(["-x", "-t", "png"]);
+        if let Some(r) = region.filter(|r| r.is_valid()) {
+            let n = r.normalized();
+            cmd.args(["-R", &format!("{},{},{},{}", n.x, n.y, n.width, n.height)]);
+        } else if let Ok(idx) = display.id.trim().parse::<u32>() {
+            // macOS `screencapture -D` uses 1-based display indices.
+            cmd.args(["-D", &(idx + 1).to_string()]);
+        }
+        cmd.arg(tmp.path());
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+            && let Ok(bytes) = std::fs::read(tmp.path())
+            && !bytes.is_empty()
+        {
+            return Ok(bytes);
+        }
+    }
+
     if let Some(grim) = &caps.grim {
         let mut cmd = Command::new(grim);
         if let Some(r) = region.filter(|r| r.is_valid()) {
@@ -395,6 +474,25 @@ pub fn take_screenshot_to_file(
 ) -> Result<PathBuf, CaptureError> {
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("screencapture");
+        cmd.args(["-x", "-t", "png"]);
+        if let Some(r) = region.filter(|r| r.is_valid()) {
+            let n = r.normalized();
+            cmd.args(["-R", &format!("{},{},{},{}", n.x, n.y, n.width, n.height)]);
+        } else if let Ok(idx) = display.id.trim().parse::<u32>() {
+            cmd.args(["-D", &(idx + 1).to_string()]);
+        }
+        cmd.arg(output_path);
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+            && output_path.is_file()
+        {
+            return Ok(output_path.to_path_buf());
+        }
     }
 
     if let Some(grim) = &caps.grim {

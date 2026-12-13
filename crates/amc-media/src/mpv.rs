@@ -425,8 +425,14 @@ impl MpvPlayer {
         let _ = self.set_property_str("vf", "");
         let _ = self.set_property_str("af", "");
         let _ = self.set_property_str("audio-delay", "0");
+        let _ = self.set_property_str("volume-gain", "0");
         let _ = self.set_property_str("video-rotate", "0");
         let _ = self.set_property_str("deinterlace", "no");
+        let _ = self.set_property_str("tone-mapping", "auto");
+        let _ = self.set_property_str("brightness", "0");
+        let _ = self.set_property_str("contrast", "0");
+        let _ = self.set_property_str("saturation", "0");
+        let _ = self.set_property_str("gamma", "0");
         match start_secs.filter(|t| t.is_finite() && *t > 0.0005) {
             Some(t) => {
                 let _ = self.set_property_str("start", &format!("{t:.3}"));
@@ -597,8 +603,9 @@ impl MpvPlayer {
         }
     }
 
-    /// Pushes live `MediaAdjustments` (rotation, flips, deinterlace, speed, audio offset, audio gain)
-    /// into libmpv so users can preview edits in real time.
+    /// Pushes live `MediaAdjustments` (rotation, flips, deinterlace, speed, HDR tonemap, 3D LUT,
+    /// color EQ, audio offset, audio gain) into libmpv so users can preview edits in real time.
+    /// Uses libmpv's `volume-gain` exclusively (never stacking `af=volume` on top of `volume-gain`).
     pub fn apply_media_adjustments(&self, adj: &amc_core::MediaAdjustments) {
         let rot = adj.rotation.degrees().to_string();
         let _ = self.set_property_str("video-rotate", &rot);
@@ -607,23 +614,42 @@ impl MpvPlayer {
             let _ = self.set_speed(adj.speed);
         }
 
-        let mut vf_parts: Vec<&str> = Vec::new();
+        let mut vf_parts: Vec<String> = Vec::new();
         if adj.flip_horizontal {
-            vf_parts.push("hflip");
+            vf_parts.push("hflip".to_string());
         }
         if adj.flip_vertical {
-            vf_parts.push("vflip");
+            vf_parts.push("vflip".to_string());
+        }
+        if let Some(lut) = adj
+            .lut_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_file())
+        {
+            let escaped = amc_core::adjustments::escape_ffmpeg_filter_path(&lut.to_string_lossy());
+            vf_parts.push(format!("lavfi=[lut3d=file='{escaped}']"));
         }
         let _ = self.set_property_str("vf", &vf_parts.join(","));
+
+        // Live HDR-to-SDR tonemapping and Color EQ preview in libmpv
+        let _ = self.set_property_str("tone-mapping", adj.hdr_tonemap.mpv_value());
+        let mpv_brightness = (adj.brightness.clamp(-1.0, 1.0) * 100.0).round() as i32;
+        let mpv_contrast = ((adj.contrast.clamp(0.0, 2.0) - 1.0) * 100.0).round() as i32;
+        let mpv_saturation =
+            ((adj.saturation.clamp(0.0, 3.0) - 1.0) * 100.0).clamp(-100.0, 100.0).round() as i32;
+        let mpv_gamma =
+            ((adj.gamma.clamp(0.1, 4.0) - 1.0) * 50.0).clamp(-100.0, 100.0).round() as i32;
+        let _ = self.set_property_str("brightness", &mpv_brightness.to_string());
+        let _ = self.set_property_str("contrast", &mpv_contrast.to_string());
+        let _ = self.set_property_str("saturation", &mpv_saturation.to_string());
+        let _ = self.set_property_str("gamma", &mpv_gamma.to_string());
 
         let delay_secs = (adj.audio_offset_ms as f64) / 1000.0;
         let _ = self.set_property_str("audio-delay", &format!("{delay_secs:.3}"));
 
-        if adj.audio_gain_db.abs() > 0.05 {
-            let _ = self.set_property_str("af", &format!("volume={}dB", adj.audio_gain_db));
-        } else {
-            let _ = self.set_property_str("af", "");
-        }
+        // Always clear `af` and drive export gain via `volume-gain` so it never double-stacks.
+        let _ = self.set_property_str("af", "");
+        let _ = self.set_volume_gain(adj.audio_gain_db);
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), MpvError> {

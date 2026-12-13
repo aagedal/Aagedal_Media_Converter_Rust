@@ -287,96 +287,172 @@ where
     }
 
     let total = frames.len();
-    // Auto-override OCR language from embedded subtitle stream metadata when installed in Tesseract
-    // (mirrors Swift `TesseractSettingsView` stream-language auto-detection).
-    let auto_lang = detected_stream_lang
-        .as_deref()
-        .and_then(map_stream_language_to_tesseract)
-        .filter(|code| {
-            let installed = list_tesseract_languages(tesseract_path);
-            installed.is_empty() || installed.iter().any(|l| l == code)
-        });
+    // Respect an explicit user language selection (e.g. `eng+nor` or manual override on a mistagged
+    // track). Auto-detect from embedded subtitle stream metadata only when language is empty or "auto".
+    let requested_lang = config.language.trim();
+    let auto_lang = if requested_lang.is_empty() || requested_lang.eq_ignore_ascii_case("auto") {
+        detected_stream_lang
+            .as_deref()
+            .and_then(map_stream_language_to_tesseract)
+            .filter(|code| {
+                let installed = list_tesseract_languages(tesseract_path);
+                installed.is_empty() || installed.iter().any(|l| l == code)
+            })
+    } else {
+        None
+    };
     let lang = if let Some(detected) = auto_lang {
         detected
-    } else if config.language.trim().is_empty() {
+    } else if requested_lang.is_empty() || requested_lang.eq_ignore_ascii_case("auto") {
         "eng"
     } else {
-        config.language.trim()
+        requested_lang
     };
 
     let tmp_dir = tempfile::tempdir()?;
-    let png_path = tmp_dir.path().join("cue.png");
-    let mut segments = Vec::with_capacity(total);
     let tessdata_prefix = resolve_tessdata_prefix_for_lang(tesseract_path, lang);
+
+    // Parallelize Tesseract OCR across a bounded worker pool (up to 4 workers) for 3-4x speedup
+    // on feature-length PGS/VOBSUB streams while preserving exact cue ordering and cancellation.
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4)
+        .min(total);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    let consecutive_failures = std::sync::atomic::AtomicUsize::new(0);
+    let fatal_error: std::sync::Mutex<Option<SubtitleOcrError>> = std::sync::Mutex::new(None);
+    let results: std::sync::Mutex<Vec<Option<String>>> =
+        std::sync::Mutex::new(vec![None; total]);
+    let (prog_tx, prog_rx) = std::sync::mpsc::channel::<SubtitleOcrProgress>();
     const MAX_CONSECUTIVE_FAILURES: usize = 5;
-    let mut consecutive_failures = 0usize;
-    let mut last_error: Option<String> = None;
 
-    for (idx, frame) in frames.iter().enumerate() {
-        if cancel_flag.load(Ordering::Relaxed) {
-            return Err(SubtitleOcrError::Cancelled);
+    std::thread::scope(|scope| {
+        for worker_id in 0..worker_count {
+            let frames_ref = &frames;
+            let cancel_ref = &cancel_flag;
+            let next_ref = &next_idx;
+            let completed_ref = &completed;
+            let consec_ref = &consecutive_failures;
+            let fatal_ref = &fatal_error;
+            let results_ref = &results;
+            let tx_worker = prog_tx.clone();
+            let tessdata_ref = &tessdata_prefix;
+            let png_path = tmp_dir.path().join(format!("cue_w{worker_id}.png"));
+
+            scope.spawn(move || {
+                loop {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        let mut guard = fatal_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(SubtitleOcrError::Cancelled);
+                        }
+                        break;
+                    }
+                    if fatal_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let frame = &frames_ref[idx];
+                    let png_bytes = match encode_frame_for_ocr_png(frame) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let mut guard = fatal_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    };
+                    if let Err(e) = fs::write(&png_path, &png_bytes) {
+                        let mut guard = fatal_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(SubtitleOcrError::Io(e));
+                        }
+                        break;
+                    }
+
+                    let mut cmd = Command::new(tesseract_path);
+                    if let Some(prefix) = tessdata_ref {
+                        cmd.env("TESSDATA_PREFIX", prefix);
+                    }
+                    cmd.arg(&png_path)
+                        .arg("stdout")
+                        .args(["-l", lang, "--psm", "6"]);
+                    let out = match run_cancellable_command_with_timeout(
+                        cmd,
+                        cancel_ref,
+                        Some(std::time::Duration::from_secs(10)),
+                    ) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            let mut guard = fatal_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    };
+
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let detail = if err.is_empty() {
+                            format!("tesseract exited with status {}", out.status)
+                        } else {
+                            err
+                        };
+                        let fails = consec_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        if fails >= MAX_CONSECUTIVE_FAILURES || total == 1 {
+                            let mut guard = fatal_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(SubtitleOcrError::TesseractFailed(detail));
+                            }
+                            break;
+                        }
+                    } else {
+                        consec_ref.store(0, Ordering::Relaxed);
+                        let text = cleanup_ocr_text(&String::from_utf8_lossy(&out.stdout));
+                        if !text.is_empty() {
+                            results_ref.lock().unwrap()[idx] = Some(text);
+                        }
+                    }
+
+                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = tx_worker.send(SubtitleOcrProgress {
+                        fraction: 0.05 + 0.90 * (done as f64 / total as f64),
+                        stage: format!("OCR cue {done}/{total}…"),
+                        completed_frames: done,
+                        total_frames: total,
+                    });
+                }
+            });
         }
-
-        let png_bytes = encode_frame_for_ocr_png(frame)?;
-        fs::write(&png_path, &png_bytes)?;
-
-        let mut cmd = Command::new(tesseract_path);
-        if let Some(ref prefix) = tessdata_prefix {
-            cmd.env("TESSDATA_PREFIX", prefix);
+        drop(prog_tx);
+        for prog in prog_rx {
+            on_progress(prog);
         }
-        cmd.arg(&png_path)
-            .arg("stdout")
-            .args(["-l", lang, "--psm", "6"]);
-        // Enforce a 10s per-frame timeout so a wedged Tesseract invocation cannot hang the batch queue
-        // (Swift `TesseractOCREngine.swift`).
-        let out = run_cancellable_command_with_timeout(
-            cmd,
-            &cancel_flag,
-            Some(std::time::Duration::from_secs(10)),
-        )?;
+    });
 
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let detail = if err.is_empty() {
-                format!("tesseract exited with status {}", out.status)
-            } else {
-                err
-            };
-            consecutive_failures += 1;
-            last_error = Some(detail.clone());
-            // Tolerate isolated bad subtitle frames (Swift TesseractService `maxConsecutiveFailures = 5`),
-            // aborting if the engine is consistently failing.
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES || total == 1 {
-                return Err(SubtitleOcrError::TesseractFailed(detail));
-            }
-        } else {
-            consecutive_failures = 0;
-            let text = cleanup_ocr_text(&String::from_utf8_lossy(&out.stdout));
-            if !text.is_empty() {
-                let next_index = segments.len() + 1;
-                segments.push(TranscriptSegment {
-                    index: next_index,
-                    start_secs: frame.start_secs,
-                    end_secs: frame.end_secs,
-                    text,
-                    words: Vec::new(),
-                });
-            }
-        }
-
-        let done = idx + 1;
-        on_progress(SubtitleOcrProgress {
-            fraction: 0.05 + 0.90 * (done as f64 / total as f64),
-            stage: format!("OCR cue {done}/{total}…"),
-            completed_frames: done,
-            total_frames: total,
-        });
+    if let Some(err) = fatal_error.into_inner().unwrap() {
+        return Err(err);
     }
-
-    if segments.is_empty()
-        && let Some(err) = last_error
-    {
-        return Err(SubtitleOcrError::TesseractFailed(err));
+    let ordered_texts = results.into_inner().unwrap();
+    let mut segments = Vec::with_capacity(total);
+    for (idx, text_opt) in ordered_texts.into_iter().enumerate() {
+        if let Some(text) = text_opt {
+            let next_index = segments.len() + 1;
+            segments.push(TranscriptSegment {
+                index: next_index,
+                start_secs: frames[idx].start_secs,
+                end_secs: frames[idx].end_secs,
+                text,
+                words: Vec::new(),
+            });
+        }
     }
 
     let (resolved_out_dir, explicit_file_target) = resolve_ocr_output_target(output_srt_path, input);
@@ -577,30 +653,43 @@ pub fn tesseract_version_string(tesseract_path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Lists installed Tesseract language packs (`tesseract --list-langs`).
+/// Lists installed Tesseract language packs (`tesseract --list-langs` + user `tessdata` dir).
 pub fn list_tesseract_languages(tesseract_path: &Path) -> Vec<String> {
-    let Ok(out) = Command::new(tesseract_path)
+    let mut langs = std::collections::BTreeSet::new();
+    if let Ok(out) = Command::new(tesseract_path)
         .arg("--list-langs")
         .stdin(Stdio::null())
         .output()
-    else {
-        return Vec::new();
-    };
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    text.lines()
-        .map(str::trim)
-        .filter(|line| {
-            !line.is_empty()
+    {
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for line in text.lines().map(str::trim) {
+            if !line.is_empty()
                 && !line.starts_with("List of available")
                 && !line.contains(' ')
-                && *line != "osd"
-        })
-        .map(str::to_string)
-        .collect()
+                && line != "osd"
+            {
+                langs.insert(line.to_string());
+            }
+        }
+    }
+    if let Some(user_dir) = user_tesseract_tessdata_dir()
+        && let Ok(entries) = fs::read_dir(user_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("traineddata")
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && stem != "osd"
+            {
+                langs.insert(stem.to_string());
+            }
+        }
+    }
+    langs.into_iter().collect()
 }
 
 #[cfg(test)]

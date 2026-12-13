@@ -247,8 +247,9 @@ impl WatchFolderScanner {
 
     /// Explicitly marks a file (e.g. manually enqueued or written as an encode output) so Watch Mode skips it.
     pub fn mark_processed(&mut self, path: PathBuf) {
-        self.pending.remove(&path);
         let key = normalize_key(&path);
+        self.pending.remove(&path);
+        self.pending.remove(&key);
         let fp = file_fingerprint(&path).unwrap_or(FileFingerprint {
             size: 0,
             modified_secs: None,
@@ -425,21 +426,37 @@ impl WatchFolderScanner {
         ready
     }
 
-    /// Safely removes watch-folder source files that were already imported into the ledger and
-    /// are older than `max_age_days`, strictly skipping any path present in `protected_paths`.
+    /// Safely moves watch-folder source files that were already imported into the ledger and
+    /// are older than `max_age_days` to the OS Trash, skipping any path in `protected_paths`.
     pub fn cleanup_old_watch_sources(
         &mut self,
         dir: &Path,
         max_age_days: u32,
         protected_paths: &HashSet<PathBuf>,
     ) -> usize {
-        if max_age_days == 0 || !dir.is_dir() {
+        self.cleanup_old_watch_sources_secs(
+            dir,
+            u64::from(max_age_days).saturating_mul(86_400),
+            protected_paths,
+        )
+    }
+
+    /// Safely moves watch-folder source files that were already imported into the ledger and
+    /// are older than `max_age_secs` (supporting Minutes/Hours/Days policies) to OS Trash,
+    /// strictly skipping any path present in `protected_paths`.
+    pub fn cleanup_old_watch_sources_secs(
+        &mut self,
+        dir: &Path,
+        max_age_secs: u64,
+        protected_paths: &HashSet<PathBuf>,
+    ) -> usize {
+        if max_age_secs == 0 || !dir.is_dir() {
             return 0;
         }
         let dir_prefix = normalize_key(dir);
         let protected_canon: HashSet<PathBuf> =
             protected_paths.iter().map(|p| normalize_key(p)).collect();
-        let cutoff = now_unix_secs().saturating_sub(u64::from(max_age_days).saturating_mul(86_400));
+        let cutoff = now_unix_secs().saturating_sub(max_age_secs);
         let mut to_delete = Vec::new();
         for (key, entry) in &self.ledger {
             if !key.starts_with(&dir_prefix) || protected_canon.contains(key) {
@@ -454,7 +471,7 @@ impl WatchFolderScanner {
         }
         let mut removed = 0usize;
         for key in to_delete {
-            if fs::remove_file(&key).is_ok() {
+            if crate::system::move_to_trash(&key).is_ok() {
                 self.ledger.remove(&key);
                 removed += 1;
             }

@@ -742,11 +742,25 @@ pub fn cleanup_failed_ytdlp_leftovers(
             continue;
         }
         let candidate = folder.join(name);
-        if fs::symlink_metadata(&candidate)
-            .map(|m| m.is_file() && !m.file_type().is_symlink())
-            .unwrap_or(false)
-            && fs::remove_file(&candidate).is_ok()
-        {
+        let is_safe_to_remove = if stems.is_empty() {
+            // When yt-dlp did not report output stems, avoid deleting `.part` files actively
+            // being written by a concurrent download (modified within the last 3 seconds).
+            fs::symlink_metadata(&candidate)
+                .map(|m| {
+                    let recent = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age < std::time::Duration::from_secs(3));
+                    m.is_file() && !m.file_type().is_symlink() && !recent
+                })
+                .unwrap_or(false)
+        } else {
+            fs::symlink_metadata(&candidate)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        };
+        if is_safe_to_remove && fs::remove_file(&candidate).is_ok() {
             removed.push(candidate);
         }
     }

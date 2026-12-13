@@ -511,51 +511,68 @@ pub fn probe_mcp_server(mcp_binary: &Path) -> McpSelfTestReport {
     }
     drop(stdin);
 
-    let mut reader = BufReader::new(stdout);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut lines = Vec::new();
+        for _ in 0..8 {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => lines.push(line),
+            }
+        }
+        let _ = tx.send(lines);
+    });
+
     let mut protocol_version = None;
     let mut server_version = None;
     let mut tool_count = 0usize;
     let mut saw_init = false;
     let mut saw_tools = false;
 
-    for _ in 0..8 {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    let id = val.get("id").and_then(|v| v.as_i64());
-                    if id == Some(1)
-                        && let Some(res) = val.get("result")
-                    {
-                        saw_init = true;
-                        protocol_version = res
-                            .get("protocolVersion")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        server_version = res
-                            .get("serverInfo")
-                            .and_then(|s| s.get("version"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                    } else if id == Some(2)
-                        && let Some(tools) = val
-                            .get("result")
-                            .and_then(|r| r.get("tools"))
-                            .and_then(|t| t.as_array())
-                    {
-                        saw_tools = true;
-                        tool_count = tools.len();
-                    }
-                }
+    let lines = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(lines) => lines,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return fail("MCP server self-test timed out after 5 seconds.".into());
+        }
+    };
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let id = val.get("id").and_then(|v| v.as_i64());
+            if id == Some(1)
+                && let Some(res) = val.get("result")
+            {
+                saw_init = true;
+                protocol_version = res
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                server_version = res
+                    .get("serverInfo")
+                    .and_then(|s| s.get("version"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            } else if id == Some(2)
+                && let Some(tools) = val
+                    .get("result")
+                    .and_then(|r| r.get("tools"))
+                    .and_then(|t| t.as_array())
+            {
+                saw_tools = true;
+                tool_count = tools.len();
             }
         }
     }
 
+    let _ = child.kill();
     let _ = child.wait();
     let latency_ms = started.elapsed().as_millis() as u64;
 
@@ -686,8 +703,11 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let data_line = text.lines().nth(1)?;
-        // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted-on
-        let avail_kb = data_line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+        // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted-on.
+        // Locate the `%` capacity column so filesystem names with spaces don't shift indices.
+        let tokens: Vec<&str> = data_line.split_whitespace().collect();
+        let cap_idx = tokens.iter().position(|t| t.ends_with('%'))?;
+        let avail_kb = tokens.get(cap_idx.checked_sub(1)?)?.parse::<u64>().ok()?;
         Some(avail_kb.saturating_mul(1024))
     }
     #[cfg(not(unix))]

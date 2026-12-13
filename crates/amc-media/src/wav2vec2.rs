@@ -604,6 +604,7 @@ pub fn find_local_wav2vec2_model(explicit_dir: Option<&Path>) -> Option<PathBuf>
         for candidate in [
             dir.join("models").join("wav2vec2"),
             dir.join("..").join("models").join("wav2vec2"),
+            dir.join("..").join("Resources").join("models").join("wav2vec2"),
         ] {
             if is_valid_wav2vec2_model_dir(&candidate) {
                 return Some(candidate);
@@ -612,6 +613,8 @@ pub fn find_local_wav2vec2_model(explicit_dir: Option<&Path>) -> Option<PathBuf>
     }
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
         for candidate in [
+            home.join("Library/Application Support/AagedalMediaConverter/wav2vec2"),
+            home.join("Library/Application Support/Aagedal Media Converter/wav2vec2"),
             home.join(".local/share/aagedal-media-converter/wav2vec2"),
             home.join(".local/share/wav2vec2"),
             home.join(".cache/wav2vec2"),

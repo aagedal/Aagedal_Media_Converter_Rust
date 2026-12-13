@@ -68,7 +68,11 @@ pub fn build_profile_rclone_env(
                 env.push((format!("{PREFIX}PASS"), obscured));
             }
             if profile.use_ftps {
-                env.push((format!("{PREFIX}TLS"), "true".into()));
+                if profile.effective_port() == 990 {
+                    env.push((format!("{PREFIX}TLS"), "true".into()));
+                } else {
+                    env.push((format!("{PREFIX}EXPLICIT_TLS"), "true".into()));
+                }
             }
         }
         UploadBackendType::Sftp => {
@@ -446,8 +450,10 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(UploadError::Cancelled);
             }
-            let _ = run_rclone_upload(rclone_path, &sidecar, config, cancel.clone(), &mut on_progress)?;
-            sidecars_uploaded += 1;
+            // Don't reset primary progress or fail the already-uploaded primary on optional sidecar errors.
+            if run_rclone_upload(rclone_path, &sidecar, config, cancel.clone(), |_| {}).is_ok() {
+                sidecars_uploaded += 1;
+            }
         }
     }
     Ok((primary, sidecars_uploaded))
@@ -477,13 +483,25 @@ pub fn import_filezilla_server_to_rclone(
                 let _ = stdin.write_all(raw_pass.as_bytes());
             }
             let obs_out = obs_child.wait_with_output()?;
-            if obs_out.status.success() {
-                let obscured = String::from_utf8_lossy(&obs_out.stdout).trim().to_string();
-                if !obscured.is_empty() {
-                    args[pos] = format!("pass={obscured}");
-                    args.push("--obscure=false".to_string());
-                }
+            if !obs_out.status.success() {
+                return Err(UploadError::RcloneFailed {
+                    code: obs_out.status.code(),
+                    stderr: format!(
+                        "Failed to obscure password safely (refusing plaintext argv fallback): {}",
+                        String::from_utf8_lossy(&obs_out.stderr).trim()
+                    ),
+                });
             }
+            let obscured = String::from_utf8_lossy(&obs_out.stdout).trim().to_string();
+            if obscured.is_empty() {
+                return Err(UploadError::RcloneFailed {
+                    code: obs_out.status.code(),
+                    stderr: "rclone obscure returned empty output; refusing plaintext argv fallback"
+                        .to_string(),
+                });
+            }
+            args[pos] = format!("pass={obscured}");
+            args.push("--obscure=false".to_string());
         }
     }
     let out = Command::new(rclone_path)
