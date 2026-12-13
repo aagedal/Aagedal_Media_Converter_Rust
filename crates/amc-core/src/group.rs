@@ -77,6 +77,8 @@ pub struct EncodingGroup {
     pub conformance_merge_enabled: bool,
     /// Reference clip ID used for conformance ("Force") merge.
     pub conformance_reference_item_id: Option<QueueItemId>,
+    /// Persisted stitching timeline markers for this group (round-tripped with `MergeView` and exported on concat).
+    pub markers: Vec<crate::merge::TimelineMarker>,
     pub last_sort_mode: Option<GroupSortMode>,
     /// Status/progress/output for concatenated (merged) group execution.
     pub status: ConversionStatus,
@@ -103,6 +105,7 @@ impl EncodingGroup {
             analytics_enabled: false,
             conformance_merge_enabled: false,
             conformance_reference_item_id: None,
+            markers: Vec::new(),
             last_sort_mode: None,
             status: ConversionStatus::Waiting,
             progress: 0.0,

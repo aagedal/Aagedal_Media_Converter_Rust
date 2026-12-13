@@ -98,6 +98,7 @@ pub struct AnalyticsView {
 
     // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
     bitrate_audio_stream: bool,
+    bitrate_bucket_secs: f64,
     bitrate_result: Option<BitrateAnalysisReport>,
     bitrate_encoded_result: Option<BitrateAnalysisReport>,
     bitrate_show_keyframes: bool,
@@ -181,6 +182,7 @@ impl AnalyticsView {
             quality_result: None,
             quality_chart_metric: QualityChartMetric::Auto,
             bitrate_audio_stream: false,
+            bitrate_bucket_secs: 1.0,
             bitrate_result: None,
             bitrate_encoded_result: None,
             bitrate_show_keyframes: true,
@@ -592,6 +594,7 @@ impl AnalyticsView {
         };
 
         let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
+        let bucket_secs = self.bitrate_bucket_secs.clamp(0.25, 10.0);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
@@ -608,7 +611,7 @@ impl AnalyticsView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    analyze_bitrate_stream(&ffprobe, &path, stream_sel, 1.0, cancel)
+                    analyze_bitrate_stream(&ffprobe, &path, stream_sel, bucket_secs, cancel)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -660,6 +663,7 @@ impl AnalyticsView {
         };
 
         let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
+        let bucket_secs = self.bitrate_bucket_secs.clamp(0.25, 10.0);
         let cancel = Arc::new(AtomicBool::new(false));
         let run_gen = self.generation;
         self.is_running = true;
@@ -672,8 +676,8 @@ impl AnalyticsView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let src_rep = analyze_bitrate_stream(&ffprobe, &src_path, stream_sel, 1.0, cancel.clone())?;
-                    let enc_rep = analyze_bitrate_stream(&ffprobe, &enc_path, stream_sel, 1.0, cancel)?;
+                    let src_rep = analyze_bitrate_stream(&ffprobe, &src_path, stream_sel, bucket_secs, cancel.clone())?;
+                    let enc_rep = analyze_bitrate_stream(&ffprobe, &enc_path, stream_sel, bucket_secs, cancel)?;
                     Ok::<_, AnalyticsError>((src_rep, enc_rep))
                 })
                 .await;
@@ -2506,6 +2510,23 @@ impl Render for AnalyticsView {
                                                     cx.notify();
                                                 }))
                                             })
+                                            .children(
+                                                [(0.5, "0.5s"), (1.0, "1s"), (2.0, "2s"), (5.0, "5s")]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(widx, (secs, lbl))| {
+                                                        let active = (self.bitrate_bucket_secs - secs).abs() < 0.05;
+                                                        let b = Button::new(("an-br-win", widx))
+                                                            .xsmall()
+                                                            .label(lbl)
+                                                            .tooltip("Bitrate averaging window");
+                                                        let b = if active { b.primary() } else { b.ghost() };
+                                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.bitrate_bucket_secs = secs;
+                                                            cx.notify();
+                                                        }))
+                                                    }),
+                                            )
                                             .child({
                                                 let show_kf = self.bitrate_show_keyframes;
                                                 let b = Button::new("an-br-kf")

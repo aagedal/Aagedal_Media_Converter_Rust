@@ -1,7 +1,8 @@
 use crate::converter::{CancelFlag, wait_child_cancellable};
 use amc_core::{
     AudioFrequencyAnalyzer, BgraCanvas, FfmpegProgress, NativeWaveformRenderConfig,
-    TrimPlan, WaveformAnimationState, extract_ffmpeg_error_reason, render_waveform_frame,
+    TrimPlan, WaveformAnimationState, extract_ffmpeg_error_reason,
+    render_waveform_frame_with_background,
 };
 use std::io::{Read, Write};
 use std::path::Path;
@@ -145,6 +146,63 @@ pub fn render_native_waveform_video<F>(
     config: &NativeWaveformRenderConfig,
     trim: &TrimPlan,
     cancel: CancelFlag,
+    on_progress: F,
+) -> Result<(), WaveformError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    render_native_waveform_video_with_background(
+        ffmpeg_path,
+        input,
+        output,
+        config,
+        trim,
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Decodes and cover-crops an optional background image (PNG/JPEG/WebP) into a `w x h` BGRA8888 buffer.
+fn load_waveform_background_bgra(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
+    let img = image::open(path).ok()?;
+    let resized = img.resize_to_fill(width, height, image::imageops::FilterType::Triangle);
+    let rgba = resized.to_rgba8();
+    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for px in rgba.pixels() {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(255);
+    }
+    Some(bgra)
+}
+
+/// Normalizes PCM samples in-place so the peak magnitude reaches `0.95` when enabled.
+fn normalize_pcm_samples_in_place(samples: &mut [f32]) {
+    let peak = samples
+        .iter()
+        .fold(0.0f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    if peak > 1e-5 {
+        let gain = (0.95 / peak).clamp(0.1, 64.0);
+        for s in samples.iter_mut() {
+            if s.is_finite() {
+                *s = (*s * gain).clamp(-1.0, 1.0);
+            }
+        }
+    }
+}
+
+/// Variant of `render_native_waveform_video` supporting an optional custom background image.
+#[allow(clippy::too_many_arguments)]
+pub fn render_native_waveform_video_with_background<F>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    output: &Path,
+    config: &NativeWaveformRenderConfig,
+    trim: &TrimPlan,
+    background_image: Option<&Path>,
+    cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<(), WaveformError>
 where
@@ -229,12 +287,15 @@ where
         return Err(WaveformError::EmptyOutput);
     }
 
-    let samples: Vec<f32> = pcm_bytes
+    let mut samples: Vec<f32> = pcm_bytes
         .as_chunks::<4>()
         .0
         .iter()
         .map(|&c| f32::from_le_bytes(c))
         .collect();
+    if config.normalize {
+        normalize_pcm_samples_in_place(&mut samples);
+    }
 
     let fps = config.fps.clamp(15, 60);
     let w = (config.width.max(16) & !1).max(16);
@@ -242,7 +303,12 @@ where
     let duration_secs = samples.len() as f64 / SAMPLE_RATE as f64;
     let total_frames = ((duration_secs * fps as f64).ceil() as usize).max(1);
     let hop = (SAMPLE_RATE / fps) as usize;
-    let band_count = 32usize;
+    let band_count = config.band_count.clamp(8, 128);
+    let bg_bgra = if !config.transparent_background {
+        background_image.and_then(|p| load_waveform_background_bgra(p, w, h))
+    } else {
+        None
+    };
 
     // 2. Spawn FFmpeg encoder reading raw BGRA video from pipe:0 + source audio from input 1
     let mut enc_args = vec![
@@ -359,7 +425,13 @@ where
                 &[]
             };
             let bands = analyzer.process_frame(slice);
-            render_waveform_frame(&mut canvas, config, bands, &mut anim);
+            amc_core::render_waveform_frame_with_background(
+                &mut canvas,
+                config,
+                bands,
+                &mut anim,
+                bg_bgra.as_deref(),
+            );
             if let Err(e) = stdin.write_all(&canvas.data) {
                 write_err = Some(e);
                 break;
@@ -433,7 +505,7 @@ where
     let fps = config.fps.clamp(15, 60);
     let w = (config.width.max(320) / 2) * 2;
     let h = (config.height.max(180) / 2) * 2;
-    let band_count = 32usize;
+    let band_count = config.band_count.clamp(8, 128);
 
     // 1. Decode mono f32le PCM for FFT animation frames
     let mut dec_args = vec![
@@ -491,6 +563,9 @@ where
     let mut samples = Vec::with_capacity(dec_out.stdout.len() / 4);
     for chunk in dec_out.stdout.as_chunks::<4>().0 {
         samples.push(f32::from_le_bytes(*chunk));
+    }
+    if config.normalize {
+        normalize_pcm_samples_in_place(&mut samples);
     }
     let hop = (SAMPLE_RATE / fps).max(1) as usize;
     let total_frames = samples.len().div_ceil(hop).max(1);
@@ -604,7 +679,7 @@ where
                 &[]
             };
             let bands = analyzer.process_frame(slice);
-            render_waveform_frame(&mut canvas, config, bands, &mut anim);
+            render_waveform_frame_with_background(&mut canvas, config, bands, &mut anim, None);
             if let Err(e) = stdin.write_all(&canvas.data) {
                 write_err = Some(e);
                 break;

@@ -447,7 +447,9 @@ impl TranscriptionView {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("subtitles");
-        let output_srt = self.output_dir.join(format!("{stem}.ocr.srt"));
+        // Route through `<output_dir>/<stem>.srt` so `SubtitleSrtOwnershipLedger` publishes
+        // collision-safe SRTs instead of bypassing ownership tracking.
+        let output_srt = self.output_dir.join(format!("{stem}.srt"));
         let ffmpeg = self.binaries.ffmpeg.clone();
         let ffprobe = self.binaries.ffprobe.clone();
         let track_idx = self.selected_bitmap_track;
@@ -917,7 +919,15 @@ impl TranscriptionView {
         };
 
         let out_dir = self.output_dir.clone();
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        if let Some(active_trim) = self
+            .selected_item_id
+            .and_then(|id| self.items.iter().find(|i| i.id == id))
+            .map(|i| i.trim.clone())
+        {
+            config.trim_start = active_trim.start;
+            config.trim_end = active_trim.end;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.generation = self.generation.wrapping_add(1);
         let run_gen = self.generation;

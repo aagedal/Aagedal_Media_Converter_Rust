@@ -44,6 +44,8 @@ pub struct NativeWaveformRenderConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub band_count: usize,
+    pub normalize: bool,
     pub foreground: Rgb,
     pub foreground_gradient_end: Option<Rgb>,
     pub background: Rgb,
@@ -59,6 +61,8 @@ impl Default for NativeWaveformRenderConfig {
             width: 1280,
             height: 720,
             fps: 30,
+            band_count: 32,
+            normalize: false,
             foreground: Rgb::from_waveform_color(WaveformColor::Cyan),
             foreground_gradient_end: Some(Rgb::from_waveform_color(WaveformColor::Violet)),
             background: Rgb::new(0x0b, 0x0f, 0x17),
@@ -344,7 +348,27 @@ pub fn render_waveform_frame(
     magnitudes: &[f32],
     state: &mut WaveformAnimationState,
 ) {
-    canvas.clear_background(cfg);
+    render_waveform_frame_with_background(canvas, cfg, magnitudes, state, None);
+}
+
+/// Renders one visualization frame into `canvas`, optionally starting from a pre-scaled
+/// BGRA8888 background image frame (`bg_bgra`, length `canvas.data.len()`) when
+/// `!cfg.transparent_background`.
+pub fn render_waveform_frame_with_background(
+    canvas: &mut BgraCanvas,
+    cfg: &NativeWaveformRenderConfig,
+    magnitudes: &[f32],
+    state: &mut WaveformAnimationState,
+    bg_bgra: Option<&[u8]>,
+) {
+    if !cfg.transparent_background
+        && let Some(bg) = bg_bgra
+        && bg.len() == canvas.data.len()
+    {
+        canvas.data.copy_from_slice(bg);
+    } else {
+        canvas.clear_background(cfg);
+    }
     if magnitudes.is_empty() {
         return;
     }

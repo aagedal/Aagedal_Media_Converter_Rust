@@ -81,8 +81,10 @@ pub struct FullscreenPlayerView {
     open_track_menu: Option<FullscreenTrackMenu>,
     controls_visible: bool,
     controls_pinned: bool,
+    controls_hovered: bool,
     cursor_hide_zone_active: bool,
     last_activity_at: Instant,
+    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     volume_dragging: bool,
     volume_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
     timeline_drag: TimelineDragMode,
@@ -189,8 +191,10 @@ impl FullscreenPlayerView {
             open_track_menu: None,
             controls_visible: true,
             controls_pinned: false,
+            controls_hovered: false,
             cursor_hide_zone_active: false,
             last_activity_at: Instant::now(),
+            canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_dragging: false,
             volume_slider_bounds: Rc::new(Cell::new(Bounds::default())),
             timeline_drag: TimelineDragMode::None,
@@ -207,6 +211,11 @@ impl FullscreenPlayerView {
             peak_hold_l_db: METER_FLOOR_DB,
             peak_hold_r_db: METER_FLOOR_DB,
             notice: None,
+            _power_guard: if !initial_state.paused {
+                Some(PowerAssertionGuard::acquire("Fullscreen video playback"))
+            } else {
+                None
+            },
             state: initial_state,
             trim,
             shortcuts: ShortcutMap::default(),
@@ -220,7 +229,6 @@ impl FullscreenPlayerView {
             tc_jump_buffer: String::new(),
             precision_scrub_anchor: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
-            _power_guard: Some(PowerAssertionGuard::acquire("Fullscreen video playback")),
             _poll_task: None,
         };
 
@@ -394,9 +402,19 @@ impl FullscreenPlayerView {
                             return;
                         }
                     }
-                    // Auto-hide top/bottom bars after 3s of inactivity during active playback.
+                    // Keep display awake ONLY while actively playing (Swift FullscreenPlayerView parity).
+                    if !view.state.paused && view._power_guard.is_none() {
+                        view._power_guard = Some(PowerAssertionGuard::acquire(
+                            "Fullscreen video playback",
+                        ));
+                    } else if view.state.paused && view._power_guard.is_some() {
+                        view._power_guard = None;
+                    }
+                    // Auto-hide top/bottom bars after 3s of inactivity during active playback,
+                    // suppressing hide while the cursor hovers over any control bar.
                     let should_hide = !view.state.paused
                         && !view.controls_pinned
+                        && !view.controls_hovered
                         && !view.tc_jump_active
                         && view.open_track_menu.is_none()
                         && view.timeline_drag == TimelineDragMode::None
@@ -455,21 +473,63 @@ impl FullscreenPlayerView {
         cx.notify();
     }
 
+    /// Progressive slow shuttle stepping `[0.75, 0.5, 0.25, 0.1]` (Swift `PreviewPlayerController.swift`).
     fn set_slow_shuttle(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        const SLOW_STEPS: [f64; 4] = [0.75, 0.5, 0.25, 0.1];
+        let same_dir = !self.state.paused && self.state.reverse == reverse;
+        let next_speed = if same_dir {
+            SLOW_STEPS
+                .iter()
+                .copied()
+                .find(|&s| s < self.state.speed - 0.02)
+                .unwrap_or(SLOW_STEPS[SLOW_STEPS.len() - 1])
+        } else {
+            SLOW_STEPS[0]
+        };
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
             let _ = guard.set_reverse(reverse);
-            let _ = guard.set_speed(0.5);
+            let _ = guard.set_speed(next_speed);
             let _ = guard.set_paused(false);
             self.state = guard.state();
         }
         self.notice = Some(if reverse {
-            "Shuttle −0.5×".into()
+            format!("Shuttle −{next_speed}×")
         } else {
-            "Shuttle +0.5×".into()
+            format!("Shuttle +{next_speed}×")
         });
         cx.notify();
+    }
+
+    /// Computes the exact `(left, top, width, height)` in pixels of the letterboxed/pillarboxed
+    /// video frame inside `fs-video-canvas` (respecting 90°/270° rotation), so alpha checkerboard
+    /// and crop preview overlays align precisely with the video picture instead of black bars.
+    fn picture_rect_in_canvas(&self) -> Option<(f32, f32, f32, f32)> {
+        let b = self.canvas_bounds.get();
+        let cw: f32 = b.size.width.into();
+        let ch: f32 = b.size.height.into();
+        if cw < 8.0 || ch < 8.0 {
+            return None;
+        }
+        let (raw_w, raw_h) = self.source_dimensions.unwrap_or((16, 9));
+        let swapped = self
+            .adjustments
+            .as_ref()
+            .is_some_and(|a| matches!(a.rotation, amc_core::VideoRotation::Clockwise90 | amc_core::VideoRotation::CounterClockwise90));
+        let (vw, vh) = if swapped {
+            (raw_h.max(1) as f32, raw_w.max(1) as f32)
+        } else {
+            (raw_w.max(1) as f32, raw_h.max(1) as f32)
+        };
+        let video_aspect = vw / vh;
+        let canvas_aspect = cw / ch;
+        let (pw, ph) = if canvas_aspect > video_aspect {
+            (ch * video_aspect, ch)
+        } else {
+            (cw, cw / video_aspect)
+        };
+        Some(((cw - pw) * 0.5, (ch - ph) * 0.5, pw, ph))
     }
 
     pub fn set_initial_preferences(
@@ -1326,6 +1386,7 @@ impl Render for FullscreenPlayerView {
             // Top Studio Title Bar (auto-hides during playback)
             .when(bars_shown, |root| root.child(
                 div()
+                    .id("fs-top-bar")
                     .w_full()
                     .px_5()
                     .py_2()
@@ -1336,6 +1397,13 @@ impl Render for FullscreenPlayerView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.controls_hovered = *hovered;
+                        if *hovered {
+                            this.last_activity_at = Instant::now();
+                        }
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1495,35 +1563,73 @@ impl Render for FullscreenPlayerView {
                             }
                         }),
                     )
-                    .when(self.has_alpha && self.current_frame.is_some(), |el| {
-                        el.child(
-                            img(alpha_checkerboard_image())
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .object_fit(ObjectFit::Cover),
+                    // Bounds recorder for exact picture-rect alignment of checkerboard & crop box
+                    .child({
+                        let canvas_bounds_ref = self.canvas_bounds.clone();
+                        canvas(
+                            move |bounds, _, _| {
+                                canvas_bounds_ref.set(bounds);
+                            },
+                            |_, _, _, _| {},
                         )
+                        .absolute()
+                        .inset_0()
+                    })
+                    .when(self.has_alpha && self.current_frame.is_some(), |el| {
+                        if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
+                            el.child(
+                                img(alpha_checkerboard_image())
+                                    .absolute()
+                                    .left(px(pl))
+                                    .top(px(pt))
+                                    .w(px(pw))
+                                    .h(px(ph))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        } else {
+                            el.child(
+                                img(alpha_checkerboard_image())
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        }
                     })
                     .when_some(self.current_frame.clone(), |el, frame| {
                         el.child(img(frame).size_full().object_fit(ObjectFit::Contain))
                     })
-                    // Active crop bounding-box preview overlay
+                    // Active crop bounding-box preview overlay aligned to exact video picture rect
                     .when_some(self.crop.clone().filter(|c| !c.is_full_frame()), |el, c| {
                         let x = c.x.clamp(0.0, 0.99) as f32;
                         let y = c.y.clamp(0.0, 0.99) as f32;
                         let w = c.width.clamp(0.01, 1.0 - x as f64) as f32;
                         let h = c.height.clamp(0.01, 1.0 - y as f64) as f32;
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(relative(x))
-                                .top(relative(y))
-                                .w(relative(w))
-                                .h(relative(h))
-                                .border_2()
-                                .border_color(rgb(0x38bdf8))
-                                .rounded(px(2.0)),
-                        )
+                        if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(pl + x * pw))
+                                    .top(px(pt + y * ph))
+                                    .w(px(w * pw))
+                                    .h(px(h * ph))
+                                    .border_2()
+                                    .border_color(rgb(0x38bdf8))
+                                    .rounded(px(2.0)),
+                            )
+                        } else {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(relative(x))
+                                    .top(relative(y))
+                                    .w(relative(w))
+                                    .h(relative(h))
+                                    .border_2()
+                                    .border_color(rgb(0x38bdf8))
+                                    .rounded(px(2.0)),
+                            )
+                        }
                     })
                     .when(self.current_frame.is_none(), |el| {
                         let msg = self
@@ -1706,6 +1812,7 @@ impl Render for FullscreenPlayerView {
             // Bottom Transport + Waveform/Filmstrip Timeline Deck (auto-hides during playback)
             .when(bars_shown, |root| root.child(
                 div()
+                    .id("fs-bottom-bar")
                     .w_full()
                     .px_5()
                     .py_3()
@@ -1716,6 +1823,13 @@ impl Render for FullscreenPlayerView {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.controls_hovered = *hovered;
+                        if *hovered {
+                            this.last_activity_at = Instant::now();
+                        }
+                        cx.notify();
+                    }))
                     .when_some(live_meter, |el, meter| el.child(meter))
                     // Scrubbing timeline
                     .child(

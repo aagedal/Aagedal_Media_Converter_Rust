@@ -426,9 +426,15 @@ impl FfmpegCommandBuilder {
             next_input_idx += 1;
         }
 
-        // Optional external replacement audio input
+        // Optional external replacement audio input (seeked by trim.start to stay aligned)
         let mut replacement_audio_input: Option<(usize, ReplacementAudioMode)> = None;
         if let Some((rep_path, rep_mode)) = replacement_audio {
+            if let Some(start) = trim.start
+                && start > 0.0005
+            {
+                args.push("-ss".into());
+                args.push(format!("{start:.3}"));
+            }
             args.push("-i".into());
             args.push(rep_path.to_string_lossy().into_owned());
             replacement_audio_input = Some((next_input_idx, rep_mode));
@@ -454,6 +460,28 @@ impl FfmpegCommandBuilder {
         }
 
         Self::append_preset_args(&mut args, preset, options);
+
+        // ProRes 4444 / 4444 XQ: use `yuv444p10le` for opaque sources and `yuva444p10le` only
+        // when the source video stream actually carries alpha (Swift FFMPEGCommandBuilder parity).
+        if preset == ExportPreset::ProRes
+            && matches!(
+                options.prores_profile,
+                crate::preset::ProResProfile::FourFourFourFour
+                    | crate::preset::ProResProfile::FourFourFourFourXq
+            )
+            && let Some(meta) = extras.source_metadata
+        {
+            let has_alpha = meta
+                .primary_video()
+                .and_then(|v| v.pixel_format.as_deref())
+                .is_some_and(crate::metadata::pixel_format_has_alpha);
+            if !has_alpha
+                && let Some(pos) = args.iter().position(|a| a == "-pix_fmt")
+                && pos + 1 < args.len()
+            {
+                args[pos + 1] = options.prores_profile.pixel_format_for_alpha(false).into();
+            }
+        }
 
         if let Some(noise_expr) = stream_copy_cut.and_then(|c| c.dropped_video_noise_expr()) {
             args.push("-bsf:v".into());
@@ -588,6 +616,48 @@ impl FfmpegCommandBuilder {
                 _ => 8,
             };
             Self::apply_broadcast_mono_pcm_split(&mut args, meta, effective_duration, target_ch);
+        } else if preset == ExportPreset::AudioOnly
+            && let Some(meta) = extras.source_metadata
+        {
+            let decodable_indices: Vec<usize> = meta
+                .audio_streams
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_decodable())
+                .map(|(i, _)| i)
+                .collect();
+            if decodable_indices.len() > 1 {
+                match options.audio_only_format {
+                    AudioOnlyFormat::Wav | AudioOnlyFormat::Flac => {
+                        // Single-stream containers (WAV/FLAC): merge multi-stream audio via amerge
+                        let inputs_spec: String = decodable_indices
+                            .iter()
+                            .map(|i| format!("[0:a:{i}]"))
+                            .collect();
+                        let graph = format!(
+                            "{inputs_spec}amerge=inputs={}[amc_aout]",
+                            decodable_indices.len()
+                        );
+                        args.extend([
+                            "-filter_complex".into(),
+                            graph,
+                            "-map".into(),
+                            "[amc_aout]".into(),
+                        ]);
+                    }
+                    AudioOnlyFormat::Aac | AudioOnlyFormat::Mp4Aac | AudioOnlyFormat::Opus => {
+                        // Multi-stream containers preserve all decodable audio streams
+                        for idx in decodable_indices {
+                            args.extend(["-map".into(), format!("0:a:{idx}")]);
+                        }
+                    }
+                    AudioOnlyFormat::Mp3 => {
+                        args.extend(["-map".into(), format!("0:a:{}", decodable_indices[0])]);
+                    }
+                }
+            } else {
+                Self::filter_unsupported_audio_streams(&mut args, meta);
+            }
         } else if let Some(meta) = extras.source_metadata {
             Self::filter_unsupported_audio_streams(&mut args, meta);
         }
@@ -604,7 +674,13 @@ impl FfmpegCommandBuilder {
             )
             && !args.iter().any(|a| a == "-an")
         {
-            for af_clause in adj.audio_filters(raw_trimmed_duration) {
+            let skip_gain = matches!(
+                replacement_audio_input,
+                Some((_, ReplacementAudioMode::Replace))
+            );
+            let fit_dur = replacement_audio_input.is_some() || adj.audio_offset_ms != 0;
+            for af_clause in adj.audio_filters_with_options(raw_trimmed_duration, skip_gain, fit_dur)
+            {
                 Self::inject_audio_filter(&mut args, &af_clause, options);
             }
         }
@@ -632,9 +708,14 @@ impl FfmpegCommandBuilder {
             Self::inject_audio_filter(&mut args, &filter_str, options);
         }
 
-        // Metadata handling + custom tags / timecode override
-        let strip_meta = !options.preserve_metadata
-            || metadata_edits.is_some_and(|e| e.strip_existing_metadata);
+        // Metadata handling + custom tags / timecode override.
+        // Custom presets keep source metadata unchanged unless explicitly stripped on the item
+        // (matching Swift `SourceMetadataPlan.unchanged` for Custom presets).
+        let strip_meta = if preset.custom_slot_index().is_some() {
+            metadata_edits.is_some_and(|e| e.strip_existing_metadata)
+        } else {
+            !options.preserve_metadata || metadata_edits.is_some_and(|e| e.strip_existing_metadata)
+        };
         let output_ext = output
             .extension()
             .and_then(|e| e.to_str())
@@ -1048,11 +1129,18 @@ impl FfmpegCommandBuilder {
         }
     }
 
+    /// Finds the primary video filter flag index (`-vf`, `-filter:v`, `-filter:v:0`) so custom
+    /// presets using `-filter:v` aliases integrate cleanly with crop/rotation/deinterlace/subtitles.
+    fn find_video_filter_arg_index(args: &[String]) -> Option<usize> {
+        args.iter()
+            .position(|a| matches!(a.as_str(), "-vf" | "-filter:v" | "-filter:v:0"))
+    }
+
     /// Inserts picture geometry/deinterlace filters BEFORE forced 16:9 broadcast scale+pad,
     /// CineForm mod-16 pad, GIF palette split, broadcast re-interlacing, or hardware upload so
     /// rotated clips still conform to target frame dimensions.
     fn insert_video_transform_filter(args: &mut Vec<String>, vf_clause: &str) {
-        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+        if let Some(vf_idx) = Self::find_video_filter_arg_index(args)
             && vf_idx + 1 < args.len()
         {
             let existing = &args[vf_idx + 1];
@@ -1083,7 +1171,7 @@ impl FfmpegCommandBuilder {
     }
 
     fn append_video_filter(args: &mut Vec<String>, vf_clause: &str) {
-        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+        if let Some(vf_idx) = Self::find_video_filter_arg_index(args)
             && vf_idx + 1 < args.len()
         {
             let existing = &args[vf_idx + 1];
@@ -1113,7 +1201,7 @@ impl FfmpegCommandBuilder {
     }
 
     fn inject_crop_filter(args: &mut Vec<String>, crop_filter: &str) {
-        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+        if let Some(vf_idx) = Self::find_video_filter_arg_index(args)
             && vf_idx + 1 < args.len()
         {
             let existing = &args[vf_idx + 1];
@@ -1149,7 +1237,7 @@ impl FfmpegCommandBuilder {
     /// interlaced sources unless a deinterlace filter (`bwdif`/`yadif`) is already present.
     fn apply_auto_deinterlace(args: &mut Vec<String>) {
         const BWDIF: &str = "bwdif=mode=send_field:parity=auto:deint=all";
-        if let Some(vf_idx) = args.iter().position(|a| a == "-vf")
+        if let Some(vf_idx) = Self::find_video_filter_arg_index(args)
             && vf_idx + 1 < args.len()
         {
             let existing = &args[vf_idx + 1];
@@ -1745,6 +1833,23 @@ impl FfmpegCommandBuilder {
                 let mut svt_params = vec![format!("tune={}", options.av1_tune.svtav1_value())];
                 if options.av1_film_grain > 0 {
                     svt_params.push(format!("film-grain={}", options.av1_film_grain.min(50)));
+                    if options.av1_film_grain_denoise {
+                        svt_params.push("film-grain-denoise=1".into());
+                    }
+                }
+                if options.av1_sharpness != 0 {
+                    svt_params.push(format!("sharpness={}", options.av1_sharpness.clamp(-7, 7)));
+                }
+                if options.av1_variance_boost > 0 {
+                    svt_params.push("enable-variance-boost=1".into());
+                    svt_params.push(format!(
+                        "variance-boost-strength={}",
+                        options.av1_variance_boost.clamp(1, 4)
+                    ));
+                    svt_params.push(format!(
+                        "variance-boost-curve={}",
+                        options.av1_variance_boost_curve.min(4)
+                    ));
                 }
                 if options.av1_fast_decode {
                     svt_params.push("fast-decode=1".into());
@@ -3471,5 +3576,151 @@ mod tests {
         .unwrap();
         assert!(cmd_custom_on.args.iter().any(|a| a.contains("crop=")));
         assert!(cmd_custom_on.args.iter().any(|a| a == "-an"));
+    }
+
+    #[test]
+    fn prores_4444_conditional_alpha_audio_only_amerge_and_svtav1_params() {
+        use crate::metadata::{AudioStream, VideoStream};
+        use crate::preset::ProResProfile;
+        // 1. ProRes 4444 uses yuv444p10le for opaque source and yuva444p10le for alpha source
+        let mut opts = PresetOptions::default();
+        opts.prores_profile = ProResProfile::FourFourFourFour;
+        let mut opaque_meta = MediaMetadata::default();
+        opaque_meta.video_streams.push(VideoStream {
+            codec: Some("h264".into()),
+            pixel_format: Some("yuv420p".into()),
+            ..Default::default()
+        });
+        let cmd_opaque = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mp4"),
+            Path::new("/out/clip.mov"),
+            ExportPreset::ProRes,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                source_metadata: Some(&opaque_meta),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(5.0),
+        )
+        .unwrap();
+        let pix_idx = cmd_opaque.args.iter().position(|a| a == "-pix_fmt").unwrap();
+        assert_eq!(cmd_opaque.args[pix_idx + 1], "yuv444p10le");
+
+        let mut alpha_meta = MediaMetadata::default();
+        alpha_meta.video_streams.push(VideoStream {
+            codec: Some("prores".into()),
+            pixel_format: Some("yuva444p10le".into()),
+            ..Default::default()
+        });
+        let cmd_alpha = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/alpha.mov"),
+            Path::new("/out/alpha.mov"),
+            ExportPreset::ProRes,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                source_metadata: Some(&alpha_meta),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(5.0),
+        )
+        .unwrap();
+        let pix_idx_a = cmd_alpha.args.iter().position(|a| a == "-pix_fmt").unwrap();
+        assert_eq!(cmd_alpha.args[pix_idx_a + 1], "yuva444p10le");
+
+        // 2. AudioOnly WAV merges multi-stream audio via amerge
+        let mut multi_audio_meta = MediaMetadata::default();
+        multi_audio_meta.audio_streams.push(AudioStream {
+            codec: Some("pcm_s24le".into()),
+            channels: Some(1),
+            ..Default::default()
+        });
+        multi_audio_meta.audio_streams.push(AudioStream {
+            codec: Some("pcm_s24le".into()),
+            channels: Some(1),
+            ..Default::default()
+        });
+        opts.audio_only_format = AudioOnlyFormat::Wav;
+        let cmd_wav = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/multi.mxf"),
+            Path::new("/out/multi.wav"),
+            ExportPreset::AudioOnly,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                source_metadata: Some(&multi_audio_meta),
+                ..Default::default()
+            },
+            None,
+            Some(5.0),
+        )
+        .unwrap();
+        assert!(
+            cmd_wav
+                .args
+                .iter()
+                .any(|a| a.contains("amerge=inputs=2[amc_aout]"))
+        );
+
+        // 3. SVT-AV1 advanced params
+        opts.av1_film_grain = 8;
+        opts.av1_film_grain_denoise = true;
+        opts.av1_sharpness = 2;
+        opts.av1_variance_boost = 2;
+        opts.av1_variance_boost_curve = 1;
+        let cmd_av1 = FfmpegCommandBuilder::build(
+            Path::new("/in/clip.mp4"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::Av1,
+            &opts,
+            &TrimPlan::default(),
+            Some(5.0),
+        )
+        .unwrap();
+        let svt_idx = cmd_av1
+            .args
+            .iter()
+            .position(|a| a == "-svtav1-params")
+            .unwrap();
+        let svt = &cmd_av1.args[svt_idx + 1];
+        assert!(svt.contains("film-grain=8"));
+        assert!(svt.contains("film-grain-denoise=1"));
+        assert!(svt.contains("sharpness=2"));
+        assert!(svt.contains("enable-variance-boost=1"));
+        assert!(svt.contains("variance-boost-strength=2"));
+        assert!(svt.contains("variance-boost-curve=1"));
+
+        // 4. Custom preset with -filter:v alias receives crop cleanly and skips metadata strip
+        let mut custom_opts = PresetOptions::default();
+        custom_opts.preserve_metadata = false;
+        custom_opts.custom_slots[0].ffmpeg_args = "-c:v libx264 -filter:v scale=1280:-2".into();
+        custom_opts.custom_slots[0].apply_crop = true;
+        let crop = CropRect {
+            x: 0.1,
+            y: 0.1,
+            width: 0.8,
+            height: 0.8,
+            preset: None,
+        };
+        let cmd_c = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::Custom1,
+            &custom_opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                crop: Some(&crop),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(5.0),
+        )
+        .unwrap();
+        let fv_idx = cmd_c.args.iter().position(|a| a == "-filter:v").unwrap();
+        assert!(cmd_c.args[fv_idx + 1].contains("crop="));
+        assert!(!cmd_c.args.iter().any(|a| a == "+bitexact"));
     }
 }

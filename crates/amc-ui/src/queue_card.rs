@@ -181,6 +181,7 @@ pub struct QueueCardCallbacks {
     pub on_reorder: QueueReorderAction,
     pub on_toggle_date_tag: QueueCardAction,
     pub on_cancel_item: QueueCardAction,
+    pub on_cancel_subtitle: QueueCardAction,
     pub on_reencode_output: QueueCardAction,
     pub on_reset: QueueCardAltAction,
     pub on_remove: QueueCardAction,
@@ -259,6 +260,15 @@ pub fn render_queue_card(
         .and_then(|v| v.pixel_format.as_deref())
         .is_some_and(amc_core::pixel_format_has_alpha);
     let eff_preset = item.effective_preset(global_preset);
+    let preset_supports_comments = !matches!(
+        eff_preset,
+        ExportPreset::Dcp
+            | ExportPreset::Imf
+            | ExportPreset::ImageSequence
+            | ExportPreset::AnimatedStill
+            | ExportPreset::TvAvcIntra
+            | ExportPreset::XdcamHd422
+    );
     let effective_dur_secs = {
         let s = item.trim.start.unwrap_or(0.0);
         item.trim
@@ -462,6 +472,7 @@ pub fn render_queue_card(
     let on_reorder = callbacks.on_reorder;
     let on_toggle_date_tag = callbacks.on_toggle_date_tag;
     let on_cancel_item = callbacks.on_cancel_item;
+    let on_cancel_subtitle = callbacks.on_cancel_subtitle;
     let on_reencode_output = callbacks.on_reencode_output;
     let on_reset = callbacks.on_reset;
     let on_remove = callbacks.on_remove;
@@ -1375,7 +1386,52 @@ pub fn render_queue_card(
                             el.child(chip_pill(tint, label))
                         })
                         .when_some(subtitle_followup_badge, |el, (tint, label)| {
-                            el.child(chip_pill(tint, label))
+                            let is_running_sub = matches!(
+                                item.subtitle_status,
+                                FollowUpStatus::Running(_) | FollowUpStatus::Pending
+                            );
+                            if is_running_sub {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(design::radius::XS)
+                                        .bg(tint.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(tint.border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(tint.fg)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("cancel-sub-{id}")))
+                                                .px_1()
+                                                .rounded(design::radius::XS)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0xfca5a5))
+                                                .hover(|s| s.bg(design::banner::DANGER.bg))
+                                                .tooltip(design::tooltip("Cancel subtitle generation"))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    on_cancel_subtitle(id, window, cx);
+                                                })
+                                                .child("×"),
+                                        ),
+                                )
+                            } else {
+                                el.child(chip_pill(tint, label))
+                            }
                         })
                         .when_some(upload_followup_badge, |el, (tint, label)| {
                             el.child(chip_pill(tint, label))
@@ -1764,19 +1820,21 @@ pub fn render_queue_card(
                                         )
                                     })
                                 })
-                                // Tabbed Metadata Editor Popover trigger
-                                .child(
-                                    Button::new(SharedString::from(format!("q-meta-pop-{id}")))
-                                        .xsmall()
-                                        .when(meta_badge.is_some(), |b| b.primary())
-                                        .when(meta_badge.is_none(), |b| b.ghost())
-                                        .label("Tags")
-                                        .tooltip("Open tabbed metadata editor (Comment, Description, Title, Artist)")
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            on_open_metadata_popover(id, window, cx);
-                                        }),
-                                )
+                                // Tabbed Metadata Editor Popover trigger (gated by preset container comment support)
+                                .when(preset_supports_comments, |el| {
+                                    el.child(
+                                        Button::new(SharedString::from(format!("q-meta-pop-{id}")))
+                                            .xsmall()
+                                            .when(meta_badge.is_some(), |b| b.primary())
+                                            .when(meta_badge.is_none(), |b| b.ghost())
+                                            .label("Tags")
+                                            .tooltip("Open tabbed metadata editor (Comment, Description, Title, Artist)")
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                on_open_metadata_popover(id, window, cx);
+                                            }),
+                                    )
+                                })
                                 // Analytics
                                 .child(
                                     div()
@@ -1846,8 +1904,8 @@ pub fn render_queue_card(
                                         )),
                                 )
                                 .child(v_sep())
-                                // Date Tag toggle
-                                .when(show_date_tag_button, |el| {
+                                // Date Tag toggle (hidden on presets without container comment support)
+                                .when(show_date_tag_button && preset_supports_comments, |el| {
                                     el.child(
                                         div()
                                             .id(SharedString::from(format!("date-tag-{id}")))
@@ -2028,7 +2086,7 @@ pub fn render_queue_card(
                             )
                         }),
                 )
-                .when(show_comment_field, |el| {
+                .when(show_comment_field && preset_supports_comments, |el| {
                     el.child({
                         // Row 5: SwiftUI-style inline metadata comment field (Tab cycles between clips)
                         let existing_comment = item

@@ -83,6 +83,7 @@ pub struct HistoryView {
     imf_summary: Option<ImfPackageSummary>,
     cinema_busy: bool,
     confirm_clear_history: bool,
+    interrupted_banner_dismissed: bool,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -127,6 +128,7 @@ impl HistoryView {
             imf_summary: None,
             cinema_busy: false,
             confirm_clear_history: false,
+            interrupted_banner_dismissed: false,
             notice: None,
             _subscriptions: vec![sub],
         }
@@ -564,9 +566,10 @@ impl HistoryView {
             })
             // Interrupted-session notice banner (Swift EncodeHistoryOverlay.interruptedNotice)
             .when(
-                entries
-                    .iter()
-                    .any(|e| e.outcome == EncodeOutcome::Interrupted),
+                !self.interrupted_banner_dismissed
+                    && entries
+                        .iter()
+                        .any(|e| e.outcome == EncodeOutcome::Interrupted),
                 |el| {
                     let interrupted_entries: Vec<EncodeHistoryEntry> = entries
                         .iter()
@@ -595,33 +598,49 @@ impl HistoryView {
                                     )),
                             )
                             .child(
-                                Button::new("hist-requeue-interrupted")
-                                    .label("Re-queue Interrupted")
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut recipes = Vec::new();
-                                        let mut raw_paths = Vec::new();
-                                        for e in &interrupted_entries {
-                                            if let Some(mut r) = e.recipe.clone() {
-                                                r.source_path = this.resolve_path(&r.source_path);
-                                                if r.source_path.exists() {
-                                                    recipes.push(r);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("hist-requeue-interrupted")
+                                            .label("Re-queue Interrupted")
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut recipes = Vec::new();
+                                                let mut raw_paths = Vec::new();
+                                                for e in &interrupted_entries {
+                                                    if let Some(mut r) = e.recipe.clone() {
+                                                        r.source_path = this.resolve_path(&r.source_path);
+                                                        if r.source_path.exists() {
+                                                            recipes.push(r);
+                                                        }
+                                                    } else {
+                                                        let p = this.resolve_path(&e.source_path);
+                                                        if p.exists() {
+                                                            raw_paths.push(p);
+                                                        }
+                                                    }
                                                 }
-                                            } else {
-                                                let p = this.resolve_path(&e.source_path);
-                                                if p.exists() {
-                                                    raw_paths.push(p);
+                                                if !recipes.is_empty() {
+                                                    cx.emit(HistoryEvent::RequeueItems(recipes));
                                                 }
-                                            }
-                                        }
-                                        if !recipes.is_empty() {
-                                            cx.emit(HistoryEvent::RequeueItems(recipes));
-                                        }
-                                        if !raw_paths.is_empty() {
-                                            cx.emit(HistoryEvent::RequeueFiles(raw_paths));
-                                        }
-                                    })),
+                                                if !raw_paths.is_empty() {
+                                                    cx.emit(HistoryEvent::RequeueFiles(raw_paths));
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("hist-dismiss-interrupted")
+                                            .label("Dismiss")
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.interrupted_banner_dismissed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
                 },

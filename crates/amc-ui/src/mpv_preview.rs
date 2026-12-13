@@ -751,17 +751,16 @@ impl MpvPreviewView {
     }
 
     fn sync_mpv_export_gain(&self) {
-        let effective_vol = if self.apply_gain_to_export && !self.loudness_active {
-            // Map dB gain onto mpv 0..150% volume scale relative to current base volume
-            let lin = 10.0_f64.powf(self.export_gain_db / 20.0);
-            (self.volume_pct * lin).clamp(0.0, 150.0)
+        let gain_db = if self.apply_gain_to_export && !self.loudness_active {
+            self.export_gain_db.clamp(-24.0, 12.0)
         } else {
-            self.volume_pct
+            0.0
         };
         if let Some(player) = &self.player
             && let Ok(p) = player.lock()
         {
-            let _ = p.set_volume(effective_vol);
+            let _ = p.set_volume(self.volume_pct);
+            let _ = p.set_volume_gain(gain_db);
         }
     }
 
@@ -774,13 +773,25 @@ impl MpvPreviewView {
             return;
         };
         let log_scale = self.waveform_log_scale;
+        let gain_scale = if self.apply_gain_to_export && !self.loudness_active {
+            10.0_f64.powf(self.export_gain_db / 20.0).clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
         cx.spawn(async move |this, cx| {
             let wave = cx
                 .background_executor()
                 .spawn(async move {
-                    extract_waveform_png_with_scale(&ff_wave, &clip_wave, 760, 48, log_scale, 1.0)
-                        .ok()
-                        .and_then(|png| png_bytes_to_render_image(&png))
+                    extract_waveform_png_with_scale(
+                        &ff_wave,
+                        &clip_wave,
+                        760,
+                        48,
+                        log_scale,
+                        gain_scale as f32,
+                    )
+                    .ok()
+                    .and_then(|png| png_bytes_to_render_image(&png))
                 })
                 .await;
             if let Some(img) = wave {
@@ -1445,6 +1456,7 @@ impl MpvPreviewView {
         {
             let _ = guard.set_audio_track(next);
         }
+        self.reextract_waveform(cx);
         cx.notify();
     }
 
@@ -1554,10 +1566,36 @@ impl MpvPreviewView {
         let mut rect = self.crop.clone().unwrap_or_else(CropRect::full_frame);
         rect.x = (rect.x + dx_px as f64 / sw_f).clamp(0.0, (1.0 - rect.width).max(0.0));
         rect.y = (rect.y + dy_px as f64 / sh_f).clamp(0.0, (1.0 - rect.height).max(0.0));
-        rect.width = (rect.width + dw_px as f64 / sw_f).clamp(0.08, 1.0 - rect.x);
-        rect.height = (rect.height + dh_px as f64 / sh_f).clamp(0.08, 1.0 - rect.y);
-        if dw_px != 0 || dh_px != 0 {
-            rect.preset = None;
+        // Preserve active aspect-ratio lock when nudging a single axis (Swift CropControlsView parity).
+        let locked_ratio = rect.preset.and_then(|p| p.ratio());
+        if let Some(ratio) = locked_ratio
+            && (dw_px != 0) ^ (dh_px != 0)
+        {
+            if dw_px != 0 {
+                let mut new_w_px = (rect.width * sw_f + dw_px as f64).clamp(sw_f * 0.08, sw_f * (1.0 - rect.x));
+                let mut new_h_px = new_w_px / ratio;
+                if new_h_px > sh_f * (1.0 - rect.y) {
+                    new_h_px = sh_f * (1.0 - rect.y);
+                    new_w_px = new_h_px * ratio;
+                }
+                rect.width = (new_w_px / sw_f).clamp(0.08, 1.0 - rect.x);
+                rect.height = (new_h_px / sh_f).clamp(0.08, 1.0 - rect.y);
+            } else {
+                let mut new_h_px = (rect.height * sh_f + dh_px as f64).clamp(sh_f * 0.08, sh_f * (1.0 - rect.y));
+                let mut new_w_px = new_h_px * ratio;
+                if new_w_px > sw_f * (1.0 - rect.x) {
+                    new_w_px = sw_f * (1.0 - rect.x);
+                    new_h_px = new_w_px / ratio;
+                }
+                rect.width = (new_w_px / sw_f).clamp(0.08, 1.0 - rect.x);
+                rect.height = (new_h_px / sh_f).clamp(0.08, 1.0 - rect.y);
+            }
+        } else {
+            rect.width = (rect.width + dw_px as f64 / sw_f).clamp(0.08, 1.0 - rect.x);
+            rect.height = (rect.height + dh_px as f64 / sh_f).clamp(0.08, 1.0 - rect.y);
+            if dw_px != 0 || dh_px != 0 {
+                rect.preset = None;
+            }
         }
         self.crop = Some(rect.clone());
         if let Some(item_id) = self.active_item_id {
@@ -1812,12 +1850,25 @@ impl MpvPreviewView {
         cx.stop_propagation();
     }
 
-    fn set_slow_shuttle(&mut self, rate: f64, cx: &mut Context<Self>) {
+    /// Progressive slow shuttle stepping `[0.75, 0.5, 0.25, 0.1]` (Swift `PreviewPlayerController.swift`).
+    fn set_slow_shuttle(&mut self, rate_dir: f64, cx: &mut Context<Self>) {
+        const SLOW_STEPS: [f64; 4] = [0.75, 0.5, 0.25, 0.1];
+        let reverse = rate_dir < 0.0;
+        let same_dir = !self.state.paused && self.state.reverse == reverse;
+        let next_speed = if same_dir {
+            SLOW_STEPS
+                .iter()
+                .copied()
+                .find(|&s| s < self.state.speed - 0.02)
+                .unwrap_or(SLOW_STEPS[SLOW_STEPS.len() - 1])
+        } else {
+            SLOW_STEPS[0]
+        };
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
-            let _ = guard.set_reverse(rate < 0.0);
-            let _ = guard.set_speed(rate.abs());
+            let _ = guard.set_reverse(reverse);
+            let _ = guard.set_speed(next_speed);
             let _ = guard.set_paused(false);
             self.state = guard.state();
         }
@@ -3487,6 +3538,7 @@ impl Render for MpvPreviewView {
                                         0.0
                                     };
                                     this.sync_mpv_export_gain();
+                                    this.reextract_waveform(cx);
                                     if let Some(id) = this.active_item_id {
                                         cx.emit(MpvPreviewEvent::ExportGainChanged {
                                             item_id: id,
@@ -3505,10 +3557,30 @@ impl Render for MpvPreviewView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_gain_db = (this.export_gain_db - 1.0).clamp(-24.0, 12.0);
                                             this.sync_mpv_export_gain();
+                                            this.reextract_waveform(cx);
                                             if let Some(id) = this.active_item_id {
                                                 cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                     item_id: id,
                                                     gain_db: this.export_gain_db,
+                                                });
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mpv-gain-reset")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("0dB")
+                                        .tooltip("Reset export audio gain to 0.0 dB")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_gain_db = 0.0;
+                                            this.sync_mpv_export_gain();
+                                            this.reextract_waveform(cx);
+                                            if let Some(id) = this.active_item_id {
+                                                cx.emit(MpvPreviewEvent::ExportGainChanged {
+                                                    item_id: id,
+                                                    gain_db: 0.0,
                                                 });
                                             }
                                             cx.notify();
@@ -3522,6 +3594,7 @@ impl Render for MpvPreviewView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_gain_db = (this.export_gain_db + 1.0).clamp(-24.0, 12.0);
                                             this.sync_mpv_export_gain();
+                                            this.reextract_waveform(cx);
                                             if let Some(id) = this.active_item_id {
                                                 cx.emit(MpvPreviewEvent::ExportGainChanged {
                                                     item_id: id,

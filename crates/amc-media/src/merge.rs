@@ -180,7 +180,7 @@ fn export_stitch_markers_after_merge(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Merged");
-    let edl_path = plan.output_path.with_extension("edl");
+    let edl_path = amc_core::non_overwriting_cuts_edl_path(&plan.output_path);
     let edl_body = export_timeline_markers(
         &adjusted_clips,
         &run_opts.markers,
@@ -254,7 +254,7 @@ fn export_stitch_markers_after_merge(
 }
 
 /// Executes a smart conformance merge: keeps clips already matching `reference_index`
-/// untouched (lossless), transcodes ONLY non-conforming clips to match the reference
+/// untouched (lossless), transcodes ONLY non-conforming (or trimmed) clips to match the reference
 /// specification, and then concatenates everything losslessly (using native BMX if MXF).
 pub fn run_conformance_merge<F>(
     ffmpeg_path: &Path,
@@ -262,6 +262,35 @@ pub fn run_conformance_merge<F>(
     plan: &MergePlan,
     reference_index: usize,
     options: &PresetOptions,
+    cancel: CancelFlag,
+    on_progress: F,
+) -> Result<usize, MergeError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    run_conformance_merge_with_options(
+        ffmpeg_path,
+        bmxtranswrap_path,
+        plan,
+        reference_index,
+        options,
+        &MergeRunOptions::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+/// Variant of `run_conformance_merge` honoring `MergeRunOptions` (stitch marker EDL/chapter
+/// export, native MXF trimmed merge, and start-timecode offset policy) and conforming matching
+/// clips that carry active trims (Swift `ConversionManager+ConformanceMerge.swift` parity).
+#[allow(clippy::too_many_arguments)]
+pub fn run_conformance_merge_with_options<F>(
+    ffmpeg_path: &Path,
+    bmxtranswrap_path: Option<&Path>,
+    plan: &MergePlan,
+    reference_index: usize,
+    options: &PresetOptions,
+    run_opts: &MergeRunOptions,
     cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<usize, MergeError>
@@ -280,14 +309,28 @@ where
     let non_conforming: Vec<usize> = report
         .clips
         .iter()
-        .filter(|c| !c.conforms)
+        .filter(|c| {
+            !c.conforms
+                || plan
+                    .clips
+                    .get(c.clip_index)
+                    .is_some_and(|clip| clip.trim.start.is_some() || clip.trim.end.is_some())
+        })
         .map(|c| c.clip_index)
         .collect();
 
     if non_conforming.is_empty() {
         let mut sc_plan = plan.clone();
         sc_plan.mode = MergeMode::StreamCopy;
-        run_merge_with_bmx(ffmpeg_path, bmxtranswrap_path, &sc_plan, options, cancel, on_progress)?;
+        run_merge_with_options(
+            ffmpeg_path,
+            bmxtranswrap_path,
+            &sc_plan,
+            options,
+            run_opts,
+            cancel,
+            on_progress,
+        )?;
         return Ok(0);
     }
 
@@ -346,11 +389,12 @@ where
         preset: plan.preset,
     };
 
-    run_merge_with_bmx(
+    run_merge_with_options(
         ffmpeg_path,
         bmxtranswrap_path,
         &sc_plan,
         options,
+        run_opts,
         cancel,
         |mut p| {
             p.fraction = (0.85 + p.fraction * 0.15).clamp(0.85, 1.0);
@@ -907,8 +951,8 @@ mod tests {
         )
         .unwrap();
 
-        let edl_path = out_path.with_extension("edl");
-        assert!(edl_path.is_file(), "expected Resolve marker EDL sidecar");
+        let edl_path = dir.path().join("stitched_with_markers.cuts.edl");
+        assert!(edl_path.is_file(), "expected non-overwriting Resolve marker .cuts.edl sidecar");
         let edl = std::fs::read_to_string(&edl_path).unwrap();
         assert!(edl.contains("Hero Moment"));
         assert!(edl.contains("shot_a.mp4"));

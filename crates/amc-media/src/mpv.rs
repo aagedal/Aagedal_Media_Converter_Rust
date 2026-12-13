@@ -569,6 +569,17 @@ impl MpvPlayer {
         self.set_property_str("volume", &format!("{clamped:.1}"))
     }
 
+    /// Sets libmpv's native decibel `volume-gain` property (`-30.0..=24.0 dB`) so export gain
+    /// preview works accurately above 0 dB without hitting the 150% `volume` ceiling.
+    pub fn set_volume_gain(&self, gain_db: f64) -> Result<(), MpvError> {
+        let clamped = if gain_db.is_finite() {
+            gain_db.clamp(-30.0, 24.0)
+        } else {
+            0.0
+        };
+        self.set_property_str("volume-gain", &format!("{clamped:.2}"))
+    }
+
     /// Switches the active audio track (`None` = auto, `Some(0)` = disable audio, `Some(n)` = 1-based track `n`).
     pub fn set_audio_track(&self, track_id: Option<usize>) -> Result<(), MpvError> {
         match track_id {

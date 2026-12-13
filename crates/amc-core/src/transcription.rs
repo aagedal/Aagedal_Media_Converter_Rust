@@ -279,6 +279,12 @@ pub struct WhisperConfig {
     /// Use faster 20 s chunking / single-beam decoding (Swift `fasterTranscription`).
     #[serde(default)]
     pub faster_transcription: bool,
+    /// Optional trim start timestamp in seconds (used when transcribing trimmed queue items).
+    #[serde(default)]
+    pub trim_start: Option<f64>,
+    /// Optional trim end timestamp in seconds.
+    #[serde(default)]
+    pub trim_end: Option<f64>,
 }
 
 fn default_max_line_length() -> usize {
@@ -321,6 +327,8 @@ impl Default for WhisperConfig {
             audio_stream_index: None,
             vocabulary: String::new(),
             faster_transcription: false,
+            trim_start: None,
+            trim_end: None,
         }
     }
 }

@@ -323,6 +323,7 @@ pub struct SettingsView {
     // Release Update Checker state (Swift `UpdateSettingsView` parity)
     update_check_running: bool,
     update_check_result: Option<Result<ReleaseUpdateCheck, String>>,
+    synced_history_devices: Vec<amc_core::SyncedHistoryDevice>,
     whisper_show_all_langs: bool,
     show_builtin_shortcuts: bool,
     shortcut_customized_only: bool,
@@ -964,6 +965,7 @@ impl SettingsView {
             _waveform_timer_task: None,
             update_check_running: false,
             update_check_result: None,
+            synced_history_devices: Vec::new(),
             whisper_show_all_langs: false,
             show_builtin_shortcuts: false,
             shortcut_customized_only: false,
@@ -1046,8 +1048,23 @@ impl SettingsView {
             ],
         };
         view.refresh_versions(cx);
+        view.refresh_synced_history_devices();
         view.start_waveform_preview_loop(cx);
         view
+    }
+
+    fn refresh_synced_history_devices(&mut self) {
+        if let Some(folder) = self.settings.settings_sync_folder.as_deref()
+            && self.settings.encode_history_sync_enabled
+        {
+            let store = amc_core::EncodeHistoryStore::load();
+            let (dev_id, host) = amc_core::local_history_device_identity();
+            if let Ok((_, devices)) = store.sync_with_folder(folder, &dev_id, &host) {
+                self.synced_history_devices = devices;
+                return;
+            }
+        }
+        self.synced_history_devices.clear();
     }
 
     fn start_waveform_preview_loop(&mut self, cx: &mut Context<Self>) {
@@ -1096,6 +1113,8 @@ impl SettingsView {
             width: pw,
             height: ph,
             fps: opts.waveform_fps.clamp(24, 60),
+            band_count: opts.waveform_bands.clamp(8, 128),
+            normalize: opts.waveform_normalize,
             foreground: Rgb::from_waveform_color(opts.waveform_color),
             foreground_gradient_end: opts
                 .waveform_gradient_color
@@ -1987,18 +2006,27 @@ impl SettingsView {
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .children(ExportPreset::ALL.iter().copied().map(|preset| {
-                    let active = self.settings.default_preset == preset;
-                    let label = preset.resolved_display_name(&self.settings.preset_options);
-                    let btn = Button::new(SharedString::from(format!("s-defp-{preset:?}")))
-                        .xsmall()
-                        .label(label);
-                    let btn = if active { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings.default_preset = preset;
-                        this.commit(cx);
-                    }))
-                }))
+                .children(
+                    ExportPreset::ALL
+                        .iter()
+                        .copied()
+                        .filter(|preset| {
+                            self.settings.is_preset_visible(*preset)
+                                || *preset == self.settings.default_preset
+                        })
+                        .map(|preset| {
+                            let active = self.settings.default_preset == preset;
+                            let label = preset.resolved_display_name(&self.settings.preset_options);
+                            let btn = Button::new(SharedString::from(format!("s-defp-{preset:?}")))
+                                .xsmall()
+                                .label(label);
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.default_preset = preset;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
                 .into_any_element(),
             cx,
         );
@@ -3644,8 +3672,41 @@ impl SettingsView {
                             b.disabled(!has_sync_folder).on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.encode_history_sync_enabled =
                                     !this.settings.encode_history_sync_enabled;
+                                this.refresh_synced_history_devices();
                                 this.commit(cx);
                             }))
+                        })
+                        .when(has_sync_folder && hist_sync_enabled, |el| {
+                            el.child(
+                                Button::new("gen-hist-sync-now")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Sync History Now")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(folder) =
+                                            this.settings.settings_sync_folder.clone()
+                                        {
+                                            let store = amc_core::EncodeHistoryStore::load();
+                                            let (dev_id, host) =
+                                                amc_core::local_history_device_identity();
+                                            match store.sync_with_folder(&folder, &dev_id, &host) {
+                                                Ok((_, devices)) => {
+                                                    this.synced_history_devices = devices;
+                                                    this.settings_notice = Some(format!(
+                                                        "Synced encode history ({} device(s)).",
+                                                        this.synced_history_devices.len()
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    this.settings_notice = Some(format!(
+                                                        "Encode history sync failed: {err}"
+                                                    ));
+                                                }
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
                         })
                         .child(
                             div()
@@ -3654,6 +3715,92 @@ impl SettingsView {
                                 .child("Syncs settings.json with a shared folder (iCloud/Dropbox/Syncthing) using newest modification time and automatic local backup."),
                         ),
                 )
+                // Synced Encode History Devices management (Swift `HistorySettingsView` parity)
+                .when(hist_sync_enabled && !self.synced_history_devices.is_empty(), |el| {
+                    let devices = self.synced_history_devices.clone();
+                    el.child(
+                        div()
+                            .p_2()
+                            .rounded(design::radius::SM)
+                            .bg(design::surface::SUBSURFACE)
+                            .border(design::HAIRLINE)
+                            .border_color(design::ring::SUBTLE)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(format!("Synced History Devices ({})", devices.len())),
+                            )
+                            .children(devices.into_iter().enumerate().map(|(didx, dev)| {
+                                let dev_id = dev.device_id.clone();
+                                let dev_name = dev.machine_name.clone();
+                                let detail = format!(
+                                    "{} encodes · updated {}",
+                                    dev.entry_count,
+                                    format_utc_timestamp(dev.updated_at_utc)
+                                );
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(fg)
+                                                    .child(if dev.is_local {
+                                                        format!("{dev_name} (This Machine)")
+                                                    } else {
+                                                        dev_name.clone()
+                                                    }),
+                                            )
+                                            .child(div().text_color(muted).child(detail)),
+                                    )
+                                    .when(!dev.is_local, |row| {
+                                        row.child(
+                                            Button::new(("s-hist-rm-dev", didx))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Remove")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(folder) =
+                                                        this.settings.settings_sync_folder.clone()
+                                                    {
+                                                        if let Ok(removed) =
+                                                            amc_core::EncodeHistoryStore::remove_synced_device(
+                                                                &folder, &dev_id,
+                                                            )
+                                                        {
+                                                            this.settings_notice = Some(if removed {
+                                                                format!(
+                                                                    "Removed synced device \"{dev_name}\" from sync folder."
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "Device \"{dev_name}\" was already removed."
+                                                                )
+                                                            });
+                                                            this.refresh_synced_history_devices();
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                })),
+                                        )
+                                    })
+                            })),
+                    )
+                })
                 .into_any_element(),
             cx,
         );
@@ -4216,6 +4363,110 @@ impl SettingsView {
                         )
                         .into_any_element(),
                     );
+                    detail_rows.push(
+                        form_row(
+                            "Film Grain Denoise",
+                            [(false, "Off"), (true, "On (Denoise Before Synthesis)")]
+                                .into_iter()
+                                .map(|(fgd, lbl)| {
+                                    let b = Button::new(SharedString::from(format!("pmd-av1fgd-{fgd}")))
+                                        .xsmall()
+                                        .label(lbl);
+                                    let b = if opts.av1_film_grain_denoise == fgd {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.av1_film_grain_denoise = fgd;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                    detail_rows.push(
+                        form_row(
+                            "Sharpness",
+                            [-3i8, -1, 0, 1, 2, 4]
+                                .into_iter()
+                                .map(|sh| {
+                                    let b = Button::new(SharedString::from(format!("pmd-av1sh-{sh}")))
+                                        .xsmall()
+                                        .label(if sh == 0 {
+                                            "0 (Default)".into()
+                                        } else {
+                                            format!("{sh:+}")
+                                        });
+                                    let b = if opts.av1_sharpness == sh {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.av1_sharpness = sh;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                    detail_rows.push(
+                        form_row(
+                            "Variance Boost",
+                            [(0u8, "Off"), (1, "Low (1)"), (2, "Med (2)"), (3, "High (3)"), (4, "Max (4)")]
+                                .into_iter()
+                                .map(|(vb, lbl)| {
+                                    let b = Button::new(SharedString::from(format!("pmd-av1vb-{vb}")))
+                                        .xsmall()
+                                        .label(lbl);
+                                    let b = if opts.av1_variance_boost == vb {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preset_options.av1_variance_boost = vb;
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect(),
+                        )
+                        .into_any_element(),
+                    );
+                    if opts.av1_variance_boost > 0 {
+                        detail_rows.push(
+                            form_row(
+                                "Variance Boost Curve",
+                                [0u8, 1, 2, 3, 4]
+                                    .into_iter()
+                                    .map(|vc| {
+                                        let b = Button::new(SharedString::from(format!(
+                                            "pmd-av1vc-{vc}"
+                                        )))
+                                        .xsmall()
+                                        .label(format!("Curve {vc}"));
+                                        let b = if opts.av1_variance_boost_curve == vc {
+                                            b.primary()
+                                        } else {
+                                            b.outline()
+                                        };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.preset_options.av1_variance_boost_curve = vc;
+                                            this.commit(cx);
+                                        }))
+                                        .into_any_element()
+                                    })
+                                    .collect(),
+                            )
+                            .into_any_element(),
+                        );
+                    }
                     detail_rows.push(
                         form_row(
                             "Fast Decode",
@@ -7795,6 +8046,21 @@ impl SettingsView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if self.recording_command.is_none() {
+            // Ctrl/Cmd+1..8 quick-jump across Settings sidebar tabs (Swift SettingsView parity).
+            if primary
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.shift
+                && let Ok(digit) = event.keystroke.key.as_str().parse::<usize>()
+                && (1..=SettingsTab::ALL.len()).contains(&digit)
+            {
+                self.tab = SettingsTab::ALL[digit - 1];
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         let Some(cmd) = self.recording_command else {
             return;
         };
@@ -10895,6 +11161,18 @@ impl SettingsView {
                                             cx.notify();
                                         }))
                                 })
+                                .when(mcp_found, |el| {
+                                    let reveal_path = mcp_path.clone();
+                                    el.child(
+                                        Button::new("s-mcp-reveal-helper")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reveal Helper")
+                                            .on_click(move |_, _, _| {
+                                                crate::reveal_path_on_disk(&reveal_path);
+                                            }),
+                                    )
+                                })
                                 .child(
                                     Button::new("s-mcp-test")
                                         .primary()
@@ -11806,6 +12084,116 @@ impl SettingsView {
                 )
                 .when_some(self.settings_notice.clone(), |el, msg| {
                     el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
+                })
+                .when(!self.tool_diagnostics.is_empty(), |el| {
+                    let diags = self.tool_diagnostics.clone();
+                    let unhealthy_count = diags
+                        .iter()
+                        .filter(|d| d.path.is_some() && !d.is_healthy())
+                        .count();
+                    el.child(
+                        div()
+                            .mt_2()
+                            .p_2p5()
+                            .rounded(design::radius::SM)
+                            .bg(design::surface::SUBSURFACE)
+                            .border(design::HAIRLINE)
+                            .border_color(if unhealthy_count > 0 {
+                                design::banner::WARNING.border
+                            } else {
+                                design::ring::SUBTLE
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child("Binary Architecture & Health Diagnostics"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if unhealthy_count > 0 {
+                                                rgb(0xfde047)
+                                            } else {
+                                                rgb(0x86efac)
+                                            })
+                                            .child(if unhealthy_count > 0 {
+                                                format!("{unhealthy_count} issue(s) detected")
+                                            } else {
+                                                format!(
+                                                    "{}/{} binaries healthy",
+                                                    diags.iter().filter(|d| d.is_healthy()).count(),
+                                                    diags.len()
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .children(diags.into_iter().map(|d| {
+                                let healthy = d.is_healthy();
+                                let present = d.path.is_some();
+                                let status_color = if healthy {
+                                    rgb(0x86efac)
+                                } else if present {
+                                    rgb(0xfde047)
+                                } else {
+                                    rgb(0x94949e)
+                                };
+                                let status_text = if healthy {
+                                    format!("OK · {}", d.architecture)
+                                } else if let Some(ref fail) = d.failure {
+                                    format!("Issue · {fail}")
+                                } else if !present {
+                                    "Not installed".to_string()
+                                } else if !d.executable {
+                                    "Not executable".to_string()
+                                } else if !d.compatible {
+                                    format!("Incompatible arch ({})", d.architecture)
+                                } else {
+                                    d.architecture.clone()
+                                };
+                                let detail = d
+                                    .note
+                                    .clone()
+                                    .or_else(|| d.version.clone())
+                                    .or_else(|| d.path.as_ref().map(|p| p.display().to_string()));
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(div().text_color(fg).child(d.name))
+                                            .when_some(detail, |row, text| {
+                                                row.child(
+                                                    div()
+                                                        .text_color(muted)
+                                                        .truncate()
+                                                        .child(text),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(status_color)
+                                            .child(status_text),
+                                    )
+                            })),
+                    )
                 })
                 .when(!self.model_diagnostics.is_empty(), |el| {
                     let models = self.model_diagnostics.clone();
