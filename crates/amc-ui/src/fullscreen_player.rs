@@ -1,4 +1,6 @@
 use crate::design;
+#[cfg(target_os = "macos")]
+use crate::macos_metal::{LayerPlacement, MacMetalVideoHost};
 use crate::mpv_preview::{
     PendingScrubState, TimecodeDisplayMode, TimelineDragMode, alpha_checkerboard_image,
     mpv_bgra_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
@@ -97,6 +99,9 @@ pub struct FullscreenPlayerView {
     show_audio_meter: bool,
     timecode_mode: TimecodeDisplayMode,
     player: Option<Arc<Mutex<MpvPlayer>>>,
+    native_metal: bool,
+    #[cfg(target_os = "macos")]
+    metal_host: Option<Rc<MacMetalVideoHost>>,
     init_error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
     filmstrip: Option<Arc<RenderImage>>,
@@ -143,7 +148,35 @@ impl FullscreenPlayerView {
             .to_string();
         let source_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(25.0);
 
-        let (player, init_error) = match MpvPlayer::new() {
+        #[cfg(target_os = "macos")]
+        let (metal_host, player_res) = {
+            if let Some(host) = MacMetalVideoHost::attach(window, LayerPlacement::Below, 0.0, false)
+            {
+                let host = Rc::new(host);
+                let keepalive = host.create_keepalive();
+                match MpvPlayer::new_with_metal_layer(
+                    host.metal_layer_ptr(),
+                    Some(Box::new(keepalive)),
+                ) {
+                    Ok(p) => (Some(host), Ok(p)),
+                    Err(_) => {
+                        drop(host);
+                        (None, MpvPlayer::new())
+                    }
+                }
+            } else {
+                (None, MpvPlayer::new())
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let player_res = MpvPlayer::new();
+
+        let native_metal = player_res
+            .as_ref()
+            .map(|p| p.is_native_metal())
+            .unwrap_or(false);
+
+        let (player, init_error) = match player_res {
             Ok(mut p) => {
                 if let Err(err) = p.load_file_at(&path, trim.start) {
                     (Some(Arc::new(Mutex::new(p))), Some(err.to_string()))
@@ -210,6 +243,9 @@ impl FullscreenPlayerView {
             show_audio_meter: true,
             timecode_mode: TimecodeDisplayMode::Smpte,
             player,
+            native_metal,
+            #[cfg(target_os = "macos")]
+            metal_host,
             init_error,
             current_frame: None,
             filmstrip: None,
@@ -249,6 +285,10 @@ impl FullscreenPlayerView {
         view
     }
 
+    pub fn is_native_metal(&self) -> bool {
+        self.native_metal
+    }
+
     /// Extracts filmstrip, waveform, stereo audio meter, and session LUFS for the current clip
     /// (guarded by `expected_item_id` so playlist steps never race with stale extractions).
     fn retry_playback(&mut self, cx: &mut Context<Self>) {
@@ -258,8 +298,25 @@ impl FullscreenPlayerView {
         {
             let _ = guard.load_file_at(&self.path, self.trim.start);
         } else {
-            match MpvPlayer::new() {
+            let created = {
+                #[cfg(target_os = "macos")]
+                if let Some(host) = &self.metal_host {
+                    MpvPlayer::new_with_metal_layer(
+                        host.metal_layer_ptr(),
+                        Some(Box::new(host.create_keepalive())),
+                    )
+                    .or_else(|_| MpvPlayer::new())
+                } else {
+                    MpvPlayer::new()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    MpvPlayer::new()
+                }
+            };
+            match created {
                 Ok(mut p) => {
+                    self.native_metal = p.is_native_metal();
                     if let Err(err) = p.load_file_at(&self.path, self.trim.start) {
                         self.init_error = Some(err.to_string());
                     } else {
@@ -446,16 +503,20 @@ impl FullscreenPlayerView {
                         }
 
                         let state = guard.state();
-                        let (rw, rh) = if is_dragging { (854, 480) } else { (1280, 720) };
-                        let frame = if guard.has_frame_update() {
-                            guard
-                                .render_bgra(rw, rh)
-                                .ok()
-                                .and_then(mpv_bgra_frame_to_render_image)
-                        } else {
+                        let frame = if guard.is_native_metal() {
                             None
+                        } else {
+                            let (rw, rh) = if is_dragging { (854, 480) } else { (1280, 720) };
+                            if guard.has_frame_update() {
+                                guard
+                                    .render_bgra(rw, rh)
+                                    .ok()
+                                    .and_then(mpv_bgra_frame_to_render_image)
+                            } else {
+                                None
+                            }
                         };
-                        if frame.is_some() && !guard.is_seeking() {
+                        if !guard.is_seeking() && (frame.is_some() || guard.is_native_metal()) {
                             next_in_flight = None;
                         }
                         Some((state, frame, next_in_flight))
@@ -469,6 +530,37 @@ impl FullscreenPlayerView {
                 last_paused = state.paused;
 
                 let ok = this.update(cx, |view, cx| {
+                    let newly_loaded = state.file_loaded && !view.state.file_loaded;
+                    if newly_loaded {
+                        let p_diag = view.player.clone();
+                        #[cfg(target_os = "macos")]
+                        let host_diag = view.metal_host.clone();
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            #[cfg(target_os = "macos")]
+                            if let Some(h) = &host_diag {
+                                h.refresh_edr_state();
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1000))
+                                .await;
+                            let mpv_info = p_diag
+                                .and_then(|p| p.lock().ok().map(|g| g.debug_video_color_state()))
+                                .unwrap_or_default();
+                            #[cfg(target_os = "macos")]
+                            let layer_info = host_diag
+                                .map(|h| h.debug_layer_state())
+                                .unwrap_or_else(|| "no-metal-host".to_string());
+                            #[cfg(not(target_os = "macos"))]
+                            let layer_info = String::new();
+                            tracing::debug!(
+                                "Fullscreen MPV color state: {mpv_info} | {layer_info}"
+                            );
+                        })
+                        .detach();
+                    }
                     let has_pending_seek = view
                         .pending_scrub
                         .lock()
@@ -1528,9 +1620,10 @@ impl Render for FullscreenPlayerView {
             None
         };
 
+        let is_native_metal = self.native_metal;
         div()
             .size_full()
-            .bg(design::surface::PLAYER_STAGE)
+            .when(!is_native_metal, |el| el.bg(design::surface::PLAYER_STAGE))
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -1547,7 +1640,7 @@ impl Render for FullscreenPlayerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(0x050608))
+                    .when(!is_native_metal, |el| el.bg(rgb(0x050608)))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1559,12 +1652,29 @@ impl Render for FullscreenPlayerView {
                             }
                         }),
                     )
-                    // Bounds recorder for exact picture-rect alignment of checkerboard & crop box
+                    // Bounds recorder for exact picture-rect alignment & native CAMetalLayer sizing
                     .child({
                         let canvas_bounds_ref = self.canvas_bounds.clone();
+                        #[cfg(target_os = "macos")]
+                        let metal_host_paint = self.metal_host.clone();
+                        #[cfg(target_os = "macos")]
+                        let player_paint = self.player.clone();
+                        #[cfg(target_os = "macos")]
+                        let hide_metal = self.init_error.is_some();
                         canvas(
-                            move |bounds, _, _| {
+                            move |bounds, window, _| {
                                 canvas_bounds_ref.set(bounds);
+                                #[cfg(target_os = "macos")]
+                                if let Some(host) = &metal_host_paint
+                                    && let Some((dw, dh)) =
+                                        host.sync_bounds(bounds, window.scale_factor(), hide_metal)
+                                    && let Some(player) = &player_paint
+                                    && let Ok(guard) = player.try_lock()
+                                {
+                                    guard.set_native_surface_size(dw, dh);
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = window;
                             },
                             |_, _, _, _| {},
                         )
@@ -1627,7 +1737,10 @@ impl Render for FullscreenPlayerView {
                             )
                         }
                     })
-                    .when(self.current_frame.is_none(), |el| {
+                    .when(
+                        self.init_error.is_some()
+                            || (!self.native_metal && self.current_frame.is_none()),
+                        |el| {
                         if let Some(err) = self.init_error.clone() {
                             el.child(
                                 div()
@@ -2724,11 +2837,17 @@ impl Drop for FullscreenPlayerView {
         if let Some(cb) = &self.on_position_sync {
             cb(self.item_id, self.state.position.max(0.0));
         }
+        self._poll_task = None;
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
             let _ = guard.set_paused(true);
             let _ = guard.stop();
+        }
+        self.player = None;
+        #[cfg(target_os = "macos")]
+        if let Some(host) = self.metal_host.take() {
+            host.set_hidden(true);
         }
     }
 }

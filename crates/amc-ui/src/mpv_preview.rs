@@ -1,4 +1,6 @@
 use crate::design;
+#[cfg(target_os = "macos")]
+use crate::macos_metal::{LayerPlacement, MacMetalVideoHost};
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
     AudioMeterSample, AudioMeterTrack, AudioSpectrumTrack, Chapter, CropAspectPreset, CropRect,
@@ -590,6 +592,10 @@ pub fn png_bytes_to_render_image(png: &[u8]) -> Option<Arc<RenderImage>> {
 pub struct MpvPreviewView {
     focus_handle: FocusHandle,
     player: Option<Arc<Mutex<MpvPlayer>>>,
+    native_metal: bool,
+    native_layer_suppressed: bool,
+    #[cfg(target_os = "macos")]
+    metal_host: Option<Rc<MacMetalVideoHost>>,
     init_error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
     filmstrip: Option<Arc<RenderImage>>,
@@ -661,8 +667,38 @@ pub struct MpvPreviewView {
 impl EventEmitter<MpvPreviewEvent> for MpvPreviewView {}
 
 impl MpvPreviewView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let (player, init_error) = match MpvPlayer::new() {
+    pub fn new(window: &Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "macos")]
+        let (metal_host, player_res) = {
+            if let Some(host) = MacMetalVideoHost::attach(window, LayerPlacement::Above, 10.0, true)
+            {
+                let host = Rc::new(host);
+                let keepalive = host.create_keepalive();
+                match MpvPlayer::new_with_metal_layer(
+                    host.metal_layer_ptr(),
+                    Some(Box::new(keepalive)),
+                ) {
+                    Ok(p) => (Some(host), Ok(p)),
+                    Err(_) => {
+                        drop(host);
+                        (None, MpvPlayer::new())
+                    }
+                }
+            } else {
+                (None, MpvPlayer::new())
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let player_res = {
+            let _ = window;
+            MpvPlayer::new()
+        };
+
+        let native_metal = player_res
+            .as_ref()
+            .map(|p| p.is_native_metal())
+            .unwrap_or(false);
+        let (player, init_error) = match player_res {
             Ok(p) => (Some(Arc::new(Mutex::new(p))), None),
             Err(e) => (None, Some(e.to_string())),
         };
@@ -670,6 +706,10 @@ impl MpvPreviewView {
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             player,
+            native_metal,
+            native_layer_suppressed: false,
+            #[cfg(target_os = "macos")]
+            metal_host,
             init_error,
             current_frame: None,
             filmstrip: None,
@@ -745,6 +785,20 @@ impl MpvPreviewView {
 
     pub fn is_available(&self) -> bool {
         self.player.is_some()
+    }
+
+    pub fn is_native_metal(&self) -> bool {
+        self.native_metal
+    }
+
+    /// Temporarily suppresses the native macOS Metal layer when a higher-z modal/popover opens
+    /// above the preview sheet.
+    pub fn set_native_layer_suppressed(&mut self, suppressed: bool) {
+        self.native_layer_suppressed = suppressed;
+        #[cfg(target_os = "macos")]
+        if suppressed && let Some(host) = &self.metal_host {
+            host.set_hidden(true);
+        }
     }
 
     pub fn set_media_context(
@@ -998,8 +1052,25 @@ impl MpvPreviewView {
         self.init_error = None;
         let path = self.loaded_file.clone();
         if self.player.is_none() {
-            match MpvPlayer::new() {
+            let created = {
+                #[cfg(target_os = "macos")]
+                if let Some(host) = &self.metal_host {
+                    MpvPlayer::new_with_metal_layer(
+                        host.metal_layer_ptr(),
+                        Some(Box::new(host.create_keepalive())),
+                    )
+                    .or_else(|_| MpvPlayer::new())
+                } else {
+                    MpvPlayer::new()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    MpvPlayer::new()
+                }
+            };
+            match created {
                 Ok(p) => {
+                    self.native_metal = p.is_native_metal();
                     self.player = Some(Arc::new(Mutex::new(p)));
                     self.start_render_loop(cx);
                 }
@@ -1566,6 +1637,10 @@ impl MpvPreviewView {
 
     /// Stops playback and unloads the currently loaded clip (e.g. when deleted or queue cleared).
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(host) = &self.metal_host {
+            host.set_hidden(true);
+        }
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
@@ -2247,16 +2322,20 @@ impl MpvPreviewView {
                         }
 
                         let state = guard.state();
-                        let (rw, rh) = if is_dragging { (640, 360) } else { (854, 480) };
-                        let frame = if guard.has_frame_update() {
-                            guard
-                                .render_bgra(rw, rh)
-                                .ok()
-                                .and_then(mpv_bgra_frame_to_render_image)
-                        } else {
+                        let frame = if guard.is_native_metal() {
                             None
+                        } else {
+                            let (rw, rh) = if is_dragging { (640, 360) } else { (854, 480) };
+                            if guard.has_frame_update() {
+                                guard
+                                    .render_bgra(rw, rh)
+                                    .ok()
+                                    .and_then(mpv_bgra_frame_to_render_image)
+                            } else {
+                                None
+                            }
                         };
-                        if frame.is_some() && !guard.is_seeking() {
+                        if !guard.is_seeking() && (frame.is_some() || guard.is_native_metal()) {
                             next_in_flight = None;
                         }
                         Some((state, frame, next_in_flight))
@@ -2270,6 +2349,37 @@ impl MpvPreviewView {
                 last_paused = state.paused;
 
                 let updated = this.update(cx, |view, cx| {
+                    let newly_loaded = state.file_loaded && !view.state.file_loaded;
+                    if newly_loaded {
+                        let p_diag = view.player.clone();
+                        #[cfg(target_os = "macos")]
+                        let host_diag = view.metal_host.clone();
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            #[cfg(target_os = "macos")]
+                            if let Some(h) = &host_diag {
+                                h.refresh_edr_state();
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1000))
+                                .await;
+                            let mpv_info = p_diag
+                                .and_then(|p| p.lock().ok().map(|g| g.debug_video_color_state()))
+                                .unwrap_or_default();
+                            #[cfg(target_os = "macos")]
+                            let layer_info = host_diag
+                                .map(|h| h.debug_layer_state())
+                                .unwrap_or_else(|| "no-metal-host".to_string());
+                            #[cfg(not(target_os = "macos"))]
+                            let layer_info = String::new();
+                            tracing::debug!(
+                                "Trim MPV color state: {mpv_info} | {layer_info}"
+                            );
+                        })
+                        .detach();
+                    }
                     let has_pending_seek = view
                         .pending_scrub
                         .lock()
@@ -2960,16 +3070,84 @@ impl Render for MpvPreviewView {
                                     this.finish_crop_drag(cx);
                                 }),
                             )
-                            .child(
+                            .child({
+                                #[cfg(target_os = "macos")]
+                                let metal_host_paint = self.metal_host.clone();
+                                #[cfg(target_os = "macos")]
+                                let player_paint = self.player.clone();
+                                #[cfg(target_os = "macos")]
+                                let is_ivf_paint = self
+                                    .loaded_file
+                                    .as_ref()
+                                    .and_then(|p| p.extension())
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("ivf"));
+                                #[cfg(target_os = "macos")]
+                                let hide_metal = self.loaded_file.is_none()
+                                    || self.init_error.is_some()
+                                    || self.capturing_screenshot
+                                    || self.native_layer_suppressed
+                                    || is_ivf_paint;
+                                #[cfg(target_os = "macos")]
+                                let crop_paint = self.crop.clone();
+                                #[cfg(target_os = "macos")]
+                                let crop_editing_paint = self.crop_editing;
+                                #[cfg(target_os = "macos")]
+                                let src_dims_paint = self.source_dimensions;
+                                #[cfg(target_os = "macos")]
+                                let dar_paint = self.display_aspect_ratio;
                                 canvas(
-                                    move |bounds, _, _| {
+                                    move |bounds, window, _| {
                                         viewport_bounds_paint.set(bounds);
+                                        #[cfg(target_os = "macos")]
+                                        if let Some(host) = &metal_host_paint {
+                                            if let Some((dw, dh)) = host.sync_bounds(
+                                                bounds,
+                                                window.scale_factor(),
+                                                hide_metal,
+                                            ) && let Some(player) = &player_paint
+                                                && let Ok(guard) = player.try_lock()
+                                            {
+                                                guard.set_native_surface_size(dw, dh);
+                                            }
+                                            let vp_w = f32::from(bounds.size.width).max(1.0);
+                                            let vp_h = f32::from(bounds.size.height).max(1.0);
+                                            let aspect = dar_paint
+                                                .filter(|a| a.is_finite() && *a > 0.05)
+                                                .or_else(|| {
+                                                    src_dims_paint.map(|(w, h)| {
+                                                        (w.max(1) as f64) / (h.max(1) as f64)
+                                                    })
+                                                })
+                                                .unwrap_or(16.0 / 9.0)
+                                                as f32;
+                                            let (pic_l, pic_t, pic_w, pic_h) = if vp_w / vp_h > aspect {
+                                                let pw = (vp_h * aspect).min(vp_w);
+                                                ((vp_w - pw) * 0.5, 0.0, pw, vp_h)
+                                            } else {
+                                                let ph = (vp_w / aspect).min(vp_h);
+                                                (0.0, (vp_h - ph) * 0.5, vp_w, ph)
+                                            };
+                                            host.sync_crop_overlay(
+                                                vp_w,
+                                                vp_h,
+                                                pic_l,
+                                                pic_t,
+                                                pic_w,
+                                                pic_h,
+                                                crop_paint.as_ref(),
+                                                crop_editing_paint,
+                                                hide_metal,
+                                            );
+                                        }
+                                        #[cfg(not(target_os = "macos"))]
+                                        let _ = window;
                                     },
                                     |_, _, _, _| {},
                                 )
                                 .absolute()
-                                .inset_0(),
-                            )
+                                .inset_0()
+                            })
                             .when(self.has_alpha && self.current_frame.is_some(), |el| {
                                 el.child(
                                     img(alpha_checkerboard_image())
@@ -3006,7 +3184,17 @@ impl Render for MpvPreviewView {
                                         ),
                                 )
                             })
-                            .when(self.current_frame.is_none(), |el| {
+                            .when(
+                                self.init_error.is_some()
+                                    || self.loaded_file.is_none()
+                                    || (!self.native_metal && self.current_frame.is_none())
+                                    || self
+                                        .loaded_file
+                                        .as_ref()
+                                        .and_then(|p| p.extension())
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("ivf")),
+                                |el| {
                                 let is_ivf = self
                                     .loaded_file
                                     .as_ref()
@@ -3084,109 +3272,236 @@ impl Render for MpvPreviewView {
                                 }
                             })
                             .when_some(crop_overlay, |el, overlay| el.child(overlay))
-                            .when_some(speed_badge, |el, badge| {
-                                el.child(
+                            .when(!self.native_metal, |el| {
+                                el.when_some(speed_badge.clone(), |el, badge| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .top_2()
+                                            .left_2()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(0xf59e0bcc))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x111216))
+                                            .child(badge),
+                                    )
+                                })
+                                .child(
                                     div()
                                         .absolute()
-                                        .top_2()
-                                        .left_2()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(rgba(0xf59e0bcc))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x111216))
-                                        .child(badge),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_2()
-                                    .right_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .when(self.tc_jump_active, |row| {
-                                        let buf = if self.tc_jump_buffer.is_empty() {
-                                            "Type TC / +10 / f120 (Enter)".to_string()
-                                        } else {
-                                            format!("Jump: {}", self.tc_jump_buffer)
-                                        };
-                                        row.child(
+                                        .bottom_2()
+                                        .right_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(self.tc_jump_active, |row| {
+                                            let buf = if self.tc_jump_buffer.is_empty() {
+                                                "Type TC / +10 / f120 (Enter)".to_string()
+                                            } else {
+                                                format!("Jump: {}", self.tc_jump_buffer)
+                                            };
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(design::radius::XS)
+                                                    .bg(design::chip::BLUE.bg)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::SELECTED)
+                                                    .text_xs()
+                                                    .font_family(theme_mono.clone())
+                                                    .text_color(rgb(0xdbeafe))
+                                                    .child(buf),
+                                            )
+                                        })
+                                        .child(
                                             div()
+                                                .id("mpv-tc-jump-btn")
+                                                .px_1p5()
+                                                .py(px(2.0))
+                                                .rounded(design::radius::XS)
+                                                .bg(design::surface::MEDIA_OVERLAY)
+                                                .border(design::HAIRLINE)
+                                                .border_color(if self.tc_jump_active {
+                                                    design::ring::SELECTED
+                                                } else {
+                                                    design::ring::DEFAULT
+                                                })
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.focus_handle.focus(window, cx);
+                                                    this.tc_jump_active = !this.tc_jump_active;
+                                                    this.tc_jump_buffer.clear();
+                                                    cx.notify();
+                                                }))
+                                                .tooltip(design::tooltip(
+                                                    "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
+                                                ))
+                                                .child("Go"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("mpv-timecode-badge")
                                                 .px_2()
                                                 .py(px(2.0))
                                                 .rounded(design::radius::XS)
-                                                .bg(design::chip::BLUE.bg)
+                                                .bg(design::surface::MEDIA_OVERLAY)
                                                 .border(design::HAIRLINE)
-                                                .border_color(design::ring::SELECTED)
+                                                .border_color(design::ring::DEFAULT)
+                                                .hover(|s| s.border_color(design::ring::STRONG))
+                                                .cursor_pointer()
                                                 .text_xs()
                                                 .font_family(theme_mono.clone())
-                                                .text_color(rgb(0xdbeafe))
-                                                .child(buf),
-                                        )
-                                    })
-                                    .child(
+                                                .text_color(rgb(0xf5f5f5))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.timecode_mode = this.timecode_mode.next();
+                                                    cx.notify();
+                                                }))
+                                                .tooltip(design::tooltip(
+                                                    "Click or press T to cycle SMPTE / Source TC / Elapsed / Frames",
+                                                ))
+                                                .child(tc.clone()),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            // Compact HUD strip below the Metal viewport (never occluded by CAMetalLayer)
+            .when(self.native_metal, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded(design::radius::XS)
+                                        .bg(design::chip::BLUE.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::chip::BLUE.border)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0x93c5fd))
+                                        .child("Metal HDR"),
+                                )
+                                .when_some(speed_badge, |row, badge| {
+                                    row.child(
                                         div()
-                                            .id("mpv-tc-jump-btn")
-                                            .px_1p5()
-                                            .py(px(2.0))
-                                            .rounded(design::radius::XS)
-                                            .bg(design::surface::MEDIA_OVERLAY)
-                                            .border(design::HAIRLINE)
-                                            .border_color(if self.tc_jump_active {
-                                                design::ring::SELECTED
-                                            } else {
-                                                design::ring::DEFAULT
-                                            })
-                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(0xf59e0bcc))
                                             .text_xs()
-                                            .text_color(rgb(0x93c5fd))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.focus_handle.focus(window, cx);
-                                                this.tc_jump_active = !this.tc_jump_active;
-                                                this.tc_jump_buffer.clear();
-                                                cx.notify();
-                                            }))
-                                            .tooltip(design::tooltip(
-                                                "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
-                                            ))
-                                            .child("Go"),
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x111216))
+                                            .child(badge),
                                     )
-                                    .child(
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(self.tc_jump_active, |row| {
+                                    let buf = if self.tc_jump_buffer.is_empty() {
+                                        "Type TC / +10 / f120 (Enter)".to_string()
+                                    } else {
+                                        format!("Jump: {}", self.tc_jump_buffer)
+                                    };
+                                    row.child(
                                         div()
-                                            .id("mpv-timecode-badge")
                                             .px_2()
                                             .py(px(2.0))
                                             .rounded(design::radius::XS)
-                                            .bg(design::surface::MEDIA_OVERLAY)
+                                            .bg(design::chip::BLUE.bg)
                                             .border(design::HAIRLINE)
-                                            .border_color(design::ring::DEFAULT)
-                                            .hover(|s| s.border_color(design::ring::STRONG))
-                                            .cursor_pointer()
+                                            .border_color(design::ring::SELECTED)
                                             .text_xs()
                                             .font_family(theme_mono.clone())
-                                            .text_color(rgb(0xf5f5f5))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.timecode_mode = this.timecode_mode.next();
-                                                cx.notify();
-                                            }))
-                                            .tooltip(design::tooltip(
-                                                "Click or press T to cycle SMPTE / Source TC / Elapsed / Frames",
-                                            ))
-                                            .child(tc),
-                                    ),
-                            ),
-                    ),
-            )
+                                            .text_color(rgb(0xdbeafe))
+                                            .child(buf),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("mpv-tc-jump-btn")
+                                        .px_1p5()
+                                        .py(px(2.0))
+                                        .rounded(design::radius::XS)
+                                        .bg(design::surface::MEDIA_OVERLAY)
+                                        .border(design::HAIRLINE)
+                                        .border_color(if self.tc_jump_active {
+                                            design::ring::SELECTED
+                                        } else {
+                                            design::ring::DEFAULT
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0x93c5fd))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.focus_handle.focus(window, cx);
+                                            this.tc_jump_active = !this.tc_jump_active;
+                                            this.tc_jump_buffer.clear();
+                                            cx.notify();
+                                        }))
+                                        .tooltip(design::tooltip(
+                                            "Jump to timecode (G) — e.g. +10, -1:00, f120, 01:00:05:00",
+                                        ))
+                                        .child("Go"),
+                                )
+                                .child(
+                                    div()
+                                        .id("mpv-timecode-badge")
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(design::radius::XS)
+                                        .bg(design::surface::MEDIA_OVERLAY)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::DEFAULT)
+                                        .hover(|s| s.border_color(design::ring::STRONG))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_family(theme_mono.clone())
+                                        .text_color(rgb(0xf5f5f5))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.timecode_mode = this.timecode_mode.next();
+                                            cx.notify();
+                                        }))
+                                        .tooltip(design::tooltip(
+                                            "Click or press T to cycle SMPTE / Source TC / Elapsed / Frames",
+                                        ))
+                                        .child(tc),
+                                ),
+                        ),
+                )
+            })
             // Interactive Filmstrip Trim Timeline (click/drag to scrub or drag In/Out handles)
             .child(
                 div()
@@ -4522,6 +4837,23 @@ impl Render for MpvPreviewView {
                         )
                     }),
             )
+    }
+}
+
+impl Drop for MpvPreviewView {
+    fn drop(&mut self) {
+        self._poll_task = None;
+        if let Some(player) = &self.player
+            && let Ok(guard) = player.lock()
+        {
+            let _ = guard.set_paused(true);
+            let _ = guard.stop();
+        }
+        self.player = None;
+        #[cfg(target_os = "macos")]
+        if let Some(host) = self.metal_host.take() {
+            host.set_hidden(true);
+        }
     }
 }
 

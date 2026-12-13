@@ -1229,7 +1229,7 @@ impl ConverterAppView {
             .preset_override
             .unwrap_or(settings.default_preset);
         let mpv_preview = cx.new(|cx| {
-            let mut pv = MpvPreviewView::new(cx);
+            let mut pv = MpvPreviewView::new(window, cx);
             pv.set_preferred_timecode_mode(settings.preferred_timecode_display_mode, cx);
             pv
         });
@@ -5123,6 +5123,8 @@ impl ConverterAppView {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(800.0), px(520.0))),
+            #[cfg(target_os = "macos")]
+            window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
 
@@ -5137,8 +5139,8 @@ impl ConverterAppView {
         let tc_pref_fs = self.settings.preferred_timecode_display_mode;
         let vol_pct_fs = (self.settings.fullscreen_player_volume * 100.0).clamp(0.0, 150.0);
         let muted_fs = self.settings.fullscreen_player_muted;
-        let _ = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| {
+        let _ = cx.open_window(options, move |window, cx| {
+            let fs_entity = cx.new(|cx| {
                 let mut fs = FullscreenPlayerView::new(
                     item_id,
                     path,
@@ -5178,6 +5180,15 @@ impl ConverterAppView {
                     cx,
                 );
                 fs
+            });
+            let is_native_metal = fs_entity.read(cx).is_native_metal();
+            cx.new(|cx| {
+                let root = gpui_kit::base::Root::new(fs_entity, window, cx);
+                if is_native_metal {
+                    root.bg(rgba(0x00000000))
+                } else {
+                    root
+                }
             })
         });
     }
@@ -19332,6 +19343,18 @@ impl Render for ConverterAppView {
                 .items_center()
                 .justify_center()
         };
+
+        let suppress_preview_metal = !matches!(self.active_sheet, Some(ActiveSheet::Preview(_)))
+            || self.confirm_action.is_some()
+            || self.show_about_modal
+            || self.preset_override_target.is_some()
+            || self.context_menu.is_some()
+            || self.show_url_overlay
+            || self.show_preset_quick_select
+            || self.show_watch_pending_popover;
+        self.mpv_preview.update(cx, |pv, _| {
+            pv.set_native_layer_suppressed(suppress_preview_metal);
+        });
 
         div()
             .relative()

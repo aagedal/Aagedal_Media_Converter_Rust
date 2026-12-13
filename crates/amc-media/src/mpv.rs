@@ -33,6 +33,8 @@ struct MpvRenderParam {
 
 const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
+#[cfg(target_os = "macos")]
+const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_RENDER_PARAM_INVALID: c_int = 0;
@@ -135,6 +137,9 @@ struct MpvVtable {
     mpv_create: unsafe extern "C" fn() -> *mut MpvHandle,
     mpv_initialize: unsafe extern "C" fn(*mut MpvHandle) -> c_int,
     mpv_terminate_destroy: unsafe extern "C" fn(*mut MpvHandle),
+    #[cfg(target_os = "macos")]
+    mpv_set_option:
+        unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int,
     mpv_set_option_string:
         unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int,
     mpv_command: unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int,
@@ -316,6 +321,11 @@ impl MpvVtable {
             mpv_terminate_destroy: sym!(
                 mpv_terminate_destroy,
                 unsafe extern "C" fn(*mut MpvHandle)
+            ),
+            #[cfg(target_os = "macos")]
+            mpv_set_option: sym!(
+                mpv_set_option,
+                unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int
             ),
             mpv_set_option_string: sym!(
                 mpv_set_option_string,
@@ -757,6 +767,8 @@ pub struct MpvPlayer {
     render_ctx: *mut MpvRenderContext,
     #[cfg(target_os = "macos")]
     gl_offscreen: Option<macos_gl::MacGlOffscreen>,
+    native_metal: bool,
+    native_layer_keepalive: Option<Box<dyn std::any::Any + Send>>,
     loaded_path: Option<String>,
     reverse: bool,
     file_loaded: std::sync::atomic::AtomicBool,
@@ -788,6 +800,8 @@ impl MpvPlayer {
             render_ctx: ptr::null_mut(),
             #[cfg(target_os = "macos")]
             gl_offscreen: None,
+            native_metal: false,
+            native_layer_keepalive: None,
             loaded_path: None,
             reverse: false,
             file_loaded: std::sync::atomic::AtomicBool::new(false),
@@ -948,8 +962,115 @@ impl MpvPlayer {
         Ok(player)
     }
 
-    /// Returns `true` when GPU-accelerated offscreen OpenGL rendering (and zero-copy hwdec + GPU HDR tonemapping) is active.
+    /// Creates a native macOS Vulkan/MoltenVK + `libplacebo` (`vo=gpu-next`) player rendering
+    /// directly into the supplied `CAMetalLayer` pointer (`wid`) with zero-copy VideoToolbox
+    /// hardware decoding (`videotoolbox-pl`) and native macOS EDR HDR (`target-colorspace-hint=yes`).
+    ///
+    /// `keepalive` is dropped strictly **after** `mpv_terminate_destroy` completes so the
+    /// `CAMetalLayer` can never be released while MoltenVK is still presenting into it.
+    #[cfg(target_os = "macos")]
+    pub fn new_with_metal_layer(
+        metal_layer_ptr: usize,
+        keepalive: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<Self, MpvError> {
+        if metal_layer_ptr == 0 {
+            return Err(MpvError::MpvApi {
+                code: -1,
+                context: "CAMetalLayer pointer is null".to_string(),
+            });
+        }
+        ensure_c_numeric_locale();
+        let vt = MpvVtable::load()?;
+        let handle = unsafe { (vt.mpv_create)() };
+        if handle.is_null() {
+            return Err(MpvError::CreateFailed);
+        }
+
+        let player = Self {
+            vt,
+            handle,
+            render_ctx: ptr::null_mut(),
+            gl_offscreen: None,
+            native_metal: true,
+            native_layer_keepalive: keepalive,
+            loaded_path: None,
+            reverse: false,
+            file_loaded: std::sync::atomic::AtomicBool::new(false),
+            seeking: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let mut wid: i64 = metal_layer_ptr as i64;
+        let rc = unsafe {
+            (player.vt.mpv_set_option)(
+                player.handle,
+                c"wid".as_ptr(),
+                MPV_FORMAT_INT64,
+                &mut wid as *mut i64 as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("set_option(wid): {}", player.vt.err_str(rc)),
+            });
+        }
+
+        for (k, v) in [
+            ("vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("gpu-context", "moltenvk"),
+            ("hwdec", "videotoolbox,videotoolbox-copy,auto-copy"),
+            ("hwdec-codecs", "all"),
+            // Pass the source video's native HDR colorspace & dynamic mastering metadata
+            // directly to MoltenVK's CAMetalLayer so macOS activates true EDR/XDR HDR
+            // instead of tone-mapping down to an SDR target.
+            ("target-colorspace-hint", "yes"),
+            ("target-colorspace-hint-mode", "source-dynamic"),
+            ("target-colorspace-hint-strict", "no"),
+            ("target-peak", "auto"),
+            ("keep-open", "yes"),
+            ("idle", "yes"),
+            ("pause", "yes"),
+            ("osd-level", "0"),
+            ("terminal", "no"),
+            ("hr-seek", "yes"),
+            ("hr-seek-framedrop", "yes"),
+            ("vd-lavc-threads", "0"),
+            ("demuxer-max-back-bytes", "67108864"),
+            ("demuxer-max-bytes", "134217728"),
+        ] {
+            let _ = player.set_option_str(k, v);
+        }
+
+        let rc = unsafe { (player.vt.mpv_initialize)(player.handle) };
+        if rc < 0 {
+            return Err(MpvError::MpvApi {
+                code: rc,
+                context: format!("mpv_initialize(moltenvk): {}", player.vt.err_str(rc)),
+            });
+        }
+
+        Ok(player)
+    }
+
+    /// Returns `true` when rendering directly to a native `CAMetalLayer` via `vo=gpu-next` + MoltenVK.
+    pub fn is_native_metal(&self) -> bool {
+        self.native_metal
+    }
+
+    /// Updates mpv's MoltenVK surface size hint when the backing `CAMetalLayer` resizes.
+    pub fn set_native_surface_size(&self, width: u32, height: u32) {
+        if !self.native_metal || width < 2 || height < 2 {
+            return;
+        }
+        let _ = self.set_property_str("moltenvk-surface-size", &format!("{width}x{height}"));
+    }
+
+    /// Returns `true` when GPU-accelerated rendering (native Metal/MoltenVK or offscreen OpenGL) is active.
     pub fn is_gpu_accelerated(&self) -> bool {
+        if self.native_metal {
+            return true;
+        }
         #[cfg(target_os = "macos")]
         {
             self.gl_offscreen.is_some()
@@ -981,6 +1102,31 @@ impl MpvPlayer {
     pub fn hwdec_current(&self) -> Option<String> {
         self.get_property_string("hwdec-current")
             .filter(|s| !s.is_empty() && s != "no")
+    }
+
+    /// Returns a compact diagnostic summary of active VO, hwdec, and input/output colorimetry.
+    pub fn debug_video_color_state(&self) -> String {
+        let g = |k: &str| {
+            self.get_property_string(k)
+                .unwrap_or_else(|| "-".to_string())
+        };
+        format!(
+            "vo={} hwdec={} in=({}/{}/peak={}) out=({}/{}/peak={}) hint=({}/{}/strict={}) target=({}/{}/peak={})",
+            g("current-vo"),
+            g("hwdec-current"),
+            g("video-params/primaries"),
+            g("video-params/gamma"),
+            g("video-params/sig-peak"),
+            g("video-out-params/primaries"),
+            g("video-out-params/gamma"),
+            g("video-out-params/sig-peak"),
+            g("target-colorspace-hint"),
+            g("target-colorspace-hint-mode"),
+            g("target-colorspace-hint-strict"),
+            g("target-prim"),
+            g("target-trc"),
+            g("target-peak"),
+        )
     }
 
     /// Returns the path or SONAME of the loaded `libmpv` shared library.
@@ -1053,6 +1199,9 @@ impl MpvPlayer {
         let _ = self.set_property_str("video-rotate", "0");
         let _ = self.set_property_str("deinterlace", "no");
         let _ = self.set_property_str("tone-mapping", "auto");
+        if self.native_metal {
+            let _ = self.set_property_str("target-colorspace-hint", "yes");
+        }
         let _ = self.set_property_str("brightness", "0");
         let _ = self.set_property_str("contrast", "0");
         let _ = self.set_property_str("saturation", "0");
@@ -1270,8 +1419,18 @@ impl MpvPlayer {
         }
         let _ = self.set_property_str("vf", &vf_parts.join(","));
 
-        // Live HDR-to-SDR tonemapping and Color EQ preview in libmpv
+        // Live HDR-to-SDR tonemapping and Color EQ preview in libmpv.
+        // In native Metal HDR mode, keep HDR passthrough enabled when HdrTonemapMode::Off,
+        // and switch to SDR tone-map preview when the user explicitly selects a tonemapper.
         let _ = self.set_property_str("tone-mapping", adj.hdr_tonemap.mpv_value());
+        if self.native_metal {
+            let hint = if adj.hdr_tonemap.ffmpeg_filter().is_none() {
+                "yes"
+            } else {
+                "no"
+            };
+            let _ = self.set_property_str("target-colorspace-hint", hint);
+        }
         let mpv_brightness = (adj.brightness.clamp(-1.0, 1.0) * 100.0).round() as i32;
         let mpv_contrast = ((adj.contrast.clamp(0.0, 2.0) - 1.0) * 100.0).round() as i32;
         let mpv_saturation =
@@ -1665,6 +1824,9 @@ impl Drop for MpvPlayer {
                 (self.vt.mpv_terminate_destroy)(self.handle);
                 self.handle = ptr::null_mut();
             }
+            // Drop any retained native CAMetalLayer keepalive strictly AFTER mpv_terminate_destroy
+            // so MoltenVK finishes tearing down VkSurfaceKHR before the layer can deallocate.
+            self.native_layer_keepalive = None;
         }
     }
 }
