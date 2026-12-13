@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDiagnostic {
@@ -576,9 +577,147 @@ pub fn probe_mcp_server(mcp_binary: &Path) -> McpSelfTestReport {
     }
 }
 
+/// Result of checking GitHub Releases for a newer application version (Swift `UpdateChecker.swift`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseUpdateCheck {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: Option<String>,
+}
+
+/// Compares two semantic version strings (ignoring leading `v` and optional pre-release suffixes).
+pub fn is_newer_release_version(current: &str, latest: &str) -> bool {
+    let parse_tuple = |raw: &str| -> (u64, u64, u64, bool) {
+        let clean = raw.trim().trim_start_matches(['v', 'V']);
+        let (core, is_pre) = match clean.split_once('-') {
+            Some((c, _)) => (c, true),
+            None => (clean, false),
+        };
+        let mut parts = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+        let maj = parts.next().unwrap_or(0);
+        let min = parts.next().unwrap_or(0);
+        let pat = parts.next().unwrap_or(0);
+        (maj, min, pat, is_pre)
+    };
+    let (cmaj, cmin, cpat, cpre) = parse_tuple(current);
+    let (lmaj, lmin, lpat, lpre) = parse_tuple(latest);
+    match (lmaj, lmin, lpat).cmp(&(cmaj, cmin, cpat)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        // Final release (5.0.0) is newer than pre-release (5.0.0-alpha.1)
+        std::cmp::Ordering::Equal => cpre && !lpre,
+    }
+}
+
+/// Queries GitHub Releases API via `curl` for the latest release of `aagedal-media-converter-rs`.
+pub fn check_latest_github_release(current_version: &str) -> Result<ReleaseUpdateCheck, String> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Aagedal-Media-Converter-RS",
+            "https://api.github.com/repos/aagedal/aagedal-media-converter-rs/releases/latest",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to run curl: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "No published GitHub release found yet (or offline).".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tag.is_empty() {
+        return Err("GitHub release response did not include tag_name.".to_string());
+    }
+    let release_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/aagedal/aagedal-media-converter-rs/releases")
+        .to_string();
+    let release_notes = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_newer_release_version(current_version, &latest_clean);
+    Ok(ReleaseUpdateCheck {
+        current_version: current_version.to_string(),
+        latest_version: latest_clean,
+        update_available,
+        release_url,
+        release_notes,
+    })
+}
+
+/// Returns available free disk space in bytes on the volume containing `path` (e.g. `std::env::temp_dir()`).
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let out = Command::new("df")
+            .args(["-Pk"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let data_line = text.lines().nth(1)?;
+        // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted-on
+        let avail_kb = data_line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+        Some(avail_kb.saturating_mul(1024))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_semver_release_tags_correctly() {
+        assert!(is_newer_release_version("5.0.0-alpha.1", "5.0.0"));
+        assert!(is_newer_release_version("5.0.0", "5.0.1"));
+        assert!(is_newer_release_version("5.0.0", "v5.1.0"));
+        assert!(!is_newer_release_version("5.0.0", "5.0.0"));
+        assert!(!is_newer_release_version("5.1.0", "5.0.9"));
+        assert!(!is_newer_release_version("5.0.0", "5.0.0-alpha.2"));
+    }
+
+    #[test]
+    fn measures_temp_dir_free_space() {
+        #[cfg(unix)]
+        {
+            let free = available_disk_bytes(&std::env::temp_dir());
+            assert!(free.is_some_and(|b| b > 0));
+        }
+    }
 
     #[test]
     fn detects_elf_macho_and_script_architectures() {

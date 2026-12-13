@@ -47,6 +47,27 @@ pub enum AnalyticsEvent {
     Close,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityChartMetric {
+    Auto,
+    Vmaf,
+    Psnr,
+    Ssim,
+    Ssimulacra2,
+}
+
+impl QualityChartMetric {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Vmaf => "VMAF",
+            Self::Psnr => "PSNR",
+            Self::Ssim => "SSIM",
+            Self::Ssimulacra2 => "SSIMULACRA2",
+        }
+    }
+}
+
 pub struct AnalyticsView {
     binaries: MediaBinaries,
     vmaf_available: bool,
@@ -73,10 +94,14 @@ pub struct AnalyticsView {
     vmaf_model: String,
     ssimulacra2_max_frames: usize,
     quality_result: Option<VideoQualityMetrics>,
+    quality_chart_metric: QualityChartMetric,
 
     // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
     bitrate_audio_stream: bool,
     bitrate_result: Option<BitrateAnalysisReport>,
+    bitrate_encoded_result: Option<BitrateAnalysisReport>,
+    bitrate_show_keyframes: bool,
+    bitrate_selected_bucket: Option<usize>,
     audio_peak_threshold_dbfs: f64,
     audio_peak_result: Option<AudioPeakReport>,
     audio_phase_result: Option<AudioPhaseReport>,
@@ -154,8 +179,12 @@ impl AnalyticsView {
             vmaf_model: String::new(),
             ssimulacra2_max_frames: 30,
             quality_result: None,
+            quality_chart_metric: QualityChartMetric::Auto,
             bitrate_audio_stream: false,
             bitrate_result: None,
+            bitrate_encoded_result: None,
+            bitrate_show_keyframes: true,
+            bitrate_selected_bucket: None,
             audio_peak_threshold_dbfs: -0.5,
             audio_peak_result: None,
             audio_phase_result: None,
@@ -267,6 +296,8 @@ impl AnalyticsView {
         self.silence_results = None;
         self.quality_result = None;
         self.bitrate_result = None;
+        self.bitrate_encoded_result = None;
+        self.bitrate_selected_bucket = None;
         self.audio_peak_result = None;
         self.audio_phase_result = None;
         self.video_events_result = None;
@@ -589,10 +620,78 @@ impl AnalyticsView {
                 match result {
                     Ok(report) => {
                         view.bitrate_result = Some(report);
+                        view.bitrate_encoded_result = None;
+                        view.bitrate_selected_bucket = None;
                         view.notice = None;
                     }
                     Err(AnalyticsError::Cancelled) => {
                         view.notice = Some("Bitrate analysis cancelled.".into());
+                    }
+                    Err(err) => view.notice = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_bitrate_compare_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.is_running {
+            return;
+        }
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            self.notice = Some("ffprobe binary not found.".into());
+            cx.notify();
+            return;
+        };
+        let Some(src_path) = self.active_file_path() else {
+            self.notice = Some("Select a clip to analyze.".into());
+            cx.notify();
+            return;
+        };
+        let Some(enc_path) = self
+            .selected_item()
+            .and_then(|it| it.output_path.clone())
+            .filter(|p| p.is_file())
+        else {
+            self.notice = Some("Encode the selected clip first to compare Source vs. Encoded bitrate.".into());
+            cx.notify();
+            return;
+        };
+
+        let stream_sel = if self.bitrate_audio_stream { "a:0" } else { "v:0" };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_gen = self.generation;
+        self.is_running = true;
+        self.running_label = "Comparing Source vs. Encoded packet bitrate…".into();
+        self.cancel_flag = Some(cancel.clone());
+        self.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let src_rep = analyze_bitrate_stream(&ffprobe, &src_path, stream_sel, 1.0, cancel.clone())?;
+                    let enc_rep = analyze_bitrate_stream(&ffprobe, &enc_path, stream_sel, 1.0, cancel)?;
+                    Ok::<_, AnalyticsError>((src_rep, enc_rep))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != run_gen {
+                    return;
+                }
+                view.is_running = false;
+                view.cancel_flag = None;
+                match result {
+                    Ok((src_rep, enc_rep)) => {
+                        view.bitrate_result = Some(src_rep);
+                        view.bitrate_encoded_result = Some(enc_rep);
+                        view.bitrate_selected_bucket = None;
+                        view.notice = None;
+                    }
+                    Err(AnalyticsError::Cancelled) => {
+                        view.notice = Some("Bitrate comparison cancelled.".into());
                     }
                     Err(err) => view.notice = Some(err.to_string()),
                 }
@@ -1358,7 +1457,100 @@ impl Render for AnalyticsView {
                                                     None,
                                                     cx,
                                                 )),
-                                        ),
+                                        )
+                                        // Interactive EBU R128 Momentary/Short-Term Timeline (Swift LoudnessTimelineView parity)
+                                        .when(!m.timeline.is_empty(), |el| {
+                                            let samples = &m.timeline;
+                                            let bar_count = samples.len().min(120);
+                                            let step = (samples.len() as f32 / bar_count.max(1) as f32).max(1.0);
+                                            let target_line_bottom = ((target_i + 48.0) / 48.0).clamp(0.0, 1.0) as f32;
+                                            let last_time = samples.last().map(|s| s.time_secs).unwrap_or(0.0);
+                                            let seek_item_id = self.selected_item_id;
+                                            let bars: Vec<(usize, f64, f64, f32)> = (0..bar_count)
+                                                .map(|i| {
+                                                    let idx = ((i as f32 * step).floor() as usize)
+                                                        .min(samples.len() - 1);
+                                                    let s = &samples[idx];
+                                                    let h = ((s.momentary_lufs + 48.0) / 48.0)
+                                                        .clamp(0.04, 1.0) as f32;
+                                                    (i, s.time_secs, s.momentary_lufs, h)
+                                                })
+                                                .collect();
+                                            el.child(
+                                                div()
+                                                    .mt_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .text_xs()
+                                                            .text_color(theme_muted)
+                                                            .child("Momentary Loudness Over Time (EBU R128 · click to seek preview)")
+                                                            .child(format!("{} samples · 0:00 – {}", samples.len(), format_duration(last_time))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(74.0))
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded(px(6.0))
+                                                            .bg(design::surface::WELL)
+                                                            .border(design::HAIRLINE)
+                                                            .border_color(design::ring::SUBTLE)
+                                                            .relative()
+                                                            .flex()
+                                                            .items_end()
+                                                            .gap(px(1.5))
+                                                            .children(bars.into_iter().map(|(i, t, lufs, h)| {
+                                                                let color = if lufs > target_i + 3.0 {
+                                                                    rgb(0xf87171)
+                                                                } else if lufs > target_i + 1.0 {
+                                                                    rgb(0xfbbf24)
+                                                                } else {
+                                                                    rgb(0x4ade80)
+                                                                };
+                                                                div()
+                                                                    .id(SharedString::from(format!("an-lufs-bar-{i}")))
+                                                                    .flex_1()
+                                                                    .h(relative(h))
+                                                                    .rounded(px(1.5))
+                                                                    .bg(color)
+                                                                    .cursor_pointer()
+                                                                    .when_some(seek_item_id, |el, id| {
+                                                                        el.on_click(cx.listener(move |_, _, _, cx| {
+                                                                            cx.emit(AnalyticsEvent::SeekPreview {
+                                                                                item_id: id,
+                                                                                time_secs: t,
+                                                                            });
+                                                                        }))
+                                                                    })
+                                                            }))
+                                                            // Horizontal Target LUFS reference line
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .left_0()
+                                                                    .right_0()
+                                                                    .bottom(relative(target_line_bottom))
+                                                                    .h(px(1.5))
+                                                                    .bg(rgba(0xfacc15cc)),
+                                                            ),
+                                                    )
+                                                    .when(last_time < 60.0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(0xfbbf24))
+                                                                .child("Loudness range (LRA) is not considered stable for programs shorter than one minute."),
+                                                        )
+                                                    }),
+                                            )
+                                        }),
                                 )
                             }),
                     )
@@ -1947,6 +2139,240 @@ impl Render for AnalyticsView {
                                             cx,
                                         )),
                                 )
+                                // Per-frame Quality Timeline Inspection (Swift QualityInspectionView parity)
+                                .when(!q.frame_samples.is_empty(), |el| {
+                                    let has_vmaf = q.frame_samples.iter().any(|s| s.vmaf.is_some());
+                                    let has_psnr = q.frame_samples.iter().any(|s| s.psnr.is_some());
+                                    let has_ssim = q.frame_samples.iter().any(|s| s.ssim.is_some());
+                                    let has_s2 = q.frame_samples.iter().any(|s| s.ssimulacra2.is_some());
+                                    let active_metric = match self.quality_chart_metric {
+                                        QualityChartMetric::Vmaf if has_vmaf => QualityChartMetric::Vmaf,
+                                        QualityChartMetric::Psnr if has_psnr => QualityChartMetric::Psnr,
+                                        QualityChartMetric::Ssim if has_ssim => QualityChartMetric::Ssim,
+                                        QualityChartMetric::Ssimulacra2 if has_s2 => QualityChartMetric::Ssimulacra2,
+                                        _ => {
+                                            if has_vmaf {
+                                                QualityChartMetric::Vmaf
+                                            } else if has_s2 {
+                                                QualityChartMetric::Ssimulacra2
+                                            } else if has_ssim {
+                                                QualityChartMetric::Ssim
+                                            } else {
+                                                QualityChartMetric::Psnr
+                                            }
+                                        }
+                                    };
+                                    let extract = |s: &amc_core::QualityFrameSample| -> Option<f64> {
+                                        match active_metric {
+                                            QualityChartMetric::Vmaf => s.vmaf,
+                                            QualityChartMetric::Psnr => s.psnr,
+                                            QualityChartMetric::Ssim => s.ssim,
+                                            QualityChartMetric::Ssimulacra2 => s.ssimulacra2,
+                                            QualityChartMetric::Auto => s.vmaf.or(s.ssim).or(s.psnr),
+                                        }
+                                    };
+                                    let pts: Vec<(usize, Option<f64>, f64)> = q
+                                        .frame_samples
+                                        .iter()
+                                        .filter_map(|s| extract(s).map(|v| (s.frame_index, s.time_secs, v)))
+                                        .collect();
+                                    let (min_pt, avg_val) = if pts.is_empty() {
+                                        (None, 0.0)
+                                    } else {
+                                        let worst = pts
+                                            .iter()
+                                            .min_by(|a, b| a.2.total_cmp(&b.2))
+                                            .cloned();
+                                        let avg = pts.iter().map(|p| p.2).sum::<f64>() / pts.len() as f64;
+                                        (worst, avg)
+                                    };
+                                    let bar_count = pts.len().min(120);
+                                    let step = (pts.len() as f32 / bar_count.max(1) as f32).max(1.0);
+                                    let seek_item_id = self.selected_item_id;
+                                    let item_fps = self.selected_item().and_then(|it| it.fps).unwrap_or(25.0);
+                                    let format_val = |v: f64| -> String {
+                                        match active_metric {
+                                            QualityChartMetric::Psnr => format!("{v:.1} dB"),
+                                            QualityChartMetric::Ssim => format!("{v:.4}"),
+                                            _ => format!("{v:.1}"),
+                                        }
+                                    };
+                                    let norm_height = |v: f64| -> (f32, Rgba) {
+                                        match active_metric {
+                                            QualityChartMetric::Vmaf => {
+                                                let h = ((v - 40.0) / 60.0).clamp(0.06, 1.0) as f32;
+                                                let col = if v >= 90.0 {
+                                                    rgb(0x4ade80)
+                                                } else if v >= 75.0 {
+                                                    rgb(0xfbbf24)
+                                                } else {
+                                                    rgb(0xf87171)
+                                                };
+                                                (h, col)
+                                            }
+                                            QualityChartMetric::Ssimulacra2 => {
+                                                let h = ((v - 20.0) / 80.0).clamp(0.06, 1.0) as f32;
+                                                let col = if v >= 80.0 {
+                                                    rgb(0x4ade80)
+                                                } else if v >= 60.0 {
+                                                    rgb(0xfbbf24)
+                                                } else {
+                                                    rgb(0xf87171)
+                                                };
+                                                (h, col)
+                                            }
+                                            QualityChartMetric::Ssim => {
+                                                let h = ((v - 0.85) / 0.15).clamp(0.06, 1.0) as f32;
+                                                let col = if v >= 0.98 {
+                                                    rgb(0x4ade80)
+                                                } else if v >= 0.94 {
+                                                    rgb(0xfbbf24)
+                                                } else {
+                                                    rgb(0xf87171)
+                                                };
+                                                (h, col)
+                                            }
+                                            _ => {
+                                                let h = ((v - 20.0) / 40.0).clamp(0.06, 1.0) as f32;
+                                                let col = if v >= 40.0 {
+                                                    rgb(0x4ade80)
+                                                } else if v >= 32.0 {
+                                                    rgb(0xfbbf24)
+                                                } else {
+                                                    rgb(0xf87171)
+                                                };
+                                                (h, col)
+                                            }
+                                        }
+                                    };
+                                    let bars: Vec<(usize, f64, f32, Rgba)> = (0..bar_count)
+                                        .map(|i| {
+                                            let idx = ((i as f32 * step).floor() as usize)
+                                                .min(pts.len().saturating_sub(1));
+                                            let (fidx, t_opt, val) = pts[idx];
+                                            let t = t_opt.unwrap_or_else(|| fidx as f64 / item_fps.max(1.0));
+                                            let (h, col) = norm_height(val);
+                                            (i, t, h, col)
+                                        })
+                                        .collect();
+
+                                    el.child(
+                                        div()
+                                            .mt_2()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .child("Quality Score Timeline"),
+                                                            )
+                                                            .children(
+                                                                [
+                                                                    (QualityChartMetric::Vmaf, has_vmaf),
+                                                                    (QualityChartMetric::Ssimulacra2, has_s2),
+                                                                    (QualityChartMetric::Ssim, has_ssim),
+                                                                    (QualityChartMetric::Psnr, has_psnr),
+                                                                ]
+                                                                .into_iter()
+                                                                .filter(|(_, avail)| *avail)
+                                                                .map(|(m, _)| {
+                                                                    let b = Button::new(SharedString::from(format!("an-qm-{m:?}")))
+                                                                        .xsmall()
+                                                                        .label(m.label());
+                                                                    let b = if active_metric == m {
+                                                                        b.primary()
+                                                                    } else {
+                                                                        b.ghost()
+                                                                    };
+                                                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.quality_chart_metric = m;
+                                                                        cx.notify();
+                                                                    }))
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .when_some(min_pt, |el, (wf_idx, wf_time, wf_val)| {
+                                                        let seek_t = wf_time.unwrap_or_else(|| wf_idx as f64 / item_fps.max(1.0));
+                                                        el.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(theme_muted)
+                                                                        .child(format!(
+                                                                            "Min {} · Avg {} ({} pts)",
+                                                                            format_val(wf_val),
+                                                                            format_val(avg_val),
+                                                                            pts.len()
+                                                                        )),
+                                                                )
+                                                                .when_some(seek_item_id, |el, id| {
+                                                                    el.child(
+                                                                        Button::new("an-q-jump-worst")
+                                                                            .outline()
+                                                                            .xsmall()
+                                                                            .label(format!("Inspect Worst ({})", format_duration(seek_t)))
+                                                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                                                cx.emit(AnalyticsEvent::SeekPreview {
+                                                                                    item_id: id,
+                                                                                    time_secs: seek_t,
+                                                                                });
+                                                                            })),
+                                                                    )
+                                                                }),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(68.0))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(6.0))
+                                                    .bg(design::surface::WELL)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::SUBTLE)
+                                                    .flex()
+                                                    .items_end()
+                                                    .gap(px(1.5))
+                                                    .children(bars.into_iter().map(|(i, t, h, col)| {
+                                                        div()
+                                                            .id(SharedString::from(format!("an-q-bar-{i}")))
+                                                            .flex_1()
+                                                            .h(relative(h))
+                                                            .rounded(px(1.5))
+                                                            .bg(col)
+                                                            .cursor_pointer()
+                                                            .when_some(seek_item_id, |el, id| {
+                                                                el.on_click(cx.listener(move |_, _, _, cx| {
+                                                                    cx.emit(AnalyticsEvent::SeekPreview {
+                                                                        item_id: id,
+                                                                        time_secs: t,
+                                                                    });
+                                                                }))
+                                                            })
+                                                    })),
+                                            ),
+                                    )
+                                })
                             }),
                     )
                     // 4. Bitrate Profile & GOP Analysis
@@ -2011,6 +2437,34 @@ impl Render for AnalyticsView {
                                                     cx.notify();
                                                 }))
                                             })
+                                            .child({
+                                                let show_kf = self.bitrate_show_keyframes;
+                                                let b = Button::new("an-br-kf")
+                                                    .xsmall()
+                                                    .label(if show_kf { "Keyframes: On" } else { "Keyframes: Off" });
+                                                let b = if show_kf { b.outline() } else { b.ghost() };
+                                                b.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.bitrate_show_keyframes = !this.bitrate_show_keyframes;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .when(
+                                                self.selected_item()
+                                                    .and_then(|it| it.output_path.as_ref())
+                                                    .is_some_and(|p| p.is_file()),
+                                                |el| {
+                                                    el.child(
+                                                        Button::new("an-run-bitrate-cmp")
+                                                            .outline()
+                                                            .small()
+                                                            .disabled(self.is_running)
+                                                            .label("Compare Source vs Encoded")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.run_bitrate_compare_analysis(cx);
+                                                            })),
+                                                    )
+                                                },
+                                            )
                                             .child(
                                                 Button::new("an-run-bitrate")
                                                     .primary()
@@ -2024,28 +2478,69 @@ impl Render for AnalyticsView {
                                     ),
                             )
                             .when_some(self.bitrate_result.clone(), |el, br| {
-                                let peak_ref = br.max_bps.max(1) as f32;
+                                let enc_opt = self.bitrate_encoded_result.clone();
+                                let peak_ref = br
+                                    .max_bps
+                                    .max(enc_opt.as_ref().map(|e| e.max_bps).unwrap_or(0))
+                                    .max(1) as f32;
+                                let avg_line_bottom = (br.average_bps as f32 / peak_ref).clamp(0.05, 0.98);
                                 let bar_count = br.buckets.len().min(96);
                                 let step = (br.buckets.len() as f32 / bar_count.max(1) as f32).max(1.0);
-                                let bars: Vec<f32> = (0..bar_count)
+                                let show_kf = self.bitrate_show_keyframes;
+                                let seek_item_id = self.selected_item_id;
+                                let sel_idx = self.bitrate_selected_bucket;
+                                let bars: Vec<(usize, usize, f64, f32, Option<f32>, u32)> = (0..bar_count)
                                     .map(|i| {
                                         let idx = ((i as f32 * step).floor() as usize)
                                             .min(br.buckets.len().saturating_sub(1));
-                                        (br.buckets[idx].bitrate_bps as f32 / peak_ref).clamp(0.06, 1.0)
+                                        let bucket = &br.buckets[idx];
+                                        let h = (bucket.bitrate_bps as f32 / peak_ref).clamp(0.05, 1.0);
+                                        let enc_h = enc_opt.as_ref().and_then(|enc| {
+                                            if enc.buckets.is_empty() {
+                                                return None;
+                                            }
+                                            let e_idx = ((i as f32 / bar_count.max(1) as f32) * enc.buckets.len() as f32)
+                                                .floor()
+                                                .min((enc.buckets.len() - 1) as f32) as usize;
+                                            Some((enc.buckets[e_idx].bitrate_bps as f32 / peak_ref).clamp(0.05, 1.0))
+                                        });
+                                        (i, idx, bucket.start_secs, h, enc_h, bucket.keyframe_count)
                                     })
                                     .collect();
+                                let selected_readout = sel_idx.and_then(|idx| br.buckets.get(idx)).map(|b| {
+                                    format!(
+                                        "Selected {} · Source: {} · {} KF",
+                                        format_duration(b.start_secs),
+                                        format_bitrate(b.bitrate_bps),
+                                        b.keyframe_count
+                                    )
+                                });
                                 el.child(
                                     div()
                                         .flex()
                                         .flex_wrap()
                                         .gap_2()
                                         .child(self.metric_tile(
-                                            "Average Bitrate",
+                                            if enc_opt.is_some() { "Source Avg Bitrate" } else { "Average Bitrate" },
                                             format_bitrate(br.average_bps),
                                             format!("{} packets", br.total_packets),
                                             Some(rgb(0x93c5fd)),
                                             cx,
                                         ))
+                                        .when_some(enc_opt.clone(), |el, enc| {
+                                            let ratio = if br.average_bps > 0 {
+                                                (enc.average_bps as f64 / br.average_bps as f64) * 100.0
+                                            } else {
+                                                0.0
+                                            };
+                                            el.child(self.metric_tile(
+                                                "Encoded Avg Bitrate",
+                                                format_bitrate(enc.average_bps),
+                                                format!("{ratio:.1}% of source · Peak {}", format_bitrate(enc.max_bps)),
+                                                Some(rgb(0x4ade80)),
+                                                cx,
+                                            ))
+                                        })
                                         .child(self.metric_tile(
                                             "Peak 1s Window",
                                             format_bitrate(br.max_bps),
@@ -2065,22 +2560,100 @@ impl Render for AnalyticsView {
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(theme_muted)
+                                        .child(selected_readout.unwrap_or_else(|| {
+                                            if enc_opt.is_some() {
+                                                "Blue = Source · Green = Encoded · Amber dots = Keyframes · Click any bar to seek".to_string()
+                                            } else {
+                                                "Yellow line = Average bitrate · Amber dots = Keyframes · Click any bar to seek".to_string()
+                                            }
+                                        }))
+                                        .child(format!("0:00 – {}", format_duration(br.duration_secs))),
+                                )
+                                .child(
+                                    div()
                                         .w_full()
-                                        .h(px(64.0))
+                                        .h(px(82.0))
                                         .px_2()
                                         .py_2()
                                         .rounded(px(6.0))
                                         .bg(design::surface::WELL)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::SUBTLE)
+                                        .relative()
                                         .flex()
                                         .items_end()
                                         .gap(px(2.0))
-                                        .children(bars.into_iter().map(|h| {
+                                        .children(bars.into_iter().map(|(i, orig_idx, t, h, enc_h, kfs)| {
+                                            let is_sel = sel_idx == Some(orig_idx);
                                             div()
+                                                .id(SharedString::from(format!("an-br-bar-{i}")))
                                                 .flex_1()
-                                                .h(relative(h))
-                                                .rounded(px(2.0))
-                                                .bg(rgb(0x3b82f6))
-                                        })),
+                                                .h_full()
+                                                .relative()
+                                                .flex()
+                                                .items_end()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.bitrate_selected_bucket = Some(orig_idx);
+                                                    if let Some(id) = seek_item_id {
+                                                        cx.emit(AnalyticsEvent::SeekPreview {
+                                                            item_id: id,
+                                                            time_secs: t,
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(relative(h))
+                                                        .rounded(px(2.0))
+                                                        .bg(if is_sel {
+                                                            rgb(0x60a5fa)
+                                                        } else {
+                                                            rgb(0x3b82f6)
+                                                        }),
+                                                )
+                                                .when_some(enc_h, |el, eh| {
+                                                    el.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom_0()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .h(relative(eh))
+                                                            .rounded(px(2.0))
+                                                            .bg(rgba(0x22c55ecc)),
+                                                    )
+                                                })
+                                                .when(show_kf && kfs > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .h(px(3.0))
+                                                            .rounded(px(1.0))
+                                                            .bg(rgba(0xfbbf24cc)),
+                                                    )
+                                                })
+                                        }))
+                                        // Average bitrate reference line
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom(relative(avg_line_bottom))
+                                                .h(px(1.5))
+                                                .bg(rgba(0xfacc15aa)),
+                                        ),
                                 )
                             }),
                     )

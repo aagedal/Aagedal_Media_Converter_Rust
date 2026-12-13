@@ -168,7 +168,17 @@ impl LoudnessConfig {
     }
 }
 
-/// Measurements produced by FFmpeg's `loudnorm=print_format=json` filter.
+/// Single timestamped EBU R128 loudness sample for timeline charts (Swift `LoudnessTimelineView`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoudnessTimelineSample {
+    pub time_secs: f64,
+    pub momentary_lufs: f64,
+    #[serde(default)]
+    pub short_term_lufs: Option<f64>,
+}
+
+/// Measurements produced by FFmpeg's `loudnorm=print_format=json` filter,
+/// optionally enriched with EBU R128 momentary/short-term timeline samples.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoudnessMeasurement {
     pub input_i: f64,
@@ -176,6 +186,8 @@ pub struct LoudnessMeasurement {
     pub input_lra: f64,
     pub input_thresh: f64,
     pub target_offset: f64,
+    #[serde(default)]
+    pub timeline: Vec<LoudnessTimelineSample>,
 }
 
 impl LoudnessMeasurement {
@@ -210,6 +222,22 @@ impl SilenceInterval {
     }
 }
 
+/// Per-frame video quality score sample for timeline inspection (Swift `QualityInspectionView`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityFrameSample {
+    pub frame_index: usize,
+    #[serde(default)]
+    pub time_secs: Option<f64>,
+    #[serde(default)]
+    pub psnr: Option<f64>,
+    #[serde(default)]
+    pub ssim: Option<f64>,
+    #[serde(default)]
+    pub vmaf: Option<f64>,
+    #[serde(default)]
+    pub ssimulacra2: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VideoQualityMetrics {
     pub psnr_avg: Option<f64>,
@@ -227,6 +255,8 @@ pub struct VideoQualityMetrics {
     pub ssimulacra2_max: Option<f64>,
     #[serde(default)]
     pub ssimulacra2_frames: Option<usize>,
+    #[serde(default)]
+    pub frame_samples: Vec<QualityFrameSample>,
 }
 
 impl VideoQualityMetrics {
@@ -334,7 +364,186 @@ pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnessMeasurement> {
         input_lra: parse_ffmpeg_float(val.get("input_lra")?)?,
         input_thresh: parse_ffmpeg_float(val.get("input_thresh")?)?,
         target_offset: parse_ffmpeg_float(val.get("target_offset")?)?,
+        timeline: Vec::new(),
     })
+}
+
+/// Parses FFmpeg `ebur128` per-frame log lines (`t: 1.3 ... M:-18.4 S:-19.2`) into timeline samples.
+pub fn parse_ebur128_timeline_stderr(stderr: &str) -> Vec<LoudnessTimelineSample> {
+    let mut raw = Vec::new();
+    for line in stderr.lines() {
+        if !line.contains("TARGET:") && !line.contains("LUFS") {
+            continue;
+        }
+        let Some(t_idx) = line.find("t:") else {
+            continue;
+        };
+        let t_tok = line[t_idx + 2..].split_whitespace().next().unwrap_or("");
+        let Ok(time_secs) = t_tok.parse::<f64>() else {
+            continue;
+        };
+        if !time_secs.is_finite() || time_secs < 0.0 {
+            continue;
+        }
+        let m_val = extract_ebur128_field(line, "M:");
+        let s_val = extract_ebur128_field(line, "S:");
+        if let Some(momentary_lufs) = m_val {
+            raw.push(LoudnessTimelineSample {
+                time_secs,
+                momentary_lufs: momentary_lufs.clamp(-70.0, 0.0),
+                short_term_lufs: s_val.map(|v| v.clamp(-70.0, 0.0)),
+            });
+        }
+    }
+    downsample_loudness_timeline(&raw, 240)
+}
+
+fn extract_ebur128_field(line: &str, key: &str) -> Option<f64> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let tok = rest.split_whitespace().next()?;
+    let v = tok.parse::<f64>().ok()?;
+    if v.is_finite() { Some(v) } else { None }
+}
+
+/// Downsamples an EBU R128 loudness timeline to at most `max_points` buckets while preserving
+/// peak momentary loudness inside each bucket.
+pub fn downsample_loudness_timeline(
+    samples: &[LoudnessTimelineSample],
+    max_points: usize,
+) -> Vec<LoudnessTimelineSample> {
+    if samples.len() <= max_points || max_points == 0 {
+        return samples.to_vec();
+    }
+    let chunk = samples.len().div_ceil(max_points);
+    let mut out = Vec::with_capacity(max_points);
+    for slice in samples.chunks(chunk) {
+        let mut best_m = f64::NEG_INFINITY;
+        let mut sum_s = 0.0;
+        let mut count_s = 0usize;
+        for s in slice {
+            if s.momentary_lufs > best_m {
+                best_m = s.momentary_lufs;
+            }
+            if let Some(st) = s.short_term_lufs {
+                sum_s += st;
+                count_s += 1;
+            }
+        }
+        let mid = &slice[slice.len() / 2];
+        out.push(LoudnessTimelineSample {
+            time_secs: mid.time_secs,
+            momentary_lufs: if best_m.is_finite() { best_m } else { -70.0 },
+            short_term_lufs: if count_s > 0 {
+                Some(sum_s / count_s as f64)
+            } else {
+                None
+            },
+        });
+    }
+    out
+}
+
+/// Parses FFmpeg `psnr=stats_file=...` output lines (`n:1 mse_avg:... psnr_avg:42.15 ...`).
+pub fn parse_psnr_stats_file(contents: &str) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let mut frame_n: Option<usize> = None;
+        let mut psnr_val: Option<f64> = None;
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("n:") {
+                frame_n = v.parse::<usize>().ok();
+            } else if let Some(v) = tok.strip_prefix("psnr_avg:") {
+                psnr_val = if v.eq_ignore_ascii_case("inf") {
+                    Some(100.0)
+                } else {
+                    v.parse::<f64>().ok().filter(|x| x.is_finite())
+                };
+            }
+        }
+        if let (Some(n), Some(p)) = (frame_n, psnr_val) {
+            out.push((n.saturating_sub(1), p));
+        }
+    }
+    out
+}
+
+/// Parses FFmpeg `ssim=stats_file=...` output lines (`n:1 Y:... All:0.991234 (...)`).
+pub fn parse_ssim_stats_file(contents: &str) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let mut frame_n: Option<usize> = None;
+        let mut ssim_val: Option<f64> = None;
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("n:") {
+                frame_n = v.parse::<usize>().ok();
+            } else if let Some(v) = tok.strip_prefix("All:") {
+                ssim_val = v.parse::<f64>().ok().filter(|x| x.is_finite());
+            }
+        }
+        if let (Some(n), Some(s)) = (frame_n, ssim_val) {
+            out.push((n.saturating_sub(1), s.clamp(0.0, 1.0)));
+        }
+    }
+    out
+}
+
+/// Parses FFmpeg `libvmaf=log_fmt=json:log_path=...` per-frame VMAF scores.
+pub fn parse_vmaf_json_frames(contents: &str) -> Vec<(usize, f64)> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(contents) else {
+        return Vec::new();
+    };
+    let Some(frames) = val.get("frames").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(frames.len());
+    for (idx, f) in frames.iter().enumerate() {
+        let frame_num = f
+            .get("frameNum")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(idx);
+        let score = f
+            .get("metrics")
+            .and_then(|m| m.get("vmaf"))
+            .and_then(|v| v.as_f64())
+            .filter(|x| x.is_finite());
+        if let Some(v) = score {
+            out.push((frame_num, v.clamp(0.0, 100.0)));
+        }
+    }
+    out
+}
+
+/// Downsamples per-frame quality samples to at most `max_points`, preserving the **minimum**
+/// (worst) score per bucket so compression dips stay clearly visible in charts.
+pub fn downsample_quality_frames(
+    samples: &[QualityFrameSample],
+    max_points: usize,
+) -> Vec<QualityFrameSample> {
+    if samples.len() <= max_points || max_points == 0 {
+        return samples.to_vec();
+    }
+    let chunk = samples.len().div_ceil(max_points);
+    let mut out = Vec::with_capacity(max_points);
+    for slice in samples.chunks(chunk) {
+        let mid = &slice[slice.len() / 2];
+        let min_opt = |f: fn(&QualityFrameSample) -> Option<f64>| {
+            slice
+                .iter()
+                .filter_map(f)
+                .reduce(f64::min)
+        };
+        out.push(QualityFrameSample {
+            frame_index: mid.frame_index,
+            time_secs: mid.time_secs,
+            psnr: min_opt(|s| s.psnr),
+            ssim: min_opt(|s| s.ssim),
+            vmaf: min_opt(|s| s.vmaf),
+            ssimulacra2: min_opt(|s| s.ssimulacra2),
+        });
+    }
+    out
 }
 
 /// Parses `silencedetect` filter log lines from FFmpeg stderr.
@@ -964,5 +1173,34 @@ mod tests {
         meter.reset();
         assert!(meter.snapshot().integrated_lufs.is_none());
         assert_eq!(meter.snapshot().session_secs, 0.0);
+    }
+
+    #[test]
+    fn parses_ebur128_timeline_and_per_frame_quality_stats() {
+        let ebu = "\
+[Parsed_ebur128_0 @ 0x1] t: 0.40000 TARGET:-23 LUFS    M:-22.5 S:-23.0     I:-22.5 LUFS       LRA:  0.0 LU\n\
+[Parsed_ebur128_0 @ 0x1] t: 0.80000 TARGET:-23 LUFS    M:-18.2 S:-20.1     I:-20.3 LUFS       LRA:  1.4 LU\n";
+        let samples = parse_ebur128_timeline_stderr(ebu);
+        assert_eq!(samples.len(), 2);
+        assert!((samples[0].time_secs - 0.4).abs() < 1e-6);
+        assert!((samples[0].momentary_lufs - (-22.5)).abs() < 1e-6);
+        assert!((samples[1].short_term_lufs.unwrap() - (-20.1)).abs() < 1e-6);
+
+        let psnr_stats = "n:1 mse_avg:3.21 psnr_avg:43.07 psnr_y:42.5\nn:2 mse_avg:0.00 psnr_avg:inf\n";
+        let psnr = parse_psnr_stats_file(psnr_stats);
+        assert_eq!(psnr.len(), 2);
+        assert_eq!(psnr[0].0, 0);
+        assert!((psnr[0].1 - 43.07).abs() < 1e-6);
+        assert_eq!(psnr[1], (1, 100.0));
+
+        let ssim_stats = "n:1 Y:0.992 U:0.995 V:0.994 All:0.993000 (21.55)\n";
+        let ssim = parse_ssim_stats_file(ssim_stats);
+        assert_eq!(ssim.len(), 1);
+        assert!((ssim[0].1 - 0.993).abs() < 1e-6);
+
+        let vmaf_json = r#"{"frames":[{"frameNum":0,"metrics":{"vmaf":94.5}},{"frameNum":1,"metrics":{"vmaf":88.2}}]}"#;
+        let vmaf = parse_vmaf_json_frames(vmaf_json);
+        assert_eq!(vmaf.len(), 2);
+        assert!((vmaf[1].1 - 88.2).abs() < 1e-6);
     }
 }

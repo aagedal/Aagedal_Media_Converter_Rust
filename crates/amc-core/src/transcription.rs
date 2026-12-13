@@ -169,7 +169,44 @@ impl WhisperModel {
             Self::LargeV3 | Self::NbLarge | Self::SvLarge => "~3.0 GB · ~4.7 GB RAM",
         }
     }
+
+    /// Official Hugging Face GGML download URL (matches Swift `WhisperModels.swift`).
+    pub fn download_url(self) -> &'static str {
+        match self {
+            Self::Tiny => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
+            Self::Base => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+            Self::Small => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+            Self::Medium => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
+            Self::LargeV3 => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
+            Self::LargeV3Turbo => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+            Self::NbTiny => "https://huggingface.co/NbAiLab/nb-whisper-tiny/resolve/main/ggml-model.bin",
+            Self::NbSmall => "https://huggingface.co/NbAiLab/nb-whisper-small/resolve/main/ggml-model.bin",
+            Self::NbMedium => "https://huggingface.co/NbAiLab/nb-whisper-medium/resolve/main/ggml-model.bin",
+            Self::NbLarge => "https://huggingface.co/NbAiLab/nb-whisper-large/resolve/main/ggml-model.bin",
+            Self::SvBase => "https://huggingface.co/KBLab/kb-whisper-base/resolve/main/ggml-model.bin",
+            Self::SvSmall => "https://huggingface.co/KBLab/kb-whisper-small/resolve/main/ggml-model.bin",
+            Self::SvMedium => "https://huggingface.co/KBLab/kb-whisper-medium/resolve/main/ggml-model.bin",
+            Self::SvLarge => "https://huggingface.co/KBLab/kb-whisper-large/resolve/main/ggml-model.bin",
+        }
+    }
+
+    /// Approximate expected file size in bytes for progress bar estimation.
+    pub fn approx_bytes(self) -> u64 {
+        match self {
+            Self::Tiny | Self::NbTiny => 75_000_000,
+            Self::Base | Self::SvBase => 142_000_000,
+            Self::Small | Self::NbSmall | Self::SvSmall => 466_000_000,
+            Self::Medium | Self::NbMedium | Self::SvMedium => 1_500_000_000,
+            Self::LargeV3Turbo => 1_620_000_000,
+            Self::LargeV3 | Self::NbLarge | Self::SvLarge => 3_100_000_000,
+        }
+    }
 }
+
+/// Official GGML Silero VAD v5.1.2 model filename and download URL used by `whisper.cpp` / `af_whisper`.
+pub const SILERO_VAD_MODEL_FILENAME: &str = "ggml-silero-v5.1.2.bin";
+pub const SILERO_VAD_DOWNLOAD_URL: &str =
+    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TranscriptFormat {

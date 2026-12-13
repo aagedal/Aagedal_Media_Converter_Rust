@@ -729,9 +729,104 @@ fn render_led_meter(
     }
 }
 
+/// Generates smooth, realistic simulated audio frequency magnitudes for live UI preview
+/// (matches SwiftUI `WaveformStylePreview`).
+pub fn simulated_preview_magnitudes(band_count: usize, time_secs: f32) -> Vec<f32> {
+    let n = band_count.clamp(8, 128);
+    let mut out = Vec::with_capacity(n);
+    // Gentle 118 BPM rhythmic pulse layered with harmonic waves across the spectrum
+    let beat = ((time_secs * 3.92).sin() * 0.5 + 0.5).powf(1.8);
+    for i in 0..n {
+        let u = i as f32 / (n - 1).max(1) as f32;
+        // Bass-heavy roll-off with mid presence
+        let spectral_weight = (1.0 - 0.55 * u) * (0.75 + 0.25 * (u * PI * 2.2).sin().abs());
+        let wave_a = (time_secs * 2.7 + u * 7.5).sin() * 0.5 + 0.5;
+        let wave_b = (time_secs * 4.9 - u * 13.0 + 1.1).cos() * 0.5 + 0.5;
+        let bass_bump = (1.0 - u).powf(2.4) * beat * 0.55;
+        let mag = (0.12 + spectral_weight * (0.42 * wave_a + 0.28 * wave_b) + bass_bump)
+            .clamp(0.04, 0.98);
+        out.push(mag);
+    }
+    out
+}
+
+/// Renders an animated simulated waveform preview frame as RGBA8888 bytes ready for GPUI `RenderImage`.
+/// When `cfg.transparent_background` is enabled, composites the alpha frame over a subtle studio checkerboard.
+pub fn render_simulated_waveform_preview_rgba(
+    cfg: &NativeWaveformRenderConfig,
+    state: &mut WaveformAnimationState,
+    band_count: usize,
+    time_secs: f32,
+) -> Vec<u8> {
+    let mut canvas = BgraCanvas::new(cfg.width, cfg.height);
+    let mags = simulated_preview_magnitudes(band_count, time_secs);
+    // Keep animation state aligned with requested band count
+    if state.band_count != mags.len() {
+        *state = WaveformAnimationState::new(mags.len());
+    }
+    // Pre-seed ridgeline history on the very first frame so Ridgeline looks rich immediately
+    if cfg.style == WaveformStyle::Ridgeline && state.history.is_empty() {
+        for back in (1..=6).rev() {
+            let past_t = (time_secs - back as f32 * 0.14).max(0.0);
+            let past_mags = simulated_preview_magnitudes(band_count, past_t);
+            state.history.push_front(past_mags);
+        }
+    }
+    render_waveform_frame(&mut canvas, cfg, &mags, state);
+
+    let w = canvas.width;
+    let h = canvas.height;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let b = canvas.data[idx];
+            let g = canvas.data[idx + 1];
+            let r = canvas.data[idx + 2];
+            let a = canvas.data[idx + 3];
+            if cfg.transparent_background {
+                let checker = (((x / 8) + (y / 8)) & 1) == 0;
+                let bg = if checker { 0x26u8 } else { 0x1au8 };
+                let af = a as f32 / 255.0;
+                let inv = 1.0 - af;
+                rgba[idx] = (r as f32 * af + bg as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (g as f32 * af + bg as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (b as f32 * af + bg as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = 255;
+            } else {
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = a;
+            }
+        }
+    }
+    rgba
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulated_preview_renders_rgba_for_opaque_and_transparent() {
+        let mut state = WaveformAnimationState::new(32);
+        let cfg = NativeWaveformRenderConfig {
+            style: WaveformStyle::Ridgeline,
+            width: 160,
+            height: 90,
+            fps: 30,
+            transparent_background: true,
+            ..Default::default()
+        };
+        let rgba = render_simulated_waveform_preview_rgba(&cfg, &mut state, 32, 1.25);
+        assert_eq!(rgba.len(), 160 * 90 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        // Should contain more than just the 2 checkerboard shades
+        let distinct_r: std::collections::HashSet<u8> =
+            rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
+        assert!(distinct_r.len() > 4);
+    }
 
     #[test]
     fn renders_all_seven_native_waveform_styles_with_visible_pixels() {

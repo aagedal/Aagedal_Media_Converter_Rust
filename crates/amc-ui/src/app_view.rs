@@ -40,16 +40,16 @@ use amc_core::{
     step_timecode, validate_timecode, validate_timecode_with_fps,
 };
 use amc_media::{
-    CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, PowerAssertionGuard,
-    QualityMetricsSelection, WatchFolderScanner, WatchPollOptions, analyze_loudness,
-    apply_preview_cache_policy, capture_frame_screenshot, check_conversion_preflight,
-    cleanup_old_outputs_with_ledger, embed_subtitle_into_video, extract_thumbnail_png,
-    is_supported_media_file, measure_video_quality_with_selection, play_completion_sound,
-    probe_file, probe_file_native, probe_file_with_bmx, probe_stream_copy_clean_end_cut,
-    render_native_waveform_video, rewrap_mxf_in_place, rewrap_mxf_in_place_with_mca,
-    run_av2_conversion, run_bitmap_subtitle_ocr, run_conversion, run_dcp_package,
-    run_image_sequence_export_with_options, run_imf_package, run_merge_with_bmx, run_transcription,
-    send_desktop_notification,
+    CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions,
+    PowerAssertionGuard, QualityMetricsSelection, WatchFolderScanner, WatchPollOptions,
+    analyze_loudness, apply_preview_cache_policy, capture_frame_screenshot,
+    check_conversion_preflight, cleanup_old_outputs_with_ledger, embed_subtitle_into_video,
+    extract_thumbnail_png, is_supported_media_file, measure_video_quality_with_selection,
+    play_completion_sound, probe_file, probe_file_native, probe_file_with_bmx,
+    probe_stream_copy_clean_end_cut, render_native_waveform_video, rewrap_mxf_in_place,
+    rewrap_mxf_in_place_with_mca, run_av2_conversion, run_bitmap_subtitle_ocr, run_conversion,
+    run_dcp_package, run_image_sequence_export_with_options, run_imf_package,
+    run_merge_with_options, run_transcription, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -173,6 +173,7 @@ enum QueueContextMenu {
 enum ConfirmAction {
     ClearQueue,
     DeleteGroup(EncodingGroupId),
+    QuitWhileEncoding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -991,13 +992,20 @@ impl ConverterAppView {
         let capture_view =
             cx.new(|cx| CaptureView::new(binaries.clone(), settings.capture.clone(), cx));
         let merge_view = cx.new(|cx| {
-            MergeView::new(
+            let mut mv = MergeView::new(
                 binaries.clone(),
                 settings.output_dir.clone(),
                 settings.preset_options.clone(),
                 window,
                 cx,
-            )
+            );
+            mv.set_merge_policy(
+                settings.native_mxf_trimmed_merge,
+                settings.export_stitch_markers,
+                settings.ignore_stitch_timecode_trim_offset,
+                cx,
+            );
+            mv
         });
         let whisper_cfg = WhisperConfig {
             model: settings.whisper_model,
@@ -2425,8 +2433,12 @@ impl ConverterAppView {
             av.sync_from_app(bins.clone(), analytics_items, None, cx);
             av.sync_analytics_settings(an_src_res, an_vmaf, an_ssim2_max, cx);
         });
+        let native_mxf_trim = self.settings.native_mxf_trimmed_merge;
+        let export_stitch_m = self.settings.export_stitch_markers;
+        let ignore_stitch_tc = self.settings.ignore_stitch_timecode_trim_offset;
         self.merge_view.update(cx, |mv, cx| {
             mv.sync_config(bins.clone(), out_dir.clone(), preset_opts, cx);
+            mv.set_merge_policy(native_mxf_trim, export_stitch_m, ignore_stitch_tc, cx);
         });
         self.camera_card_view.update(cx, |cv, cx| {
             cv.sync_binaries(bins.clone(), cx);
@@ -3569,12 +3581,21 @@ impl ConverterAppView {
 
             let _ = this.update(cx, |view, cx| {
                 let default_wf = view.settings.default_waveform_video_enabled;
+                let mute_vl = view.settings.videoloop_mute_by_default;
+                let fallback_preset = view.selected_preset;
                 if let Some(item) = view.find_item_mut(id) {
                     if item.audio_routing.is_none()
                         && let Some(ref m) = meta
                         && !m.audio_streams.is_empty()
                     {
-                        item.audio_routing = Some(AudioRoutingConfig::from_streams(&m.audio_streams));
+                        let mut routing = AudioRoutingConfig::from_streams(&m.audio_streams);
+                        if mute_vl
+                            && item.preset_override.unwrap_or(fallback_preset)
+                                == ExportPreset::VideoLoop
+                        {
+                            routing.mute_all = true;
+                        }
+                        item.audio_routing = Some(routing);
                     }
                     if default_wf
                         && let Some(ref m) = meta
@@ -4400,12 +4421,23 @@ impl ConverterAppView {
                     let out_path = plan.output_path.clone();
 
                     let options_for_worker = options.clone();
+                    let merge_run_opts = this
+                        .update(cx, |view, _| MergeRunOptions {
+                            native_mxf_trimmed_merge: view.settings.native_mxf_trimmed_merge,
+                            export_stitch_markers: view.settings.export_stitch_markers,
+                            ignore_stitch_timecode_trim_offset: view
+                                .settings
+                                .ignore_stitch_timecode_trim_offset,
+                            markers: Vec::new(),
+                        })
+                        .unwrap_or_default();
                     let worker = cx.background_executor().spawn(async move {
-                        run_merge_with_bmx(
+                        run_merge_with_options(
                             &ffmpeg_for_worker,
                             bmx_for_worker.as_deref(),
                             &plan,
                             &options_for_worker,
+                            &merge_run_opts,
                             cancel_for_worker,
                             |prog| {
                                 let _ = tx.send(prog);
@@ -7159,6 +7191,25 @@ impl ConverterAppView {
             .into_any_element()
     }
 
+    fn open_settings_tab(
+        &mut self,
+        tab: crate::settings_view::SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_preset_drawer = false;
+        self.show_tools_menu = false;
+        let s = self.settings.clone();
+        let b = self.binaries.clone();
+        let mpv = self.mpv_preview.read(cx).is_available();
+        self.settings_view.update(cx, |sv, cx| {
+            sv.sync_from_app(s, b, mpv, window, cx);
+            sv.open_tab(tab, window, cx);
+        });
+        self.active_page = ActivePage::Settings;
+        cx.notify();
+    }
+
     fn open_settings_for_preset(
         &mut self,
         preset: ExportPreset,
@@ -9335,6 +9386,15 @@ impl ConverterAppView {
                     .into_any_element()
             })
     }
+    fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.is_converting && self.settings.confirm_quit_while_encoding {
+            self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
+            cx.notify();
+        } else {
+            cx.quit();
+        }
+    }
+
     fn handle_global_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -9345,12 +9405,12 @@ impl ConverterAppView {
         let alt_mod = event.keystroke.modifiers.alt;
         let shift_mod = event.keystroke.modifiers.shift;
 
-        if event.keystroke.modifiers.platform
+        if cmd_mod
             && !alt_mod
             && !shift_mod
             && event.keystroke.key.eq_ignore_ascii_case("q")
         {
-            cx.quit();
+            self.request_quit(cx);
             return;
         }
 
@@ -12029,6 +12089,20 @@ impl ConverterAppView {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("about-check-updates")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Check for Updates")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_about_modal = false;
+                                        this.open_settings_tab(
+                                            crate::settings_view::SettingsTab::Tools,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
                                 Button::new("about-copy-repo")
                                     .outline()
                                     .xsmall()
@@ -13349,6 +13423,11 @@ impl ConverterAppView {
                     "Delete Group",
                 )
             }
+            ConfirmAction::QuitWhileEncoding => (
+                "Encoding in Progress".to_string(),
+                "Active media conversions are still running. Quitting now will cancel them and discard incomplete output files.".to_string(),
+                "Stop & Quit",
+            ),
         };
 
         div()
@@ -13451,6 +13530,10 @@ impl ConverterAppView {
                                             }
                                             ConfirmAction::DeleteGroup(gid) => {
                                                 this.delete_group_confirmed(gid, window, cx);
+                                            }
+                                            ConfirmAction::QuitWhileEncoding => {
+                                                this.cancel_conversion(cx);
+                                                cx.quit();
                                             }
                                         }
                                     })),
@@ -15937,6 +16020,9 @@ impl Render for ConverterAppView {
             .relative()
             .size_full()
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &crate::Quit, _, cx| {
+                this.request_quit(cx);
+            }))
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .flex()
             .flex_col()
