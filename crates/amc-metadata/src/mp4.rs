@@ -50,6 +50,16 @@ pub struct NativeVideoTrack {
     pub color_transfer: Option<String>,
     pub color_matrix: Option<String>,
     pub full_range: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_interlaced: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mastering_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_light_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -79,6 +89,8 @@ pub struct Mp4Metadata {
     pub video_tracks: Vec<NativeVideoTrack>,
     pub audio_tracks: Vec<NativeAudioTrack>,
     pub subtitle_tracks: Vec<NativeSubtitleTrack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timecode: Option<String>,
     pub tags: BTreeMap<String, String>,
     pub camera: Option<CameraMetadata>,
     pub xmp: Option<XmpData>,
@@ -114,7 +126,7 @@ pub fn read_mp4_metadata(path: &Path) -> Result<Mp4Metadata> {
             }
             b"moov" if b.payload_size <= MAX_MOOV_BYTES => {
                 let data = read_box_payload(&mut file, b.payload_offset, b.payload_size)?;
-                parse_moov(&data, &mut meta, &mut camera, &mut frag);
+                parse_moov(&data, &mut file, file_len, &mut meta, &mut camera, &mut frag);
             }
             b"moof" if b.payload_size <= MAX_MOOF_BYTES => {
                 let data = read_box_payload(&mut file, b.payload_offset, b.payload_size)?;
@@ -285,6 +297,8 @@ fn find_jumb_offset(data: &[u8]) -> Option<usize> {
 
 fn parse_moov(
     data: &[u8],
+    file: &mut File,
+    file_len: u64,
     meta: &mut Mp4Metadata,
     camera: &mut CameraMetadata,
     frag: &mut FragmentAccum,
@@ -299,7 +313,7 @@ fn parse_moov(
                     meta.duration_secs = Some(dur);
                 }
             }
-            b"trak" => parse_trak(b.data, meta, frag),
+            b"trak" => parse_trak(b.data, file, file_len, meta, frag),
             b"mvex" => parse_mvex(b.data, frag),
             b"udta" => parse_udta(b.data, &mut meta.tags, camera),
             b"meta" => parse_meta_box(b.data, &mut meta.tags, camera),
@@ -516,7 +530,13 @@ fn parse_mvhd_duration(data: &[u8]) -> Option<f64> {
     Some(duration as f64 / timescale as f64)
 }
 
-fn parse_trak(data: &[u8], meta: &mut Mp4Metadata, frag: &mut FragmentAccum) {
+fn parse_trak(
+    data: &[u8],
+    file: &mut File,
+    file_len: u64,
+    meta: &mut Mp4Metadata,
+    frag: &mut FragmentAccum,
+) {
     let Ok(boxes) = parse_iso_boxes(data) else {
         return;
     };
@@ -529,6 +549,8 @@ fn parse_trak(data: &[u8], meta: &mut Mp4Metadata, frag: &mut FragmentAccum) {
     let mut language: Option<String> = None;
     let mut stsd_data: Option<&[u8]> = None;
     let mut stts_data: Option<&[u8]> = None;
+    let mut stco_data: Option<&[u8]> = None;
+    let mut co64_data: Option<&[u8]> = None;
 
     for b in boxes {
         match &b.box_type {
@@ -565,10 +587,12 @@ fn parse_trak(data: &[u8], meta: &mut Mp4Metadata, frag: &mut FragmentAccum) {
                                     && let Ok(stbl_boxes) = parse_iso_boxes(stbl.data)
                                 {
                                     for sb in stbl_boxes {
-                                        if &sb.box_type == b"stsd" {
-                                            stsd_data = Some(sb.data);
-                                        } else if &sb.box_type == b"stts" {
-                                            stts_data = Some(sb.data);
+                                        match &sb.box_type {
+                                            b"stsd" => stsd_data = Some(sb.data),
+                                            b"stts" => stts_data = Some(sb.data),
+                                            b"stco" => stco_data = Some(sb.data),
+                                            b"co64" => co64_data = Some(sb.data),
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -635,6 +659,14 @@ fn parse_trak(data: &[u8], meta: &mut Mp4Metadata, frag: &mut FragmentAccum) {
                 language,
                 title: None,
             });
+        }
+        b"tmcd" => {
+            if meta.start_timecode.is_none()
+                && let Some(stsd) = stsd_data
+                && let Some(tc) = parse_tmcd_track(stsd, stco_data, co64_data, file, file_len)
+            {
+                meta.start_timecode = Some(tc);
+            }
         }
         _ => {}
     }
@@ -753,26 +785,173 @@ fn parse_video_stsd(stsd: &[u8], track: &mut NativeVideoTrack) {
     // matching SwiftMediaMetadata 3.1.1) even when the sample entry has no child boxes.
     apply_video_fourcc_defaults(track, sample_entry_depth);
 
-    // VisualSampleEntry fixed fields end at byte 78; child boxes (`colr`, `avcC`, `hvcC`, etc.) follow.
+    // VisualSampleEntry fixed fields end at byte 78; child boxes (`colr`, `pasp`, `fiel`, `mdcv`, `clli`, etc.) follow.
     if entry.data.len() > 78
         && let Ok(sub) = parse_iso_boxes(&entry.data[78..])
     {
         for b in sub {
-            if &b.box_type == b"colr" && b.data.len() >= 10 {
-                let colr_type = &b.data[0..4];
-                if colr_type == b"nclx" || colr_type == b"nclc" {
-                    let prim = u16::from_be_bytes([b.data[4], b.data[5]]);
-                    let trc = u16::from_be_bytes([b.data[6], b.data[7]]);
-                    let mat = u16::from_be_bytes([b.data[8], b.data[9]]);
-                    track.color_primaries = cicp_primaries_name(prim).map(str::to_string);
-                    track.color_transfer = cicp_transfer_name(trc).map(str::to_string);
-                    track.color_matrix = cicp_matrix_name(mat).map(str::to_string);
-                    if colr_type == b"nclx" && b.data.len() >= 11 {
-                        track.full_range = Some((b.data[10] & 0x80) != 0);
+            match &b.box_type {
+                b"colr" if b.data.len() >= 10 => {
+                    let colr_type = &b.data[0..4];
+                    if colr_type == b"nclx" || colr_type == b"nclc" {
+                        let prim = u16::from_be_bytes([b.data[4], b.data[5]]);
+                        let trc = u16::from_be_bytes([b.data[6], b.data[7]]);
+                        let mat = u16::from_be_bytes([b.data[8], b.data[9]]);
+                        track.color_primaries = cicp_primaries_name(prim).map(str::to_string);
+                        track.color_transfer = cicp_transfer_name(trc).map(str::to_string);
+                        track.color_matrix = cicp_matrix_name(mat).map(str::to_string);
+                        if colr_type == b"nclx" && b.data.len() >= 11 {
+                            track.full_range = Some((b.data[10] & 0x80) != 0);
+                        }
                     }
                 }
+                b"pasp" if b.data.len() >= 8 => {
+                    let h = u32::from_be_bytes([b.data[0], b.data[1], b.data[2], b.data[3]]);
+                    let v = u32::from_be_bytes([b.data[4], b.data[5], b.data[6], b.data[7]]);
+                    if h > 0 && v > 0 {
+                        track.pixel_aspect_ratio = Some(format!("{h}:{v}"));
+                    }
+                }
+                b"fiel" if b.data.len() >= 2 => {
+                    let fields = b.data[0];
+                    let detail = b.data[1];
+                    match fields {
+                        1 => {
+                            track.is_interlaced = Some(false);
+                            track.field_order = Some("progressive".to_string());
+                        }
+                        2 => {
+                            track.is_interlaced = Some(true);
+                            track.field_order = Some(
+                                match detail {
+                                    1 | 9 => "tt",
+                                    6 | 14 => "bb",
+                                    _ => "interlaced",
+                                }
+                                .to_string(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                b"mdcv" if b.data.len() >= 24 => {
+                    let max_lum = u32::from_be_bytes([b.data[16], b.data[17], b.data[18], b.data[19]])
+                        as f64
+                        / 10_000.0;
+                    let min_lum = u32::from_be_bytes([b.data[20], b.data[21], b.data[22], b.data[23]])
+                        as f64
+                        / 10_000.0;
+                    if max_lum > 0.0 {
+                        track.mastering_display =
+                            Some(format!("{min_lum:.4}-{max_lum:.0} cd/m2"));
+                    }
+                }
+                b"clli" if b.data.len() >= 4 => {
+                    let max_cll = u16::from_be_bytes([b.data[0], b.data[1]]);
+                    let max_fall = u16::from_be_bytes([b.data[2], b.data[3]]);
+                    if max_cll > 0 || max_fall > 0 {
+                        track.content_light_level = Some(format!("{max_cll},{max_fall}"));
+                    }
+                }
+                _ => {}
             }
         }
+    }
+}
+
+fn parse_tmcd_track(
+    stsd: &[u8],
+    stco: Option<&[u8]>,
+    co64: Option<&[u8]>,
+    file: &mut File,
+    file_len: u64,
+) -> Option<String> {
+    if stsd.len() < 16 {
+        return None;
+    }
+    let entries = parse_iso_boxes(&stsd[8..]).ok()?;
+    let entry = entries.iter().find(|e| &e.box_type == b"tmcd")?;
+    // QuickTime Timecode Sample Description payload (after 8-byte box header):
+    // 0..8: reserved(6) + data_ref_index(2)
+    // 8..12: reserved(4)
+    // 12..16: flags (bit 0 = DropFrame)
+    // 16..20: timescale
+    // 20..24: frame_duration
+    // 24: number_of_frames (u8)
+    if entry.data.len() < 25 {
+        return None;
+    }
+    let flags = u32::from_be_bytes([entry.data[12], entry.data[13], entry.data[14], entry.data[15]]);
+    let drop_frame = (flags & 0x01) != 0;
+    let num_frames = entry.data[24] as u64;
+    if num_frames == 0 {
+        return None;
+    }
+
+    let sample_offset = stco
+        .and_then(|d| {
+            if d.len() >= 12 {
+                let count = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+                (count >= 1).then(|| u32::from_be_bytes([d[8], d[9], d[10], d[11]]) as u64)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            co64.and_then(|d| {
+                if d.len() >= 16 {
+                    let count = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+                    (count >= 1).then(|| {
+                        u64::from_be_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]])
+                    })
+                } else {
+                    None
+                }
+            })
+        })?;
+
+    if sample_offset.saturating_add(4) > file_len {
+        return None;
+    }
+    let mut raw = [0u8; 4];
+    file.seek(SeekFrom::Start(sample_offset)).ok()?;
+    file.read_exact(&mut raw).ok()?;
+    let frame_count = u32::from_be_bytes(raw) as u64;
+    Some(format_frame_count_timecode(frame_count, num_frames, drop_frame))
+}
+
+pub(crate) fn format_frame_count_timecode(
+    frame_count: u64,
+    fps_nominal: u64,
+    drop_frame: bool,
+) -> String {
+    let fps = fps_nominal.max(1);
+    if drop_frame && (fps == 30 || fps == 60) {
+        let drop_frames = if fps == 60 { 4u64 } else { 2u64 };
+        let frames_per_hour = fps * 3600 - drop_frames * 54;
+        let frames_per_10min = fps * 600 - drop_frames * 9;
+        let frames_per_min = fps * 60 - drop_frames;
+        let mut fc = frame_count % (frames_per_hour * 24);
+        let d = fc / frames_per_10min;
+        let m = fc % frames_per_10min;
+        if m >= drop_frames {
+            fc += drop_frames * 9 * d + drop_frames * ((m - drop_frames) / frames_per_min);
+        } else {
+            fc += drop_frames * 9 * d;
+        }
+        let ff = fc % fps;
+        let total_secs = fc / fps;
+        let ss = total_secs % 60;
+        let mm = (total_secs / 60) % 60;
+        let hh = (total_secs / 3600) % 24;
+        format!("{hh:02}:{mm:02}:{ss:02};{ff:02}")
+    } else {
+        let ff = frame_count % fps;
+        let total_secs = frame_count / fps;
+        let ss = total_secs % 60;
+        let mm = (total_secs / 60) % 60;
+        let hh = (total_secs / 3600) % 24;
+        format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
     }
 }
 
@@ -1638,5 +1817,49 @@ mod tests {
         assert_eq!(detect_prores_frame_alpha(&frame), Some(true));
         frame[25] = 0x00; // opaque
         assert_eq!(detect_prores_frame_alpha(&frame), Some(false));
+    }
+
+    #[test]
+    fn parses_pasp_fiel_mdcv_clli_and_formats_tmcd_timecodes() {
+        let mut sample_entry = vec![0u8; 78];
+        sample_entry[24..26].copy_from_slice(&1440u16.to_be_bytes());
+        sample_entry[26..28].copy_from_slice(&1080u16.to_be_bytes());
+        sample_entry[74..76].copy_from_slice(&24u16.to_be_bytes());
+
+        let mut children = BinaryWriter::new();
+        let mut pasp = Vec::new();
+        pasp.extend_from_slice(&4u32.to_be_bytes());
+        pasp.extend_from_slice(&3u32.to_be_bytes());
+        children.write_iso_box(b"pasp", &pasp);
+        children.write_iso_box(b"fiel", &[2u8, 1u8]); // interlaced TFF
+        let mut mdcv = vec![0u8; 24];
+        mdcv[16..20].copy_from_slice(&10_000_000u32.to_be_bytes()); // 1000 cd/m2
+        mdcv[20..24].copy_from_slice(&50u32.to_be_bytes()); // 0.0050 cd/m2
+        children.write_iso_box(b"mdcv", &mdcv);
+        let mut clli = Vec::new();
+        clli.extend_from_slice(&1000u16.to_be_bytes());
+        clli.extend_from_slice(&400u16.to_be_bytes());
+        children.write_iso_box(b"clli", &clli);
+        sample_entry.extend_from_slice(children.as_slice());
+
+        let mut stsd_payload = Vec::new();
+        stsd_payload.extend_from_slice(&[0, 0, 0, 0]);
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+        let mut entry_box = BinaryWriter::new();
+        entry_box.write_iso_box(b"hvc1", &sample_entry);
+        stsd_payload.extend_from_slice(entry_box.as_slice());
+
+        let mut track = NativeVideoTrack::default();
+        parse_video_stsd(&stsd_payload, &mut track);
+        assert_eq!(track.pixel_aspect_ratio.as_deref(), Some("4:3"));
+        assert_eq!(track.is_interlaced, Some(true));
+        assert_eq!(track.field_order.as_deref(), Some("tt"));
+        assert_eq!(track.mastering_display.as_deref(), Some("0.0050-1000 cd/m2"));
+        assert_eq!(track.content_light_level.as_deref(), Some("1000,400"));
+
+        // Verify QuickTime tmcd frame count formatting (NDF 24fps & DF 29.97fps)
+        assert_eq!(format_frame_count_timecode(86_400, 24, false), "01:00:00:00");
+        assert_eq!(format_frame_count_timecode(1800, 30, true), "00:01:00;02");
+        assert_eq!(format_frame_count_timecode(107_892, 30, true), "01:00:00;00");
     }
 }

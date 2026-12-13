@@ -50,8 +50,20 @@ const ID_VIDEO: u32 = 0xE0;
 const ID_AUDIO: u32 = 0xE1;
 
 // Video / Audio children
+const ID_FLAG_INTERLACED: u32 = 0x9A;
+const ID_FIELD_ORDER: u32 = 0x9D;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_DISPLAY_WIDTH: u32 = 0x54B0;
+const ID_DISPLAY_HEIGHT: u32 = 0x54BA;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_COLOUR_MATRIX: u32 = 0x55B1;
+const ID_COLOUR_BITS_PER_CHANNEL: u32 = 0x55B2;
+const ID_COLOUR_RANGE: u32 = 0x55B9;
+const ID_COLOUR_TRANSFER: u32 = 0x55BA;
+const ID_COLOUR_PRIMARIES: u32 = 0x55BB;
+const ID_COLOUR_MAX_CLL: u32 = 0x55BC;
+const ID_COLOUR_MAX_FALL: u32 = 0x55BD;
 const ID_SAMPLING_FREQ: u32 = 0xB5;
 const ID_OUTPUT_SAMPLING_FREQ: u32 = 0x78B5;
 const ID_CHANNELS: u32 = 0x9F;
@@ -428,12 +440,54 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
                     ..Default::default()
                 };
                 if let Some(vb) = video_block {
+                    let mut display_w: Option<u32> = None;
+                    let mut display_h: Option<u32> = None;
                     for (vid, vp) in iter_ebml_children(vb) {
                         match vid {
                             ID_PIXEL_WIDTH => vt.width = Some(ebml_uint(vp) as u32),
                             ID_PIXEL_HEIGHT => vt.height = Some(ebml_uint(vp) as u32),
+                            ID_DISPLAY_WIDTH => {
+                                let w = ebml_uint(vp) as u32;
+                                if w > 0 {
+                                    display_w = Some(w);
+                                }
+                            }
+                            ID_DISPLAY_HEIGHT => {
+                                let h = ebml_uint(vp) as u32;
+                                if h > 0 {
+                                    display_h = Some(h);
+                                }
+                            }
+                            ID_FLAG_INTERLACED => match ebml_uint(vp) {
+                                1 => vt.is_interlaced = Some(true),
+                                2 => {
+                                    vt.is_interlaced = Some(false);
+                                    vt.field_order = Some("progressive".to_string());
+                                }
+                                _ => {}
+                            },
+                            ID_FIELD_ORDER => {
+                                vt.field_order = match ebml_uint(vp) {
+                                    0 => Some("progressive".to_string()),
+                                    1 | 9 => Some("tt".to_string()),
+                                    6 | 14 => Some("bb".to_string()),
+                                    _ => vt.field_order,
+                                };
+                            }
+                            ID_COLOUR => parse_matroska_colour(vp, &mut vt),
                             _ => {}
                         }
+                    }
+                    if let (Some(pw), Some(ph), Some(dw), Some(dh)) =
+                        (vt.width, vt.height, display_w, display_h)
+                        && pw > 0
+                        && ph > 0
+                        && (dw != pw || dh != ph)
+                    {
+                        let num = u64::from(dw) * u64::from(ph);
+                        let den = u64::from(pw) * u64::from(dh);
+                        let g = gcd_u64(num, den).max(1);
+                        vt.pixel_aspect_ratio = Some(format!("{}:{}", num / g, den / g));
                     }
                 }
                 meta.video_tracks.push(vt);
@@ -512,6 +566,80 @@ fn parse_tracks(data: &[u8], meta: &mut MatroskaMetadata) {
             _ => {}
         }
     }
+}
+
+fn parse_matroska_colour(data: &[u8], vt: &mut NativeVideoTrack) {
+    let mut max_cll: Option<u64> = None;
+    let mut max_fall: Option<u64> = None;
+    for (cid, payload) in iter_ebml_children(data) {
+        match cid {
+            ID_COLOUR_MATRIX => {
+                vt.color_matrix = match ebml_uint(payload) {
+                    1 => Some("bt709".to_string()),
+                    4 => Some("fcc".to_string()),
+                    5 => Some("bt470bg".to_string()),
+                    6 => Some("smpte170m".to_string()),
+                    7 => Some("smpte240m".to_string()),
+                    9 => Some("bt2020nc".to_string()),
+                    10 => Some("bt2020c".to_string()),
+                    _ => vt.color_matrix.clone(),
+                };
+            }
+            ID_COLOUR_BITS_PER_CHANNEL => {
+                let bits = ebml_uint(payload) as u32;
+                if (6..=16).contains(&bits) {
+                    vt.bit_depth = Some(bits);
+                }
+            }
+            ID_COLOUR_RANGE => match ebml_uint(payload) {
+                1 => vt.full_range = Some(false),
+                2 => vt.full_range = Some(true),
+                _ => {}
+            },
+            ID_COLOUR_TRANSFER => {
+                vt.color_transfer = match ebml_uint(payload) {
+                    1 => Some("bt709".to_string()),
+                    6 => Some("smpte170m".to_string()),
+                    13 => Some("iec61966-2-1".to_string()),
+                    14 => Some("bt2020-10".to_string()),
+                    15 => Some("bt2020-12".to_string()),
+                    16 => Some("smpte2084".to_string()),
+                    18 => Some("arib-std-b67".to_string()),
+                    _ => vt.color_transfer.clone(),
+                };
+            }
+            ID_COLOUR_PRIMARIES => {
+                vt.color_primaries = match ebml_uint(payload) {
+                    1 => Some("bt709".to_string()),
+                    5 => Some("bt470bg".to_string()),
+                    6 => Some("smpte170m".to_string()),
+                    9 => Some("bt2020".to_string()),
+                    11 => Some("smpte431".to_string()),
+                    12 => Some("smpte432".to_string()),
+                    _ => vt.color_primaries.clone(),
+                };
+            }
+            ID_COLOUR_MAX_CLL => max_cll = Some(ebml_uint(payload)),
+            ID_COLOUR_MAX_FALL => max_fall = Some(ebml_uint(payload)),
+            _ => {}
+        }
+    }
+    if max_cll.is_some() || max_fall.is_some() {
+        vt.content_light_level = Some(format!(
+            "{},{}",
+            max_cll.unwrap_or(0),
+            max_fall.unwrap_or(0)
+        ));
+    }
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 fn parse_tags(data: &[u8], tags: &mut BTreeMap<String, String>) {
@@ -818,5 +946,45 @@ mod tests {
         assert_eq!(meta.audio_tracks[0].channel_layout.as_deref(), Some("5.1"));
         assert_eq!(meta.audio_tracks[0].language.as_deref(), Some("nb-NO"));
         assert_eq!(meta.audio_tracks[1].channel_layout.as_deref(), Some("5.1"));
+    }
+
+    #[test]
+    fn parses_matroska_colour_interlace_and_display_aspect() {
+        let mut colour_el = Vec::new();
+        colour_el.extend_from_slice(&ebml_el(ID_COLOUR_PRIMARIES, &[9])); // bt2020
+        colour_el.extend_from_slice(&ebml_el(ID_COLOUR_TRANSFER, &[16])); // smpte2084 (PQ)
+        colour_el.extend_from_slice(&ebml_el(ID_COLOUR_MATRIX, &[9])); // bt2020nc
+        colour_el.extend_from_slice(&ebml_el(ID_COLOUR_BITS_PER_CHANNEL, &[10]));
+        colour_el.extend_from_slice(&ebml_el(ID_COLOUR_RANGE, &[1])); // limited/tv
+        colour_el.extend_from_slice(&ebml_el(ID_COLOUR_MAX_CLL, &1000u16.to_be_bytes()));
+        colour_el.extend_from_slice(&ebml_el(ID_COLOUR_MAX_FALL, &400u16.to_be_bytes()));
+
+        let mut video_el = Vec::new();
+        video_el.extend_from_slice(&ebml_el(ID_PIXEL_WIDTH, &1440u16.to_be_bytes()));
+        video_el.extend_from_slice(&ebml_el(ID_PIXEL_HEIGHT, &1080u16.to_be_bytes()));
+        video_el.extend_from_slice(&ebml_el(ID_DISPLAY_WIDTH, &1920u16.to_be_bytes()));
+        video_el.extend_from_slice(&ebml_el(ID_DISPLAY_HEIGHT, &1080u16.to_be_bytes()));
+        video_el.extend_from_slice(&ebml_el(ID_FLAG_INTERLACED, &[2])); // progressive
+        video_el.extend_from_slice(&ebml_el(ID_COLOUR, &colour_el));
+
+        let mut te_vid = Vec::new();
+        te_vid.extend_from_slice(&ebml_el(ID_TRACK_TYPE, &[1]));
+        te_vid.extend_from_slice(&ebml_el(ID_CODEC_ID, b"V_MPEGH/ISO/HEVC"));
+        te_vid.extend_from_slice(&ebml_el(ID_VIDEO, &video_el));
+
+        let tracks_payload = ebml_el(ID_TRACK_ENTRY, &te_vid);
+        let mut meta = MatroskaMetadata::default();
+        parse_tracks(&tracks_payload, &mut meta);
+
+        assert_eq!(meta.video_tracks.len(), 1);
+        let vt = &meta.video_tracks[0];
+        assert_eq!(vt.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(vt.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(vt.color_matrix.as_deref(), Some("bt2020nc"));
+        assert_eq!(vt.bit_depth, Some(10));
+        assert_eq!(vt.full_range, Some(false));
+        assert_eq!(vt.content_light_level.as_deref(), Some("1000,400"));
+        assert_eq!(vt.pixel_aspect_ratio.as_deref(), Some("4:3"));
+        assert_eq!(vt.is_interlaced, Some(false));
     }
 }

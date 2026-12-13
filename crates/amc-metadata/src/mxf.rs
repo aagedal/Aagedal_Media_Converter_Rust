@@ -592,6 +592,8 @@ fn parse_picture_descriptor(
     let mut display_h: Option<u32> = None;
     let mut component_depth: Option<u32> = None;
     let mut alpha_sample_depth: Option<u32> = None;
+    let mut frame_layout: Option<u8> = None;
+    let mut field_dominance: Option<u8> = None;
 
     for (tag, val) in iter_local_tags(data) {
         match tag {
@@ -643,6 +645,12 @@ fn parse_picture_descriptor(
                     display_w = Some(w);
                 }
             }
+            0x320C if val.len() == 1 => {
+                frame_layout = Some(val[0]);
+            }
+            0x3212 if val.len() == 1 => {
+                field_dominance = Some(val[0]);
+            }
             0x3210 if val.len() >= 16 => {
                 track.color_transfer = mxf_transfer_ul_name(val).map(str::to_string);
             }
@@ -666,7 +674,41 @@ fn parse_picture_descriptor(
     }
 
     track.width = display_w.or(stored_w);
-    track.height = display_h.or(stored_h);
+    // SMPTE ST 377-1: FrameLayout == 1 (SeparateFields, standard for 1080i XDCAM/AVC-Intra)
+    // stores single-field height (e.g. 540 for 1080i). Double it for frame height.
+    let raw_height = display_h.or(stored_h);
+    match frame_layout {
+        Some(1) => {
+            track.height = raw_height.map(|h| h.saturating_mul(2));
+            track.is_interlaced = Some(true);
+            track.field_order = Some(
+                match field_dominance {
+                    Some(2) => "bb",
+                    _ => "tt",
+                }
+                .to_string(),
+            );
+        }
+        Some(3) => {
+            track.height = raw_height;
+            track.is_interlaced = Some(true);
+            track.field_order = Some(
+                match field_dominance {
+                    Some(2) => "bb",
+                    _ => "tt",
+                }
+                .to_string(),
+            );
+        }
+        Some(0 | 4) => {
+            track.height = raw_height;
+            track.is_interlaced = Some(false);
+            track.field_order = Some("progressive".to_string());
+        }
+        _ => {
+            track.height = raw_height;
+        }
+    }
 
     if let Some((num, den)) = sample_rate {
         let fps = num as f64 / den as f64;
@@ -749,6 +791,12 @@ fn parse_picture_descriptor(
             }
             if existing.color_matrix.is_none() {
                 existing.color_matrix = track.color_matrix;
+            }
+            if existing.is_interlaced.is_none() {
+                existing.is_interlaced = track.is_interlaced;
+            }
+            if existing.field_order.is_none() {
+                existing.field_order = track.field_order;
             }
         } else {
             seen_uids.push(instance_uid.unwrap_or([0u8; 16]));
@@ -1301,5 +1349,23 @@ mod tests {
         push_tag(&mut dup, 0x3D07, &1u32.to_be_bytes());
         parse_sound_descriptor(&dup, &mut meta, &mut seen, true);
         assert_eq!(meta.audio_tracks.len(), 4);
+    }
+
+    #[test]
+    fn doubles_separate_fields_height_for_interlaced_1080i_mxf() {
+        let mut meta = MxfMetadata::default();
+        let mut seen = Vec::new();
+        let mut set = Vec::new();
+        push_tag(&mut set, 0x3203, &1920u32.to_be_bytes()); // StoredWidth
+        push_tag(&mut set, 0x3202, &540u32.to_be_bytes()); // StoredHeight (single field)
+        push_tag(&mut set, 0x320C, &[1u8]); // FrameLayout = SeparateFields
+        push_tag(&mut set, 0x3212, &[1u8]); // FieldDominance = Field 1 (TFF)
+        parse_picture_descriptor(&set, &mut meta, &mut seen, false);
+
+        assert_eq!(meta.video_tracks.len(), 1);
+        assert_eq!(meta.video_tracks[0].width, Some(1920));
+        assert_eq!(meta.video_tracks[0].height, Some(1080));
+        assert_eq!(meta.video_tracks[0].is_interlaced, Some(true));
+        assert_eq!(meta.video_tracks[0].field_order.as_deref(), Some("tt"));
     }
 }
