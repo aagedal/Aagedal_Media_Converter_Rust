@@ -673,8 +673,20 @@ impl ProResProfile {
     }
 
     pub fn pixel_format(self) -> &'static str {
+        self.pixel_format_for_alpha(true)
+    }
+
+    /// Returns `yuva444p10le` for ProRes 4444/XQ only when the source has an alpha channel,
+    /// otherwise `yuv444p10le` (matching Swift `FFMPEGCommandBuilder` conditional alpha policy).
+    pub fn pixel_format_for_alpha(self, source_has_alpha: bool) -> &'static str {
         match self {
-            Self::FourFourFourFour | Self::FourFourFourFourXq => "yuva444p10le",
+            Self::FourFourFourFour | Self::FourFourFourFourXq => {
+                if source_has_alpha {
+                    "yuva444p10le"
+                } else {
+                    "yuv444p10le"
+                }
+            }
             _ => "yuv422p10le",
         }
     }
@@ -1802,6 +1814,18 @@ pub struct PresetOptions {
     /// SVT-AV1 film grain synthesis level (`0..=50`, `0` = off).
     #[serde(default)]
     pub av1_film_grain: u8,
+    /// SVT-AV1 denoise before film grain synthesis (`film-grain-denoise=1`).
+    #[serde(default)]
+    pub av1_film_grain_denoise: bool,
+    /// SVT-AV1 sharpness (`-7..=7`, `0` = default).
+    #[serde(default)]
+    pub av1_sharpness: i8,
+    /// SVT-AV1 variance boost strength (`0` = off, `1..=4` = low..octile).
+    #[serde(default)]
+    pub av1_variance_boost: u8,
+    /// SVT-AV1 variance boost curve (`0..=4`, default `0`).
+    #[serde(default)]
+    pub av1_variance_boost_curve: u8,
     /// SVT-AV1 fast-decode mode (`fast-decode=1`).
     #[serde(default)]
     pub av1_fast_decode: bool,
@@ -1973,6 +1997,10 @@ impl Default for PresetOptions {
             audio_only_wav_bit_depth: WavBitDepth::Bit24,
             av1_tune: Av1Tune::Vq,
             av1_film_grain: 0,
+            av1_film_grain_denoise: false,
+            av1_sharpness: 0,
+            av1_variance_boost: 0,
+            av1_variance_boost_curve: 0,
             av1_fast_decode: false,
             animated_still_format: AnimatedStillFormat::Gif,
             animated_still: AnimatedStillOptions::default(),

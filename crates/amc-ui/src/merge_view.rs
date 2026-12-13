@@ -13,8 +13,8 @@ use amc_core::{
 use amc_media::{
     CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer,
     extract_audio_meter_track_with_channels, extract_filmstrip_png,
-    extract_waveform_png_with_scale, probe_file, probe_keyframes, run_conformance_merge,
-    run_merge_with_options,
+    extract_waveform_png_with_scale, probe_file, probe_keyframes,
+    run_conformance_merge_with_options, run_merge_with_options,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -38,6 +38,7 @@ pub enum MergeEvent {
     SaveGroupEdits {
         group_id: EncodingGroupId,
         clips: Vec<MergeClip>,
+        markers: Vec<TimelineMarker>,
         master_name: String,
     },
     Completed {
@@ -677,10 +678,12 @@ impl MergeView {
     /// Opens an `EncodingGroup` from the queue inside the Timeline Editor so trims,
     /// splits, and clip reordering can be saved back to the group.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn load_from_group(
         &mut self,
         group_id: EncodingGroupId,
         clips: Vec<MergeClip>,
+        markers: Vec<TimelineMarker>,
         group_name: String,
         preset: ExportPreset,
         preferred_mode: MergeMode,
@@ -688,6 +691,7 @@ impl MergeView {
         cx: &mut Context<Self>,
     ) {
         self.load_from_camera_card(clips, group_name, preset, preferred_mode, window, cx);
+        self.markers = markers;
         self.editing_group_id = Some(group_id);
         cx.notify();
     }
@@ -940,9 +944,12 @@ impl MergeView {
     // ── NON-DESTRUCTIVE TIMELINE EDITS ──────────────────────────────────────────
 
     fn split_at_playhead(&mut self, cx: &mut Context<Self>) {
-        let before = self.clips.clone();
+        let before_clips = self.clips.clone();
+        let before_markers = self.markers.clone();
         if let Some(new_id) = StitchingTimeline::split_at(&mut self.clips, self.playhead) {
-            self.history.push_snapshot(&before);
+            self.history
+                .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.resync_markers_to_clips();
             self.selected_clip_id = Some(new_id);
             self.notice = Some(format!(
                 "Split clip at {}",
@@ -956,12 +963,15 @@ impl MergeView {
     }
 
     fn ripple_trim_at_playhead(&mut self, trim_start: bool, cx: &mut Context<Self>) {
-        let before = self.clips.clone();
+        let before_clips = self.clips.clone();
+        let before_markers = self.markers.clone();
         let old_loc = StitchingTimeline::location_at(&self.clips, self.playhead);
         if let Some(clip_id) =
             StitchingTimeline::ripple_trim(&mut self.clips, self.playhead, trim_start)
         {
-            self.history.push_snapshot(&before);
+            self.history
+                .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.resync_markers_to_clips();
             self.selected_clip_id = Some(clip_id);
             let new_playhead = if trim_start {
                 old_loc.map(|l| l.clip_offset).unwrap_or(0.0)
@@ -984,9 +994,12 @@ impl MergeView {
         let Some(id) = self.selected_clip_id else {
             return;
         };
-        let before = self.clips.clone();
+        let before_clips = self.clips.clone();
+        let before_markers = self.markers.clone();
         if StitchingTimeline::reset_trim(&mut self.clips, id) {
-            self.history.push_snapshot(&before);
+            self.history
+                .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.resync_markers_to_clips();
             self.notice = Some("Reset clip trim to full duration.".into());
             self.seek_sequence(self.playhead, false, cx);
         }
@@ -996,8 +1009,10 @@ impl MergeView {
         if idx >= self.clips.len() {
             return;
         }
-        self.history.push_snapshot(&self.clips);
+        self.history
+            .push_snapshot_with_markers(&self.clips, &self.markers);
         self.clips.remove(idx);
+        self.resync_markers_to_clips();
         self.loaded_clip_index = None;
         self.loaded_clip_path = None;
         let total = StitchingTimeline::total_duration(&self.clips);
@@ -1016,9 +1031,12 @@ impl MergeView {
     }
 
     fn move_clip(&mut self, from_idx: usize, to_idx: usize, cx: &mut Context<Self>) {
-        let before = self.clips.clone();
+        let before_clips = self.clips.clone();
+        let before_markers = self.markers.clone();
         if StitchingTimeline::move_clip(&mut self.clips, from_idx, to_idx) {
-            self.history.push_snapshot(&before);
+            self.history
+                .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.resync_markers_to_clips();
             self.loaded_clip_index = None;
             let new_offset = StitchingTimeline::clip_offset(&self.clips, to_idx);
             self.seek_sequence(new_offset, false, cx);
@@ -1026,7 +1044,8 @@ impl MergeView {
     }
 
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
-        if self.history.undo(&mut self.clips) {
+        if self.history.undo_with_markers(&mut self.clips, &mut self.markers) {
+            self.editing_marker_idx = None;
             self.loaded_clip_index = None;
             self.loaded_clip_path = None;
             self.notice = Some("Undid timeline edit.".into());
@@ -1039,7 +1058,8 @@ impl MergeView {
     }
 
     fn redo_edit(&mut self, cx: &mut Context<Self>) {
-        if self.history.redo(&mut self.clips) {
+        if self.history.redo_with_markers(&mut self.clips, &mut self.markers) {
+            self.editing_marker_idx = None;
             self.loaded_clip_index = None;
             self.loaded_clip_path = None;
             self.notice = Some("Redid timeline edit.".into());
@@ -1096,9 +1116,12 @@ impl MergeView {
             cx.notify();
             return;
         };
-        let before = self.clips.clone();
+        let before_clips = self.clips.clone();
+        let before_markers = self.markers.clone();
         if StitchingTimeline::delete_sequence_range(&mut self.clips, start, end) {
-            self.history.push_snapshot(&before);
+            self.history
+                .push_snapshot_with_markers(&before_clips, &before_markers);
+            self.resync_markers_to_clips();
             self.range_in = None;
             self.range_out = None;
             self.loaded_clip_index = None;
@@ -1144,7 +1167,8 @@ impl MergeView {
         if to_remove.is_empty() {
             return;
         }
-        self.history.push_snapshot(&self.clips);
+        self.history
+            .push_snapshot_with_markers(&self.clips, &self.markers);
         let removed_count = self.clips.iter().filter(|c| to_remove.contains(&c.id)).count();
         self.clips.retain(|c| !to_remove.contains(&c.id));
         self.selected_clip_ids.clear();
@@ -1177,7 +1201,8 @@ impl MergeView {
         if !any_trimmed {
             return;
         }
-        self.history.push_snapshot(&self.clips);
+        self.history
+            .push_snapshot_with_markers(&self.clips, &self.markers);
         for c in &mut self.clips {
             if targets.contains(&c.id) {
                 c.trim = TrimPlan::default();
@@ -1196,7 +1221,8 @@ impl MergeView {
         if self.clips.len() < 2 {
             return;
         }
-        self.history.push_snapshot(&self.clips);
+        self.history
+            .push_snapshot_with_markers(&self.clips, &self.markers);
         match mode {
             0 => self.clips.sort_by(|a, b| {
                 a.file_name()
@@ -1222,9 +1248,38 @@ impl MergeView {
     }
 
     fn add_marker_at_playhead(&mut self, cx: &mut Context<Self>) {
+        self.add_or_edit_marker_at_playhead(None, cx);
+    }
+
+    /// Adds a marker at the playhead, or opens the note editor if a marker already exists on
+    /// the exact same frame (Swift `StitchingEditorView.addMarker` parity).
+    fn add_or_edit_marker_at_playhead(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.clips.is_empty() {
             return;
         }
+        let frame_tol = (0.5 / self.sequence_fps().max(1.0)).max(0.015);
+        if let Some(existing_idx) = self
+            .markers
+            .iter()
+            .position(|m| (m.sequence_time - self.playhead).abs() <= frame_tol)
+        {
+            self.editing_marker_idx = Some(existing_idx);
+            let cur = self.markers[existing_idx].label.clone();
+            if let Some(win) = window {
+                self.marker_label_input.update(cx, |inp, cx| {
+                    inp.set_value(cur, win, cx);
+                    inp.focus(win, cx);
+                });
+            }
+            self.notice = Some(format!(
+                "Editing existing marker at {}",
+                format_timecode(self.playhead, self.sequence_fps())
+            ));
+            cx.notify();
+            return;
+        }
+        self.history
+            .push_snapshot_with_markers(&self.clips, &self.markers);
         let n = self.markers.len() + 1;
         let marker = if let Some(loc) = StitchingTimeline::location_at(&self.clips, self.playhead) {
             TimelineMarker::anchored(loc.clip_id, loc.source_time, self.playhead, format!("Marker {n}"))
@@ -1556,6 +1611,12 @@ impl MergeView {
         };
         self.conformance_dialog_step = None;
         let started_at = std::time::Instant::now();
+        let run_opts = MergeRunOptions {
+            native_mxf_trimmed_merge: self.native_mxf_trimmed_merge,
+            export_stitch_markers: self.export_stitch_markers,
+            ignore_stitch_timecode_trim_offset: self.ignore_stitch_timecode_trim_offset,
+            markers: self.markers.clone(),
+        };
 
         self.is_merging = true;
         self.progress = 0.0;
@@ -1571,12 +1632,13 @@ impl MergeView {
             let worker_cancel = cancel.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_conformance_merge(
+                run_conformance_merge_with_options(
                     &ffmpeg,
                     bmx.as_deref(),
                     &plan,
                     ref_idx,
                     &options,
+                    &run_opts,
                     worker_cancel,
                     |prog| {
                         let _ = tx.send(prog);
@@ -1666,6 +1728,23 @@ impl MergeView {
             cx.stop_propagation();
             return;
         }
+        if (mods.control || mods.platform) && key.eq_ignore_ascii_case("b") {
+            self.split_at_playhead(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if (mods.control || mods.platform) && matches!(key, "=" | "+") {
+            self.timeline_zoom = (self.timeline_zoom * 1.4).min(12.0);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if (mods.control || mods.platform) && key == "-" {
+            self.timeline_zoom = (self.timeline_zoom / 1.4).max(1.0);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if mods.alt && !mods.control && !mods.platform && key.eq_ignore_ascii_case("x") {
             self.range_in = None;
             self.range_out = None;
@@ -1686,6 +1765,10 @@ impl MergeView {
                 self.range_tool_active = false;
                 cx.notify();
             }
+            "z" if mods.shift => {
+                self.timeline_zoom = 1.0;
+                cx.notify();
+            }
             "r" => {
                 self.range_tool_active = !self.range_tool_active;
                 cx.notify();
@@ -1698,8 +1781,8 @@ impl MergeView {
                 cx.notify();
             }
             "b" | "s" => self.split_at_playhead(cx),
-            "i" => self.ripple_trim_at_playhead(true, cx),
-            "o" => self.ripple_trim_at_playhead(false, cx),
+            "i" | "q" => self.ripple_trim_at_playhead(true, cx),
+            "o" | "w" => self.ripple_trim_at_playhead(false, cx),
             "[" => self.set_range_in(cx),
             "]" => self.set_range_out(cx),
             "delete" | "backspace" => {
@@ -1716,7 +1799,7 @@ impl MergeView {
                 self.timecode_mode = self.timecode_mode.next();
                 cx.notify();
             }
-            "m" => self.add_marker_at_playhead(cx),
+            "m" => self.add_or_edit_marker_at_playhead(Some(window), cx),
             "left" => self.step_sequence(if mods.shift { -1.0 } else { -frame_step }, cx),
             "right" => self.step_sequence(if mods.shift { 1.0 } else { frame_step }, cx),
             "up" => self.jump_cut(false, cx),
@@ -1793,6 +1876,18 @@ impl Render for MergeView {
         let formatted_total = self
             .timecode_mode
             .format_position(StitchingTimeline::total_duration(&self.clips), seq_fps);
+        let output_start_tc = self.clips.first().and_then(|c| {
+            let src_tc = c.start_timecode.as_deref()?;
+            if !self.ignore_stitch_timecode_trim_offset
+                && let Some(start) = c.trim.start
+                && start > 0.0005
+            {
+                amc_core::offset_timecode_by_seconds(src_tc, start, c.fps.unwrap_or(seq_fps))
+                    .or_else(|| Some(src_tc.to_string()))
+            } else {
+                Some(src_tc.to_string())
+            }
+        });
         let bounds_cell = self.timeline_bounds.clone();
         let bounds_for_click = self.timeline_bounds.clone();
         let timeline_min_width = (760.0 * self.timeline_zoom).max(760.0);
@@ -1895,10 +1990,12 @@ impl Render for MergeView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pause_playback(cx);
                                             let clips = this.clips.clone();
+                                            let markers = this.markers.clone();
                                             let master_name = this.resolved_stem(cx);
                                             cx.emit(MergeEvent::SaveGroupEdits {
                                                 group_id: gid,
                                                 clips,
+                                                markers,
                                                 master_name,
                                             });
                                         })),
@@ -2205,9 +2302,15 @@ impl Render for MergeView {
                                                     this.timecode_mode = this.timecode_mode.next();
                                                     cx.notify();
                                                 }))
-                                                .child(format!(
-                                                    "{formatted_playhead} / {formatted_total}"
-                                                )),
+                                                .child(if let Some(ref otc) = output_start_tc {
+                                                    format!(
+                                                        "{formatted_playhead} / {formatted_total}  ·  Out TC {otc}"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{formatted_playhead} / {formatted_total}"
+                                                    )
+                                                }),
                                         )
                                     }),
                             )
@@ -3070,18 +3173,50 @@ impl Render for MergeView {
                                                             )
                                                         })
                                                     })
-                                                    // Marker pins
-                                                    .children(self.markers.iter().map(|m| {
+                                                    // Interactive Marker pins (click to seek, Shift+Click / double-click to edit)
+                                                    .children(self.markers.iter().enumerate().map(|(midx, m)| {
                                                         let mf = (m.sequence_time / raw_sum)
-                                                            .clamp(0.0, 1.0)
+                                                            .clamp(0.0, 0.995)
                                                             as f32;
+                                                        let m_time = m.sequence_time;
+                                                        let m_label = m.label.clone();
+                                                        let m_tc = format_timecode(m.sequence_time, seq_fps);
                                                         div()
+                                                            .id(SharedString::from(format!("tl-pin-{midx}")))
                                                             .absolute()
                                                             .top_0()
                                                             .bottom_0()
                                                             .left(relative(mf))
-                                                            .w(px(2.0))
-                                                            .bg(rgb(0x22d3ee))
+                                                            .w(px(6.0))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .justify_center()
+                                                            .tooltip(design::tooltip(format!(
+                                                                "{m_label} ({m_tc}) · Click to seek, Shift+Click to edit"
+                                                            )))
+                                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                                cx.stop_propagation()
+                                                            })
+                                                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.seek_sequence(m_time, false, cx);
+                                                                if ev.modifiers().shift {
+                                                                    if let Some(cur) = this.markers.get(midx).map(|x| x.label.clone()) {
+                                                                        this.editing_marker_idx = Some(midx);
+                                                                        this.marker_label_input.update(cx, |inp, cx| {
+                                                                            inp.set_value(cur, window, cx);
+                                                                            inp.focus(window, cx);
+                                                                        });
+                                                                        cx.notify();
+                                                                    }
+                                                                }
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(2.0))
+                                                                    .h_full()
+                                                                    .bg(rgb(0x22d3ee)),
+                                                            )
                                                     }))
                                                     // Red Playhead needle
                                                     .when(!self.clips.is_empty(), |el| {

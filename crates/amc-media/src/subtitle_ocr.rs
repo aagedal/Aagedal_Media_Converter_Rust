@@ -307,6 +307,10 @@ where
     let tmp_dir = tempfile::tempdir()?;
     let png_path = tmp_dir.path().join("cue.png");
     let mut segments = Vec::with_capacity(total);
+    let tessdata_prefix = resolve_tessdata_prefix_for_lang(tesseract_path, lang);
+    const MAX_CONSECUTIVE_FAILURES: usize = 5;
+    let mut consecutive_failures = 0usize;
+    let mut last_error: Option<String> = None;
 
     for (idx, frame) in frames.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -317,6 +321,9 @@ where
         fs::write(&png_path, &png_bytes)?;
 
         let mut cmd = Command::new(tesseract_path);
+        if let Some(ref prefix) = tessdata_prefix {
+            cmd.env("TESSDATA_PREFIX", prefix);
+        }
         cmd.arg(&png_path)
             .arg("stdout")
             .args(["-l", lang, "--psm", "6"]);
@@ -324,23 +331,31 @@ where
 
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(SubtitleOcrError::TesseractFailed(if err.is_empty() {
+            let detail = if err.is_empty() {
                 format!("tesseract exited with status {}", out.status)
             } else {
                 err
-            }));
-        }
-
-        let text = cleanup_ocr_text(&String::from_utf8_lossy(&out.stdout));
-        if !text.is_empty() {
-            let next_index = segments.len() + 1;
-            segments.push(TranscriptSegment {
-                index: next_index,
-                start_secs: frame.start_secs,
-                end_secs: frame.end_secs,
-                text,
-                words: Vec::new(),
-            });
+            };
+            consecutive_failures += 1;
+            last_error = Some(detail.clone());
+            // Tolerate isolated bad subtitle frames (Swift TesseractService `maxConsecutiveFailures = 5`),
+            // aborting if the engine is consistently failing.
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES || total == 1 {
+                return Err(SubtitleOcrError::TesseractFailed(detail));
+            }
+        } else {
+            consecutive_failures = 0;
+            let text = cleanup_ocr_text(&String::from_utf8_lossy(&out.stdout));
+            if !text.is_empty() {
+                let next_index = segments.len() + 1;
+                segments.push(TranscriptSegment {
+                    index: next_index,
+                    start_secs: frame.start_secs,
+                    end_secs: frame.end_secs,
+                    text,
+                    words: Vec::new(),
+                });
+            }
         }
 
         let done = idx + 1;
@@ -352,25 +367,23 @@ where
         });
     }
 
-    let out_dir = output_srt_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(out_dir)?;
+    if segments.is_empty()
+        && let Some(err) = last_error
+    {
+        return Err(SubtitleOcrError::TesseractFailed(err));
+    }
+
+    let (resolved_out_dir, explicit_file_target) = resolve_ocr_output_target(output_srt_path, input);
+    std::fs::create_dir_all(&resolved_out_dir)?;
     let srt = format_srt(&segments);
-    let default_stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let default_srt = out_dir.join(format!("{default_stem}.srt"));
-    let final_srt_path = if output_srt_path != default_srt {
-        // Explicit custom filename requested (e.g. `.ocr.srt` or MCP `output_srt`) — honor it atomically.
-        amc_core::atomic_write_string(output_srt_path, &srt)?;
-        output_srt_path.to_path_buf()
+    let final_srt_path = if let Some(explicit) = explicit_file_target {
+        // Explicit custom filename requested (e.g. MCP `output_srt`) — honor it atomically.
+        amc_core::atomic_write_string(&explicit, &srt)?;
+        explicit
     } else {
         let mut ledger = amc_core::SubtitleSrtOwnershipLedger::load_default();
         let published = ledger.publish_srt(
-            out_dir,
+            &resolved_out_dir,
             input,
             amc_core::SubtitleSrtMethod::Ocr,
             &srt,
@@ -392,6 +405,45 @@ where
         total_bitmap_frames: total,
         format,
     })
+}
+
+/// Resolves `output_srt_path` into `(output_dir, optional_explicit_file_path)`.
+///
+/// If a caller passes an existing directory (or the canonical `<out_dir>/<stem>.srt`),
+/// returns `None` as the explicit target so `SubtitleSrtOwnershipLedger::publish_srt`
+/// handles collision-safe publication without failing with `EISDIR`.
+fn resolve_ocr_output_target(output_srt_path: &Path, input: &Path) -> (PathBuf, Option<PathBuf>) {
+    if output_srt_path.is_dir() {
+        return (output_srt_path.to_path_buf(), None);
+    }
+    let out_dir = output_srt_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let default_stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let default_srt = out_dir.join(format!("{default_stem}.srt"));
+    if output_srt_path == default_srt {
+        (out_dir, None)
+    } else {
+        (out_dir, Some(output_srt_path.to_path_buf()))
+    }
+}
+
+/// Resolves `TESSDATA_PREFIX` so user-installed `.traineddata` packs in
+/// `user_tesseract_tessdata_dir()` take precedence when present for the requested language.
+fn resolve_tessdata_prefix_for_lang(tesseract_path: &Path, lang: &str) -> Option<PathBuf> {
+    let primary_lang = lang.split('+').next().unwrap_or(lang).trim();
+    if let Some(user_dir) = user_tesseract_tessdata_dir()
+        && user_dir.is_dir()
+        && user_dir.join(format!("{primary_lang}.traineddata")).is_file()
+    {
+        return Some(user_dir);
+    }
+    find_tesseract_tessdata_dir(Some(tesseract_path))
 }
 
 fn run_cancellable_command(
@@ -558,5 +610,28 @@ mod tests {
         assert_eq!(map_stream_language_to_tesseract("fre"), Some("fra"));
         assert_eq!(map_stream_language_to_tesseract("zh-Hans"), Some("chi_sim"));
         assert_eq!(map_stream_language_to_tesseract("und"), None);
+    }
+
+    #[test]
+    fn resolves_directory_and_default_ocr_targets_to_ledger_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("movie.mkv");
+
+        // Passing an existing directory routes through SubtitleSrtOwnershipLedger (no EISDIR)
+        let (out_dir, explicit) = resolve_ocr_output_target(dir.path(), &input);
+        assert_eq!(out_dir, dir.path());
+        assert!(explicit.is_none());
+
+        // Passing canonical <dir>/<stem>.srt also routes through ledger
+        let default_srt = dir.path().join("movie.srt");
+        let (out_dir2, explicit2) = resolve_ocr_output_target(&default_srt, &input);
+        assert_eq!(out_dir2, dir.path());
+        assert!(explicit2.is_none());
+
+        // Passing an explicit custom filename honors the explicit target
+        let custom_srt = dir.path().join("custom_track.srt");
+        let (out_dir3, explicit3) = resolve_ocr_output_target(&custom_srt, &input);
+        assert_eq!(out_dir3, dir.path());
+        assert_eq!(explicit3.as_deref(), Some(custom_srt.as_path()));
     }
 }

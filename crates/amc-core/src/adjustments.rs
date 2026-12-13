@@ -285,6 +285,19 @@ impl MediaAdjustments {
 
     /// Builds ordered FFmpeg audio filter clauses for these adjustments.
     pub fn audio_filters(&self, trimmed_duration: Option<f64>) -> Vec<String> {
+        self.audio_filters_with_options(trimmed_duration, false, false)
+    }
+
+    /// Extended audio filter builder supporting replacement-audio rules:
+    /// - `skip_gain`: omits source `audio_gain_db` when audio is replaced with an external file
+    /// - `fit_to_duration`: appends `apad,atrim=duration=<out_dur>` when offset or replacement
+    ///   audio must match the target timeline duration cleanly.
+    pub fn audio_filters_with_options(
+        &self,
+        trimmed_duration: Option<f64>,
+        skip_gain: bool,
+        fit_to_duration: bool,
+    ) -> Vec<String> {
         let mut filters = Vec::new();
 
         if self.audio_offset_ms > 0 {
@@ -299,7 +312,7 @@ impl MediaAdjustments {
             filters.extend(chained_atempo_filters(self.clamped_speed()));
         }
 
-        if self.audio_gain_db.abs() > 0.05 {
+        if !skip_gain && self.audio_gain_db.abs() > 0.05 {
             let db = self
                 .audio_gain_db
                 .clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB);
@@ -307,6 +320,13 @@ impl MediaAdjustments {
         }
 
         let out_dur = self.adjusted_duration(trimmed_duration);
+        if fit_to_duration
+            && (self.audio_offset_ms != 0 || self.has_replacement_audio())
+            && let Some(total) = out_dur
+        {
+            filters.push(format!("apad,atrim=duration={total:.3}"));
+        }
+
         if self.audio_fade_in > 0.001 {
             let d = self.audio_fade_in.clamp(0.05, 60.0);
             filters.push(format!("afade=t=in:st=0:d={d:.3}"));

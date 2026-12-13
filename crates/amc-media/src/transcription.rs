@@ -79,20 +79,43 @@ pub fn extract_whisper_wav_track(
     audio_stream_index: Option<usize>,
     cancel: CancelFlag,
 ) -> Result<(), TranscriptionError> {
+    extract_whisper_wav_track_trimmed(
+        ffmpeg_path,
+        input,
+        wav_out,
+        audio_stream_index,
+        None,
+        None,
+        cancel,
+    )
+}
+
+pub fn extract_whisper_wav_track_trimmed(
+    ffmpeg_path: &Path,
+    input: &Path,
+    wav_out: &Path,
+    audio_stream_index: Option<usize>,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    cancel: CancelFlag,
+) -> Result<(), TranscriptionError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(TranscriptionError::Cancelled);
     }
 
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-nostdin",
-        "-i",
-    ])
-    .arg(input);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-nostdin"]);
+    let start = trim_start.filter(|s| s.is_finite() && *s > 0.0);
+    if let Some(s) = start {
+        cmd.args(["-ss", &format!("{s:.3}")]);
+    }
+    cmd.arg("-i").arg(input);
+    if let Some(e) = trim_end.filter(|e| e.is_finite() && *e > start.unwrap_or(0.0)) {
+        let dur = e - start.unwrap_or(0.0);
+        if dur > 0.05 {
+            cmd.args(["-t", &format!("{dur:.3}")]);
+        }
+    }
     if let Some(idx) = audio_stream_index {
         cmd.args(["-map", &format!("0:a:{idx}")]);
     }
@@ -398,11 +421,13 @@ where
         });
 
         let wav_path = stage_dir.path().join("whisper_input.wav");
-        extract_whisper_wav_track(
+        extract_whisper_wav_track_trimmed(
             ffmpeg_path,
             input,
             &wav_path,
             config.audio_stream_index,
+            config.trim_start,
+            config.trim_end,
             cancel.clone(),
         )?;
 
@@ -524,14 +549,21 @@ where
         });
 
         let mut ff_cmd = Command::new(ffmpeg_path);
-        ff_cmd
-            .args([
-                "-hide_banner",
-                "-y",
-                "-nostdin",
-                "-i",
-            ])
-            .arg(input);
+        ff_cmd.args(["-hide_banner", "-y", "-nostdin"]);
+        let trim_start = config.trim_start.filter(|s| s.is_finite() && *s > 0.0);
+        if let Some(s) = trim_start {
+            ff_cmd.args(["-ss", &format!("{s:.3}")]);
+        }
+        ff_cmd.arg("-i").arg(input);
+        if let Some(e) = config
+            .trim_end
+            .filter(|e| e.is_finite() && *e > trim_start.unwrap_or(0.0))
+        {
+            let dur = e - trim_start.unwrap_or(0.0);
+            if dur > 0.05 {
+                ff_cmd.args(["-t", &format!("{dur:.3}")]);
+            }
+        }
         if let Some(idx) = config.audio_stream_index {
             ff_cmd.args(["-map", &format!("0:a:{idx}")]);
         }

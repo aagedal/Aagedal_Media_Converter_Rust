@@ -32,8 +32,10 @@ pub enum CameraCardEvent {
         preset: ExportPreset,
         stream_copy_container: Option<StreamCopyContainer>,
         upload_enabled: bool,
+        upload_profile_id: Option<Uuid>,
         auto_encode: bool,
     },
+    OpenUploadSettings,
     ImportToQueue {
         paths: Vec<PathBuf>,
     },
@@ -73,6 +75,8 @@ pub struct CameraCardImportView {
     grouping_mode: CardGroupingMode,
     concat_enabled: bool,
     upload_enabled: bool,
+    upload_profiles: Vec<(Uuid, String)>,
+    selected_upload_profile_id: Option<Uuid>,
     auto_encode_enabled: bool,
 
     is_scanning: bool,
@@ -122,6 +126,8 @@ impl CameraCardImportView {
             grouping_mode: CardGroupingMode::SingleTimeline,
             concat_enabled: true,
             upload_enabled: false,
+            upload_profiles: Vec::new(),
+            selected_upload_profile_id: None,
             auto_encode_enabled: false,
             is_scanning: false,
             is_preparing_p2: false,
@@ -137,6 +143,24 @@ impl CameraCardImportView {
 
     pub fn sync_binaries(&mut self, binaries: MediaBinaries, cx: &mut Context<Self>) {
         self.binaries = binaries;
+        cx.notify();
+    }
+
+    pub fn sync_upload_profiles(
+        &mut self,
+        profiles: Vec<(Uuid, String)>,
+        active_id: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        self.upload_profiles = profiles;
+        if self
+            .selected_upload_profile_id
+            .is_none_or(|id| !self.upload_profiles.iter().any(|(pid, _)| *pid == id))
+        {
+            self.selected_upload_profile_id = active_id
+                .filter(|id| self.upload_profiles.iter().any(|(pid, _)| pid == id))
+                .or_else(|| self.upload_profiles.first().map(|(pid, _)| *pid));
+        }
         cx.notify();
     }
 
@@ -327,6 +351,7 @@ impl CameraCardImportView {
         let preset = self.selected_preset;
         let want_concat = self.concat_enabled;
         let upload_enabled = self.upload_enabled;
+        let upload_profile_id = upload_enabled.then_some(self.selected_upload_profile_id).flatten();
         let auto_encode = self.auto_encode_enabled;
         let sc_container = (preset == ExportPreset::StreamCopy).then_some(self.stream_copy_container);
         let needs_p2 = proposed
@@ -348,6 +373,7 @@ impl CameraCardImportView {
                 preset,
                 stream_copy_container: sc_container,
                 upload_enabled,
+                upload_profile_id,
                 auto_encode,
             });
             return;
@@ -424,6 +450,7 @@ impl CameraCardImportView {
                         preset,
                         stream_copy_container: sc_container,
                         upload_enabled,
+                        upload_profile_id,
                         auto_encode,
                     });
                 }
@@ -1102,6 +1129,58 @@ impl Render for CameraCardImportView {
                                             }))
                                         }),
                                 )
+                                // Inline Upload Server Profile selector (Swift CameraCardImportView.serverPickerSection parity)
+                                .when(self.upload_enabled, |el| {
+                                    let profiles = self.upload_profiles.clone();
+                                    let selected_pid = self.selected_upload_profile_id;
+                                    el.child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(design::radius::SM)
+                                            .bg(design::surface::SUBSURFACE)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .child("Upload Server:"),
+                                            )
+                                            .when(profiles.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0xfcd34d))
+                                                        .child("Using default active remote (no profiles configured)"),
+                                                )
+                                            })
+                                            .children(profiles.into_iter().enumerate().map(|(pidx, (pid, pname))| {
+                                                let active = selected_pid == Some(pid);
+                                                let b = Button::new(("card-up-prof", pidx))
+                                                    .xsmall()
+                                                    .label(pname);
+                                                let b = if active { b.primary() } else { b.ghost() };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_upload_profile_id = Some(pid);
+                                                    cx.notify();
+                                                }))
+                                            }))
+                                            .child(
+                                                Button::new("card-up-settings")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Upload Settings…")
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        cx.emit(CameraCardEvent::OpenUploadSettings);
+                                                    })),
+                                            ),
+                                    )
+                                })
                                 // Unmergeable spanned recording guard banner
                                 .when(any_unmergeable_span, |el| {
                                     el.child(

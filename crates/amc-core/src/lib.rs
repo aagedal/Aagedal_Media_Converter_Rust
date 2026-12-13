@@ -225,7 +225,8 @@ pub use subtitle_ocr::{
 };
 pub use waveform_render::{
     BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState,
-    render_simulated_waveform_preview_rgba, render_waveform_frame, simulated_preview_magnitudes,
+    render_simulated_waveform_preview_rgba, render_waveform_frame,
+    render_waveform_frame_with_background, simulated_preview_magnitudes,
 };
 pub use ytdlp_router::{
     SUPPORTED_YTDLP_RS_SITES, YTDLP_RS_AUDIO_NO_FFPROBE_MIN_VERSION,

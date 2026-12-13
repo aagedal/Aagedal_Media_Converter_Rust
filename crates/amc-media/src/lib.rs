@@ -67,8 +67,8 @@ pub use diagnostics::{
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
 pub use merge::{
-    MergeError, MergeRunOptions, run_conformance_merge, run_merge, run_merge_with_bmx,
-    run_merge_with_options,
+    MergeError, MergeRunOptions, run_conformance_merge, run_conformance_merge_with_options,
+    run_merge, run_merge_with_bmx, run_merge_with_options,
 };
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use pipeline::{
@@ -124,6 +124,7 @@ pub use waveform::{
     WaveformError, extract_waveform_png, extract_waveform_png_for_channel,
     extract_waveform_png_for_channel_scaled, extract_waveform_png_with_scale,
     render_native_waveform_av2, render_native_waveform_video,
+    render_native_waveform_video_with_background,
 };
 pub use ytdlp::{
     PlaylistEntryUnavailability, YtDlpError, YtDlpInspectResult, YtDlpPlaylistEntry, YtDlpProgress,

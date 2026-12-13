@@ -131,9 +131,6 @@ fn prune_finished_mcp_jobs(jobs: &mut HashMap<Uuid, McpJobRecord>) {
 }
 
 fn main() {
-    let settings = AppSettings::load();
-    let binaries = MediaBinaries::discover_from_settings(&settings);
-
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -157,6 +154,11 @@ fn main() {
                 continue;
             }
         };
+
+        // Reload settings per request so GUI changes to `mcp_enabled` or
+        // `mcp_approved_folders` take effect immediately without restarting.
+        let settings = AppSettings::load();
+        let binaries = MediaBinaries::discover_from_settings(&settings);
 
         if let Some(resp) = handle_request(&req, &settings, &binaries) {
             let _ = writeln!(out, "{resp}");
@@ -240,12 +242,23 @@ pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinar
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match dispatch_tool(tool_name, &args, settings, binaries) {
+            let dispatch_result = if !settings.mcp_enabled && tool_name != "get_app_status" {
+                Err(
+                    "Local MCP agent access is disabled in Aagedal Media Converter (Settings -> Agent / MCP)."
+                        .to_string(),
+                )
+            } else if let Err(msg) = enforce_mcp_approved_folders(tool_name, &args, settings) {
+                Err(msg)
+            } else {
+                dispatch_tool(tool_name, &args, settings, binaries)
+            };
+            match dispatch_result {
                 Ok(payload) => Ok(json!({
                     "content": [{
                         "type": "text",
                         "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
                     }],
+                    "structuredContent": payload,
                     "isError": false
                 })),
                 Err(err) => Ok(json!({
@@ -1029,8 +1042,127 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["directory"]
             }
+        },
+        {
+            "name": "get_app_status",
+            "description": "Returns MCP access status (mcp_enabled, approved source folders, output folder, active job counts, and binary availability).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_media",
+            "description": "List supported media files inside an approved source folder (or across all approved folders if `folder` is omitted) with pagination.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "description": "Optional directory to scan (defaults to approved source folders or output_dir)." },
+                    "recursive": { "type": "boolean", "description": "Scan subdirectories recursively (default false)." },
+                    "limit": { "type": "integer", "description": "Maximum number of files to return (default 50, max 200)." },
+                    "offset": { "type": "integer", "description": "Number of sorted entries to skip for pagination (default 0)." }
+                }
+            }
         }
     ])
+}
+
+fn normalize_policy_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    // Canonicalize the nearest existing ancestor and re-attach remaining components
+    // so non-existent output paths and symlinked parents resolve consistently.
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut joined = canon;
+            for part in tail.into_iter().rev() {
+                joined.push(part);
+            }
+            return joined;
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+fn enforce_mcp_approved_folders(
+    tool_name: &str,
+    args: &Value,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    if settings.mcp_approved_folders.is_empty() || tool_name == "get_app_status" {
+        return Ok(());
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = settings
+        .mcp_approved_folders
+        .iter()
+        .map(|p| normalize_policy_path(p))
+        .collect();
+    // Permit reading/post-processing files in the app's configured output/download dirs
+    // (matching Swift SecurityScopedBookmarkManager's approved folders + output folder).
+    allowed_roots.push(normalize_policy_path(&settings.output_dir));
+    allowed_roots.push(normalize_policy_path(&settings.download_dir));
+
+    const PATH_KEYS: &[&str] = &[
+        "path",
+        "input",
+        "input_path",
+        "video_path",
+        "reference_path",
+        "distorted_path",
+        "path_a",
+        "path_b",
+        "directory",
+        "card_root",
+        "local_path",
+        "srt_path",
+        "subtitle_path",
+        "replacement_audio_path",
+        "folder",
+    ];
+
+    let mut candidate_paths: Vec<String> = Vec::new();
+    if let Some(obj) = args.as_object() {
+        for key in PATH_KEYS {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                candidate_paths.push(s.to_string());
+            }
+        }
+        if let Some(inputs) = obj.get("inputs").and_then(Value::as_array) {
+            for item in inputs {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        candidate_paths.push(s.to_string());
+                    }
+                } else if let Some(s) = item.get("path").and_then(Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    candidate_paths.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    for raw in candidate_paths {
+        let norm = normalize_policy_path(Path::new(&raw));
+        let permitted = allowed_roots.iter().any(|root| norm.starts_with(root));
+        if !permitted {
+            return Err(format!(
+                "Access denied: `{raw}` is outside the approved MCP source folders configured in Settings -> Agent / MCP."
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_preset(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
@@ -4228,6 +4360,95 @@ fn dispatch_tool(
                 "skipped_unowned": report.skipped_unowned,
             }))
         }
+        "get_app_status" => {
+            let (active_jobs, total_jobs) = mcp_jobs()
+                .lock()
+                .map(|g| {
+                    let active = g.values().filter(|r| r.state.is_active()).count();
+                    (active, g.len())
+                })
+                .unwrap_or((0, 0));
+            Ok(json!({
+                "app": "Aagedal Media Converter",
+                "version": env!("CARGO_PKG_VERSION"),
+                "mcp_enabled": settings.mcp_enabled,
+                "approved_folders": settings
+                    .mcp_approved_folders
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
+                "output_dir": settings.output_dir.display().to_string(),
+                "active_jobs": active_jobs,
+                "total_jobs": total_jobs,
+                "ffmpeg_available": binaries.ffmpeg.is_some(),
+                "ffprobe_available": binaries.ffprobe.is_some(),
+            }))
+        }
+        "list_media" => {
+            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v.clamp(1, 200) as usize)
+                .unwrap_or(50);
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+            let roots: Vec<PathBuf> = if let Some(folder) = args.get("folder").and_then(Value::as_str) {
+                vec![PathBuf::from(folder)]
+            } else if !settings.mcp_approved_folders.is_empty() {
+                settings.mcp_approved_folders.clone()
+            } else {
+                vec![settings.output_dir.clone()]
+            };
+
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut stack: Vec<PathBuf> = roots.clone();
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if recursive {
+                            stack.push(path);
+                        }
+                    } else if amc_media::is_supported_media_file(&path) {
+                        files.push(path);
+                    }
+                }
+            }
+            files.sort();
+            let total = files.len();
+            let items: Vec<Value> = files
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|p| {
+                    let meta = std::fs::metadata(&p).ok();
+                    let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let modified_utc = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs());
+                    json!({
+                        "name": p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                        "path": p.display().to_string(),
+                        "size_bytes": size_bytes,
+                        "modified_utc": modified_utc,
+                    })
+                })
+                .collect();
+            let returned = items.len();
+            Ok(json!({
+                "roots": roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": offset + returned < total,
+                "items": items,
+            }))
+        }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -4260,7 +4481,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 50);
+        assert_eq!(tools.len(), 52);
         // Every array property in every MCP tool schema must declare `items` for strict JSON Schema validators
         for tool in tools {
             if let Some(props) = tool["inputSchema"]["properties"].as_object() {
@@ -4714,5 +4935,101 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleanup_resp["result"]["isError"], false);
+        assert!(cleanup_resp["result"]["structuredContent"].is_object());
+    }
+
+    #[test]
+    fn enforces_mcp_enabled_and_approved_folders_policy() {
+        let allowed_dir = tempfile::tempdir().unwrap();
+        let forbidden_dir = tempfile::tempdir().unwrap();
+        let allowed_file = allowed_dir.path().join("ok.mp4");
+        let forbidden_file = forbidden_dir.path().join("secret.mp4");
+        std::fs::write(&allowed_file, b"fake").unwrap();
+        std::fs::write(&forbidden_file, b"fake").unwrap();
+
+        let binaries = MediaBinaries::discover();
+
+        // 1. Disabled MCP rejects normal tools but still allows get_app_status
+        let mut disabled_settings = AppSettings::default();
+        disabled_settings.mcp_enabled = false;
+        let denied = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_presets", "arguments": {} }
+            }),
+            &disabled_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(
+            denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+
+        let status = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "get_app_status", "arguments": {} }
+            }),
+            &disabled_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(status["result"]["isError"], false);
+        assert_eq!(status["result"]["structuredContent"]["mcp_enabled"], false);
+
+        // 2. Approved folders restricts access outside allowed_dir and supports list_media
+        let mut scoped_settings = AppSettings::default();
+        scoped_settings.mcp_enabled = true;
+        scoped_settings.output_dir = allowed_dir.path().join("out");
+        scoped_settings.download_dir = allowed_dir.path().join("dl");
+        scoped_settings.mcp_approved_folders = vec![allowed_dir.path().to_path_buf()];
+
+        let blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "probe_media",
+                    "arguments": { "path": forbidden_file.to_string_lossy() }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(
+            blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Access denied")
+        );
+
+        let listed = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "list_media", "arguments": {} }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(listed["result"]["isError"], false);
+        assert_eq!(listed["result"]["structuredContent"]["total"], 1);
+        assert_eq!(
+            listed["result"]["structuredContent"]["items"][0]["name"],
+            "ok.mp4"
+        );
     }
 }

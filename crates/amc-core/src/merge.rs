@@ -705,11 +705,11 @@ impl TimelineMarker {
     }
 }
 
-/// Undo/redo edit stack for non-destructive timeline operations.
+/// Undo/redo edit stack for non-destructive timeline operations (tracks both clips & markers).
 #[derive(Debug, Clone)]
 pub struct TimelineEditHistory {
-    undo_stack: Vec<Vec<MergeClip>>,
-    redo_stack: Vec<Vec<MergeClip>>,
+    undo_stack: Vec<(Vec<MergeClip>, Vec<TimelineMarker>)>,
+    redo_stack: Vec<(Vec<MergeClip>, Vec<TimelineMarker>)>,
     max_entries: usize,
 }
 
@@ -729,10 +729,18 @@ impl TimelineEditHistory {
     }
 
     pub fn push_snapshot(&mut self, clips: &[MergeClip]) {
-        if self.undo_stack.last().is_some_and(|prev| prev == clips) {
+        self.push_snapshot_with_markers(clips, &[]);
+    }
+
+    pub fn push_snapshot_with_markers(&mut self, clips: &[MergeClip], markers: &[TimelineMarker]) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(prev_c, prev_m)| prev_c.as_slice() == clips && prev_m.as_slice() == markers)
+        {
             return;
         }
-        self.undo_stack.push(clips.to_vec());
+        self.undo_stack.push((clips.to_vec(), markers.to_vec()));
         if self.undo_stack.len() > self.max_entries {
             self.undo_stack.remove(0);
         }
@@ -748,20 +756,40 @@ impl TimelineEditHistory {
     }
 
     pub fn undo(&mut self, current: &mut Vec<MergeClip>) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let mut ignored = Vec::new();
+        self.undo_with_markers(current, &mut ignored)
+    }
+
+    pub fn undo_with_markers(
+        &mut self,
+        current: &mut Vec<MergeClip>,
+        markers: &mut Vec<TimelineMarker>,
+    ) -> bool {
+        let Some((prev_clips, prev_markers)) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(current.clone());
-        *current = prev;
+        self.redo_stack.push((current.clone(), markers.clone()));
+        *current = prev_clips;
+        *markers = prev_markers;
         true
     }
 
     pub fn redo(&mut self, current: &mut Vec<MergeClip>) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let mut ignored = Vec::new();
+        self.redo_with_markers(current, &mut ignored)
+    }
+
+    pub fn redo_with_markers(
+        &mut self,
+        current: &mut Vec<MergeClip>,
+        markers: &mut Vec<TimelineMarker>,
+    ) -> bool {
+        let Some((next_clips, next_markers)) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(current.clone());
-        *current = next;
+        self.undo_stack.push((current.clone(), markers.clone()));
+        *current = next_clips;
+        *markers = next_markers;
         true
     }
 
@@ -1850,5 +1878,24 @@ mod tests {
         assert_eq!(multi[1].file_name(), "c.mp4");
         assert!((multi[1].effective_duration() - 3.0).abs() < 1e-6);
         assert!((StitchingTimeline::total_duration(&multi) - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timeline_edit_history_undoes_and_redoes_markers_with_clips() {
+        let mut hist = TimelineEditHistory::default();
+        let mut clips = vec![sample_clip("a.mp4", 10.0)];
+        let mut markers = vec![TimelineMarker::new(2.0, "Intro")];
+
+        hist.push_snapshot_with_markers(&clips, &markers);
+        markers.push(TimelineMarker::new(6.0, "Climax"));
+        assert_eq!(markers.len(), 2);
+
+        assert!(hist.undo_with_markers(&mut clips, &mut markers));
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].label, "Intro");
+
+        assert!(hist.redo_with_markers(&mut clips, &mut markers));
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[1].label, "Climax");
     }
 }
