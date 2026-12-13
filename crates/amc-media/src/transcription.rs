@@ -4,8 +4,8 @@ use crate::converter::CancelFlag;
 use crate::wav2vec2::find_local_wav2vec2_model;
 use amc_core::{
     SubtitleSrtMethod, SubtitleSrtOwnershipLedger, TranscriptFormat, TranscriptSegment,
-    WhisperConfig, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args_with_vad,
-    format_srt_wrapped, format_txt, format_vtt_wrapped, parse_srt,
+    WhisperConfig, WhisperModel, build_ffmpeg_whisper_filter_with_vad,
+    build_whisper_cpp_args_with_vad, format_srt_wrapped, format_txt, format_vtt_wrapped, parse_srt,
 };
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -130,14 +130,28 @@ pub fn extract_whisper_wav_track(
     Ok(())
 }
 
-/// Searches standard local cache directories for a Whisper GGML model `.bin` file.
-pub fn find_local_whisper_model(config: &WhisperConfig) -> Option<PathBuf> {
-    if let Some(p) = config.model_path.as_deref()
-        && p.is_file()
-    {
-        return Some(p.to_path_buf());
+/// Returns the canonical user-writable directory where downloaded Whisper GGML models are stored.
+pub fn whisper_models_dir() -> PathBuf {
+    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
+        #[cfg(target_os = "macos")]
+        {
+            return home.join("Library/Application Support/AagedalMediaConverter/whisper");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return home.join(".local/share/whisper");
+        }
     }
-    let filename = config.model.ggml_filename();
+    PathBuf::from("whisper-models")
+}
+
+/// Searches standard local cache directories for a specific `WhisperModel` `.bin` file.
+pub fn find_local_whisper_model_by_variant(model: WhisperModel) -> Option<PathBuf> {
+    let filename = model.ggml_filename();
+    let primary = whisper_models_dir().join(filename);
+    if primary.is_file() {
+        return Some(primary);
+    }
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
         let candidates = [
             home.join(".local/share/whisper").join(filename),
@@ -153,6 +167,177 @@ pub fn find_local_whisper_model(config: &WhisperConfig) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Installed status & disk size of a Whisper GGML model (Swift `WhisperModelManager`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhisperModelStatus {
+    pub model: WhisperModel,
+    pub installed_path: Option<PathBuf>,
+    pub size_bytes: Option<u64>,
+}
+
+/// Lists installation status and on-disk sizes for all supported `WhisperModel` variants.
+pub fn list_installed_whisper_models() -> Vec<WhisperModelStatus> {
+    WhisperModel::ALL
+        .iter()
+        .copied()
+        .map(|model| {
+            let installed_path = find_local_whisper_model_by_variant(model);
+            let size_bytes = installed_path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len());
+            WhisperModelStatus {
+                model,
+                installed_path,
+                size_bytes,
+            }
+        })
+        .collect()
+}
+
+/// Total disk bytes used by all installed Whisper GGML models.
+pub fn total_whisper_models_bytes() -> u64 {
+    list_installed_whisper_models()
+        .into_iter()
+        .filter_map(|s| s.size_bytes)
+        .sum()
+}
+
+/// Deletes an installed Whisper model `.bin` file from local storage.
+pub fn delete_whisper_model(model: WhisperModel) -> Result<bool, std::io::Error> {
+    if let Some(path) = find_local_whisper_model_by_variant(model) {
+        std::fs::remove_file(path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Deletes all downloaded Whisper models in the managed models directory.
+pub fn delete_all_whisper_models() -> Result<usize, std::io::Error> {
+    let mut removed = 0usize;
+    for model in WhisperModel::ALL {
+        if delete_whisper_model(*model)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Downloads a Whisper GGML model from Hugging Face into `whisper_models_dir()` using `curl`,
+/// streaming live byte progress and atomically renaming on completion so cancelled/failed
+/// downloads never leave corrupted weights behind.
+pub fn download_whisper_model<F>(
+    model: WhisperModel,
+    cancel: CancelFlag,
+    mut on_progress: F,
+) -> Result<PathBuf, TranscriptionError>
+where
+    F: FnMut(f64, u64, u64),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TranscriptionError::Cancelled);
+    }
+    let dir = whisper_models_dir();
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(model.ggml_filename());
+    let temp = dir.join(format!(
+        ".{}.amc-dl-{}.part",
+        model.ggml_filename(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let expected = model.approx_bytes().max(1);
+
+    let mut child = Command::new("curl")
+        .args([
+            "-fL",
+            "--connect-timeout",
+            "20",
+            "--silent",
+            "--show-error",
+            "-o",
+        ])
+        .arg(&temp)
+        .arg(model.download_url())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            use std::io::Read as _;
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    on_progress(0.0, 0, expected);
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&temp);
+            return Err(TranscriptionError::Cancelled);
+        }
+        if let Ok(meta) = std::fs::metadata(&temp) {
+            let bytes = meta.len();
+            let frac = (bytes as f64 / expected as f64).clamp(0.0, 0.99);
+            on_progress(frac, bytes, expected);
+        }
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => thread::sleep(std::time::Duration::from_millis(120)),
+        }
+    };
+
+    let err_text = stderr_handle.join().unwrap_or_default();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(TranscriptionError::Cancelled);
+    }
+    if !status.success() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(TranscriptionError::WhisperFailed {
+            code: status.code(),
+            stderr: if err_text.trim().is_empty() {
+                "Model download failed (curl returned non-zero exit status).".to_string()
+            } else {
+                err_text.trim().to_string()
+            },
+        });
+    }
+
+    let final_bytes = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
+    if final_bytes < 1024 * 1024 {
+        let _ = std::fs::remove_file(&temp);
+        return Err(TranscriptionError::WhisperFailed {
+            code: None,
+            stderr: format!(
+                "Downloaded file is unexpectedly small ({final_bytes} bytes); aborting."
+            ),
+        });
+    }
+    if let Err(err) = std::fs::rename(&temp, &dest) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    on_progress(1.0, final_bytes, final_bytes);
+    Ok(dest)
+}
+
+/// Searches standard local cache directories for a Whisper GGML model `.bin` file.
+pub fn find_local_whisper_model(config: &WhisperConfig) -> Option<PathBuf> {
+    if let Some(p) = config.model_path.as_deref()
+        && p.is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+    find_local_whisper_model_by_variant(config.model)
 }
 
 /// Runs Whisper speech-to-text transcription on a media file and writes SRT (plus VTT/TXT if requested).

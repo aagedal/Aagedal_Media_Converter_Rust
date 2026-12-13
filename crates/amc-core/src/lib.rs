@@ -129,11 +129,13 @@ pub use history::{
 };
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
-    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, MediaAnalysisReport,
-    PlaybackLoudnessMeter, PlaybackLoudnessSnapshot, SilenceInterval, VideoQualityMetrics,
-    parse_loudnorm_json, parse_psnr_stderr, parse_silencedetect_stderr, parse_ssim_stderr,
-    parse_ssimulacra2_score, parse_vmaf_stderr, parse_xpsnr_stderr, suggest_non_silent_trim,
-    summarize_ssimulacra2_scores,
+    LoudnessConfig, LoudnessMeasurement, LoudnessTarget, LoudnessTimelineSample,
+    MediaAnalysisReport, PlaybackLoudnessMeter, PlaybackLoudnessSnapshot, QualityFrameSample,
+    SilenceInterval, VideoQualityMetrics, downsample_loudness_timeline, downsample_quality_frames,
+    parse_ebur128_timeline_stderr, parse_loudnorm_json, parse_psnr_stats_file, parse_psnr_stderr,
+    parse_silencedetect_stderr, parse_ssim_stats_file, parse_ssim_stderr,
+    parse_ssimulacra2_score, parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr,
+    suggest_non_silent_trim, summarize_ssimulacra2_scores,
 };
 pub use marker_export::{
     ExportMarkerRecord, MarkerExportFormat, collect_timeline_markers, export_timeline_markers,
@@ -170,14 +172,14 @@ pub use subtitles::{
     SubtitleSrtOwnershipEntry, SubtitleSrtOwnershipLedger, is_bitmap_subtitle_codec,
 };
 pub use transcription::{
-    SpeakerSegment, SubtitleCue, SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat,
-    TranscriptScript, TranscriptSegment, TranscriptWord, WHISPER_LANGUAGES, WhisperConfig,
-    WhisperModel, assign_speaker_segments_to_words, assign_speakers_to_words,
-    build_ffmpeg_whisper_filter, build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args,
-    build_whisper_cpp_args_with_vad, format_srt, format_srt_timestamp, format_srt_wrapped,
-    format_txt, format_vtt, format_vtt_timestamp, format_vtt_wrapped, parse_diarization_auto,
-    parse_diarization_json, parse_diarization_rttm, parse_srt, words_from_segments,
-    wrap_subtitle_lines,
+    SILERO_VAD_DOWNLOAD_URL, SILERO_VAD_MODEL_FILENAME, SpeakerSegment, SubtitleCue,
+    SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript,
+    TranscriptSegment, TranscriptWord, WHISPER_LANGUAGES, WhisperConfig, WhisperModel,
+    assign_speaker_segments_to_words, assign_speakers_to_words, build_ffmpeg_whisper_filter,
+    build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
+    format_srt, format_srt_timestamp, format_srt_wrapped, format_txt, format_vtt,
+    format_vtt_timestamp, format_vtt_wrapped, parse_diarization_auto, parse_diarization_json,
+    parse_diarization_rttm, parse_srt, words_from_segments, wrap_subtitle_lines,
 };
 pub use upload::{
     AWS_S3_REGIONS, FileZillaImportStatus, FileZillaServer, FileZillaSite, RcloneConfig,
@@ -220,7 +222,8 @@ pub use subtitle_ocr::{
     parse_vobsub_idx_sub, tesseract_language_display_name,
 };
 pub use waveform_render::{
-    BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState, render_waveform_frame,
+    BgraCanvas, NativeWaveformRenderConfig, Rgb, WaveformAnimationState,
+    render_simulated_waveform_preview_rgba, render_waveform_frame, simulated_preview_magnitudes,
 };
 pub use ytdlp_router::{
     SUPPORTED_YTDLP_RS_SITES, YTDLP_RS_AUDIO_NO_FFPROBE_MIN_VERSION,

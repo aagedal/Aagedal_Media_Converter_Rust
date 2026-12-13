@@ -1,8 +1,9 @@
 use crate::bmx::parse_bmx_progress_line;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
-    FfmpegProgress, MergeClip, MergeMode, MergePlan, MergePlanError, PresetOptions,
-    TrimPlan, analyze_conformance, build_clip_conformance_command,
+    FfmpegProgress, MarkerExportFormat, MergeClip, MergeMode, MergePlan, MergePlanError,
+    PresetOptions, TimelineMarker, TrimPlan, analyze_conformance, build_clip_conformance_command,
+    export_timeline_markers, offset_timecode_by_seconds,
 };
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,13 +37,64 @@ where
     run_merge_with_bmx(ffmpeg_path, None, plan, options, cancel, on_progress)
 }
 
+/// Additional merge policy options mirrored from SwiftUI `EncodingSettingsView` / `MetadataSettingsView`.
+#[derive(Debug, Clone)]
+pub struct MergeRunOptions {
+    /// When `true` (default), allows native trimmed `bmxtranswrap` MXF merges to preserve camera metadata.
+    /// When `false`, trimmed MXF merges fall back to FFmpeg concat demuxer.
+    pub native_mxf_trimmed_merge: bool,
+    /// When `true`, automatically exports a DaVinci Resolve marker `.edl` sidecar next to the
+    /// stitched output file (and embeds FFmpeg chapters into MP4/MOV/M4V/MKV).
+    pub export_stitch_markers: bool,
+    /// When `true`, ignores the first clip's trim-in offset when computing stitched marker/output start timecode.
+    pub ignore_stitch_timecode_trim_offset: bool,
+    /// Optional user timeline markers placed in the Stitching Editor.
+    pub markers: Vec<TimelineMarker>,
+}
+
+impl Default for MergeRunOptions {
+    fn default() -> Self {
+        Self {
+            native_mxf_trimmed_merge: true,
+            export_stitch_markers: false,
+            ignore_stitch_timecode_trim_offset: false,
+            markers: Vec::new(),
+        }
+    }
+}
+
 /// Executes a `MergePlan`, preferring native `bmxtranswrap` OP1a concatenation when
-/// stream-copying untrimmed MXF clips (with automatic fallback to FFmpeg concat demuxer).
+/// stream-copying MXF clips (with automatic fallback to FFmpeg concat demuxer).
 pub fn run_merge_with_bmx<F>(
     ffmpeg_path: &Path,
     bmxtranswrap_path: Option<&Path>,
     plan: &MergePlan,
     options: &PresetOptions,
+    cancel: CancelFlag,
+    on_progress: F,
+) -> Result<(), MergeError>
+where
+    F: FnMut(FfmpegProgress),
+{
+    run_merge_with_options(
+        ffmpeg_path,
+        bmxtranswrap_path,
+        plan,
+        options,
+        &MergeRunOptions::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+/// Executes a `MergePlan` with explicit `MergeRunOptions` (native trimmed MXF toggle,
+/// automatic Resolve EDL + embedded chapter marker export, and trim-offset timecode policy).
+pub fn run_merge_with_options<F>(
+    ffmpeg_path: &Path,
+    bmxtranswrap_path: Option<&Path>,
+    plan: &MergePlan,
+    options: &PresetOptions,
+    run_opts: &MergeRunOptions,
     cancel: CancelFlag,
     mut on_progress: F,
 ) -> Result<(), MergeError>
@@ -51,10 +103,15 @@ where
 {
     match plan.mode {
         MergeMode::StreamCopy => {
-            if plan.can_use_native_mxf_merge()
+            let allow_bmx = plan.can_use_native_mxf_merge()
+                && (!plan.has_any_trims() || run_opts.native_mxf_trimmed_merge);
+            if allow_bmx
                 && let Some(bmx) = bmxtranswrap_path
                 && try_bmx_native_mxf_merge(bmx, plan, cancel.clone(), &mut on_progress)?
             {
+                if run_opts.export_stitch_markers {
+                    let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
+                }
                 return Ok(());
             }
 
@@ -67,15 +124,133 @@ where
             list_file.flush()?;
 
             let cmd = plan.build_stream_copy_command(list_file.path())?;
-            run_conversion(ffmpeg_path, &cmd, cancel, on_progress)?;
-            Ok(())
+            run_conversion(ffmpeg_path, &cmd, cancel.clone(), on_progress)?;
         }
         MergeMode::Reencode => {
             let cmd = plan.build_reencode_command(options)?;
-            run_conversion(ffmpeg_path, &cmd, cancel, on_progress)?;
-            Ok(())
+            run_conversion(ffmpeg_path, &cmd, cancel.clone(), on_progress)?;
         }
     }
+
+    if run_opts.export_stitch_markers {
+        let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
+    }
+    Ok(())
+}
+
+/// Writes a DaVinci Resolve marker `.edl` sidecar next to the merged output and embeds FFmpeg
+/// chapter metadata into MP4/MOV/M4V/MKV outputs when `export_stitch_markers` is enabled.
+fn export_stitch_markers_after_merge(
+    ffmpeg_path: &Path,
+    plan: &MergePlan,
+    run_opts: &MergeRunOptions,
+    cancel: CancelFlag,
+) -> Result<(), std::io::Error> {
+    if cancel.load(Ordering::Relaxed) || !plan.output_path.is_file() {
+        return Ok(());
+    }
+    let fps = if plan.fps > 0 {
+        plan.fps as f64
+    } else {
+        plan.clips.first().and_then(|c| c.fps).unwrap_or(25.0)
+    };
+    if plan.clips.is_empty() && run_opts.markers.is_empty() {
+        return Ok(());
+    }
+    // Honor `ignore_stitch_timecode_trim_offset` when populating clip source start timecodes for markers.
+    let adjusted_clips: Vec<MergeClip> = plan
+        .clips
+        .iter()
+        .cloned()
+        .map(|mut clip| {
+            if !run_opts.ignore_stitch_timecode_trim_offset
+                && let Some(src_tc) = &clip.start_timecode
+                && let Some(start) = clip.trim.start
+                && start > 0.0005
+                && let Some(shifted) = offset_timecode_by_seconds(src_tc, start, clip.fps.unwrap_or(fps))
+            {
+                clip.start_timecode = Some(shifted);
+            }
+            clip
+        })
+        .collect();
+
+    let title = plan
+        .output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Merged");
+    let edl_path = plan.output_path.with_extension("edl");
+    let edl_body = export_timeline_markers(
+        &adjusted_clips,
+        &run_opts.markers,
+        plan.transition,
+        title,
+        fps,
+        MarkerExportFormat::Cmx3600Edl,
+    );
+    amc_core::atomic_write_string(&edl_path, &edl_body)?;
+
+    // Also embed FFmpeg chapters into MOV/MP4/M4V/MKV losslessly
+    let ext = plan
+        .output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "mkv") {
+        let ffmeta_body = export_timeline_markers(
+            &adjusted_clips,
+            &run_opts.markers,
+            plan.transition,
+            title,
+            fps,
+            MarkerExportFormat::FfmpegChapters,
+        );
+        if let Ok(mut meta_file) = tempfile::Builder::new()
+            .prefix("amc_chapters_")
+            .suffix(".txt")
+            .tempfile()
+            && meta_file.write_all(ffmeta_body.as_bytes()).is_ok()
+            && meta_file.flush().is_ok()
+        {
+            let parent = plan.output_path.parent().unwrap_or_else(|| Path::new("."));
+            let staged = parent.join(format!(
+                ".{title}.amc-chap-{}.{ext}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut cmd = Command::new(ffmpeg_path);
+            cmd.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-nostdin",
+                "-i",
+            ])
+            .arg(&plan.output_path)
+            .arg("-i")
+            .arg(meta_file.path())
+            .args(["-map", "0", "-map_metadata", "0", "-map_chapters", "1", "-c", "copy"]);
+            if matches!(ext.as_str(), "mp4" | "m4v") {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+            cmd.arg(&staged)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn()
+                && let Ok(status) = crate::converter::wait_child_cancellable(&mut child, &cancel)
+                && status.success()
+                && staged.is_file()
+            {
+                let _ = std::fs::rename(&staged, &plan.output_path);
+            } else {
+                let _ = std::fs::remove_file(&staged);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Executes a smart conformance merge: keeps clips already matching `reference_index`
@@ -588,5 +763,66 @@ mod tests {
             Some((320, 180))
         );
         assert!(merged_meta.duration.unwrap() >= 1.7);
+    }
+
+    #[test]
+    fn merge_with_export_stitch_markers_writes_edl_and_embeds_chapters() {
+        let bins = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (bins.ffmpeg, bins.ffprobe) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let c1_path = dir.path().join("shot_a.mp4");
+        let c2_path = dir.path().join("shot_b.mp4");
+        generate_clip(&ffmpeg, &c1_path, "testsrc2", 440, 1);
+        generate_clip(&ffmpeg, &c2_path, "smptebars", 660, 1);
+
+        let m1 = probe_file(&ffprobe, &c1_path).ok();
+        let m2 = probe_file(&ffprobe, &c2_path).ok();
+        let clips = vec![
+            MergeClip::from_metadata(Uuid::new_v4(), c1_path, TrimPlan::default(), m1.as_ref()),
+            MergeClip::from_metadata(Uuid::new_v4(), c2_path, TrimPlan::default(), m2.as_ref()),
+        ];
+
+        let out_path = dir.path().join("stitched_with_markers.mp4");
+        let plan = MergePlan {
+            clips,
+            mode: MergeMode::StreamCopy,
+            resolution: MergeResolution::MatchFirst,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: out_path.clone(),
+            preset: ExportPreset::H264,
+        };
+        let opts = MergeRunOptions {
+            native_mxf_trimmed_merge: true,
+            export_stitch_markers: true,
+            ignore_stitch_timecode_trim_offset: false,
+            markers: vec![TimelineMarker::new(0.5, "Hero Moment")],
+        };
+        run_merge_with_options(
+            &ffmpeg,
+            None,
+            &plan,
+            &PresetOptions::default(),
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+
+        let edl_path = out_path.with_extension("edl");
+        assert!(edl_path.is_file(), "expected Resolve marker EDL sidecar");
+        let edl = std::fs::read_to_string(&edl_path).unwrap();
+        assert!(edl.contains("Hero Moment"));
+        assert!(edl.contains("shot_a.mp4"));
+
+        let merged_meta = probe_file(&ffprobe, &out_path).unwrap();
+        assert!(
+            merged_meta.chapters.len() >= 2,
+            "expected embedded chapters in stitched MP4, got {:?}",
+            merged_meta.chapters
+        );
     }
 }

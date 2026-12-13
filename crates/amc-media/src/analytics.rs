@@ -1,11 +1,12 @@
 use crate::converter::CancelFlag;
 use amc_core::{
     AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, LoudnessConfig, LoudnessMeasurement,
-    SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics, parse_audio_peak_output,
-    parse_audio_phase_output, parse_bitrate_packets_json, parse_loudnorm_json, parse_psnr_stderr,
-    parse_silencedetect_stderr, parse_ssim_stderr, parse_ssimulacra2_score,
-    parse_video_events_stderr, parse_vmaf_stderr, parse_xpsnr_stderr,
-    summarize_ssimulacra2_scores,
+    QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
+    downsample_quality_frames, escape_ffmpeg_filter_path, parse_audio_peak_output,
+    parse_audio_phase_output, parse_bitrate_packets_json, parse_ebur128_timeline_stderr,
+    parse_loudnorm_json, parse_psnr_stats_file, parse_psnr_stderr, parse_silencedetect_stderr,
+    parse_ssim_stats_file, parse_ssim_stderr, parse_ssimulacra2_score, parse_video_events_stderr,
+    parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr, summarize_ssimulacra2_scores,
 };
 use std::io::Read;
 use std::path::Path;
@@ -137,19 +138,63 @@ pub fn analyze_loudness(
         args.push(format!("{dur:.3}"));
     }
 
-    args.extend([
-        "-vn".into(),
-        "-sn".into(),
-        "-dn".into(),
-        "-af".into(),
-        config.to_measure_filter(),
-        "-f".into(),
-        "null".into(),
-        "-".into(),
-    ]);
+    let use_ebur128 = ffmpeg_supports_filter(ffmpeg_path, "ebur128");
+    let stderr = if use_ebur128 {
+        let mut fc_args = args.clone();
+        let graph = format!(
+            "[0:a]asplit=2[ln][eb];[ln]{}[o1];[eb]ebur128=peak=true[o2]",
+            config.to_measure_filter()
+        );
+        fc_args.extend([
+            "-vn".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-filter_complex".into(),
+            graph,
+            "-map".into(),
+            "[o1]".into(),
+            "-map".into(),
+            "[o2]".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]);
+        match run_ffmpeg_stderr_capture(ffmpeg_path, &fc_args, cancel.clone()) {
+            Ok(out) => out,
+            Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
+            Err(_) => {
+                args.extend([
+                    "-vn".into(),
+                    "-sn".into(),
+                    "-dn".into(),
+                    "-af".into(),
+                    config.to_measure_filter(),
+                    "-f".into(),
+                    "null".into(),
+                    "-".into(),
+                ]);
+                run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?
+            }
+        }
+    } else {
+        args.extend([
+            "-vn".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-af".into(),
+            config.to_measure_filter(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]);
+        run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?
+    };
 
-    let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?;
-    parse_loudnorm_json(&stderr).ok_or(AnalyticsError::NoLoudnessData)
+    let mut measured = parse_loudnorm_json(&stderr).ok_or(AnalyticsError::NoLoudnessData)?;
+    if use_ebur128 {
+        measured.timeline = parse_ebur128_timeline_stderr(&stderr);
+    }
+    Ok(measured)
 }
 
 /// Detects silent intervals using FFmpeg's `silencedetect` audio filter.
@@ -291,12 +336,31 @@ pub fn measure_video_quality_with_selection(
     let use_vmaf = selection.vmaf && ffmpeg_supports_filter(ffmpeg_path, "libvmaf");
     let use_xpsnr = selection.xpsnr && ffmpeg_supports_filter(ffmpeg_path, "xpsnr");
 
+    let stats_dir = tempfile::tempdir().ok();
+    let psnr_stats_path = stats_dir.as_ref().map(|d| d.path().join("psnr.log"));
+    let ssim_stats_path = stats_dir.as_ref().map(|d| d.path().join("ssim.log"));
+    let vmaf_json_path = stats_dir.as_ref().map(|d| d.path().join("vmaf.json"));
+
     let mut branches: Vec<String> = Vec::new();
     if selection.ssim {
-        branches.push("ssim".to_string());
+        if let Some(p) = &ssim_stats_path {
+            branches.push(format!(
+                "ssim=stats_file={}",
+                escape_ffmpeg_filter_path(&p.to_string_lossy())
+            ));
+        } else {
+            branches.push("ssim".to_string());
+        }
     }
     if selection.psnr {
-        branches.push("psnr".to_string());
+        if let Some(p) = &psnr_stats_path {
+            branches.push(format!(
+                "psnr=stats_file={}",
+                escape_ffmpeg_filter_path(&p.to_string_lossy())
+            ));
+        } else {
+            branches.push("psnr".to_string());
+        }
     }
     if use_xpsnr {
         branches.push("xpsnr".to_string());
@@ -307,24 +371,25 @@ pub fn measure_video_quality_with_selection(
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty() && *m != "auto" && *m != "default");
+        let mut opts: Vec<String> = Vec::new();
         if let Some(m) = model_opt {
-            branches.push(format!("libvmaf=model=version={m}"));
-        } else {
+            opts.push(format!("model=version={m}"));
+        }
+        if let Some(p) = &vmaf_json_path {
+            opts.push("log_fmt=json".to_string());
+            opts.push(format!(
+                "log_path={}",
+                escape_ffmpeg_filter_path(&p.to_string_lossy())
+            ));
+        }
+        if opts.is_empty() {
             branches.push("libvmaf".to_string());
+        } else {
+            branches.push(format!("libvmaf={}", opts.join(":")));
         }
     }
 
-    let mut metrics = VideoQualityMetrics {
-        psnr_avg: None,
-        ssim_all: None,
-        vmaf: None,
-        xpsnr: None,
-        ssimulacra2: None,
-        ssimulacra2_min: None,
-        ssimulacra2_p5: None,
-        ssimulacra2_max: None,
-        ssimulacra2_frames: None,
-    };
+    let mut metrics = VideoQualityMetrics::default();
 
     if !branches.is_empty() {
         let count = branches.len();
@@ -403,6 +468,63 @@ pub fn measure_video_quality_with_selection(
         } else {
             None
         };
+
+        // Parse per-frame quality timelines for Quality Inspection chart
+        let ref_fps = amc_metadata::probe_path(reference)
+            .ok()
+            .and_then(|m| m.video_tracks.first().and_then(|v| v.frame_rate))
+            .filter(|fps| fps.is_finite() && *fps > 0.0);
+        let mut by_frame: std::collections::BTreeMap<usize, QualityFrameSample> =
+            std::collections::BTreeMap::new();
+        if let Some(p) = &psnr_stats_path
+            && let Ok(txt) = std::fs::read_to_string(p)
+        {
+            for (idx, val) in parse_psnr_stats_file(&txt) {
+                let entry = by_frame.entry(idx).or_insert(QualityFrameSample {
+                    frame_index: idx,
+                    time_secs: ref_fps.map(|fps| idx as f64 / fps),
+                    psnr: None,
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                });
+                entry.psnr = Some(val);
+            }
+        }
+        if let Some(p) = &ssim_stats_path
+            && let Ok(txt) = std::fs::read_to_string(p)
+        {
+            for (idx, val) in parse_ssim_stats_file(&txt) {
+                let entry = by_frame.entry(idx).or_insert(QualityFrameSample {
+                    frame_index: idx,
+                    time_secs: ref_fps.map(|fps| idx as f64 / fps),
+                    psnr: None,
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                });
+                entry.ssim = Some(val);
+            }
+        }
+        if let Some(p) = &vmaf_json_path
+            && let Ok(txt) = std::fs::read_to_string(p)
+        {
+            for (idx, val) in parse_vmaf_json_frames(&txt) {
+                let entry = by_frame.entry(idx).or_insert(QualityFrameSample {
+                    frame_index: idx,
+                    time_secs: ref_fps.map(|fps| idx as f64 / fps),
+                    psnr: None,
+                    ssim: None,
+                    vmaf: None,
+                    ssimulacra2: None,
+                });
+                entry.vmaf = Some(val);
+            }
+        }
+        if !by_frame.is_empty() {
+            let raw_samples: Vec<QualityFrameSample> = by_frame.into_values().collect();
+            metrics.frame_samples = downsample_quality_frames(&raw_samples, 240);
+        }
     }
 
     if selection.ssimulacra2 && let Some(s2_bin) = ssimulacra2_path {
@@ -421,6 +543,35 @@ pub fn measure_video_quality_with_selection(
                     metrics.ssimulacra2_p5 = Some(p5);
                     metrics.ssimulacra2_max = Some(max);
                     metrics.ssimulacra2_frames = Some(scores.len());
+                    if metrics.frame_samples.is_empty() {
+                        let dur = amc_metadata::probe_path(reference)
+                            .ok()
+                            .and_then(|m| m.duration_secs)
+                            .filter(|d| d.is_finite() && *d > 0.0);
+                        let n = scores.len().max(1);
+                        metrics.frame_samples = scores
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &s)| QualityFrameSample {
+                                frame_index: i,
+                                time_secs: dur.map(|d| d * (i as f64) / (n as f64)),
+                                psnr: None,
+                                ssim: None,
+                                vmaf: None,
+                                ssimulacra2: Some(s),
+                            })
+                            .collect();
+                    } else {
+                        // Overlay sampled SSIMULACRA2 scores across existing timeline buckets
+                        let m = metrics.frame_samples.len();
+                        let n = scores.len();
+                        for (i, &s) in scores.iter().enumerate() {
+                            let target = ((i as f64 / n.max(1) as f64) * m as f64)
+                                .floor()
+                                .min((m - 1) as f64) as usize;
+                            metrics.frame_samples[target].ssimulacra2 = Some(s);
+                        }
+                    }
                 }
             }
             Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
@@ -818,6 +969,12 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let measured = analyze_loudness(&ffmpeg, &src, &loud_cfg, None, cancel.clone()).unwrap();
         assert!(measured.is_usable_for_two_pass());
+        if ffmpeg_supports_filter(&ffmpeg, "ebur128") {
+            assert!(
+                !measured.timeline.is_empty(),
+                "expected EBU R128 loudness timeline samples"
+            );
+        }
 
         // 2. Encode with 2-pass loudness normalization
         let norm_out = dir.path().join("normalized.mp4");
@@ -862,6 +1019,12 @@ mod tests {
             measure_video_quality(&ffmpeg, &src, &norm_out, false, cancel.clone()).unwrap();
         assert!(quality.psnr_avg.unwrap_or(0.0) > 25.0);
         assert!(quality.ssim_all.unwrap_or(0.0) > 0.90);
+        assert!(
+            !quality.frame_samples.is_empty(),
+            "expected per-frame quality timeline samples"
+        );
+        assert!(quality.frame_samples.iter().any(|s| s.psnr.is_some()));
+        assert!(quality.frame_samples.iter().any(|s| s.ssim.is_some()));
         if ffmpeg_supports_filter(&ffmpeg, "xpsnr") {
             assert!(quality.xpsnr.unwrap_or(0.0) > 25.0);
         }

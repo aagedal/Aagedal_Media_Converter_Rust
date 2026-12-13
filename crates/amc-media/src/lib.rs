@@ -59,13 +59,17 @@ pub use converter::{
     CancelFlag, ConversionError, ConversionEvent, probe_stream_copy_clean_end_cut, run_conversion,
 };
 pub use diagnostics::{
-    McpSelfTestReport, ModelDiagnostic, ToolDiagnostic, diagnose_tool, format_diagnostics_report,
-    inspect_binary_architecture, inspect_binary_architecture_for_host, model_file_is_available,
-    probe_mcp_server, run_model_diagnostics, run_tool_diagnostics,
+    McpSelfTestReport, ModelDiagnostic, ReleaseUpdateCheck, ToolDiagnostic, available_disk_bytes,
+    check_latest_github_release, diagnose_tool, format_diagnostics_report,
+    inspect_binary_architecture, inspect_binary_architecture_for_host, is_newer_release_version,
+    model_file_is_available, probe_mcp_server, run_model_diagnostics, run_tool_diagnostics,
 };
 pub use filmstrip::{FilmstripError, extract_filmstrip_png};
 pub use keyframes::{KeyframeProbeError, probe_keyframes};
-pub use merge::{MergeError, run_conformance_merge, run_merge, run_merge_with_bmx};
+pub use merge::{
+    MergeError, MergeRunOptions, run_conformance_merge, run_merge, run_merge_with_bmx,
+    run_merge_with_options,
+};
 pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
 pub use pipeline::{
     apply_post_encode_mxf_processing, build_mxf_mca_labels_for_output, effective_output_target,
@@ -94,10 +98,12 @@ pub use system::{
 };
 pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
 pub use transcription::{
-    TranscriptionError, TranscriptionResult, WhisperProgress, embed_subtitle_into_video,
-    extract_whisper_wav, extract_whisper_wav_track, ffmpeg_supports_whisper,
-    find_local_whisper_model, parse_whisper_progress_line, run_transcription,
-    subtitle_embed_codec_for_video,
+    TranscriptionError, TranscriptionResult, WhisperModelStatus, WhisperProgress,
+    delete_all_whisper_models, delete_whisper_model, download_whisper_model,
+    embed_subtitle_into_video, extract_whisper_wav, extract_whisper_wav_track,
+    ffmpeg_supports_whisper, find_local_whisper_model, find_local_whisper_model_by_variant,
+    list_installed_whisper_models, parse_whisper_progress_line, run_transcription,
+    subtitle_embed_codec_for_video, total_whisper_models_bytes, whisper_models_dir,
 };
 pub use upload::{
     RcloneProgress, UploadError, build_profile_rclone_env, import_filezilla_server_to_rclone,

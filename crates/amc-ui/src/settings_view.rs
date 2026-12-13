@@ -1,28 +1,33 @@
 use crate::design;
 use crate::icons::{AmcIcon, icon};
+use crate::mpv_preview::mpv_frame_to_render_image;
 use amc_core::{
     AnimatedStillFormat, AppSettings, AudioBitrate, AudioOnlyFormat, Av1Tune, Av2AudioCodec,
     Av2BitDepth, Av2Container, Av2RateControl, CaptureFrameRate, CapturePreset, CineFormProfile,
     CineFormQuality, CodecAudioFormat, CodecContainer, CodecQualityLevel, CodecResolutionLimit,
     CommentDateFormat, CustomPresetSlot, DcpResolution, DnxHrContainer, DnxHrProfile,
     EncodingSpeed, ExportPreset, HardwareAccel, ImageSequenceFormat, ImfProfile, KeyBinding,
-    LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode, OutputSubfolderMode,
-    PackageMetadataSettings, PlayerTimecodeDisplayMode, PostConversionSettings, ProResProfile,
-    ProxyCodec, ProxyResolutionLimit, ScreenshotAlphaHandling, ScreenshotFormat,
-    SettingsSyncOutcome, ShortcutCommand, ShortcutMap, ShortcutScope, SpecialCharRemovalMode,
-    StreamCopyContainer, SubtitleSpeakerStyle, TimecodeMode, TranscriptFormat, TvFramerateMode,
-    TvResolutionLimit, UploadBackendType, UploadProfile, UploadSidecarKind, Vp9BitDepth,
-    Vp9Container, Vp9Speed, WHISPER_LANGUAGES, WavBitDepth, WaveformColor, WaveformResolution,
-    WaveformStyle, WhisperModel, XdcamAudioChannels, XdcamFormat, YtDlpCookieSource,
-    YtDlpFilenameRestrictionMode, YtDlpQuality, format_bytes, is_non_text_tesseract_model,
-    render_filename_stem_full, step_timecode, tesseract_language_display_name,
+    LoudnessConfig, LoudnessTarget, McpClientKind, MxfWrapperMode, NativeWaveformRenderConfig,
+    OutputSubfolderMode, PackageMetadataSettings, PlayerTimecodeDisplayMode,
+    PostConversionSettings, ProResProfile, ProxyCodec, ProxyResolutionLimit, Rgb,
+    ScreenshotAlphaHandling, ScreenshotFormat, SettingsSyncOutcome, ShortcutCommand, ShortcutMap,
+    ShortcutScope, SpecialCharRemovalMode, StreamCopyContainer, SubtitleSpeakerStyle,
+    TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit, UploadBackendType,
+    UploadProfile, UploadSidecarKind, Vp9BitDepth, Vp9Container, Vp9Speed, WHISPER_LANGUAGES,
+    WavBitDepth, WaveformAnimationState, WaveformColor, WaveformResolution, WaveformStyle,
+    WhisperModel, XdcamAudioChannels, XdcamFormat, YtDlpCookieSource, YtDlpFilenameRestrictionMode,
+    YtDlpQuality, format_bytes, is_non_text_tesseract_model, render_filename_stem_full,
+    render_simulated_waveform_preview_rgba, step_timecode, tesseract_language_display_name,
 };
 use amc_media::{
-    CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries, ModelDiagnostic,
-    ToolDiagnostic, ffmpeg_supports_filter, ffmpeg_supports_whisper, find_local_wav2vec2_model,
-    find_tesseract_tessdata_dir, format_diagnostics_report, list_tesseract_languages,
-    probe_ffmpeg_capabilities, probe_mcp_server, probe_tool_version, run_model_diagnostics,
-    run_tool_diagnostics, test_rclone_connection,
+    CancelFlag, CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries,
+    ModelDiagnostic, ReleaseUpdateCheck, ToolDiagnostic, WhisperModelStatus, available_disk_bytes,
+    check_latest_github_release, delete_all_whisper_models, delete_whisper_model,
+    download_whisper_model, ffmpeg_supports_filter, ffmpeg_supports_whisper,
+    find_local_wav2vec2_model, find_tesseract_tessdata_dir, format_diagnostics_report,
+    list_installed_whisper_models, list_tesseract_languages, probe_ffmpeg_capabilities,
+    probe_mcp_server, probe_tool_version, run_model_diagnostics, run_tool_diagnostics,
+    test_rclone_connection, whisper_models_dir,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -30,6 +35,9 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -293,6 +301,24 @@ pub struct SettingsView {
     cached_w2v_model: Option<PathBuf>,
     cached_silero_size_kb: Option<u64>,
     cached_tesseract_langs: Vec<String>,
+    cached_temp_free_bytes: Option<u64>,
+    // Whisper Model Manager state (Swift `WhisperSettingsView` parity)
+    whisper_models: Vec<WhisperModelStatus>,
+    whisper_dl_model: Option<WhisperModel>,
+    whisper_dl_progress: f64,
+    whisper_dl_bytes: (u64, u64),
+    whisper_dl_cancel: Option<CancelFlag>,
+    whisper_dl_error: Option<String>,
+    confirm_delete_all_whisper: bool,
+    // Live animated waveform preview state (Swift `WaveformSettingsView` parity)
+    waveform_preview_frame: Option<Arc<RenderImage>>,
+    waveform_preview_state: WaveformAnimationState,
+    waveform_preview_time: f32,
+    waveform_preview_paused: bool,
+    _waveform_timer_task: Option<Task<()>>,
+    // Release Update Checker state (Swift `UpdateSettingsView` parity)
+    update_check_running: bool,
+    update_check_result: Option<Result<ReleaseUpdateCheck, String>>,
     whisper_show_all_langs: bool,
     show_builtin_shortcuts: bool,
     shortcut_customized_only: bool,
@@ -335,6 +361,14 @@ pub struct SettingsView {
     whisper_vocab_input: Entity<InputState>,
     ytdlp_cookie_profile_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.whisper_dl_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -706,6 +740,21 @@ impl SettingsView {
             cached_w2v_model: None,
             cached_silero_size_kb: None,
             cached_tesseract_langs: Vec::new(),
+            cached_temp_free_bytes: None,
+            whisper_models: Vec::new(),
+            whisper_dl_model: None,
+            whisper_dl_progress: 0.0,
+            whisper_dl_bytes: (0, 0),
+            whisper_dl_cancel: None,
+            whisper_dl_error: None,
+            confirm_delete_all_whisper: false,
+            waveform_preview_frame: None,
+            waveform_preview_state: WaveformAnimationState::new(32),
+            waveform_preview_time: 0.0,
+            waveform_preview_paused: false,
+            _waveform_timer_task: None,
+            update_check_running: false,
+            update_check_result: None,
             whisper_show_all_langs: false,
             show_builtin_shortcuts: false,
             shortcut_customized_only: false,
@@ -771,7 +820,193 @@ impl SettingsView {
             ],
         };
         view.refresh_versions(cx);
+        view.start_waveform_preview_loop(cx);
         view
+    }
+
+    fn start_waveform_preview_loop(&mut self, cx: &mut Context<Self>) {
+        self.render_waveform_preview_frame();
+        self._waveform_timer_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(66))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let visible = view.tab == SettingsTab::Presets
+                            && view.selected_preset == ExportPreset::WaveformVideo
+                            && view.settings.preset_options.waveform_style.is_native()
+                            && !view.waveform_preview_paused;
+                        if visible {
+                            view.waveform_preview_time += 0.066;
+                            view.render_waveform_preview_frame();
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn render_waveform_preview_frame(&mut self) {
+        let opts = &self.settings.preset_options;
+        if !opts.waveform_style.is_native() {
+            return;
+        }
+        let (src_w, src_h) = opts.waveform_resolution.dimensions();
+        // Scale preview nicely inside a compact 320x180 max viewport while preserving aspect ratio
+        let (pw, ph) = if src_w > src_h {
+            (320u32, 180u32)
+        } else if src_h > src_w {
+            (108u32, 192u32)
+        } else {
+            (180u32, 180u32)
+        };
+        let cfg = NativeWaveformRenderConfig {
+            style: opts.waveform_style,
+            width: pw,
+            height: ph,
+            fps: opts.waveform_fps.clamp(24, 60),
+            foreground: Rgb::from_waveform_color(opts.waveform_color),
+            foreground_gradient_end: opts
+                .waveform_gradient_color
+                .map(Rgb::from_waveform_color),
+            background: Rgb::new(0x0b, 0x0f, 0x17),
+            background_gradient_end: Some(Rgb::new(0x11, 0x18, 0x27)),
+            transparent_background: opts.waveform_transparent,
+            opacity: opts.waveform_opacity.clamp(0.1, 1.0),
+        };
+        let rgba = render_simulated_waveform_preview_rgba(
+            &cfg,
+            &mut self.waveform_preview_state,
+            opts.waveform_bands,
+            self.waveform_preview_time,
+        );
+        self.waveform_preview_frame = mpv_frame_to_render_image(amc_media::MpvFrame {
+            width: pw,
+            height: ph,
+            rgba,
+        });
+    }
+
+    fn refresh_whisper_models(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let models = cx
+                .background_executor()
+                .spawn(async move { list_installed_whisper_models() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.whisper_models = models;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_whisper_model_download(&mut self, model: WhisperModel, cx: &mut Context<Self>) {
+        if self.whisper_dl_model.is_some() {
+            return;
+        }
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        self.whisper_dl_model = Some(model);
+        self.whisper_dl_progress = 0.0;
+        self.whisper_dl_bytes = (0, model.approx_bytes());
+        self.whisper_dl_cancel = Some(cancel.clone());
+        self.whisper_dl_error = None;
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<(f64, u64, u64)>();
+        let cancel_bg = cancel.clone();
+        let bg = cx.background_executor().spawn(async move {
+            download_whisper_model(model, cancel_bg, move |frac, got, total| {
+                let _ = tx.send((frac, got, total));
+            })
+        });
+
+        cx.spawn(async move |this, cx| {
+            let poll_this = this.clone();
+            let poll_task = cx.spawn(async move |cx2| {
+                loop {
+                    cx2.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let mut latest = None;
+                    while let Ok(msg) = rx.try_recv() {
+                        latest = Some(msg);
+                    }
+                    let alive = poll_this
+                        .update(cx2, |view, cx| {
+                            if let Some((f, got, tot)) = latest {
+                                view.whisper_dl_progress = f;
+                                view.whisper_dl_bytes = (got, tot);
+                                cx.notify();
+                            }
+                            view.whisper_dl_model == Some(model)
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                }
+            });
+
+            let res = bg.await;
+            drop(poll_task);
+            let _ = this.update(cx, |view, cx| {
+                view.whisper_dl_model = None;
+                view.whisper_dl_cancel = None;
+                view.whisper_dl_progress = 0.0;
+                match res {
+                    Ok(path) => {
+                        view.whisper_dl_error = None;
+                        view.settings.whisper_model = model;
+                        view.settings.whisper_model_path = None;
+                        view.settings_notice = Some(format!(
+                            "Downloaded {} ({})",
+                            model.label(),
+                            path.display()
+                        ));
+                        view.refresh_whisper_models(cx);
+                        view.refresh_versions(cx);
+                        view.commit(cx);
+                    }
+                    Err(amc_media::TranscriptionError::Cancelled) => {
+                        view.whisper_dl_error = Some("Download cancelled.".into());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.whisper_dl_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_check_running {
+            return;
+        }
+        self.update_check_running = true;
+        self.update_check_result = None;
+        cx.notify();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_latest_github_release(&current) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_check_running = false;
+                view.update_check_result = Some(res);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -794,6 +1029,24 @@ impl SettingsView {
         self.sync_inputs_from_settings(window, cx);
         self.load_slot_into_inputs(self.active_slot, window, cx);
         self.refresh_versions(cx);
+        cx.notify();
+    }
+
+    /// Jump directly to a specific Settings tab (clearing any active search filter).
+    pub fn open_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_command = None;
+        if !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.search_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+            });
+        }
+        self.tab = tab;
         cx.notify();
     }
 
@@ -954,6 +1207,8 @@ impl SettingsView {
                 w2v_model,
                 silero_kb,
                 tess_langs,
+                temp_free_bytes,
+                whisper_models,
             ) = cx
                 .background_executor()
                 .spawn(async move {
@@ -1025,6 +1280,8 @@ impl SettingsView {
                         ffmpeg_vmaf_ok,
                         ffmpeg_caps,
                     };
+                    let temp_free_bytes = available_disk_bytes(&std::env::temp_dir());
+                    let whisper_models = list_installed_whisper_models();
                     (
                         versions,
                         tool_diags,
@@ -1034,6 +1291,8 @@ impl SettingsView {
                         w2v_model,
                         silero_kb,
                         tess_langs,
+                        temp_free_bytes,
+                        whisper_models,
                     )
                 })
                 .await;
@@ -1047,6 +1306,8 @@ impl SettingsView {
                 view.cached_w2v_model = w2v_model;
                 view.cached_silero_size_kb = silero_kb;
                 view.cached_tesseract_langs = tess_langs;
+                view.cached_temp_free_bytes = temp_free_bytes;
+                view.whisper_models = whisper_models;
                 cx.notify();
             });
         })
@@ -3043,7 +3304,21 @@ impl SettingsView {
                                                 this.commit(cx);
                                             })),
                                     )
-                                }),
+                                })
+                                .child(
+                                    Button::new("s-sync-backups")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Reveal Backups")
+                                        .on_click(|_, _, _| {
+                                            if let Some(cfg_dir) = AppSettings::config_path()
+                                                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                                            {
+                                                let _ = std::fs::create_dir_all(&cfg_dir);
+                                                crate::reveal_path_on_disk(&cfg_dir);
+                                            }
+                                        }),
+                                ),
                         ),
                 )
                 .child(
@@ -3253,6 +3528,17 @@ impl SettingsView {
                                     !this.settings.native_mxf_trimmed_merge;
                                 this.commit(cx);
                             }))
+                        })
+                        .when_some(self.cached_temp_free_bytes, |el, free_bytes| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!(
+                                        "Free temp space: {}",
+                                        format_bytes(free_bytes)
+                                    )),
+                            )
                         }),
                 )
                 .into_any_element(),
@@ -4782,6 +5068,124 @@ impl SettingsView {
                 );
             }
             ExportPreset::WaveformVideo => {
+                // Live animated WaveformStylePreview (Swift `WaveformSettingsView` parity)
+                let (wf_w, wf_h) = opts.waveform_resolution.dimensions();
+                let is_native_wf = opts.waveform_style.is_native();
+                let (box_w, box_h) = if wf_w > wf_h {
+                    (288.0f32, 162.0f32)
+                } else if wf_h > wf_w {
+                    (96.0f32, 170.0f32)
+                } else {
+                    (162.0f32, 162.0f32)
+                };
+                detail_rows.push(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded(design::radius::MD)
+                        .bg(design::surface::WELL)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::SUBTLE)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child("Live Waveform Preview"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(design::radius::XS)
+                                                .bg(design::chip::BLUE.bg)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::chip::BLUE.border)
+                                                .text_xs()
+                                                .text_color(design::chip::BLUE.fg)
+                                                .child(format!("{wf_w}×{wf_h} · {} fps", opts.waveform_fps)),
+                                        ),
+                                )
+                                .when(is_native_wf, |el| {
+                                    let paused = self.waveform_preview_paused;
+                                    el.child(
+                                        Button::new("pmd-wf-preview-toggle")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if paused { "Resume" } else { "Pause" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.waveform_preview_paused =
+                                                    !this.waveform_preview_paused;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(if is_native_wf {
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .py_1()
+                                .child(
+                                    div()
+                                        .w(px(box_w))
+                                        .h(px(box_h))
+                                        .rounded(design::radius::SM)
+                                        .overflow_hidden()
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::DEFAULT)
+                                        .bg(rgb(0x0b0f17))
+                                        .when_some(
+                                            self.waveform_preview_frame.clone(),
+                                            |el, frame| {
+                                                el.child(
+                                                    img(frame)
+                                                        .w_full()
+                                                        .h_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .py_2()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Live preview is available for native pure-Rust waveform styles (Capsules, Bars, Wire, Halo, Orb, Ridgeline, LED Meter). FFmpeg classic styles render via showwaves.")
+                                .into_any_element()
+                        })
+                        .when(is_native_wf, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(if opts.waveform_transparent {
+                                        "Animated with simulated audio over checkerboard. Exports with real audio and ProRes 4444 alpha transparency."
+                                    } else {
+                                        "Animated with simulated audio. Exported videos follow the real audio frequency spectrum."
+                                    }),
+                            )
+                        })
+                        .into_any_element(),
+                );
                 detail_rows.push(
                     form_row(
                         "Waveform Style",
@@ -4799,6 +5203,7 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_style = st;
+                                    this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -4824,6 +5229,7 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_color = c;
+                                    this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -4849,6 +5255,7 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_resolution = r;
+                                    this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -4874,6 +5281,7 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_gradient_color = gc;
+                                    this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -4898,6 +5306,7 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_transparent = alpha;
+                                    this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -4947,6 +5356,7 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_opacity = op;
+                                    this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -4962,6 +5372,7 @@ impl SettingsView {
                                 };
                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                     this.settings.preset_options.waveform_bands = bands;
+                                    this.render_waveform_preview_frame();
                                     this.commit(cx);
                                 }))
                                 .into_any_element()
@@ -8766,64 +9177,362 @@ impl SettingsView {
                     .into()
             });
 
+        // Whisper Model Manager rows (Swift `WhisperSettingsView` parity)
+        let whisper_total_bytes: u64 = self
+            .whisper_models
+            .iter()
+            .filter_map(|s| s.size_bytes)
+            .sum();
+        let whisper_installed_count = self
+            .whisper_models
+            .iter()
+            .filter(|s| s.installed_path.is_some())
+            .count();
+        let dl_active_model = self.whisper_dl_model;
+        let dl_progress = self.whisper_dl_progress;
+        let (dl_got, dl_tot) = self.whisper_dl_bytes;
+
+        let model_status_for = |m: WhisperModel| -> Option<&WhisperModelStatus> {
+            self.whisper_models.iter().find(|s| s.model == m)
+        };
+
+        let build_model_row = |m: WhisperModel, cx: &mut Context<Self>| -> AnyElement {
+            let st = model_status_for(m);
+            let installed = st.is_some_and(|s| s.installed_path.is_some());
+            let disk_size = st.and_then(|s| s.size_bytes);
+            let is_selected = self.settings.whisper_model == m
+                && self.settings.whisper_model_path.is_none();
+            let is_downloading_this = dl_active_model == Some(m);
+            let any_downloading = dl_active_model.is_some();
+
+            div()
+                .px_2p5()
+                .py_1p5()
+                .rounded(design::radius::SM)
+                .bg(if is_selected {
+                    design::chip::BLUE.bg
+                } else {
+                    design::surface::SUBSURFACE
+                })
+                .border(design::HAIRLINE)
+                .border_color(if is_selected {
+                    design::chip::BLUE.border
+                } else {
+                    design::ring::SUBTLE
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(m.label()),
+                                )
+                                .when(is_selected, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded(design::radius::XS)
+                                            .bg(design::chip::BLUE.bg)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::chip::BLUE.border)
+                                            .text_xs()
+                                            .text_color(design::chip::BLUE.fg)
+                                            .child("Selected"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded(design::radius::XS)
+                                        .bg(if installed {
+                                            design::chip::GREEN.bg
+                                        } else {
+                                            design::chip::NEUTRAL.bg
+                                        })
+                                        .border(design::HAIRLINE)
+                                        .border_color(if installed {
+                                            design::chip::GREEN.border
+                                        } else {
+                                            design::chip::NEUTRAL.border
+                                        })
+                                        .text_xs()
+                                        .text_color(if installed {
+                                            Hsla::from(design::chip::GREEN.fg)
+                                        } else {
+                                            muted
+                                        })
+                                        .child(if let Some(sz) = disk_size {
+                                            format!("Installed · {}", format_bytes(sz))
+                                        } else {
+                                            "Not Downloaded".to_string()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{}  ·  {}", m.size_and_ram_label(), m.ggml_filename())),
+                        )
+                        .when(is_downloading_this, |el| {
+                            let pct = (dl_progress * 100.0).round() as u32;
+                            el.child(
+                                div()
+                                    .mt_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(4.0))
+                                            .rounded(px(2.0))
+                                            .bg(design::surface::WELL)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(dl_progress as f32))
+                                                    .bg(rgb(0x3b82f6)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x93c5fd))
+                                            .child(format!(
+                                                "Downloading… {pct}% ({} / {})",
+                                                format_bytes(dl_got),
+                                                format_bytes(dl_tot)
+                                            )),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child({
+                            let b = Button::new(SharedString::from(format!("si-wmsel-{m:?}")))
+                                .xsmall()
+                                .label(if is_selected { "Active" } else { "Use" });
+                            let b = if is_selected { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.whisper_model = m;
+                                this.settings.whisper_model_path = None;
+                                this.commit(cx);
+                            }))
+                        })
+                        .when(is_downloading_this, |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("si-wmcancel-{m:?}")))
+                                    .danger()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(flag) = &this.whisper_dl_cancel {
+                                            flag.store(true, Ordering::Relaxed);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(!installed && !is_downloading_this, |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("si-wmdl-{m:?}")))
+                                    .primary()
+                                    .xsmall()
+                                    .disabled(any_downloading)
+                                    .label("Download")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_whisper_model_download(m, cx);
+                                    })),
+                            )
+                        })
+                        .when(installed && !is_downloading_this, |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("si-wmdel-{m:?}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(any_downloading)
+                                    .label("Delete")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match delete_whisper_model(m) {
+                                            Ok(true) => {
+                                                this.whisper_dl_error = None;
+                                                this.settings_notice = Some(format!(
+                                                    "Deleted Whisper model {}",
+                                                    m.label()
+                                                ));
+                                                this.refresh_whisper_models(cx);
+                                                this.refresh_versions(cx);
+                                            }
+                                            Ok(false) => {}
+                                            Err(err) => {
+                                                this.whisper_dl_error = Some(format!(
+                                                    "Failed to delete model: {err}"
+                                                ));
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element()
+        };
+
+        let std_rows: Vec<AnyElement> = WhisperModel::STANDARD
+            .iter()
+            .copied()
+            .map(|m| build_model_row(m, cx))
+            .collect();
+        let reg_rows: Vec<AnyElement> = WhisperModel::REGIONAL
+            .iter()
+            .copied()
+            .map(|m| build_model_row(m, cx))
+            .collect();
+
         let whisper_card = self.section_box(
-            "Local Whisper, Silero VAD & wav2vec2 Forced Alignment",
+            "Local Whisper Model Manager, Silero VAD & wav2vec2 Forced Alignment",
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(self.pill_row(
-                    "Standard Models",
-                    WhisperModel::STANDARD
-                        .iter()
-                        .copied()
-                        .map(|m| {
-                            let b = Button::new(SharedString::from(format!("si-wm-{m:?}")))
-                                .xsmall()
-                                .label(format!("{} ({})", m.label(), m.size_and_ram_label()));
-                            let b = if self.settings.whisper_model == m
-                                && self.settings.whisper_model_path.is_none()
-                            {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.whisper_model = m;
-                                this.settings.whisper_model_path = None;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Regional Models (NB / SV)",
-                    WhisperModel::REGIONAL
-                        .iter()
-                        .copied()
-                        .map(|m| {
-                            let b = Button::new(SharedString::from(format!("si-wmr-{m:?}")))
-                                .xsmall()
-                                .label(format!("{} ({})", m.label(), m.size_and_ram_label()));
-                            let b = if self.settings.whisper_model == m
-                                && self.settings.whisper_model_path.is_none()
-                            {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.whisper_model = m;
-                                this.settings.whisper_model_path = None;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!(
+                                    "Installed: {whisper_installed_count} model{}  ·  Total disk usage: {}",
+                                    if whisper_installed_count == 1 { "" } else { "s" },
+                                    format_bytes(whisper_total_bytes)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("si-wm-reveal")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Reveal Models Folder")
+                                        .on_click(|_, _, _| {
+                                            let dir = whisper_models_dir();
+                                            let _ = std::fs::create_dir_all(&dir);
+                                            crate::reveal_path_on_disk(&dir);
+                                        }),
+                                )
+                                .when(whisper_installed_count > 0, |el| {
+                                    let confirm = self.confirm_delete_all_whisper;
+                                    if confirm {
+                                        el.child(
+                                            Button::new("si-wm-delall-yes")
+                                                .danger()
+                                                .xsmall()
+                                                .label("Confirm Delete All")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_all_whisper = false;
+                                                    match delete_all_whisper_models() {
+                                                        Ok(n) => {
+                                                            this.settings_notice = Some(format!(
+                                                                "Deleted {n} Whisper model(s)."
+                                                            ));
+                                                            this.refresh_whisper_models(cx);
+                                                            this.refresh_versions(cx);
+                                                        }
+                                                        Err(err) => {
+                                                            this.whisper_dl_error = Some(format!(
+                                                                "Delete failed: {err}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("si-wm-delall-no")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_all_whisper = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    } else {
+                                        el.child(
+                                            Button::new("si-wm-delall")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(dl_active_model.is_some())
+                                                .label("Delete All Models")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_all_whisper = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }
+                                }),
+                        ),
+                )
+                .when_some(self.whisper_dl_error.clone(), |el, err| {
+                    el.child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(design::radius::SM)
+                            .bg(design::chip::RED.bg)
+                            .border(design::HAIRLINE)
+                            .border_color(design::chip::RED.border)
+                            .text_xs()
+                            .text_color(design::chip::RED.fg)
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child("STANDARD MODELS (MULTILINGUAL)"),
+                )
+                .child(div().flex().flex_col().gap_1().children(std_rows))
+                .child(
+                    div()
+                        .pt_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child("REGIONAL MODELS (NORWEGIAN NB-WHISPER / SWEDISH KB-WHISPER)"),
+                )
+                .child(div().flex().flex_col().gap_1().children(reg_rows))
                 .child(self.pill_row(
                     "Default Language",
                     {
@@ -9866,7 +10575,154 @@ impl SettingsView {
             }
         );
 
-        self.section_box(
+        let updates_card = self.section_box(
+            "Application Updates",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(format!(
+                                            "Current Version: v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Checks GitHub Releases on demand (no background telemetry)."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("t-check-updates")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(self.update_check_running)
+                                        .label(if self.update_check_running {
+                                            "Checking…"
+                                        } else {
+                                            "Check for Updates"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_for_updates(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("t-open-releases")
+                                        .outline()
+                                        .xsmall()
+                                        .label("GitHub Releases")
+                                        .on_click(|_, _, cx| {
+                                            cx.open_url("https://github.com/aagedal/aagedal-media-converter-rs/releases");
+                                        }),
+                                ),
+                        ),
+                )
+                .when_some(self.update_check_result.clone(), |el, res| {
+                    match res {
+                        Ok(info) => {
+                            let tint = if info.update_available {
+                                design::chip::AMBER
+                            } else {
+                                design::chip::GREEN
+                            };
+                            let rel_url = info.release_url.clone();
+                            el.child(
+                                div()
+                                    .p_2()
+                                    .rounded(design::radius::SM)
+                                    .bg(tint.bg)
+                                    .border(design::HAIRLINE)
+                                    .border_color(tint.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(tint.fg)
+                                                    .child(if info.update_available {
+                                                        format!(
+                                                            "Update available: v{} (installed: v{})",
+                                                            info.latest_version, info.current_version
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Up to date (latest release: v{})",
+                                                            info.latest_version
+                                                        )
+                                                    }),
+                                            )
+                                            .when(info.update_available, |el| {
+                                                el.child(
+                                                    Button::new("t-open-new-rel")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .label("Download Release")
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.open_url(&rel_url);
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(info.release_notes, |el, notes| {
+                                        let snippet: String = notes.chars().take(240).collect();
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(snippet),
+                                        )
+                                    }),
+                            )
+                        }
+                        Err(err) => el.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(design::radius::SM)
+                                .bg(design::chip::NEUTRAL.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::chip::NEUTRAL.border)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(err),
+                        ),
+                    }
+                })
+                .into_any_element(),
+            cx,
+        );
+
+        let tools_box = self.section_box(
             "Bundled & System Media Tools",
             div()
                 .flex()
@@ -10185,7 +11041,14 @@ impl SettingsView {
                 })
                 .into_any_element(),
             cx,
-        )
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(updates_card)
+            .child(tools_box)
+            .into_any_element()
     }
 }
 

@@ -4,14 +4,15 @@ use crate::mpv_preview::{
 };
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
-    EncodingGroupId, ExportPreset, MergeClip, MergeCompatibility, MergeMode, MergePlan,
-    MergeResolution, MergeTransition, PresetOptions, QueueItemId, StitchingTimeline,
+    EncodingGroupId, ExportPreset, KeyframeIndex, MergeClip, MergeCompatibility, MergeMode,
+    MergePlan, MergeResolution, MergeTransition, PresetOptions, QueueItemId, StitchingTimeline,
     TimelineEditHistory, TimelineMarker, TrimPlan, analyze_conformance,
     check_stream_copy_compatibility, format_duration, format_timecode,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, MergeError, MpvPlayer, extract_filmstrip_png, extract_waveform_png,
-    probe_file, run_conformance_merge, run_merge_with_bmx,
+    CancelFlag, MediaBinaries, MergeError, MergeRunOptions, MpvPlayer, extract_filmstrip_png,
+    extract_waveform_png, probe_file, probe_keyframes, run_conformance_merge,
+    run_merge_with_options,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -157,6 +158,11 @@ pub struct MergeView {
     clip_filmstrips: HashMap<PathBuf, Arc<RenderImage>>,
     clip_waveforms: HashMap<PathBuf, Arc<RenderImage>>,
     visuals_requested: HashSet<PathBuf>,
+    clip_keyframes: HashMap<PathBuf, KeyframeIndex>,
+    keyframes_requested: HashSet<PathBuf>,
+    native_mxf_trimmed_merge: bool,
+    export_stitch_markers: bool,
+    ignore_stitch_timecode_trim_offset: bool,
 
     // Live mpv sequence preview state
     player: Option<Arc<Mutex<MpvPlayer>>>,
@@ -251,6 +257,11 @@ impl MergeView {
             clip_filmstrips: HashMap::new(),
             clip_waveforms: HashMap::new(),
             visuals_requested: HashSet::new(),
+            clip_keyframes: HashMap::new(),
+            keyframes_requested: HashSet::new(),
+            native_mxf_trimmed_merge: true,
+            export_stitch_markers: false,
+            ignore_stitch_timecode_trim_offset: false,
             player,
             player_error,
             current_frame: None,
@@ -301,6 +312,91 @@ impl MergeView {
         self.output_dir = output_dir;
         self.preset_options = preset_options;
         cx.notify();
+    }
+
+    /// Applies SwiftUI `EncodingSettingsView` / `MetadataSettingsView` merge policy flags.
+    pub fn set_merge_policy(
+        &mut self,
+        native_mxf_trimmed_merge: bool,
+        export_stitch_markers: bool,
+        ignore_stitch_timecode_trim_offset: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.native_mxf_trimmed_merge = native_mxf_trimmed_merge;
+        self.export_stitch_markers = export_stitch_markers;
+        self.ignore_stitch_timecode_trim_offset = ignore_stitch_timecode_trim_offset;
+        cx.notify();
+    }
+
+    /// Snaps the current sequence playhead to the nearest keyframe of the clip beneath it
+    /// (probing keyframes via `ffprobe` in the background on first request).
+    fn snap_playhead_to_keyframe(&mut self, cx: &mut Context<Self>) {
+        let Some(loc) = StitchingTimeline::location_at(&self.clips, self.playhead) else {
+            return;
+        };
+        let Some(clip) = self.clips.get(loc.clip_index) else {
+            return;
+        };
+        let clip_path = clip.path.clone();
+        if let Some(index) = self.clip_keyframes.get(&clip_path) {
+            if let Some(snapped_src) = index.nearest(loc.source_time) {
+                let trim_in = clip.trim.start.unwrap_or(0.0);
+                let clip_dur = clip.effective_duration();
+                let clamped_offset = (snapped_src - trim_in).clamp(0.0, clip_dur);
+                let clip_seq_start: f64 = self.clips[..loc.clip_index]
+                    .iter()
+                    .map(|c| c.effective_duration())
+                    .sum();
+                let target_seq = clip_seq_start + clamped_offset;
+                self.seek_sequence(target_seq, false, cx);
+                self.notice = Some(format!(
+                    "Snapped to keyframe @ {} (source {})",
+                    format_duration(target_seq),
+                    format_duration(snapped_src)
+                ));
+                cx.notify();
+            } else {
+                self.notice = Some("No keyframes found for this clip.".into());
+                cx.notify();
+            }
+            return;
+        }
+        if self.keyframes_requested.contains(&clip_path) {
+            return;
+        }
+        let Some(ffprobe) = self.binaries.ffprobe.clone() else {
+            self.notice = Some("ffprobe not found — cannot scan keyframes.".into());
+            cx.notify();
+            return;
+        };
+        self.keyframes_requested.insert(clip_path.clone());
+        self.notice = Some(format!("Scanning keyframes for {}…", clip.file_name()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let p = clip_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    probe_keyframes(&ffprobe, &p)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(index) => {
+                        let count = index.timestamps.len();
+                        view.clip_keyframes.insert(clip_path.clone(), index);
+                        view.notice = Some(format!("Loaded {count} keyframes — snapping playhead…"));
+                        view.snap_playhead_to_keyframe(cx);
+                    }
+                    Err(err) => {
+                        view.keyframes_requested.remove(&clip_path);
+                        view.notice = Some(format!("Keyframe scan failed: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn pause_playback(&mut self, cx: &mut Context<Self>) {
@@ -1124,16 +1220,24 @@ impl MergeView {
         self.last_output = None;
         cx.notify();
 
+        let run_opts = MergeRunOptions {
+            native_mxf_trimmed_merge: self.native_mxf_trimmed_merge,
+            export_stitch_markers: self.export_stitch_markers,
+            ignore_stitch_timecode_trim_offset: self.ignore_stitch_timecode_trim_offset,
+            markers: self.markers.clone(),
+        };
+
         cx.spawn(async move |this, cx| {
             let (tx, rx) = mpsc::channel();
             let worker_cancel = cancel.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_merge_with_bmx(
+                run_merge_with_options(
                     &ffmpeg,
                     bmx.as_deref(),
                     &plan,
                     &options,
+                    &run_opts,
                     worker_cancel,
                     |prog| {
                         let _ = tx.send(prog);
@@ -2110,6 +2214,30 @@ impl Render for MergeView {
                                                     .items_center()
                                                     .gap_1()
                                                     .child(
+                                                        Button::new("tl-snap-kf")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .disabled(self.clips.is_empty())
+                                                            .label("Snap KF")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.snap_playhead_to_keyframe(cx);
+                                                            })),
+                                                    )
+                                                    .when(self.export_stitch_markers, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.0))
+                                                                .rounded(design::radius::XS)
+                                                                .bg(design::chip::GREEN.bg)
+                                                                .border(design::HAIRLINE)
+                                                                .border_color(design::chip::GREEN.border)
+                                                                .text_xs()
+                                                                .text_color(design::chip::GREEN.fg)
+                                                                .child("Auto EDL+Chapters"),
+                                                        )
+                                                    })
+                                                    .child(
                                                         Button::new("tl-visual-style")
                                                             .ghost()
                                                             .xsmall()
@@ -2345,6 +2473,36 @@ impl Render for MergeView {
                                                                         ),
                                                                 )
                                                             })
+                                                            .when_some(
+                                                                self.clip_keyframes.get(&clip.path).cloned(),
+                                                                |el, kf_idx| {
+                                                                    let trim_in = clip.trim.start.unwrap_or(0.0);
+                                                                    let eff = clip.effective_duration().max(0.01);
+                                                                    let trim_out = trim_in + eff;
+                                                                    let in_range: Vec<f32> = kf_idx
+                                                                        .timestamps
+                                                                        .iter()
+                                                                        .copied()
+                                                                        .filter(|&t| t >= trim_in && t <= trim_out)
+                                                                        .map(|t| ((t - trim_in) / eff).clamp(0.0, 1.0) as f32)
+                                                                        .collect();
+                                                                    let stride = (in_range.len() / 64).max(1);
+                                                                    el.children(
+                                                                        in_range
+                                                                            .into_iter()
+                                                                            .step_by(stride)
+                                                                            .map(|f| {
+                                                                                div()
+                                                                                    .absolute()
+                                                                                    .top_0()
+                                                                                    .left(relative(f))
+                                                                                    .w(px(1.5))
+                                                                                    .h(px(6.0))
+                                                                                    .bg(rgba(0xfbbf24dd))
+                                                                            }),
+                                                                    )
+                                                                },
+                                                            )
                                                             .when(has_visual_bg, |el| {
                                                                 el.child(
                                                                     div()
