@@ -374,8 +374,12 @@ impl FfmpegCommandBuilder {
         ];
 
         // VA-API hardware encoders require initializing the render device before inputs
-        let uses_vaapi = options.hardware_accel == HardwareAccel::Vaapi
-            && matches!(preset, ExportPreset::H264 | ExportPreset::H265);
+        let uses_vaapi = options.hardware_accel.effective_for_current_platform()
+            == HardwareAccel::Vaapi
+            && (matches!(
+                preset,
+                ExportPreset::H264 | ExportPreset::H265 | ExportPreset::Av1
+            ) || (preset == ExportPreset::Proxy && options.proxy_codec == ProxyCodec::Hevc));
         if uses_vaapi {
             let vaapi_dev = std::env::var("AMC_VAAPI_DEVICE")
                 .ok()
@@ -398,10 +402,17 @@ impl FfmpegCommandBuilder {
         }
 
         // Image sequence input flags when source is a numbered image sequence
+        let mut seq_audio_input_idx: Option<usize> = None;
         if let Some(seq) = extras.image_sequence {
+            let eff_fps = seq.effective_fps();
+            let fps_str = if (eff_fps - eff_fps.round()).abs() < 0.001 {
+                format!("{}", eff_fps.round().max(1.0) as u32)
+            } else {
+                format!("{eff_fps:.4}")
+            };
             args.extend([
                 "-framerate".into(),
-                seq.fps.max(1).to_string(),
+                fps_str,
                 "-start_number".into(),
                 seq.start_number.to_string(),
                 "-i".into(),
@@ -414,6 +425,24 @@ impl FfmpegCommandBuilder {
 
         // Optional external subtitle input for SoftMux
         let mut next_input_idx: usize = 1;
+        if let Some(seq) = extras.image_sequence
+            && let Some(audio_path) = seq
+                .associated_audio_path
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+            && replacement_audio.is_none()
+            && !matches!(
+                preset,
+                ExportPreset::VideoLoop
+                    | ExportPreset::AnimatedStill
+                    | ExportPreset::ImageSequence
+            )
+        {
+            args.push("-i".into());
+            args.push(audio_path.to_string_lossy().into_owned());
+            seq_audio_input_idx = Some(next_input_idx);
+            next_input_idx += 1;
+        }
         let mut soft_mux_input_idx: Option<usize> = None;
         if let Some(sub) = soft_mux_sub {
             if let Some(start) = trim.start {
@@ -504,6 +533,30 @@ impl FfmpegCommandBuilder {
             for vf_clause in adj.transform_video_filters() {
                 Self::insert_video_transform_filter(&mut args, &vf_clause);
             }
+            for vf_clause in adj.color_video_filters() {
+                Self::append_video_filter(&mut args, &vf_clause);
+            }
+        }
+
+        // Optional output CFR frame rate override for re-encoding delivery presets
+        if preset.supports_video_filters()
+            && !matches!(
+                preset,
+                ExportPreset::TvHevc
+                    | ExportPreset::TvAvcIntra
+                    | ExportPreset::XdcamHd422
+                    | ExportPreset::AnimatedStill
+                    | ExportPreset::WaveformVideo
+            )
+            && let Some(adj) = adjustments
+            && let Some(fps_val) = adj.target_fps.ffmpeg_rate()
+        {
+            args.extend([
+                "-r".into(),
+                fps_val.into(),
+                "-fps_mode".into(),
+                "cfr".into(),
+            ]);
         }
 
         // Auto-deinterlace interlaced sources when preset uses video filters and no deinterlacer is present
@@ -543,7 +596,10 @@ impl FfmpegCommandBuilder {
         // Upload frames to VA-API hardware surfaces at the end of `-vf` (after crop & subtitle burn-in)
         if uses_vaapi {
             let upload_clause = match preset {
-                ExportPreset::H265 => "format=p010|nv12,hwupload",
+                ExportPreset::H265 | ExportPreset::Av1 => "format=p010|nv12,hwupload",
+                ExportPreset::Proxy if options.proxy_codec == ProxyCodec::Hevc => {
+                    "format=p010|nv12,hwupload"
+                }
                 _ => "format=nv12,hwupload",
             };
             Self::append_video_filter(&mut args, upload_clause);
@@ -583,8 +639,18 @@ impl FfmpegCommandBuilder {
                 i += 1;
             }
             Self::promote_audio_copy_to_aac(&mut args, options);
+            let source_has_audio = extras
+                .source_metadata
+                .map(|m| m.audio_streams.iter().any(|a| a.is_decodable()))
+                .unwrap_or(true);
             match rep_mode {
                 ReplacementAudioMode::Replace => {
+                    args.extend(["-map".into(), format!("{rep_in}:a:0")]);
+                    if !args.iter().any(|a| a == "-shortest") {
+                        args.push("-shortest".into());
+                    }
+                }
+                ReplacementAudioMode::Mix if !source_has_audio => {
                     args.extend(["-map".into(), format!("{rep_in}:a:0")]);
                     if !args.iter().any(|a| a == "-shortest") {
                         args.push("-shortest".into());
@@ -602,11 +668,33 @@ impl FfmpegCommandBuilder {
                     ]);
                 }
             }
+        } else if let Some(seq_a_in) = seq_audio_input_idx {
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "-map"
+                    && i + 1 < args.len()
+                    && (args[i + 1] == "0:a?" || args[i + 1] == "0:a")
+                {
+                    args.drain(i..=i + 1);
+                    continue;
+                }
+                i += 1;
+            }
+            args.extend(["-map".into(), format!("{seq_a_in}:a:0?")]);
+            if !args.iter().any(|a| a == "-shortest") {
+                args.push("-shortest".into());
+            }
         } else if let Some(routing) = audio_routing
             && routing.is_custom()
             && preset.supports_audio_routing(options)
         {
-            Self::apply_audio_routing(&mut args, preset, routing, options);
+            Self::apply_audio_routing(
+                &mut args,
+                preset,
+                routing,
+                options,
+                extras.source_metadata,
+            );
         } else if matches!(preset, ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422)
             && let Some(meta) = extras.source_metadata
         {
@@ -864,7 +952,11 @@ impl FfmpegCommandBuilder {
 
         // Protect untagged SDR YUV sources from BT.601<->BT.709 matrix shifts when scaling across SD/HD.
         if let Some(meta) = extras.source_metadata {
-            Self::apply_untagged_sdr_color_plan(&mut args, preset, options, meta, input);
+            let primary_input_path = extras
+                .image_sequence
+                .map(|s| s.pattern_path.as_path())
+                .unwrap_or(input);
+            Self::apply_untagged_sdr_color_plan(&mut args, preset, options, meta, primary_input_path);
         }
 
         args.push(output.to_string_lossy().into_owned());
@@ -882,6 +974,7 @@ impl FfmpegCommandBuilder {
         preset: ExportPreset,
         routing: &AudioRoutingConfig,
         options: &PresetOptions,
+        source_metadata: Option<&MediaMetadata>,
     ) {
         let enabled = routing.enabled_tracks();
 
@@ -939,12 +1032,27 @@ impl FfmpegCommandBuilder {
             match op {
                 AudioChannelOperation::MergeToStereo(indices) if indices.len() >= 2 => {
                     let inputs: String = indices.iter().map(|i| format!("[0:a:{i}]")).collect();
-                    let pan = if indices.len() == 2 {
-                        "pan=stereo|c0<c0+c2|c1<c1+c3"
+                    let all_mono = source_metadata
+                        .map(|meta| {
+                            indices.iter().all(|&idx| {
+                                meta.audio_streams
+                                    .get(idx)
+                                    .and_then(|s| s.channels)
+                                    .unwrap_or(1)
+                                    == 1
+                            })
+                        })
+                        .unwrap_or(true);
+                    let graph = if indices.len() == 2 && all_mono {
+                        // Two 1-channel mono streams produce c0 (L) and c1 (R).
+                        format!("{inputs}amerge=inputs=2,pan=stereo|c0=c0|c1=c1[amc_aout]")
                     } else {
-                        "pan=stereo|c0<c0|c1<c1"
+                        // Multi-channel or >2 tracks: mix down cleanly into stereo without dropping tracks 3+.
+                        format!(
+                            "{inputs}amix=inputs={}:duration=longest:normalize=0,aformat=channel_layouts=stereo[amc_aout]",
+                            indices.len()
+                        )
                     };
-                    let graph = format!("{inputs}amerge=inputs={},{pan}[amc_aout]", indices.len());
                     args.extend([
                         "-filter_complex".into(),
                         graph,
@@ -1110,14 +1218,56 @@ impl FfmpegCommandBuilder {
         // Cannot apply audio filters when audio codec is stream-copied; promote to AAC.
         Self::promote_audio_copy_to_aac(args, options);
 
-        // If audio routing created a `-filter_complex` targeting `[amc_aout]`, chain inside it
+        // If an audio `-filter_complex` already exists, splice inside it instead of emitting `-af`
+        // (FFmpeg rejects `-af` and `-filter_complex` together on the same audio stream).
         if let Some(fc_idx) = args.iter().position(|a| a == "-filter_complex")
             && fc_idx + 1 < args.len()
-            && args[fc_idx + 1].ends_with("[amc_aout]")
         {
-            let prefix = args[fc_idx + 1].trim_end_matches("[amc_aout]").to_string();
-            args[fc_idx + 1] = format!("{prefix},{audio_filter}[amc_aout]");
-            return;
+            let graph = args[fc_idx + 1].clone();
+            if graph.ends_with("[amc_aout]") {
+                let prefix = graph.trim_end_matches("[amc_aout]");
+                args[fc_idx + 1] = format!("{prefix},{audio_filter}[amc_aout]");
+                return;
+            }
+            if let Some(split_pos) = graph.find("channelsplit=") {
+                // SplitToMono: apply upstream of channelsplit so L/R share linked loudness/gain/fades.
+                let mut updated = String::with_capacity(graph.len() + audio_filter.len() + 1);
+                updated.push_str(&graph[..split_pos]);
+                updated.push_str(audio_filter);
+                updated.push(',');
+                updated.push_str(&graph[split_pos..]);
+                args[fc_idx + 1] = updated;
+                return;
+            }
+            if graph.contains("[silentsrc]") || graph.contains("[silent0]") {
+                // Synthetic silence-only broadcast track: no source audio to filter.
+                return;
+            }
+            if graph.contains("[mono0]") {
+                // Broadcast mono PCM split: splice filter into each non-silent mono pad before its
+                // final `aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono` so 48 kHz
+                // mono PCM broadcast constraints remain intact.
+                let mut parts: Vec<String> = graph.split(';').map(str::to_string).collect();
+                let mut spliced = false;
+                for part in &mut parts {
+                    if let Some(aformat_pos) = part
+                        .find("aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono")
+                        && !part.contains("volume=0")
+                    {
+                        let mut next = String::with_capacity(part.len() + audio_filter.len() + 1);
+                        next.push_str(&part[..aformat_pos]);
+                        next.push_str(audio_filter);
+                        next.push(',');
+                        next.push_str(&part[aformat_pos..]);
+                        *part = next;
+                        spliced = true;
+                    }
+                }
+                if spliced {
+                    args[fc_idx + 1] = parts.join(";");
+                    return;
+                }
+            }
         }
 
         if let Some(af_idx) = args.iter().position(|a| a == "-af")
@@ -1571,6 +1721,8 @@ impl FfmpegCommandBuilder {
         args.extend([
             "-colorspace".into(),
             "bt709".into(),
+            "-color_primaries".into(),
+            "bt709".into(),
             "-color_trc".into(),
             "bt709".into(),
         ]);
@@ -1692,8 +1844,8 @@ impl FfmpegCommandBuilder {
                         args.extend([
                             "-c:v".into(),
                             "h264_videotoolbox".into(),
-                            "-b:v".into(),
-                            "10M".into(),
+                            "-q:v".into(),
+                            options.quality.videotoolbox_qv().to_string(),
                             "-profile:v".into(),
                             "high".into(),
                             "-pix_fmt".into(),
@@ -1711,7 +1863,7 @@ impl FfmpegCommandBuilder {
                             "-b:v".into(),
                             "0".into(),
                             "-preset".into(),
-                            "p5".into(),
+                            options.speed.nvenc_preset().into(),
                             "-pix_fmt".into(),
                             "yuv420p".into(),
                         ]);
@@ -1722,6 +1874,34 @@ impl FfmpegCommandBuilder {
                             "h264_vaapi".into(),
                             "-qp".into(),
                             options.quality.h264_crf().to_string(),
+                        ]);
+                    }
+                    HardwareAccel::Qsv => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_qsv".into(),
+                            "-global_quality".into(),
+                            options.quality.h264_crf().to_string(),
+                            "-preset".into(),
+                            options.speed.qsv_preset().into(),
+                            "-pix_fmt".into(),
+                            "nv12".into(),
+                        ]);
+                    }
+                    HardwareAccel::Amf => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_amf".into(),
+                            "-rc".into(),
+                            "cqp".into(),
+                            "-qp_i".into(),
+                            options.quality.h264_crf().to_string(),
+                            "-qp_p".into(),
+                            options.quality.h264_crf().to_string(),
+                            "-quality".into(),
+                            options.speed.amf_quality().into(),
+                            "-pix_fmt".into(),
+                            "yuv420p".into(),
                         ]);
                     }
                     HardwareAccel::Software => {
@@ -1757,8 +1937,8 @@ impl FfmpegCommandBuilder {
                         args.extend([
                             "-c:v".into(),
                             "hevc_videotoolbox".into(),
-                            "-b:v".into(),
-                            "10M".into(),
+                            "-q:v".into(),
+                            options.quality.videotoolbox_qv().to_string(),
                             "-tag:v".into(),
                             "hvc1".into(),
                             "-pix_fmt".into(),
@@ -1776,7 +1956,7 @@ impl FfmpegCommandBuilder {
                             "-b:v".into(),
                             "0".into(),
                             "-preset".into(),
-                            "p5".into(),
+                            options.speed.nvenc_preset().into(),
                             "-tag:v".into(),
                             "hvc1".into(),
                             "-pix_fmt".into(),
@@ -1791,6 +1971,38 @@ impl FfmpegCommandBuilder {
                             options.quality.h265_crf().to_string(),
                             "-tag:v".into(),
                             "hvc1".into(),
+                        ]);
+                    }
+                    HardwareAccel::Qsv => {
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_qsv".into(),
+                            "-global_quality".into(),
+                            options.quality.h265_crf().to_string(),
+                            "-preset".into(),
+                            options.speed.qsv_preset().into(),
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                            "-pix_fmt".into(),
+                            "p010le".into(),
+                        ]);
+                    }
+                    HardwareAccel::Amf => {
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_amf".into(),
+                            "-rc".into(),
+                            "cqp".into(),
+                            "-qp_i".into(),
+                            options.quality.h265_crf().to_string(),
+                            "-qp_p".into(),
+                            options.quality.h265_crf().to_string(),
+                            "-quality".into(),
+                            options.speed.amf_quality().into(),
+                            "-tag:v".into(),
+                            "hvc1".into(),
+                            "-pix_fmt".into(),
+                            "p010le".into(),
                         ]);
                     }
                     HardwareAccel::Software => {
@@ -1821,41 +2033,100 @@ impl FfmpegCommandBuilder {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
             ExportPreset::Av1 => {
-                args.extend([
-                    "-c:v".into(),
-                    "libsvtav1".into(),
-                    "-crf".into(),
-                    options.quality.av1_crf().to_string(),
-                    "-preset".into(),
-                    options.speed.svtav1_preset().to_string(),
-                    "-pix_fmt".into(),
-                    "yuv420p10le".into(),
-                ]);
-                let mut svt_params = vec![format!("tune={}", options.av1_tune.svtav1_value())];
-                if options.av1_film_grain > 0 {
-                    svt_params.push(format!("film-grain={}", options.av1_film_grain.min(50)));
-                    if options.av1_film_grain_denoise {
-                        svt_params.push("film-grain-denoise=1".into());
+                match options.hardware_accel.effective_for_current_platform() {
+                    HardwareAccel::Nvenc => {
+                        args.extend([
+                            "-c:v".into(),
+                            "av1_nvenc".into(),
+                            "-rc".into(),
+                            "vbr".into(),
+                            "-cq".into(),
+                            options.quality.av1_crf().to_string(),
+                            "-b:v".into(),
+                            "0".into(),
+                            "-preset".into(),
+                            options.speed.nvenc_preset().into(),
+                            "-pix_fmt".into(),
+                            "p010le".into(),
+                        ]);
+                    }
+                    HardwareAccel::Vaapi => {
+                        args.extend([
+                            "-c:v".into(),
+                            "av1_vaapi".into(),
+                            "-qp".into(),
+                            options.quality.av1_crf().to_string(),
+                        ]);
+                    }
+                    HardwareAccel::Qsv => {
+                        args.extend([
+                            "-c:v".into(),
+                            "av1_qsv".into(),
+                            "-global_quality".into(),
+                            options.quality.av1_crf().to_string(),
+                            "-preset".into(),
+                            options.speed.qsv_preset().into(),
+                            "-pix_fmt".into(),
+                            "p010le".into(),
+                        ]);
+                    }
+                    HardwareAccel::Amf => {
+                        args.extend([
+                            "-c:v".into(),
+                            "av1_amf".into(),
+                            "-rc".into(),
+                            "cqp".into(),
+                            "-qp_i".into(),
+                            options.quality.av1_crf().to_string(),
+                            "-qp_p".into(),
+                            options.quality.av1_crf().to_string(),
+                            "-quality".into(),
+                            options.speed.amf_quality().into(),
+                            "-pix_fmt".into(),
+                            "p010le".into(),
+                        ]);
+                    }
+                    HardwareAccel::Software | HardwareAccel::VideoToolbox => {
+                        args.extend([
+                            "-c:v".into(),
+                            "libsvtav1".into(),
+                            "-crf".into(),
+                            options.quality.av1_crf().to_string(),
+                            "-preset".into(),
+                            options.speed.svtav1_preset().to_string(),
+                            "-pix_fmt".into(),
+                            "yuv420p10le".into(),
+                        ]);
+                        let mut svt_params =
+                            vec![format!("tune={}", options.av1_tune.svtav1_value())];
+                        if options.av1_film_grain > 0 {
+                            svt_params
+                                .push(format!("film-grain={}", options.av1_film_grain.min(50)));
+                            if options.av1_film_grain_denoise {
+                                svt_params.push("film-grain-denoise=1".into());
+                            }
+                        }
+                        if options.av1_sharpness != 0 {
+                            svt_params
+                                .push(format!("sharpness={}", options.av1_sharpness.clamp(-7, 7)));
+                        }
+                        if options.av1_variance_boost > 0 {
+                            svt_params.push("enable-variance-boost=1".into());
+                            svt_params.push(format!(
+                                "variance-boost-strength={}",
+                                options.av1_variance_boost.clamp(1, 4)
+                            ));
+                            svt_params.push(format!(
+                                "variance-boost-curve={}",
+                                options.av1_variance_boost_curve.min(4)
+                            ));
+                        }
+                        if options.av1_fast_decode {
+                            svt_params.push("fast-decode=1".into());
+                        }
+                        args.extend(["-svtav1-params".into(), svt_params.join(":")]);
                     }
                 }
-                if options.av1_sharpness != 0 {
-                    svt_params.push(format!("sharpness={}", options.av1_sharpness.clamp(-7, 7)));
-                }
-                if options.av1_variance_boost > 0 {
-                    svt_params.push("enable-variance-boost=1".into());
-                    svt_params.push(format!(
-                        "variance-boost-strength={}",
-                        options.av1_variance_boost.clamp(1, 4)
-                    ));
-                    svt_params.push(format!(
-                        "variance-boost-curve={}",
-                        options.av1_variance_boost_curve.min(4)
-                    ));
-                }
-                if options.av1_fast_decode {
-                    svt_params.push("fast-decode=1".into());
-                }
-                args.extend(["-svtav1-params".into(), svt_params.join(":")]);
                 args.extend([
                     "-vf".into(),
                     Self::desqueeze_filter(options.resolution_limit.max_short_edge()),
@@ -2043,7 +2314,11 @@ impl FfmpegCommandBuilder {
                 Self::append_tv_vf_and_fps(args, vf, options.tv_framerate, true);
             }
             ExportPreset::TvAvcIntra => {
-                let (w, h) = options.tv_resolution.dimensions().unwrap_or((1920, 1080));
+                // SMPTE RP 2027 AVC-Intra 50/100/200 supports HD (1080/720); clamp 4K to 1080p.
+                let (w, h) = match options.tv_resolution.dimensions() {
+                    Some((1280, 720)) => (1280, 720),
+                    _ => (1920, 1080),
+                };
                 let vf = Self::desqueeze_forced_16x9(w, h);
                 let cls = options.avc_intra_class;
                 args.extend([
@@ -2076,6 +2351,8 @@ impl FfmpegCommandBuilder {
                     "pcm_s24le".into(),
                     "-ar".into(),
                     "48000".into(),
+                    "-ac".into(),
+                    options.avc_intra_audio_channels.count().to_string(),
                 ]);
                 Self::append_tv_vf_and_fps(args, vf, options.tv_framerate, false);
             }
@@ -2159,30 +2436,116 @@ impl FfmpegCommandBuilder {
                 ]);
             }
             ExportPreset::Proxy => {
+                let hw = options.hardware_accel.effective_for_current_platform();
                 match options.proxy_codec {
-                    ProxyCodec::Hevc => {
-                        args.extend([
-                            "-pix_fmt".into(),
-                            "yuv420p10le".into(),
-                            "-c:v".into(),
-                            "libx265".into(),
-                            "-crf".into(),
-                            "26".into(),
-                            "-preset".into(),
-                            "fast".into(),
-                            "-tag:v".into(),
-                            "hvc1".into(),
-                        ]);
-                    }
+                    ProxyCodec::Hevc => match hw {
+                        HardwareAccel::VideoToolbox => {
+                            args.extend([
+                                "-pix_fmt".into(),
+                                "p010le".into(),
+                                "-c:v".into(),
+                                "hevc_videotoolbox".into(),
+                                "-q:v".into(),
+                                "55".into(),
+                                "-tag:v".into(),
+                                "hvc1".into(),
+                            ]);
+                        }
+                        HardwareAccel::Nvenc => {
+                            args.extend([
+                                "-pix_fmt".into(),
+                                "p010le".into(),
+                                "-c:v".into(),
+                                "hevc_nvenc".into(),
+                                "-rc".into(),
+                                "vbr".into(),
+                                "-cq".into(),
+                                "26".into(),
+                                "-b:v".into(),
+                                "0".into(),
+                                "-preset".into(),
+                                "p3".into(),
+                                "-tag:v".into(),
+                                "hvc1".into(),
+                            ]);
+                        }
+                        HardwareAccel::Vaapi => {
+                            args.extend([
+                                "-c:v".into(),
+                                "hevc_vaapi".into(),
+                                "-qp".into(),
+                                "26".into(),
+                                "-tag:v".into(),
+                                "hvc1".into(),
+                            ]);
+                        }
+                        HardwareAccel::Qsv => {
+                            args.extend([
+                                "-pix_fmt".into(),
+                                "p010le".into(),
+                                "-c:v".into(),
+                                "hevc_qsv".into(),
+                                "-global_quality".into(),
+                                "26".into(),
+                                "-preset".into(),
+                                "faster".into(),
+                                "-tag:v".into(),
+                                "hvc1".into(),
+                            ]);
+                        }
+                        HardwareAccel::Amf => {
+                            args.extend([
+                                "-pix_fmt".into(),
+                                "p010le".into(),
+                                "-c:v".into(),
+                                "hevc_amf".into(),
+                                "-rc".into(),
+                                "cqp".into(),
+                                "-qp_i".into(),
+                                "26".into(),
+                                "-qp_p".into(),
+                                "26".into(),
+                                "-quality".into(),
+                                "speed".into(),
+                                "-tag:v".into(),
+                                "hvc1".into(),
+                            ]);
+                        }
+                        HardwareAccel::Software => {
+                            args.extend([
+                                "-pix_fmt".into(),
+                                "yuv420p10le".into(),
+                                "-c:v".into(),
+                                "libx265".into(),
+                                "-crf".into(),
+                                "26".into(),
+                                "-preset".into(),
+                                "fast".into(),
+                                "-tag:v".into(),
+                                "hvc1".into(),
+                            ]);
+                        }
+                    },
                     ProxyCodec::ProRes => {
-                        args.extend([
-                            "-pix_fmt".into(),
-                            "yuv422p10le".into(),
-                            "-c:v".into(),
-                            "prores_ks".into(),
-                            "-profile:v".into(),
-                            "0".into(),
-                        ]);
+                        if hw == HardwareAccel::VideoToolbox {
+                            args.extend([
+                                "-pix_fmt".into(),
+                                "p210le".into(),
+                                "-c:v".into(),
+                                "prores_videotoolbox".into(),
+                                "-profile:v".into(),
+                                "0".into(),
+                            ]);
+                        } else {
+                            args.extend([
+                                "-pix_fmt".into(),
+                                "yuv422p10le".into(),
+                                "-c:v".into(),
+                                "prores_ks".into(),
+                                "-profile:v".into(),
+                                "0".into(),
+                            ]);
+                        }
                     }
                     ProxyCodec::Dnxhd => {
                         args.extend([
@@ -2295,15 +2658,11 @@ impl FfmpegCommandBuilder {
                         } else {
                             15
                         };
-                        let gif_w = if anim.max_dimension > 0 && anim.max_dimension < 900 {
-                            anim.max_dimension
-                        } else {
-                            480
-                        };
+                        let scale_chain = Self::desqueeze_filter(max_dim);
                         args.extend([
                             "-vf".into(),
                             format!(
-                                "fps={gif_fps},scale={gif_w}:-1:flags=lanczos,split[s0][s1];\
+                                "fps={gif_fps},{scale_chain},split[s0][s1];\
                                  [s0]palettegen=max_colors=256:stats_mode=diff[p];\
                                  [s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
                             ),
@@ -2341,13 +2700,42 @@ impl FfmpegCommandBuilder {
             ExportPreset::WaveformVideo => {
                 let (w, h) = options.waveform_resolution.dimensions();
                 let mode = options.waveform_style.ffmpeg_mode();
-                let color = options.waveform_color.ffmpeg_hex();
+                let fps = options.waveform_fps.clamp(15, 60);
+                let fg_hex = options
+                    .waveform_custom_fg_hex
+                    .as_deref()
+                    .and_then(parse_hex_to_ffmpeg)
+                    .unwrap_or_else(|| options.waveform_color.ffmpeg_hex().to_string());
+                let bg_hex = options
+                    .waveform_custom_bg_hex
+                    .as_deref()
+                    .and_then(parse_hex_to_ffmpeg)
+                    .unwrap_or_else(|| "0x111216".to_string());
+                let opacity = options.waveform_opacity.clamp(0.1, 1.0);
+                let color_spec = if opacity < 0.999 {
+                    format!("{fg_hex}@{opacity:.2}")
+                } else {
+                    fg_hex
+                };
+                let audio_pre = if options.waveform_normalize {
+                    "dynaudnorm=f=150:g=15,"
+                } else {
+                    ""
+                };
                 let wave_h = ((h as f64) * 0.45).round() as u32;
-                let graph = format!(
-                    "color=c=0x111216:s={w}x{h}:r=30[bg];\
-                     [0:a]showwaves=s={w}x{wave_h}:mode={mode}:rate=30:colors={color}[wave];\
-                     [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[vout]"
-                );
+                let graph = if options.waveform_transparent {
+                    format!(
+                        "color=c=black@0.0:s={w}x{h}:r={fps},format=rgba[bg];\
+                         [0:a]{audio_pre}showwaves=s={w}x{wave_h}:mode={mode}:rate={fps}:colors={color_spec},format=rgba[wave];\
+                         [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuva444p10le[vout]"
+                    )
+                } else {
+                    format!(
+                        "color=c={bg_hex}:s={w}x{h}:r={fps}[bg];\
+                         [0:a]{audio_pre}showwaves=s={w}x{wave_h}:mode={mode}:rate={fps}:colors={color_spec}[wave];\
+                         [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[vout]"
+                    )
+                };
                 args.extend([
                     "-filter_complex".into(),
                     graph,
@@ -2355,25 +2743,44 @@ impl FfmpegCommandBuilder {
                     "[vout]".into(),
                     "-map".into(),
                     "0:a:0".into(),
-                    "-c:v".into(),
-                    "libx264".into(),
-                    "-crf".into(),
-                    "20".into(),
-                    "-preset".into(),
-                    options.speed.x26x_preset().into(),
-                    "-pix_fmt".into(),
-                    "yuv420p".into(),
-                    "-c:a".into(),
-                    "aac".into(),
-                    "-b:a".into(),
-                    options.audio_bitrate.ffmpeg_value().into(),
-                    "-movflags".into(),
-                    "+faststart".into(),
                 ]);
+                if options.waveform_transparent {
+                    args.extend([
+                        "-c:v".into(),
+                        "prores_ks".into(),
+                        "-profile:v".into(),
+                        "4".into(),
+                        "-pix_fmt".into(),
+                        "yuva444p10le".into(),
+                        "-c:a".into(),
+                        "pcm_s24le".into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-c:v".into(),
+                        "libx264".into(),
+                        "-crf".into(),
+                        "20".into(),
+                        "-preset".into(),
+                        options.speed.x26x_preset().into(),
+                        "-pix_fmt".into(),
+                        "yuv420p".into(),
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        options.audio_bitrate.ffmpeg_value().into(),
+                        "-movflags".into(),
+                        "+faststart".into(),
+                    ]);
+                }
             }
             ExportPreset::ImageSequence => {
                 args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
-                args.extend(options.image_sequence_format.ffmpeg_codec_args());
+                args.extend(
+                    options
+                        .image_sequence_format
+                        .ffmpeg_codec_args_with_quality(options.image_sequence_jpeg_quality),
+                );
             }
             ExportPreset::Dcp | ExportPreset::Imf => {
                 // Full multi-asset SMPTE packages are built by `amc_media::cinema`
@@ -2589,6 +2996,15 @@ pub fn resolve_output_path_with_processing(
     candidate
 }
 
+fn parse_hex_to_ffmpeg(raw: &str) -> Option<String> {
+    let hex = raw.trim().trim_start_matches('#').trim_start_matches("0x");
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("0x{}", hex.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2702,14 +3118,19 @@ mod tests {
         )
         .unwrap();
 
-        let dev_idx = cmd.args.iter().position(|a| a == "-vaapi_device").unwrap();
-        let in_idx = cmd.args.iter().position(|a| a == "-i").unwrap();
-        assert!(dev_idx < in_idx);
-        let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
-        let vf = &cmd.args[vf_idx + 1];
-        let sub_pos = vf.find("subtitles=").unwrap();
-        let upload_pos = vf.find("format=nv12,hwupload").unwrap();
-        assert!(sub_pos < upload_pos);
+        if HardwareAccel::Vaapi.effective_for_current_platform() == HardwareAccel::Vaapi {
+            let dev_idx = cmd.args.iter().position(|a| a == "-vaapi_device").unwrap();
+            let in_idx = cmd.args.iter().position(|a| a == "-i").unwrap();
+            assert!(dev_idx < in_idx);
+            let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
+            let vf = &cmd.args[vf_idx + 1];
+            let sub_pos = vf.find("subtitles=").unwrap();
+            let upload_pos = vf.find("format=nv12,hwupload").unwrap();
+            assert!(sub_pos < upload_pos);
+        } else {
+            // On macOS, VA-API falls back cleanly to Software without injecting -vaapi_device
+            assert!(!cmd.args.iter().any(|a| a == "-vaapi_device"));
+        }
     }
 
     #[test]
@@ -3121,8 +3542,12 @@ mod tests {
             Some(10.0),
         )
         .unwrap();
-        assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-rc" && w[1] == "vbr"));
-        assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "0"));
+        if HardwareAccel::Nvenc.effective_for_current_platform() == HardwareAccel::Nvenc {
+            assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-rc" && w[1] == "vbr"));
+            assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "0"));
+        } else {
+            assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
+        }
         assert!(nv_cmd.args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
 
         // 3. Bitmap subtitle codecs are skipped when muxing MP4 mov_text
@@ -3724,5 +4149,171 @@ mod tests {
         let fv_idx = cmd_c.args.iter().position(|a| a == "-filter:v").unwrap();
         assert!(cmd_c.args[fv_idx + 1].contains("crop="));
         assert!(!cmd_c.args.iter().any(|a| a == "+bitexact"));
+    }
+
+    #[test]
+    fn broadcast_mxf_and_split_to_mono_splice_audio_filters_without_af_conflict() {
+        use crate::loudness::{LoudnessConfig, LoudnessTarget};
+        use crate::metadata::{AudioStream, MediaMetadata, VideoStream};
+
+        let mut meta = MediaMetadata::default();
+        meta.video_streams.push(VideoStream {
+            width: Some(1920),
+            height: Some(1080),
+            ..Default::default()
+        });
+        meta.audio_streams.push(AudioStream {
+            index: Some(0),
+            codec: Some("pcm_s24le".into()),
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            ..Default::default()
+        });
+
+        let mut loud = LoudnessConfig::default();
+        loud.target = LoudnessTarget::EbuR128;
+        let adj = MediaAdjustments {
+            audio_gain_db: 3.0,
+            ..Default::default()
+        };
+
+        // 1. Broadcast MXF (TvAvcIntra) with loudnorm + gain must NOT emit `-af` alongside `-filter_complex`
+        let mxf_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mxf"),
+            ExportPreset::TvAvcIntra,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                source_metadata: Some(&meta),
+                adjustments: Some(&adj),
+                loudness: Some(&loud),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(!mxf_cmd.args.iter().any(|a| a == "-af"));
+        let fc_idx = mxf_cmd.args.iter().position(|a| a == "-filter_complex").unwrap();
+        let fc = &mxf_cmd.args[fc_idx + 1];
+        assert!(fc.contains("volume=3.00dB"));
+        assert!(fc.contains("loudnorm="));
+
+        // 2. SplitToMono with loudnorm must splice upstream of channelsplit without `-af`
+        let mut routing = AudioRoutingConfig::default();
+        routing.channel_operation = Some(AudioChannelOperation::SplitToMono {
+            stream_index: 0,
+            layout: "stereo".into(),
+        });
+        let split_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                source_metadata: Some(&meta),
+                audio_routing: Some(&routing),
+                loudness: Some(&loud),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(!split_cmd.args.iter().any(|a| a == "-af"));
+        let sfc_idx = split_cmd.args.iter().position(|a| a == "-filter_complex").unwrap();
+        let sfc = &split_cmd.args[sfc_idx + 1];
+        assert!(sfc.find("loudnorm=").unwrap() < sfc.find("channelsplit=").unwrap());
+
+        // 3. MergeToStereo with 2 mono streams uses c0=c0|c1=c1 (never invalid c2/c3)
+        let mut mono_meta = MediaMetadata::default();
+        mono_meta.audio_streams.push(AudioStream {
+            index: Some(0),
+            codec: Some("pcm_s24le".into()),
+            channels: Some(1),
+            ..Default::default()
+        });
+        mono_meta.audio_streams.push(AudioStream {
+            index: Some(1),
+            codec: Some("pcm_s24le".into()),
+            channels: Some(1),
+            ..Default::default()
+        });
+        let mut merge_routing = AudioRoutingConfig::default();
+        merge_routing.channel_operation = Some(AudioChannelOperation::MergeToStereo(vec![0, 1]));
+        let merge_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                source_metadata: Some(&mono_meta),
+                audio_routing: Some(&merge_routing),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        let mfc_idx = merge_cmd.args.iter().position(|a| a == "-filter_complex").unwrap();
+        let mfc = &merge_cmd.args[mfc_idx + 1];
+        assert!(mfc.contains("pan=stereo|c0=c0|c1=c1"));
+        assert!(!mfc.contains("c2"));
+    }
+
+    #[test]
+    fn emits_hdr_tonemap_lut3d_color_eq_cfr_fps_and_full_size_gif() {
+        use crate::adjustments::{HdrTonemapAlgorithm, TargetFrameRate};
+        let adj = MediaAdjustments {
+            hdr_tonemap: HdrTonemapAlgorithm::Hable,
+            lut_path: Some(PathBuf::from("/tmp/slog3_rec709.cube")),
+            brightness: 0.1,
+            contrast: 1.15,
+            saturation: 1.1,
+            gamma: 1.05,
+            target_fps: TargetFrameRate::Fps23976,
+            ..Default::default()
+        };
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/hdr.mov"),
+            Path::new("/out/sdr.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                adjustments: Some(&adj),
+                ..Default::default()
+            },
+            Some((3840, 2160)),
+            Some(10.0),
+        )
+        .unwrap();
+        let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
+        let vf = &cmd.args[vf_idx + 1];
+        assert!(vf.contains("tonemap=hable"));
+        assert!(vf.contains("lut3d=file='/tmp/slog3_rec709.cube'"));
+        assert!(vf.contains("eq=brightness=0.100:contrast=1.150:saturation=1.100:gamma=1.050"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-r" && w[1] == "24000/1001"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-fps_mode" && w[1] == "cfr"));
+
+        // GIF respects max_dimension=900 instead of silently clamping to 480
+        let mut gif_opts = PresetOptions::default();
+        gif_opts.animated_still_format = AnimatedStillFormat::Gif;
+        gif_opts.animated_still.max_dimension = 900;
+        let gif_cmd = FfmpegCommandBuilder::build(
+            Path::new("/in/clip.mp4"),
+            Path::new("/out/clip.gif"),
+            ExportPreset::AnimatedStill,
+            &gif_opts,
+            &TrimPlan::default(),
+            Some(4.0),
+        )
+        .unwrap();
+        let gvf_idx = gif_cmd.args.iter().position(|a| a == "-vf").unwrap();
+        assert!(gif_cmd.args[gvf_idx + 1].contains("900"));
+        assert!(!gif_cmd.args[gvf_idx + 1].contains("scale=480:-1"));
     }
 }

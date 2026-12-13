@@ -30,6 +30,156 @@ impl ReplacementAudioMode {
     }
 }
 
+/// HDR-to-SDR tonemapping operator applied via FFmpeg `zscale` + `tonemap`
+/// and previewed live in `libmpv` via `tone-mapping`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HdrTonemapAlgorithm {
+    #[default]
+    Off,
+    Hable,
+    Mobius,
+    Reinhard,
+    Bt2390,
+}
+
+impl HdrTonemapAlgorithm {
+    pub const ALL: &'static [Self] = &[
+        Self::Off,
+        Self::Hable,
+        Self::Mobius,
+        Self::Reinhard,
+        Self::Bt2390,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Hable => "Hable (Filmic)",
+            Self::Mobius => "Mobius",
+            Self::Reinhard => "Reinhard",
+            Self::Bt2390 => "BT.2390 (Broadcast)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Hable => "Hable",
+            Self::Mobius => "Mobius",
+            Self::Reinhard => "Reinhard",
+            Self::Bt2390 => "BT.2390",
+        }
+    }
+
+    pub fn mpv_value(self) -> &'static str {
+        match self {
+            Self::Off => "auto",
+            Self::Hable => "hable",
+            Self::Mobius => "mobius",
+            Self::Reinhard => "reinhard",
+            Self::Bt2390 => "bt.2390",
+        }
+    }
+
+    pub fn ffmpeg_filter(self) -> Option<String> {
+        let algo = match self {
+            Self::Off => return None,
+            Self::Hable => "hable",
+            Self::Mobius => "mobius",
+            Self::Reinhard => "reinhard",
+            // FFmpeg's `tonemap` filter supports hable/mobius/reinhard/clip/linear/gamma;
+            // BT.2390 maps cleanly to mobius with soft roll-off when libplacebo isn't compiled in.
+            Self::Bt2390 => "mobius",
+        };
+        Some(format!(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap={algo}:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        ))
+    }
+
+    pub fn parse_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "hable" | "filmic" => Some(Self::Hable),
+            "mobius" => Some(Self::Mobius),
+            "reinhard" => Some(Self::Reinhard),
+            "bt2390" | "bt.2390" => Some(Self::Bt2390),
+            _ => None,
+        }
+    }
+}
+
+/// Optional constant frame rate (CFR) delivery override for re-encoding presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TargetFrameRate {
+    #[default]
+    Source,
+    Fps23976,
+    Fps24,
+    Fps25,
+    Fps2997,
+    Fps30,
+    Fps50,
+    Fps5994,
+    Fps60,
+}
+
+impl TargetFrameRate {
+    pub const ALL: &'static [Self] = &[
+        Self::Source,
+        Self::Fps23976,
+        Self::Fps24,
+        Self::Fps25,
+        Self::Fps2997,
+        Self::Fps30,
+        Self::Fps50,
+        Self::Fps5994,
+        Self::Fps60,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::Fps23976 => "23.976",
+            Self::Fps24 => "24",
+            Self::Fps25 => "25",
+            Self::Fps2997 => "29.97",
+            Self::Fps30 => "30",
+            Self::Fps50 => "50",
+            Self::Fps5994 => "59.94",
+            Self::Fps60 => "60",
+        }
+    }
+
+    pub fn ffmpeg_rate(self) -> Option<&'static str> {
+        match self {
+            Self::Source => None,
+            Self::Fps23976 => Some("24000/1001"),
+            Self::Fps24 => Some("24"),
+            Self::Fps25 => Some("25"),
+            Self::Fps2997 => Some("30000/1001"),
+            Self::Fps30 => Some("30"),
+            Self::Fps50 => Some("50"),
+            Self::Fps5994 => Some("60000/1001"),
+            Self::Fps60 => Some("60"),
+        }
+    }
+
+    pub fn parse_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "source" | "auto" | "" => Some(Self::Source),
+            "23.976" | "23.98" | "24000/1001" => Some(Self::Fps23976),
+            "24" => Some(Self::Fps24),
+            "25" => Some(Self::Fps25),
+            "29.97" | "30000/1001" => Some(Self::Fps2997),
+            "30" => Some(Self::Fps30),
+            "50" => Some(Self::Fps50),
+            "59.94" | "60000/1001" => Some(Self::Fps5994),
+            "60" => Some(Self::Fps60),
+            _ => None,
+        }
+    }
+}
+
 /// Rotation applied during video re-encoding (mirrors Swift `MediaAdjustments.Rotation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum VideoRotation {
@@ -116,9 +266,34 @@ pub struct MediaAdjustments {
     /// Whether `replacement_audio_path` replaces original audio or mixes with it.
     #[serde(default)]
     pub replacement_audio_mode: ReplacementAudioMode,
+    /// HDR-to-SDR tonemapping operator (`Off` by default).
+    #[serde(default)]
+    pub hdr_tonemap: HdrTonemapAlgorithm,
+    /// Optional 3D `.cube` LUT file applied via FFmpeg `lut3d` and live `libmpv` preview.
+    #[serde(default)]
+    pub lut_path: Option<PathBuf>,
+    /// Picture brightness offset (`-1.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub brightness: f64,
+    /// Picture contrast multiplier (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub contrast: f64,
+    /// Picture saturation multiplier (`0.0..=3.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub saturation: f64,
+    /// Picture gamma (`0.1..=4.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub gamma: f64,
+    /// Optional output CFR frame rate override (`Source` keeps input cadence).
+    #[serde(default)]
+    pub target_fps: TargetFrameRate,
 }
 
 fn default_speed() -> f64 {
+    1.0
+}
+
+fn default_one() -> f64 {
     1.0
 }
 
@@ -138,6 +313,13 @@ impl Default for MediaAdjustments {
             audio_offset_ms: 0,
             replacement_audio_path: None,
             replacement_audio_mode: ReplacementAudioMode::Replace,
+            hdr_tonemap: HdrTonemapAlgorithm::Off,
+            lut_path: None,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            gamma: 1.0,
+            target_fps: TargetFrameRate::Source,
         }
     }
 }
@@ -160,6 +342,19 @@ impl MediaAdjustments {
         (self.clamped_speed() - 1.0).abs() > 0.001
     }
 
+    pub fn has_lut(&self) -> bool {
+        self.lut_path
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+    }
+
+    pub fn has_color_eq(&self) -> bool {
+        self.brightness.abs() > 0.005
+            || (self.contrast - 1.0).abs() > 0.005
+            || (self.saturation - 1.0).abs() > 0.005
+            || (self.gamma - 1.0).abs() > 0.005
+    }
+
     pub fn has_video_adjustments(&self) -> bool {
         self.rotation != VideoRotation::None
             || self.flip_horizontal
@@ -168,6 +363,10 @@ impl MediaAdjustments {
             || self.deinterlace
             || self.video_fade_in > 0.001
             || self.video_fade_out > 0.001
+            || self.hdr_tonemap != HdrTonemapAlgorithm::Off
+            || self.has_lut()
+            || self.has_color_eq()
+            || self.target_fps != TargetFrameRate::Source
     }
 
     pub fn has_video_only_adjustments(&self) -> bool {
@@ -177,6 +376,10 @@ impl MediaAdjustments {
             || self.deinterlace
             || self.video_fade_in > 0.001
             || self.video_fade_out > 0.001
+            || self.hdr_tonemap != HdrTonemapAlgorithm::Off
+            || self.has_lut()
+            || self.has_color_eq()
+            || self.target_fps != TargetFrameRate::Source
     }
 
     pub fn has_replacement_audio(&self) -> bool {
@@ -275,10 +478,38 @@ impl MediaAdjustments {
         filters
     }
 
+    /// Color pipeline filters (HDR-to-SDR tonemapping, 3D `.cube` LUT, and EQ) that run
+    /// after geometry/deinterlace and before upright subtitle burn-in and fades.
+    pub fn color_video_filters(&self) -> Vec<String> {
+        let mut filters = Vec::new();
+        if let Some(tm) = self.hdr_tonemap.ffmpeg_filter() {
+            filters.push(tm);
+        }
+        if let Some(path) = self
+            .lut_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let escaped = escape_ffmpeg_filter_path(&path.to_string_lossy());
+            filters.push(format!("lut3d=file='{escaped}'"));
+        }
+        if self.has_color_eq() {
+            let b = self.brightness.clamp(-1.0, 1.0);
+            let c = self.contrast.clamp(0.0, 2.0);
+            let s = self.saturation.clamp(0.0, 3.0);
+            let g = self.gamma.clamp(0.1, 4.0);
+            filters.push(format!(
+                "eq=brightness={b:.3}:contrast={c:.3}:saturation={s:.3}:gamma={g:.3}"
+            ));
+        }
+        filters
+    }
+
     /// Builds ordered FFmpeg video filter clauses for these adjustments.
     /// `trimmed_duration` is the pre-speed trimmed duration (used to compute fade-out start).
     pub fn video_filters(&self, trimmed_duration: Option<f64>) -> Vec<String> {
         let mut filters = self.transform_video_filters();
+        filters.extend(self.color_video_filters());
         filters.extend(self.post_subtitle_video_filters(trimmed_duration));
         filters
     }
@@ -381,12 +612,42 @@ impl MediaAdjustments {
                 ReplacementAudioMode::Mix => "Mix Audio".into(),
             });
         }
+        if self.hdr_tonemap != HdrTonemapAlgorithm::Off {
+            parts.push(format!("HDR→SDR {}", self.hdr_tonemap.short_label()));
+        }
+        if self.has_lut() {
+            parts.push("3D LUT".into());
+        }
+        if self.has_color_eq() {
+            parts.push("EQ".into());
+        }
+        if self.target_fps != TargetFrameRate::Source {
+            parts.push(format!("{}fps", self.target_fps.label()));
+        }
         if parts.is_empty() {
             None
         } else {
             Some(parts.join(" · "))
         }
     }
+}
+
+/// Escapes a filesystem path for safe embedding inside FFmpeg filter arguments (`lut3d=file='...'`).
+pub fn escape_ffmpeg_filter_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str("'\\''"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Decomposes a speed multiplier (`0.25..=4.0`) into FFmpeg `atempo` filters (each strictly in `0.5..=2.0`).

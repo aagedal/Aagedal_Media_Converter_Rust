@@ -1218,7 +1218,8 @@ impl MergePlan {
         let (target_w, target_h) = self
             .resolution
             .dimensions(self.clips.iter().find_map(|c| c.dimensions));
-        let fps = self.fps.clamp(12, 120);
+        let fps_num = self.fps.clamp(12, 120);
+        let fps = self.effective_fps_expr(fps_num);
 
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
@@ -1231,10 +1232,14 @@ impl MergePlan {
         ];
 
         let uses_vaapi = any_video
-            && options.hardware_accel == HardwareAccel::Vaapi
+            && options.hardware_accel.effective_for_current_platform() == HardwareAccel::Vaapi
             && !matches!(
                 self.preset,
-                ExportPreset::ProRes | ExportPreset::DnxHr | ExportPreset::Av1
+                ExportPreset::ProRes
+                    | ExportPreset::DnxHr
+                    | ExportPreset::CineForm
+                    | ExportPreset::LosslessFfv1
+                    | ExportPreset::XdcamHd422
             );
         if uses_vaapi {
             let vaapi_dev = std::env::var("AMC_VAAPI_DEVICE")
@@ -1356,11 +1361,12 @@ impl MergePlan {
             }
         }
 
-        // Optional loudness normalization on merged audio
+        // Optional loudness normalization on merged audio (resample back to 48 kHz so loudnorm
+        // does not inflate output audio to 192 kHz).
         let final_audio_label = if any_audio && options.loudness.is_enabled() {
             filters.push(format!(
                 "[aout]{}[aout_norm]",
-                options.loudness.to_single_pass_filter()
+                options.loudness.to_single_pass_filter_with_sr(Some(48_000))
             ));
             "[aout_norm]"
         } else {
@@ -1368,7 +1374,7 @@ impl MergePlan {
         };
 
         let final_video_label = if uses_vaapi {
-            let upload = if self.preset == ExportPreset::H265 {
+            let upload = if matches!(self.preset, ExportPreset::H265 | ExportPreset::Av1) {
                 "format=p010|nv12,hwupload"
             } else {
                 "format=nv12,hwupload"
@@ -1435,7 +1441,7 @@ impl MergePlan {
                             "-c:v".into(),
                             "hevc_videotoolbox".into(),
                             "-q:v".into(),
-                            "65".into(),
+                            options.quality.videotoolbox_qv().to_string(),
                         ]);
                     }
                     HardwareAccel::Nvenc => {
@@ -1448,6 +1454,8 @@ impl MergePlan {
                             format!("{hevc_crf}"),
                             "-b:v".into(),
                             "0".into(),
+                            "-preset".into(),
+                            options.speed.nvenc_preset().into(),
                         ]);
                     }
                     HardwareAccel::Vaapi => {
@@ -1456,6 +1464,30 @@ impl MergePlan {
                             "hevc_vaapi".into(),
                             "-qp".into(),
                             format!("{hevc_crf}"),
+                        ]);
+                    }
+                    HardwareAccel::Qsv => {
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_qsv".into(),
+                            "-global_quality".into(),
+                            format!("{hevc_crf}"),
+                            "-preset".into(),
+                            options.speed.qsv_preset().into(),
+                        ]);
+                    }
+                    HardwareAccel::Amf => {
+                        args.extend([
+                            "-c:v".into(),
+                            "hevc_amf".into(),
+                            "-rc".into(),
+                            "cqp".into(),
+                            "-qp_i".into(),
+                            format!("{hevc_crf}"),
+                            "-qp_p".into(),
+                            format!("{hevc_crf}"),
+                            "-quality".into(),
+                            options.speed.amf_quality().into(),
                         ]);
                     }
                     HardwareAccel::Software => {
@@ -1493,14 +1525,23 @@ impl MergePlan {
                 }
             }
             ExportPreset::ProRes => {
-                args.extend([
-                    "-c:v".into(),
-                    "prores_ks".into(),
-                    "-profile:v".into(),
-                    options.prores_profile.ks_profile_index().into(),
-                    "-pix_fmt".into(),
-                    options.prores_profile.pixel_format().into(),
-                ]);
+                if hw == HardwareAccel::VideoToolbox {
+                    args.extend([
+                        "-c:v".into(),
+                        "prores_videotoolbox".into(),
+                        "-profile:v".into(),
+                        options.prores_profile.ks_profile_index().into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-c:v".into(),
+                        "prores_ks".into(),
+                        "-profile:v".into(),
+                        options.prores_profile.ks_profile_index().into(),
+                        "-pix_fmt".into(),
+                        options.prores_profile.pixel_format().into(),
+                    ]);
+                }
             }
             ExportPreset::DnxHr => {
                 args.extend([
@@ -1550,16 +1591,64 @@ impl MergePlan {
                     "17825792".into(),
                 ]);
             }
-            ExportPreset::Av1 => {
-                args.extend([
-                    "-c:v".into(),
-                    "libsvtav1".into(),
-                    "-crf".into(),
-                    format!("{}", options.quality.av1_crf()),
-                    "-preset".into(),
-                    format!("{}", options.speed.svtav1_preset()),
-                ]);
-            }
+            ExportPreset::Av1 => match hw {
+                HardwareAccel::Nvenc => {
+                    args.extend([
+                        "-c:v".into(),
+                        "av1_nvenc".into(),
+                        "-rc".into(),
+                        "vbr".into(),
+                        "-cq".into(),
+                        format!("{}", options.quality.av1_crf()),
+                        "-b:v".into(),
+                        "0".into(),
+                        "-preset".into(),
+                        options.speed.nvenc_preset().into(),
+                    ]);
+                }
+                HardwareAccel::Vaapi => {
+                    args.extend([
+                        "-c:v".into(),
+                        "av1_vaapi".into(),
+                        "-qp".into(),
+                        format!("{}", options.quality.av1_crf()),
+                    ]);
+                }
+                HardwareAccel::Qsv => {
+                    args.extend([
+                        "-c:v".into(),
+                        "av1_qsv".into(),
+                        "-global_quality".into(),
+                        format!("{}", options.quality.av1_crf()),
+                        "-preset".into(),
+                        options.speed.qsv_preset().into(),
+                    ]);
+                }
+                HardwareAccel::Amf => {
+                    args.extend([
+                        "-c:v".into(),
+                        "av1_amf".into(),
+                        "-rc".into(),
+                        "cqp".into(),
+                        "-qp_i".into(),
+                        format!("{}", options.quality.av1_crf()),
+                        "-qp_p".into(),
+                        format!("{}", options.quality.av1_crf()),
+                        "-quality".into(),
+                        options.speed.amf_quality().into(),
+                    ]);
+                }
+                HardwareAccel::Software | HardwareAccel::VideoToolbox => {
+                    args.extend([
+                        "-c:v".into(),
+                        "libsvtav1".into(),
+                        "-crf".into(),
+                        format!("{}", options.quality.av1_crf()),
+                        "-preset".into(),
+                        format!("{}", options.speed.svtav1_preset()),
+                    ]);
+                }
+            },
             _ => {
                 // Default to H.264
                 match hw {
@@ -1568,7 +1657,7 @@ impl MergePlan {
                             "-c:v".into(),
                             "h264_videotoolbox".into(),
                             "-q:v".into(),
-                            "65".into(),
+                            options.quality.videotoolbox_qv().to_string(),
                         ]);
                     }
                     HardwareAccel::Nvenc => {
@@ -1581,6 +1670,8 @@ impl MergePlan {
                             format!("{crf}"),
                             "-b:v".into(),
                             "0".into(),
+                            "-preset".into(),
+                            options.speed.nvenc_preset().into(),
                         ]);
                     }
                     HardwareAccel::Vaapi => {
@@ -1589,6 +1680,30 @@ impl MergePlan {
                             "h264_vaapi".into(),
                             "-qp".into(),
                             format!("{crf}"),
+                        ]);
+                    }
+                    HardwareAccel::Qsv => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_qsv".into(),
+                            "-global_quality".into(),
+                            format!("{crf}"),
+                            "-preset".into(),
+                            options.speed.qsv_preset().into(),
+                        ]);
+                    }
+                    HardwareAccel::Amf => {
+                        args.extend([
+                            "-c:v".into(),
+                            "h264_amf".into(),
+                            "-rc".into(),
+                            "cqp".into(),
+                            "-qp_i".into(),
+                            format!("{crf}"),
+                            "-qp_p".into(),
+                            format!("{crf}"),
+                            "-quality".into(),
+                            options.speed.amf_quality().into(),
                         ]);
                     }
                     HardwareAccel::Software => {
@@ -1609,6 +1724,25 @@ impl MergePlan {
         }
     }
 
+    fn effective_fps_expr(&self, fallback_fps: u32) -> String {
+        if let Some(src_fps) = self
+            .clips
+            .iter()
+            .find_map(|c| c.fps.filter(|f| f.is_finite() && *f > 0.0))
+        {
+            if (src_fps - 24000.0 / 1001.0).abs() < 0.02 && fallback_fps == 24 {
+                return "24000/1001".to_string();
+            }
+            if (src_fps - 30000.0 / 1001.0).abs() < 0.02 && fallback_fps == 30 {
+                return "30000/1001".to_string();
+            }
+            if (src_fps - 60000.0 / 1001.0).abs() < 0.02 && fallback_fps == 60 {
+                return "60000/1001".to_string();
+            }
+        }
+        fallback_fps.to_string()
+    }
+
     fn append_audio_codec(
         args: &mut Vec<String>,
         preset: ExportPreset,
@@ -1616,7 +1750,12 @@ impl MergePlan {
         output_ext: &str,
     ) {
         match preset {
-            ExportPreset::ProRes | ExportPreset::DnxHr => {
+            ExportPreset::ProRes
+            | ExportPreset::DnxHr
+            | ExportPreset::CineForm
+            | ExportPreset::TvAvcIntra
+            | ExportPreset::XdcamHd422
+            | ExportPreset::LosslessFfv1 => {
                 args.extend(["-c:a".into(), "pcm_s24le".into(), "-ar".into(), "48000".into()]);
             }
             ExportPreset::Av1 | ExportPreset::Vp9 => {
