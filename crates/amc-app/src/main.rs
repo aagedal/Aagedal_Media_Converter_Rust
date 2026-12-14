@@ -7,10 +7,10 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, CompletedOutputLedger, MediaBinaries, analyze_loudness,
-    apply_post_encode_mxf_processing_with_mca_defaults, is_supported_media_file,
-    preset_supports_two_pass_loudness, probe_with_native_fallback, render_native_waveform_video,
-    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export_full,
-    run_imf_package,
+    apply_post_encode_mxf_processing_with_mca_defaults, check_conversion_preflight,
+    is_supported_media_file, preset_supports_two_pass_loudness, probe_with_native_fallback,
+    render_native_waveform_video, run_av2_conversion, run_conversion, run_dcp_package,
+    run_image_sequence_export_full, run_imf_package, run_rclone_upload,
 };
 use amc_ui::CliLaunchOptions;
 use std::ffi::OsString;
@@ -344,6 +344,82 @@ fn record_headless_output(
     let _ = hist.save();
 }
 
+fn record_headless_failure(
+    input: &std::path::Path,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    duration_secs: Option<f64>,
+    elapsed_secs: f64,
+    error_message: String,
+    cancelled: bool,
+) {
+    let (device_id, machine_name) = local_history_device_identity();
+    let in_size = if input.is_dir() {
+        amc_media::measure_dir_bytes(input)
+    } else {
+        std::fs::metadata(input).map(|m| m.len()).unwrap_or(0)
+    };
+    let mut hist = EncodeHistoryStore::load();
+    hist.record(EncodeHistoryEntry {
+        id: uuid::Uuid::new_v4(),
+        timestamp_utc: now_utc_secs(),
+        source_path: input.to_path_buf(),
+        output_path: None,
+        preset_name: preset.resolved_display_name(options),
+        outcome: if cancelled {
+            EncodeOutcome::Cancelled
+        } else {
+            EncodeOutcome::Failed
+        },
+        input_size_bytes: in_size,
+        output_size_bytes: 0,
+        media_duration_secs: duration_secs,
+        encode_duration_secs: elapsed_secs,
+        error_message: Some(error_message),
+        device_id: Some(device_id),
+        machine_name: Some(machine_name),
+        source_paths: Vec::new(),
+        is_merge: false,
+        package_metadata: None,
+        source_url: None,
+        session_id: None,
+        source_facts: None,
+        recipe: None,
+    });
+    let _ = hist.save();
+}
+
+#[cfg(unix)]
+static HEADLESS_SIGINT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_headless_sigint(_sig: i32) {
+    HEADLESS_SIGINT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_headless_sigint_handler(cancel: CancelFlag) {
+    HEADLESS_SIGINT.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        signal(SIGINT, handle_headless_sigint);
+        signal(SIGTERM, handle_headless_sigint);
+    }
+    std::thread::spawn(move || {
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if HEADLESS_SIGINT.load(std::sync::atomic::Ordering::SeqCst) {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+}
+
 fn run_headless_batch(launch: LaunchArgs) -> i32 {
     let settings = AppSettings::load();
     let binaries = MediaBinaries::discover_from_settings(&settings);
@@ -365,11 +441,22 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         eprintln!("Error: failed to create output directory '{}': {err}", d.display());
         return 1;
     }
+    if let Err(err) = check_conversion_preflight(preset, &options, &binaries) {
+        eprintln!("Preflight error: {err}");
+        return 1;
+    }
     let overwrite = launch.overwrite || settings.overwrite_existing;
     let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    install_headless_sigint_handler(Arc::clone(&cancel));
     let mut failed = 0usize;
 
     for (idx, (input, image_seq)) in inputs.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("Interrupted; stopping remaining headless conversions.");
+            failed += 1;
+            break;
+        }
         let started_at = std::time::Instant::now();
         let meta = probe_with_native_fallback(binaries.ffprobe.as_deref(), input);
         let dims = meta
@@ -523,15 +610,18 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             }
             ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
                 let (w, h) = options.waveform_resolution.dimensions();
+                let (fr, fg, fb) = options.effective_waveform_fg_rgb();
+                let (br, bg, bb) = options.effective_waveform_bg_rgb();
                 let wf_cfg = NativeWaveformRenderConfig {
                     style: options.waveform_style,
                     width: w,
                     height: h,
                     fps: options.waveform_fps.clamp(15, 60),
-                    foreground: Rgb::from_waveform_color(options.waveform_color),
+                    foreground: Rgb::new(fr, fg, fb),
                     foreground_gradient_end: options
-                        .waveform_gradient_color
-                        .map(Rgb::from_waveform_color),
+                        .effective_waveform_fg_gradient_rgb()
+                        .map(|(r, g, b)| Rgb::new(r, g, b)),
+                    background: Rgb::new(br, bg, bb),
                     transparent_background: options.waveform_transparent,
                     ..Default::default()
                 };
@@ -626,9 +716,28 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     dur,
                     started_at.elapsed().as_secs_f64(),
                 );
+                if settings.rclone.auto_upload_converted
+                    && (settings.rclone.active_profile().is_some()
+                        || !settings.rclone.remote_name.trim().is_empty())
+                    && let Some(rclone_bin) = binaries.rclone.as_deref()
+                    && let Err(err) =
+                        run_rclone_upload(rclone_bin, &final_out, &settings.rclone, cancel.clone(), |_| {})
+                {
+                    eprintln!("Warning: post-conversion upload failed for {}: {err}", final_out.display());
+                }
                 println!("{}", final_out.display());
             }
             Err(err) => {
+                let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+                record_headless_failure(
+                    input,
+                    preset,
+                    &options,
+                    dur,
+                    started_at.elapsed().as_secs_f64(),
+                    err.clone(),
+                    was_cancelled,
+                );
                 eprintln!("[{}/{}] FAILED {}: {err}", idx + 1, inputs.len(), input.display());
                 failed += 1;
             }

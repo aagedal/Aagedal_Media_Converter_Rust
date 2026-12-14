@@ -1404,7 +1404,11 @@ fn enforce_mcp_approved_folders(
         }
     }
 
-    if read_paths.is_empty() && write_paths.is_empty() {
+    let uses_implicit_dir = matches!(
+        tool_name,
+        "list_media" | "download_url" | "cleanup_old_outputs"
+    );
+    if read_paths.is_empty() && write_paths.is_empty() && !uses_implicit_dir {
         return Ok(());
     }
 
@@ -1415,6 +1419,13 @@ fn enforce_mcp_approved_folders(
         );
     }
 
+    if tool_name == "cleanup_old_outputs" && write_paths.is_empty() {
+        write_paths.push(settings.output_dir.to_string_lossy().into_owned());
+    }
+    if tool_name == "download_url" && write_paths.is_empty() {
+        write_paths.push(settings.download_dir.to_string_lossy().into_owned());
+    }
+
     let approved_roots: Vec<PathBuf> = settings
         .mcp_approved_folders
         .iter()
@@ -1422,6 +1433,9 @@ fn enforce_mcp_approved_folders(
         .collect();
     let mut write_roots = approved_roots.clone();
     write_roots.push(normalize_policy_path(&settings.output_dir));
+    if tool_name == "download_url" {
+        write_roots.push(normalize_policy_path(&settings.download_dir));
+    }
 
     for raw in read_paths {
         let norm = normalize_policy_path(Path::new(&raw));
@@ -2188,15 +2202,18 @@ fn dispatch_tool(
                 }
                 ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
                     let (w, h) = options.waveform_resolution.dimensions();
+                    let (fr, fg, fb) = options.effective_waveform_fg_rgb();
+                    let (br, bg, bb) = options.effective_waveform_bg_rgb();
                     let wf_cfg = NativeWaveformRenderConfig {
                         style: options.waveform_style,
                         width: w,
                         height: h,
-                        fps: 30,
-                        foreground: Rgb::from_waveform_color(options.waveform_color),
+                        fps: options.waveform_fps.clamp(15, 60),
+                        foreground: Rgb::new(fr, fg, fb),
                         foreground_gradient_end: options
-                            .waveform_gradient_color
-                            .map(Rgb::from_waveform_color),
+                            .effective_waveform_fg_gradient_rgb()
+                            .map(|(r, g, b)| Rgb::new(r, g, b)),
+                        background: Rgb::new(br, bg, bb),
                         transparent_background: options.waveform_transparent,
                         ..Default::default()
                     };
@@ -4095,15 +4112,18 @@ fn dispatch_tool(
                     }
                     ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
                         let (w, h) = options.waveform_resolution.dimensions();
+                        let (fr, fg, fb) = options.effective_waveform_fg_rgb();
+                        let (br, bg, bb) = options.effective_waveform_bg_rgb();
                         let wf_cfg = NativeWaveformRenderConfig {
                             style: options.waveform_style,
                             width: w,
                             height: h,
-                            fps: 30,
-                            foreground: Rgb::from_waveform_color(options.waveform_color),
+                            fps: options.waveform_fps.clamp(15, 60),
+                            foreground: Rgb::new(fr, fg, fb),
                             foreground_gradient_end: options
-                                .waveform_gradient_color
-                                .map(Rgb::from_waveform_color),
+                                .effective_waveform_fg_gradient_rgb()
+                                .map(|(r, g, b)| Rgb::new(r, g, b)),
+                            background: Rgb::new(br, bg, bb),
                             transparent_background: options.waveform_transparent,
                             ..Default::default()
                         };
@@ -4818,7 +4838,11 @@ fn dispatch_tool(
                 "content": content,
             }))
         }
-        "get_settings" => serde_json::to_value(settings).map_err(|e| e.to_string()),
+        "get_settings" => {
+            let mut safe = settings.clone();
+            safe.rclone.strip_secrets();
+            serde_json::to_value(&safe).map_err(|e| e.to_string())
+        }
         "get_encode_history" => {
             let limit = args
                 .get("limit")
@@ -4913,27 +4937,47 @@ fn dispatch_tool(
                 .unwrap_or(50);
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
+            let approved_roots: Vec<PathBuf> = settings
+                .mcp_approved_folders
+                .iter()
+                .map(|p| normalize_policy_path(p))
+                .collect();
             let roots: Vec<PathBuf> = if let Some(folder) = args.get("folder").and_then(Value::as_str) {
                 vec![PathBuf::from(folder)]
-            } else if !settings.mcp_approved_folders.is_empty() {
-                settings.mcp_approved_folders.clone()
             } else {
-                vec![settings.output_dir.clone()]
+                settings.mcp_approved_folders.clone()
             };
 
             let mut files: Vec<PathBuf> = Vec::new();
             let mut stack: Vec<PathBuf> = roots.clone();
+            let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
             while let Some(dir) = stack.pop() {
+                let norm_dir = normalize_policy_path(&dir);
+                if !approved_roots.iter().any(|r| norm_dir.starts_with(r))
+                    || !visited_dirs.insert(norm_dir)
+                {
+                    continue;
+                }
                 let Ok(rd) = std::fs::read_dir(&dir) else {
                     continue;
                 };
                 for entry in rd.flatten() {
                     let path = entry.path();
-                    if path.is_dir() {
+                    let norm_entry = normalize_policy_path(&path);
+                    if !approved_roots.iter().any(|r| norm_entry.starts_with(r)) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
                         if recursive {
                             stack.push(path);
                         }
-                    } else if amc_media::is_supported_media_file(&path) {
+                    } else if ft.is_file() && amc_media::is_supported_media_file(&path) {
                         if let Some(ref needle) = name_contains {
                             let fname = path
                                 .file_name()
@@ -5740,5 +5784,77 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ffv1_blocked["result"]["isError"], true);
+
+        // 9. get_settings MUST redact upload credentials (passwords & S3 secret keys)
+        let mut secret_settings = scoped_settings.clone();
+        secret_settings.rclone.profiles.push(amc_core::UploadProfile {
+            name: "ProdS3".into(),
+            backend: amc_core::UploadBackendType::S3,
+            server: "my-bucket".into(),
+            password: Some("super-secret-ftp-pass".into()),
+            s3_secret_access_key: Some("super-secret-aws-key".into()),
+            ..Default::default()
+        });
+        let settings_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "get_settings", "arguments": {} }
+            }),
+            &secret_settings,
+            &binaries,
+        )
+        .unwrap();
+        let settings_text = settings_resp.to_string();
+        assert!(!settings_text.contains("super-secret-ftp-pass"));
+        assert!(!settings_text.contains("super-secret-aws-key"));
+
+        // 10. Implicit-dir tools (`list_media {}`, `cleanup_old_outputs {}`) MUST fail when
+        // mcp_approved_folders is empty.
+        let list_empty_denied = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "list_media", "arguments": {} }
+            }),
+            &empty_approved,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(list_empty_denied["result"]["isError"], true);
+
+        let cleanup_empty_denied = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "cleanup_old_outputs", "arguments": {} }
+            }),
+            &empty_approved,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(cleanup_empty_denied["result"]["isError"], true);
+
+        // 11. Symlinks inside an approved folder pointing outside MUST NOT be traversed or disclosed
+        #[cfg(unix)]
+        {
+            let escape_link = allowed_dir.path().join("escape_dir");
+            let _ = std::os::unix::fs::symlink(forbidden_dir.path(), &escape_link);
+            let list_resp = handle_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "tools/call",
+                    "params": { "name": "list_media", "arguments": { "recursive": true } }
+                }),
+                &scoped_settings,
+                &binaries,
+            )
+            .unwrap();
+            assert!(!list_resp.to_string().contains("secret.mp4"));
+        }
     }
 }
