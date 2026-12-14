@@ -132,6 +132,15 @@ impl SettingsTab {
                 "dcp issuer",
                 "imf issuer",
                 "keep subtitles",
+                "analytics",
+                "vmaf",
+                "psnr",
+                "ssim",
+                "ssimulacra2",
+                "screen capture",
+                "recording",
+                "history",
+                "session restore",
             ],
             Self::Presets => &[
                 "hardware accel",
@@ -221,16 +230,25 @@ impl SettingsTab {
                 "diagnostics",
                 "versions",
                 "models",
+                "updates",
+                "release",
+                "auto-update",
             ],
         }
     }
 
     pub fn matches_query(self, query: &str) -> Option<Option<&'static str>> {
+        self.matches_query_for_lang(query, UiLanguage::English)
+    }
+
+    pub fn matches_query_for_lang(self, query: &str, lang: UiLanguage) -> Option<Option<&'static str>> {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
             return Some(None);
         }
-        if self.label().to_ascii_lowercase().contains(&q) {
+        if self.label().to_ascii_lowercase().contains(&q)
+            || self.label_for(lang).to_ascii_lowercase().contains(&q)
+        {
             return Some(None);
         }
         for &term in self.search_terms() {
@@ -661,11 +679,15 @@ impl SettingsView {
         let sub_search = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = state.read(cx).value().to_string();
-                if this.tab.matches_query(&this.search_query).is_none()
+                let lang = this.settings.app_language.resolve();
+                if this
+                    .tab
+                    .matches_query_for_lang(&this.search_query, lang)
+                    .is_none()
                     && let Some(first_match) = SettingsTab::ALL
                         .iter()
                         .copied()
-                        .find(|t| t.matches_query(&this.search_query).is_some())
+                        .find(|t| t.matches_query_for_lang(&this.search_query, lang).is_some())
                 {
                     this.tab = first_match;
                 }
@@ -13170,12 +13192,14 @@ impl Render for SettingsView {
                     .flex()
                     .child({
                         let muted = cx.theme().muted_foreground;
+                        let lang = self.settings.app_language.resolve();
                         let filtered_tabs: Vec<(SettingsTab, Option<&'static str>)> =
                             SettingsTab::ALL
                                 .iter()
                                 .copied()
                                 .filter_map(|t| {
-                                    t.matches_query(&self.search_query).map(|hit| (t, hit))
+                                    t.matches_query_for_lang(&self.search_query, lang)
+                                        .map(|hit| (t, hit))
                                 })
                                 .collect();
                         let has_query = !self.search_query.trim().is_empty();

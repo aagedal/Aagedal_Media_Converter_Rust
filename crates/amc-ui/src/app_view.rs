@@ -18,31 +18,22 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::transcription_view::{TranscribeItemOption, TranscriptionEvent, TranscriptionView};
 use crate::upload_view::{UploadEvent, UploadView};
 use amc_core::{
-    AnimatedStillFormat, AppSettings, AudioBitrate, AudioChannelOperation, AudioOnlyFormat,
-    AudioRoutingConfig, AudioTrackEncoding, Av2AudioCodec, Av2BitDepth, Av2Container,
-    Av2RateControl, Av2SourceGeometry, Av2TrimPlan, ChannelDownmix, CineFormProfile,
-    CineFormQuality, CodecAudioFormat,
-    CodecContainer, CodecQualityLevel, CodecResolutionLimit, CombinedAnalyticsReport,
-    CommandExtras, ConversionStatus, DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution,
-    DnxHrContainer, DnxHrProfile, DownloadSection, EncodeHistoryEntry, EncodeHistoryStore,
-    EncodeOutcome, EncodeSourceFacts, EncodingGroup, EncodingGroupId, EncodingSpeed, ExportPreset,
-    FfmpegCommandBuilder, FollowUpStatus, GroupSortMode, HardwareAccel, HdrTonemapAlgorithm,
-    ImageSequenceFormat, ImfConfig, ImfContentKind, ImfItemMetadata, ImfProfile,
-    LastSessionSnapshot, LoudnessConfig, LoudnessTarget, MatroskaMetadata, MediaAdjustments,
-    MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig,
-    ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueDownloadState, QueueItem, QueueItemId,
-    QueueState,
-    ReplacementAudioMode, Rgb, SUBTITLE_LANGUAGES, SavedQueueItem, ShortcutCommand, ShortcutScope,
-    StreamCopyContainer, SubtitleAttachment, SubtitleBurnPosition, SubtitleConversionMethod,
-    SubtitleMode, SubtitleOcrConfig, SubtitleRoutingConfig, SubtitleTrackRoute,
-    SubtitleTrackSource, TargetFrameRate, TimecodeMode, TrimPlan, TvFramerateMode,
-    TvResolutionLimit, UiKey, VideoRotation,
-    Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle,
-    WhisperConfig, XdcamAudioChannels, XdcamFormat, detect_image_sequence, format_bytes,
-    format_duration, is_bitmap_subtitle_codec, is_camera_card_directory,
-    language_display_name, local_history_device_identity,
-    now_utc_secs, render_metadata_sidecar, sidecar_path_for, step_timecode, tr, validate_timecode,
-    validate_timecode_with_fps,
+    AppSettings, AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, Av2SourceGeometry,
+    Av2TrimPlan, ChannelDownmix, CombinedAnalyticsReport, CommandExtras, ConversionStatus,
+    DcpConfig, DcpContentKind, DcpItemMetadata, DownloadSection, EncodeHistoryEntry,
+    EncodeHistoryStore, EncodeOutcome, EncodeSourceFacts, EncodingGroup, EncodingGroupId,
+    ExportPreset, FfmpegCommandBuilder, FollowUpStatus, GroupSortMode, HdrTonemapAlgorithm,
+    ImfConfig, ImfContentKind, ImfItemMetadata, LastSessionSnapshot, LoudnessConfig,
+    LoudnessTarget, MatroskaMetadata, MediaAdjustments, MergeClip, MergeCompatibility,
+    MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, QueueDownloadState, QueueItem,
+    QueueItemId, QueueState, ReplacementAudioMode, Rgb, SUBTITLE_LANGUAGES, SavedQueueItem,
+    ShortcutCommand, ShortcutScope, SubtitleAttachment, SubtitleBurnPosition,
+    SubtitleConversionMethod, SubtitleMode, SubtitleOcrConfig, SubtitleRoutingConfig,
+    SubtitleTrackRoute, SubtitleTrackSource, TargetFrameRate, TimecodeMode, TrimPlan, UiKey,
+    VideoRotation, WhisperConfig, detect_image_sequence, format_bytes, format_duration,
+    is_bitmap_subtitle_codec, is_camera_card_directory, language_display_name,
+    local_history_device_identity, now_utc_secs, render_metadata_sidecar, sidecar_path_for,
+    step_timecode, tr, validate_timecode, validate_timecode_with_fps,
 };
 use amc_media::{
     CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions,
@@ -994,6 +985,31 @@ impl ConverterAppView {
         }
     }
 
+    /// Applies CLI launch options forwarded from a second invocation via single-instance IPC.
+    pub fn apply_forwarded_cli_options(
+        &mut self,
+        opts: crate::CliLaunchOptions,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(preset) = opts.preset_override {
+            self.select_preset(preset, cx);
+        }
+        if let Some(out_dir) = opts.output_dir_override {
+            self.settings.output_dir = out_dir;
+            let _ = self.settings.save();
+        }
+        if opts.quit_on_complete {
+            self.quit_on_complete = true;
+        }
+        if !opts.initial_files.is_empty() {
+            self.enqueue_paths(opts.initial_files, cx);
+        }
+        if opts.auto_start && !self.is_converting {
+            self.start_conversion(cx);
+        }
+        cx.notify();
+    }
+
     fn push_queue_undo_snapshot(&mut self) {
         self.queue_undo_stack.push(self.items.clone());
         if self.queue_undo_stack.len() > 20 {
@@ -1857,6 +1873,7 @@ impl ConverterAppView {
                     master_name,
                     preset,
                     preferred_mode,
+                    conformance_ref_idx,
                 } => {
                     let bins = this.binaries.clone();
                     let out_dir = this.settings.output_dir.clone();
@@ -1865,6 +1882,7 @@ impl ConverterAppView {
                     let master_name = master_name.clone();
                     let preset = *preset;
                     let preferred_mode = *preferred_mode;
+                    let conf_ref = *conformance_ref_idx;
                     this.merge_view.update(cx, |mv, cx| {
                         mv.sync_config(bins, out_dir, opts, cx);
                         mv.load_from_camera_card(
@@ -1875,6 +1893,9 @@ impl ConverterAppView {
                             window,
                             cx,
                         );
+                        if let Some(ref_idx) = conf_ref {
+                            mv.open_conformance_merge_dialog(ref_idx, cx);
+                        }
                     });
                     this.active_page = ActivePage::Merge;
                     cx.notify();
@@ -7646,1491 +7667,6 @@ impl ConverterAppView {
         cx.notify();
     }
 
-    #[allow(dead_code)]
-    fn option_group(&self, label: &'static str, buttons: Vec<AnyElement>, cx: &App) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(div().text_xs().text_color(muted).mr_1().child(label))
-            .children(buttons)
-            .into_any_element()
-    }
-
-    #[allow(dead_code)]
-    fn render_preset_options_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let opts = &self.settings.preset_options;
-        let mut groups: Vec<AnyElement> = Vec::new();
-
-        match self.selected_preset {
-            ExportPreset::H264 | ExportPreset::H265 => {
-                groups.push(self.option_group(
-                    "Encoder:",
-                    HardwareAccel::all()
-                        .iter()
-                        .copied()
-                        .map(|hw| {
-                            let active = opts.hardware_accel == hw;
-                            let btn = Button::new(SharedString::from(format!("hw-{hw:?}")))
-                                .xsmall()
-                                .label(hw.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.hardware_accel = hw, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Container:",
-                    CodecContainer::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.container == c;
-                            let btn = Button::new(SharedString::from(format!("cont-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.container = c, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Quality:",
-                    CodecQualityLevel::ALL
-                        .iter()
-                        .copied()
-                        .map(|q| {
-                            let active = opts.quality == q;
-                            let btn = Button::new(SharedString::from(format!("qual-{q:?}")))
-                                .xsmall()
-                                .label(q.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.quality = q, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Speed:",
-                    EncodingSpeed::ALL
-                        .iter()
-                        .copied()
-                        .map(|sp| {
-                            let active = opts.speed == sp;
-                            let btn = Button::new(SharedString::from(format!("spd-{sp:?}")))
-                                .xsmall()
-                                .label(sp.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.speed = sp, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Max Res:",
-                    CodecResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let active = opts.resolution_limit == r;
-                            let btn = Button::new(SharedString::from(format!("res-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.resolution_limit = r,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Audio:",
-                    CodecAudioFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|af| {
-                            let active = opts.audio_format == af;
-                            let btn = Button::new(SharedString::from(format!("aud-{af:?}")))
-                                .xsmall()
-                                .label(af.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.audio_format = af, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                if matches!(
-                    opts.audio_format,
-                    CodecAudioFormat::Aac | CodecAudioFormat::Opus
-                ) {
-                    groups.push(self.option_group(
-                        "Audio Bitrate:",
-                        AudioBitrate::ALL
-                            .iter()
-                            .copied()
-                            .map(|br| {
-                                let active = opts.audio_bitrate == br;
-                                let btn = Button::new(SharedString::from(format!("habr-{br:?}")))
-                                    .xsmall()
-                                    .label(br.label());
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(
-                                        |s| s.preset_options.audio_bitrate = br,
-                                        cx,
-                                    );
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                }
-            }
-            ExportPreset::Av2 => {
-                groups.push(self.option_group(
-                    "Container:",
-                    Av2Container::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.av2.container == c;
-                            let btn = Button::new(SharedString::from(format!("av2c-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.av2.container = c, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Rate Control:",
-                    Av2RateControl::ALL
-                        .iter()
-                        .copied()
-                        .map(|rc| {
-                            let active = opts.av2.rate_control == rc;
-                            let btn = Button::new(SharedString::from(format!("av2rc-{rc:?}")))
-                                .xsmall()
-                                .label(rc.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.av2.rate_control = rc, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                if opts.av2.rate_control == Av2RateControl::ConstantQuality {
-                    groups.push(self.option_group(
-                        "Quality (QP):",
-                        [95u32, 115, 135, 155, 175]
-                            .into_iter()
-                            .map(|qp| {
-                                let active = opts.av2.quality_qp == qp;
-                                let btn = Button::new(SharedString::from(format!("av2qp-{qp}")))
-                                    .xsmall()
-                                    .label(format!("QP {qp}"));
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(
-                                        |s| s.preset_options.av2.quality_qp = qp,
-                                        cx,
-                                    );
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                } else {
-                    groups.push(self.option_group(
-                        "Bitrate:",
-                        [1500u32, 3000, 6000, 12000, 20000]
-                            .into_iter()
-                            .map(|kbps| {
-                                let active = opts.av2.target_bitrate_kbps == kbps;
-                                let lbl = if kbps >= 1000 && kbps % 1000 == 0 {
-                                    format!("{} Mbps", kbps / 1000)
-                                } else {
-                                    format!("{:.1} Mbps", kbps as f32 / 1000.0)
-                                };
-                                let btn = Button::new(SharedString::from(format!("av2br-{kbps}")))
-                                    .xsmall()
-                                    .label(lbl);
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(
-                                        |s| s.preset_options.av2.target_bitrate_kbps = kbps,
-                                        cx,
-                                    );
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                }
-                groups.push(self.option_group(
-                    "Audio:",
-                    Av2AudioCodec::ALL
-                        .iter()
-                        .copied()
-                        .map(|ac| {
-                            let active = opts.av2.audio_codec == ac;
-                            let btn = Button::new(SharedString::from(format!("av2ac-{ac:?}")))
-                                .xsmall()
-                                .label(ac.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.av2.audio_codec = ac,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                if opts.av2.audio_codec != Av2AudioCodec::None {
-                    groups.push(self.option_group(
-                        "Audio Bitrate:",
-                        AudioBitrate::ALL
-                            .iter()
-                            .copied()
-                            .map(|ab| {
-                                let active = opts.av2.audio_bitrate == ab;
-                                let btn = Button::new(SharedString::from(format!("av2ab-{ab:?}")))
-                                    .xsmall()
-                                    .label(ab.label());
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(
-                                        |s| s.preset_options.av2.audio_bitrate = ab,
-                                        cx,
-                                    );
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                }
-                groups.push(self.option_group(
-                    "Max Res:",
-                    CodecResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|rl| {
-                            let active = opts.av2.resolution_limit == rl;
-                            let btn = Button::new(SharedString::from(format!("av2rl-{rl:?}")))
-                                .xsmall()
-                                .label(rl.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.av2.resolution_limit = rl,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Bit Depth:",
-                    Av2BitDepth::ALL
-                        .iter()
-                        .copied()
-                        .map(|bd| {
-                            let active = opts.av2.bit_depth == bd;
-                            let btn = Button::new(SharedString::from(format!("av2bd-{bd:?}")))
-                                .xsmall()
-                                .label(bd.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.av2.bit_depth = bd, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Speed:",
-                    [4u32, 6, 8, 9]
-                        .into_iter()
-                        .map(|sp| {
-                            let active = opts.av2.speed == sp;
-                            let btn = Button::new(SharedString::from(format!("av2sp-{sp}")))
-                                .xsmall()
-                                .label(format!("cpu-{sp}"));
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.av2.speed = sp, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Chunks:",
-                    [(0u32, "Auto"), (1, "Single"), (2, "2x"), (4, "4x")]
-                        .into_iter()
-                        .map(|(ch, lbl)| {
-                            let active = opts.av2.parallel_chunks == ch;
-                            let btn = Button::new(SharedString::from(format!("av2ch-{ch}")))
-                                .xsmall()
-                                .label(lbl);
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.av2.parallel_chunks = ch,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Tiles / Threads:",
-                    [
-                        (0u32, 0u32, "Tiles:Auto"),
-                        (1, 0, "2×1"),
-                        (1, 1, "2×2"),
-                        (2, 1, "4×2"),
-                    ]
-                    .into_iter()
-                    .map(|(tc, tr, lbl)| {
-                        let active = opts.av2.tile_columns == tc && opts.av2.tile_rows == tr;
-                        let btn = Button::new(SharedString::from(format!("av2t-{tc}-{tr}")))
-                            .xsmall()
-                            .label(lbl);
-                        let btn = if active { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_options(
-                                |s| {
-                                    s.preset_options.av2.tile_columns = tc;
-                                    s.preset_options.av2.tile_rows = tr;
-                                },
-                                cx,
-                            );
-                        }))
-                        .into_any_element()
-                    })
-                    .chain([0u32, 4, 8].into_iter().map(|th| {
-                        let active = opts.av2.threads == th;
-                        let lbl = if th == 0 {
-                            "Thr:Auto".to_string()
-                        } else {
-                            format!("{th}T")
-                        };
-                        let btn = Button::new(SharedString::from(format!("av2th-{th}")))
-                            .xsmall()
-                            .label(lbl);
-                        let btn = if active { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_options(|s| s.preset_options.av2.threads = th, cx);
-                        }))
-                        .into_any_element()
-                    }))
-                    .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::Av1 => {
-                groups.push(self.option_group(
-                    "Container:",
-                    CodecContainer::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.container == c;
-                            let btn = Button::new(SharedString::from(format!("avc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.container = c, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Quality:",
-                    CodecQualityLevel::ALL
-                        .iter()
-                        .copied()
-                        .map(|q| {
-                            let active = opts.quality == q;
-                            let btn = Button::new(SharedString::from(format!("avq-{q:?}")))
-                                .xsmall()
-                                .label(q.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.quality = q, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Speed:",
-                    EncodingSpeed::ALL
-                        .iter()
-                        .copied()
-                        .map(|sp| {
-                            let active = opts.speed == sp;
-                            let btn = Button::new(SharedString::from(format!("avsp-{sp:?}")))
-                                .xsmall()
-                                .label(sp.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.speed = sp, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Max Res:",
-                    CodecResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let active = opts.resolution_limit == r;
-                            let btn = Button::new(SharedString::from(format!("avr-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.resolution_limit = r,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Audio:",
-                    CodecAudioFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|af| {
-                            let active = opts.audio_format == af;
-                            let btn = Button::new(SharedString::from(format!("avau-{af:?}")))
-                                .xsmall()
-                                .label(af.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.audio_format = af,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Audio Bitrate:",
-                    AudioBitrate::ALL
-                        .iter()
-                        .copied()
-                        .map(|br| {
-                            let active = opts.audio_bitrate == br;
-                            let btn = Button::new(SharedString::from(format!("avbr-{br:?}")))
-                                .xsmall()
-                                .label(br.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.audio_bitrate = br, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::Vp9 => {
-                groups.push(self.option_group(
-                    "Container:",
-                    Vp9Container::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.vp9_container == c;
-                            let btn = Button::new(SharedString::from(format!("vp9c-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.vp9_container = c, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Depth:",
-                    Vp9BitDepth::ALL
-                        .iter()
-                        .copied()
-                        .map(|d| {
-                            let active = opts.vp9_bit_depth == d;
-                            let btn = Button::new(SharedString::from(format!("vp9d-{d:?}")))
-                                .xsmall()
-                                .label(d.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.vp9_bit_depth = d, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Speed:",
-                    Vp9Speed::ALL
-                        .iter()
-                        .copied()
-                        .map(|sp| {
-                            let active = opts.vp9_speed == sp;
-                            let btn = Button::new(SharedString::from(format!("vp9s-{sp:?}")))
-                                .xsmall()
-                                .label(sp.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.vp9_speed = sp, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Quality:",
-                    CodecQualityLevel::ALL
-                        .iter()
-                        .copied()
-                        .map(|q| {
-                            let active = opts.quality == q;
-                            let btn = Button::new(SharedString::from(format!("vp9q-{q:?}")))
-                                .xsmall()
-                                .label(q.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.quality = q, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Max Res:",
-                    CodecResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let active = opts.resolution_limit == r;
-                            let btn = Button::new(SharedString::from(format!("vp9r-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.resolution_limit = r,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Audio Bitrate:",
-                    AudioBitrate::ALL
-                        .iter()
-                        .copied()
-                        .map(|br| {
-                            let active = opts.audio_bitrate == br;
-                            let btn = Button::new(SharedString::from(format!("vp9br-{br:?}")))
-                                .xsmall()
-                                .label(br.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.audio_bitrate = br, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::CineForm => {
-                groups.push(self.option_group(
-                    "CineForm Profile:",
-                    CineFormProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|p| {
-                            let active = opts.cineform_profile == p;
-                            let btn = Button::new(SharedString::from(format!("cfp-{p:?}")))
-                                .xsmall()
-                                .label(p.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.cineform_profile = p, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Quality:",
-                    CineFormQuality::ALL
-                        .iter()
-                        .copied()
-                        .map(|q| {
-                            let active = opts.cineform_quality == q;
-                            let btn = Button::new(SharedString::from(format!("cfq-{q:?}")))
-                                .xsmall()
-                                .label(q.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.cineform_quality = q, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::ProRes => {
-                groups.push(self.option_group(
-                    "ProRes Profile:",
-                    ProResProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|p| {
-                            let active = opts.prores_profile == p;
-                            let btn = Button::new(SharedString::from(format!("pr-{p:?}")))
-                                .xsmall()
-                                .label(p.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.prores_profile = p, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::DnxHr => {
-                groups.push(self.option_group(
-                    "DNxHR Profile:",
-                    DnxHrProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|p| {
-                            let active = opts.dnxhr_profile == p;
-                            let btn = Button::new(SharedString::from(format!("dnx-{p:?}")))
-                                .xsmall()
-                                .label(p.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.dnxhr_profile = p, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Container:",
-                    DnxHrContainer::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.dnxhr_container == c;
-                            let btn = Button::new(SharedString::from(format!("dnxc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.dnxhr_container = c, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                if opts.dnxhr_container == DnxHrContainer::Mxf {
-                    groups.push(self.option_group(
-                        "MXF Wrapper:",
-                        MxfWrapperMode::ALL
-                            .iter()
-                            .copied()
-                            .map(|w| {
-                                let active = opts.mxf_wrapper == w;
-                                let btn = Button::new(SharedString::from(format!("dmxf-{w:?}")))
-                                    .xsmall()
-                                    .label(w.label());
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(|s| s.preset_options.mxf_wrapper = w, cx);
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                }
-            }
-            ExportPreset::TvHevc | ExportPreset::TvAvcIntra => {
-                groups.push(self.option_group(
-                    "TV Res:",
-                    TvResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let active = opts.tv_resolution == r;
-                            let btn = Button::new(SharedString::from(format!("tvr-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.tv_resolution = r, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Frame Rate:",
-                    TvFramerateMode::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let active = opts.tv_framerate == f;
-                            let btn = Button::new(SharedString::from(format!("tvf-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.tv_framerate = f, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                if self.selected_preset == ExportPreset::TvAvcIntra {
-                    groups.push(self.option_group(
-                        "MXF Wrapper:",
-                        MxfWrapperMode::ALL
-                            .iter()
-                            .copied()
-                            .map(|w| {
-                                let active = opts.mxf_wrapper == w;
-                                let btn = Button::new(SharedString::from(format!("tmxf-{w:?}")))
-                                    .xsmall()
-                                    .label(w.label());
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(|s| s.preset_options.mxf_wrapper = w, cx);
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                }
-            }
-            ExportPreset::XdcamHd422 => {
-                groups.push(self.option_group(
-                    "Format:",
-                    XdcamFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let active = opts.xdcam_format == f;
-                            let btn = Button::new(SharedString::from(format!("xdf-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.xdcam_format = f, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Audio Tracks:",
-                    XdcamAudioChannels::ALL
-                        .iter()
-                        .copied()
-                        .map(|ch| {
-                            let active = opts.xdcam_audio_channels == ch;
-                            let btn = Button::new(SharedString::from(format!("xda-{ch:?}")))
-                                .xsmall()
-                                .label(ch.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.xdcam_audio_channels = ch,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "MXF Wrapper (bmxtools):",
-                    MxfWrapperMode::ALL
-                        .iter()
-                        .copied()
-                        .map(|w| {
-                            let active = opts.mxf_wrapper == w;
-                            let btn = Button::new(SharedString::from(format!("xmxf-{w:?}")))
-                                .xsmall()
-                                .label(w.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.mxf_wrapper = w, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::Proxy => {
-                groups.push(self.option_group(
-                    "Proxy Codec:",
-                    ProxyCodec::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.proxy_codec == c;
-                            let btn = Button::new(SharedString::from(format!("pxc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.proxy_codec = c, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Proxy Res:",
-                    ProxyResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let active = opts.proxy_resolution == r;
-                            let btn = Button::new(SharedString::from(format!("pxr-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.proxy_resolution = r, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::StreamCopy => {
-                groups.push(self.option_group(
-                    "Container:",
-                    StreamCopyContainer::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.stream_copy_container == c;
-                            let btn = Button::new(SharedString::from(format!("scc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.stream_copy_container = c,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::AudioOnly => {
-                groups.push(self.option_group(
-                    "Format:",
-                    AudioOnlyFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let active = opts.audio_only_format == f;
-                            let btn = Button::new(SharedString::from(format!("aof-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.audio_only_format = f, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Bitrate:",
-                    AudioBitrate::ALL
-                        .iter()
-                        .copied()
-                        .map(|b| {
-                            let active = opts.audio_bitrate == b;
-                            let btn = Button::new(SharedString::from(format!("abr-{b:?}")))
-                                .xsmall()
-                                .label(b.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.audio_bitrate = b, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::AnimatedStill => {
-                groups.push(self.option_group(
-                    "Format:",
-                    AnimatedStillFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let active = opts.animated_still_format == f;
-                            let btn = Button::new(SharedString::from(format!("asf-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.animated_still_format = f,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                let cur_fps = opts.animated_still.fps;
-                groups.push(self.option_group(
-                    "FPS:",
-                    [8u32, 12, 15, 24, 30]
-                        .into_iter()
-                        .map(|fps| {
-                            let active = cur_fps == fps;
-                            let btn = Button::new(SharedString::from(format!("asfps-{fps}")))
-                                .xsmall()
-                                .label(format!("{fps} fps"));
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.animated_still.fps = fps,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                let cur_dim = opts.animated_still.max_dimension;
-                groups.push(self.option_group(
-                    "Max Width:",
-                    [(0u32, "Source"), (480, "480px"), (720, "720px"), (1080, "1080px")]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (dim, lbl))| {
-                            let active = cur_dim == dim;
-                            let btn = Button::new(("asdim", i)).xsmall().label(lbl);
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.animated_still.max_dimension = dim,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                let cur_q = opts.animated_still.quality;
-                let lossless = opts.animated_still.lossless;
-                let loop_forever = opts.animated_still.loop_count == 0;
-                groups.push(self.option_group(
-                    "Quality / Loop:",
-                    vec![
-                        {
-                            let btn = Button::new("as-lossless").xsmall().label(if lossless {
-                                "Lossless: On"
-                            } else {
-                                "Lossless: Off"
-                            });
-                            let btn = if lossless { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.update_options(
-                                    |s| {
-                                        s.preset_options.animated_still.lossless =
-                                            !s.preset_options.animated_still.lossless
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        },
-                        Button::new("as-q-cycle")
-                            .ghost()
-                            .xsmall()
-                            .disabled(lossless)
-                            .label(format!("Quality: {cur_q}"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.update_options(
-                                    |s| {
-                                        s.preset_options.animated_still.quality =
-                                            match s.preset_options.animated_still.quality {
-                                                0..=59 => 60,
-                                                60..=74 => 75,
-                                                75..=89 => 90,
-                                                _ => 50,
-                                            };
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .into_any_element(),
-                        {
-                            let btn = Button::new("as-loop").xsmall().label(if loop_forever {
-                                "Loop: Forever"
-                            } else {
-                                "Loop: Once"
-                            });
-                            let btn = if loop_forever { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.update_options(
-                                    |s| {
-                                        s.preset_options.animated_still.loop_count =
-                                            if s.preset_options.animated_still.loop_count == 0 {
-                                                1
-                                            } else {
-                                                0
-                                            };
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        },
-                    ],
-                    cx,
-                ));
-            }
-            ExportPreset::WaveformVideo => {
-                groups.push(self.option_group(
-                    "Style:",
-                    WaveformStyle::ALL
-                        .iter()
-                        .copied()
-                        .map(|st| {
-                            let active = opts.waveform_style == st;
-                            let btn = Button::new(SharedString::from(format!("wfst-{st:?}")))
-                                .xsmall()
-                                .label(st.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.waveform_style = st,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Color:",
-                    WaveformColor::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let active = opts.waveform_color == c;
-                            let btn = Button::new(SharedString::from(format!("wfc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.waveform_color = c,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                if opts.waveform_style.is_native() {
-                    groups.push(self.option_group(
-                        "Gradient:",
-                        std::iter::once((None, "Solid"))
-                            .chain(WaveformColor::ALL.iter().copied().map(|c| (Some(c), c.label())))
-                            .map(|(opt_c, lbl)| {
-                                let active = opts.waveform_gradient_color == opt_c;
-                                let btn = Button::new(SharedString::from(format!("wfg-{lbl}")))
-                                    .xsmall()
-                                    .label(lbl);
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(
-                                        |s| s.preset_options.waveform_gradient_color = opt_c,
-                                        cx,
-                                    );
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                    groups.push(self.option_group(
-                        "Background:",
-                        [(false, "Dark MP4"), (true, "Transparent ProRes 4444")]
-                            .into_iter()
-                            .map(|(tr, lbl)| {
-                                let active = opts.waveform_transparent == tr;
-                                let btn = Button::new(SharedString::from(format!("wftr-{tr}")))
-                                    .xsmall()
-                                    .label(lbl);
-                                let btn = if active { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_options(
-                                        |s| s.preset_options.waveform_transparent = tr,
-                                        cx,
-                                    );
-                                }))
-                                .into_any_element()
-                            })
-                            .collect(),
-                        cx,
-                    ));
-                }
-                groups.push(self.option_group(
-                    "Resolution:",
-                    WaveformResolution::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let active = opts.waveform_resolution == r;
-                            let btn = Button::new(SharedString::from(format!("wfr-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.waveform_resolution = r,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::ImageSequence => {
-                groups.push(self.option_group(
-                    "Frame Format:",
-                    ImageSequenceFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|fmt| {
-                            let active = opts.image_sequence_format == fmt;
-                            let btn = Button::new(SharedString::from(format!("imgseq-{fmt:?}")))
-                                .xsmall()
-                                .label(fmt.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.image_sequence_format = fmt,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::Dcp => {
-                groups.push(self.option_group(
-                    "DCP Container:",
-                    DcpResolution::ALL
-                        .iter()
-                        .copied()
-                        .map(|res| {
-                            let active = opts.dcp_resolution == res;
-                            let btn = Button::new(SharedString::from(format!("dcp-{res:?}")))
-                                .xsmall()
-                                .label(res.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.dcp_resolution = res, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "FPS:",
-                    [24u32, 25, 30, 48]
-                        .into_iter()
-                        .map(|fps| {
-                            let active = opts.dcp_fps == fps;
-                            let btn = Button::new(SharedString::from(format!("dcpfps-{fps}")))
-                                .xsmall()
-                                .label(format!("{fps}"));
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.dcp_fps = fps, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-                groups.push(self.option_group(
-                    "Max Bitrate:",
-                    [100u32, 150, 200, 250]
-                        .into_iter()
-                        .map(|mbps| {
-                            let active = opts.dcp_max_bitrate_mbps == mbps;
-                            let btn = Button::new(SharedString::from(format!("dcpbr-{mbps}")))
-                                .xsmall()
-                                .label(format!("{mbps}M"));
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(
-                                    |s| s.preset_options.dcp_max_bitrate_mbps = mbps,
-                                    cx,
-                                );
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            ExportPreset::Imf => {
-                groups.push(self.option_group(
-                    "IMF Profile:",
-                    ImfProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|prof| {
-                            let active = opts.imf_profile == prof;
-                            let btn = Button::new(SharedString::from(format!("imf-{prof:?}")))
-                                .xsmall()
-                                .label(prof.label());
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_options(|s| s.preset_options.imf_profile = prof, cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ));
-            }
-            _ => {}
-        }
-
-        // Universal options: Loudness Normalization, Metadata & Overwrite
-        let loud_target = opts.loudness.target;
-        let loud_two_pass = opts.loudness.two_pass;
-        let mut loud_buttons: Vec<AnyElement> = LoudnessTarget::ALL
-            .iter()
-            .copied()
-            .map(|t| {
-                let active = loud_target == t;
-                let btn = Button::new(SharedString::from(format!("loud-{t:?}")))
-                    .xsmall()
-                    .label(t.short_label());
-                let btn = if active { btn.primary() } else { btn.ghost() };
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.update_options(
-                        |s| {
-                            let two_pass = s.preset_options.loudness.two_pass;
-                            let mut cfg = if t == LoudnessTarget::Custom {
-                                let mut c = s.preset_options.loudness.clone();
-                                c.target = LoudnessTarget::Custom;
-                                c
-                            } else {
-                                LoudnessConfig::for_target(t)
-                            };
-                            cfg.two_pass = two_pass;
-                            s.preset_options.loudness = cfg;
-                        },
-                        cx,
-                    );
-                }))
-                .into_any_element()
-            })
-            .collect();
-        if opts.loudness.is_enabled() {
-            let btn = Button::new("loud-2pass").xsmall().label("2-Pass");
-            let btn = if loud_two_pass {
-                btn.primary()
-            } else {
-                btn.ghost()
-            };
-            loud_buttons.push(
-                btn.on_click(cx.listener(|this, _, _, cx| {
-                    this.update_options(
-                        |s| {
-                            s.preset_options.loudness.two_pass =
-                                !s.preset_options.loudness.two_pass;
-                        },
-                        cx,
-                    );
-                }))
-                .into_any_element(),
-            );
-        }
-        groups.push(self.option_group("Loudness:", loud_buttons, cx));
-
-        let preserve = opts.preserve_metadata;
-        let overwrite = self.settings.overwrite_existing;
-        groups.push(self.option_group(
-            "Metadata:",
-            vec![
-                {
-                    let btn = Button::new("meta-keep").xsmall().label("Keep");
-                    let btn = if preserve { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.update_options(|s| s.preset_options.preserve_metadata = true, cx);
-                    }))
-                    .into_any_element()
-                },
-                {
-                    let btn = Button::new("meta-strip").xsmall().label("Strip");
-                    let btn = if !preserve { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.update_options(|s| s.preset_options.preserve_metadata = false, cx);
-                    }))
-                    .into_any_element()
-                },
-            ],
-            cx,
-        ));
-        groups.push(self.option_group(
-            "Collisions:",
-            vec![
-                {
-                    let btn = Button::new("ov-num").xsmall().label("Auto-Number");
-                    let btn = if !overwrite { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.update_options(|s| s.overwrite_existing = false, cx);
-                    }))
-                    .into_any_element()
-                },
-                {
-                    let btn = Button::new("ov-yes").xsmall().label("Overwrite");
-                    let btn = if overwrite { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.update_options(|s| s.overwrite_existing = true, cx);
-                    }))
-                    .into_any_element()
-                },
-            ],
-            cx,
-        ));
-
-        div()
-            .w_full()
-            .pt_2()
-            .border_t(design::HAIRLINE)
-            .border_color(design::ring::SUBTLE)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_4()
-            .children(groups)
-            .into_any_element()
-    }
-
     fn open_settings_tab(
         &mut self,
         tab: crate::settings_view::SettingsTab,
@@ -11897,6 +10433,21 @@ impl ConverterAppView {
         }
     }
 
+    /// Called from GPUI's `on_window_should_close` so clicking the red close button / `X`
+    /// honors `confirm_quit_while_encoding` identically to `Cmd/Ctrl+Q`.
+    pub fn should_block_window_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_converting && self.settings.confirm_quit_while_encoding {
+            self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
+            cx.notify();
+            true
+        } else {
+            if self.is_converting {
+                self.cancel_conversion(cx);
+            }
+            false
+        }
+    }
+
     fn handle_global_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -12196,7 +10747,17 @@ impl ConverterAppView {
 
         if self.show_url_overlay {
             let key = event.keystroke.key.as_str();
-            if !cmd_mod && !alt_mod && !shift_mod && (key == "up" || key == "down") {
+            let url_input_focused = self
+                .url_overlay_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if url_input_focused
+                && !cmd_mod
+                && !alt_mod
+                && !shift_mod
+                && (key == "up" || key == "down")
+            {
                 self.cycle_url_overlay_history(key == "up", window, cx);
                 cx.stop_propagation();
             }
@@ -12243,6 +10804,30 @@ impl ConverterAppView {
             }
             cx.stop_propagation();
             return;
+        }
+
+        if self.active_page == ActivePage::Queue
+            && self.active_sheet.is_none()
+            && cmd_mod
+            && !alt_mod
+            && !shift_mod
+        {
+            let key_norm = amc_core::normalize_key(event.keystroke.key.as_str());
+            if matches!(
+                key_norm.as_str(),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "0"
+            ) {
+                let digit_idx = match key_norm.as_str() {
+                    "0" => 9,
+                    d => d.parse::<usize>().unwrap_or(1).saturating_sub(1),
+                };
+                let visible = self.settings.visible_presets();
+                if let Some(&preset) = visible.get(digit_idx) {
+                    self.select_preset(preset, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
         }
 
         if self.active_page == ActivePage::Queue
@@ -12307,6 +10892,9 @@ impl ConverterAppView {
                     if self.active_sheet == Some(ActiveSheet::Inspector) {
                         self.active_sheet = None;
                     } else {
+                        if matches!(self.active_sheet, Some(ActiveSheet::Preview(_))) {
+                            self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                        }
                         self.active_sheet = Some(ActiveSheet::Inspector);
                     }
                     cx.notify();
@@ -12404,16 +10992,14 @@ impl ConverterAppView {
                     if self.active_page == ActivePage::Queue
                         && let Some(sel_id) = self.selected_item_id
                     {
-                        self.active_sheet = Some(ActiveSheet::Timecode(sel_id));
-                        cx.notify();
+                        self.open_timecode_sheet(sel_id, window, cx);
                     }
                 }
                 ShortcutCommand::OpenAudioRouting => {
                     if self.active_page == ActivePage::Queue
                         && let Some(sel_id) = self.selected_item_id
                     {
-                        self.active_sheet = Some(ActiveSheet::AudioRouting(sel_id));
-                        cx.notify();
+                        self.open_audio_routing_sheet(sel_id, window, cx);
                     }
                 }
                 ShortcutCommand::OpenMetadata => {
@@ -12676,6 +11262,8 @@ impl ConverterAppView {
     ) {
         self.select_item(id, window, cx);
         self.show_tools_menu = false;
+        self.audio_routing_selected_tracks.clear();
+        self.audio_routing_last_clicked_track = None;
         self.active_sheet = Some(ActiveSheet::AudioRouting(id));
         cx.notify();
     }
@@ -21998,7 +20586,10 @@ impl Render for ConverterAppView {
             || self.context_menu.is_some()
             || self.show_url_overlay
             || self.show_preset_quick_select
-            || self.show_watch_pending_popover;
+            || self.show_watch_pending_popover
+            || self.show_preset_drawer
+            || self.show_tools_menu
+            || self.show_watch_drawer;
         self.mpv_preview.update(cx, |pv, _| {
             pv.set_native_layer_suppressed(suppress_preview_metal);
         });

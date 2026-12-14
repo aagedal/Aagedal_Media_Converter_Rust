@@ -83,13 +83,17 @@ const MERGE_PRESETS: &[ExportPreset] = &[
     ExportPreset::H264,
     ExportPreset::H265,
     ExportPreset::Av1,
+    ExportPreset::Av2,
     ExportPreset::Vp9,
     ExportPreset::ProRes,
     ExportPreset::DnxHr,
     ExportPreset::CineForm,
+    ExportPreset::LosslessFfv1,
     ExportPreset::Proxy,
     ExportPreset::TvHevc,
+    ExportPreset::TvAvcIntra,
     ExportPreset::XdcamHd422,
+    ExportPreset::AudioOnly,
 ];
 
 const MERGE_FPS_OPTIONS: &[u32] = &[24, 25, 30, 50, 60];
@@ -675,6 +679,15 @@ impl MergeView {
         self.set_clips(clips, cx);
         self.mode = preferred_mode;
         cx.notify();
+    }
+
+    /// Opens the Conformance ("Force") Merge dialog pre-targeted to `ref_idx` (e.g., from Camera Card Import).
+    pub fn open_conformance_merge_dialog(&mut self, ref_idx: usize, cx: &mut Context<Self>) {
+        if self.clips.len() >= 2 {
+            self.conformance_dialog_ref_idx = ref_idx.min(self.clips.len() - 1);
+            self.conformance_dialog_step = Some(1);
+            cx.notify();
+        }
     }
 
     /// Opens an `EncodingGroup` from the queue inside the Timeline Editor so trims,
@@ -1331,20 +1344,35 @@ impl MergeView {
             fmt,
         );
         let ext = fmt.extension();
-        let out = self.output_dir.join(format!("{stem}_markers.{ext}"));
-        match std::fs::write(&out, content) {
-            Ok(()) => {
-                self.notice = Some(format!(
-                    "Exported {} → {}",
-                    fmt.label(),
-                    out.display()
-                ));
+        let default_name = format!("{stem}_markers.{ext}");
+        let default_dir = self.output_dir.clone();
+        let label = fmt.label();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_directory(&default_dir)
+                        .set_file_name(&default_name)
+                        .save_file()
+                })
+                .await;
+            if let Some(out) = picked {
+                let out_bg = out.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&out_bg, content) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(match res {
+                        Ok(()) => format!("Exported {label} → {}", out.display()),
+                        Err(e) => format!("Failed to write markers: {e}"),
+                    });
+                    cx.notify();
+                });
             }
-            Err(e) => {
-                self.notice = Some(format!("Failed to write markers: {e}"));
-            }
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn add_clips_from_disk(&mut self, cx: &mut Context<Self>) {

@@ -138,22 +138,44 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
             design::apply_quiet_theme(cx);
             let view = cx.new(|cx| ConverterAppView::new_with_options(cli_opts, window, cx));
             *app_entity_win.borrow_mut() = Some(view.clone());
-            // Poll for macOS Finder "Open With" / Dock drops arriving while the window is open.
+            // Honor `confirm_quit_while_encoding` when closing the window via the titlebar X / red button.
+            let weak_close = view.downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                if let Some(v) = weak_close.upgrade() {
+                    let should_block = v.update(cx, |app, cx| app.should_block_window_close(cx));
+                    !should_block
+                } else {
+                    true
+                }
+            });
+            // Poll for macOS Finder "Open With" / Dock drops and single-instance CLI forwards.
             let weak_view = view.downgrade();
             cx.spawn(async move |cx| loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(350))
                     .await;
-                let incoming: Vec<PathBuf> = PENDING_OPEN_URLS
+                let incoming_paths: Vec<PathBuf> = PENDING_OPEN_URLS
                     .lock()
                     .map(|mut g| g.drain(..).collect())
                     .unwrap_or_default();
-                if !incoming.is_empty()
+                let incoming_ipc: Vec<CliLaunchOptions> = PENDING_IPC_LAUNCHES
+                    .lock()
+                    .map(|mut g| g.drain(..).collect())
+                    .unwrap_or_default();
+                if !incoming_paths.is_empty()
                     && weak_view
-                        .update(cx, |v, cx| v.enqueue_external_paths(incoming, cx))
+                        .update(cx, |v, cx| v.enqueue_external_paths(incoming_paths, cx))
                         .is_err()
                 {
                     break;
+                }
+                for ipc_opts in incoming_ipc {
+                    if weak_view
+                        .update(cx, |v, cx| v.apply_forwarded_cli_options(ipc_opts, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             })
             .detach();
@@ -166,6 +188,66 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
 }
 
 static PENDING_OPEN_URLS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static PENDING_IPC_LAUNCHES: std::sync::Mutex<Vec<CliLaunchOptions>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[derive(Clone, Copy)]
+struct CachedStat {
+    checked_at: std::time::Instant,
+    exists: bool,
+    is_file: bool,
+    size_bytes: u64,
+}
+
+fn stat_cached(path: &Path) -> CachedStat {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    const TTL: std::time::Duration = std::time::Duration::from_secs(3);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStat>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = std::time::Instant::now();
+    if let Ok(map) = cache.lock()
+        && let Some(&entry) = map.get(path)
+        && now.saturating_duration_since(entry.checked_at) < TTL
+    {
+        return entry;
+    }
+    let entry = match std::fs::metadata(path) {
+        Ok(m) => CachedStat {
+            checked_at: now,
+            exists: true,
+            is_file: m.is_file(),
+            size_bytes: m.len(),
+        },
+        Err(_) => CachedStat {
+            checked_at: now,
+            exists: false,
+            is_file: false,
+            size_bytes: 0,
+        },
+    };
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 512 {
+            map.retain(|_, v| now.saturating_duration_since(v.checked_at) < TTL);
+            if map.len() > 512 {
+                map.clear();
+            }
+        }
+        map.insert(path.to_path_buf(), entry);
+    }
+    entry
+}
+
+/// TTL-cached `path.exists()` for GPUI `render()` hot paths (avoids 60 FPS `stat()` syscalls on SMB/NAS mounts).
+pub(crate) fn cached_path_exists(path: &Path) -> bool {
+    stat_cached(path).exists
+}
+
+/// TTL-cached file size in bytes (only for regular files) for GPUI `render()` hot paths.
+pub(crate) fn cached_file_size(path: &Path) -> Option<u64> {
+    let st = stat_cached(path);
+    (st.exists && st.is_file).then_some(st.size_bytes)
+}
 
 /// Returns the path to the local Unix domain socket used for single-instance CLI forwarding.
 pub fn single_instance_socket_path() -> PathBuf {
@@ -174,8 +256,8 @@ pub fn single_instance_socket_path() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("amc-single-instance.sock"))
 }
 
-/// Attempts to forward CLI-opened file paths to an already running GUI instance over Unix IPC.
-/// Returns `true` if the running instance accepted the paths.
+/// Attempts to forward CLI launch options (files + preset/output/auto-start/quit flags) to an
+/// already running GUI instance over Unix IPC. Returns `true` if accepted.
 pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
     #[cfg(unix)]
     {
@@ -193,7 +275,20 @@ pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
                         .into_owned()
                 })
                 .collect();
-            let payload = serde_json::json!({ "files": paths });
+            let preset_json = opts
+                .preset_override
+                .and_then(|p| serde_json::to_value(p).ok());
+            let out_dir_str = opts
+                .output_dir_override
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let payload = serde_json::json!({
+                "files": paths,
+                "preset_override": preset_json,
+                "output_dir_override": out_dir_str,
+                "auto_start": opts.auto_start,
+                "quit_on_complete": opts.quit_on_complete,
+            });
             if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
                 return true;
             }
@@ -222,19 +317,48 @@ fn start_single_instance_listener() {
                 for stream in listener.incoming().flatten() {
                     let reader = std::io::BufReader::new(stream);
                     for line in reader.lines().map_while(Result::ok) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
-                            && let Some(arr) = val.get("files").and_then(|v| v.as_array())
-                        {
-                            let paths: Vec<PathBuf> = arr
-                                .iter()
-                                .filter_map(|v| v.as_str())
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                            let initial_files: Vec<PathBuf> = val
+                                .get("files")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(PathBuf::from)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let preset_override: Option<ExportPreset> = val
+                                .get("preset_override")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                            let output_dir_override: Option<PathBuf> = val
+                                .get("output_dir_override")
+                                .and_then(|v| v.as_str())
                                 .filter(|s| !s.trim().is_empty())
-                                .map(PathBuf::from)
-                                .collect();
-                            if !paths.is_empty()
-                                && let Ok(mut pending) = PENDING_OPEN_URLS.lock()
+                                .map(PathBuf::from);
+                            let auto_start = val
+                                .get("auto_start")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let quit_on_complete = val
+                                .get("quit_on_complete")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let opts = CliLaunchOptions {
+                                initial_files,
+                                preset_override,
+                                output_dir_override,
+                                auto_start,
+                                quit_on_complete,
+                            };
+                            if (!opts.initial_files.is_empty()
+                                || opts.preset_override.is_some()
+                                || opts.output_dir_override.is_some()
+                                || opts.auto_start)
+                                && let Ok(mut pending) = PENDING_IPC_LAUNCHES.lock()
                             {
-                                pending.extend(paths);
+                                pending.push(opts);
                             }
                         }
                     }

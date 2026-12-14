@@ -210,8 +210,9 @@ pub fn render_group_card(
         design::shadow::card()
     };
 
-    let will_overwrite_concat =
-        group.concat_enabled && status == ConversionStatus::Waiting && expected_out.exists();
+    let will_overwrite_concat = group.concat_enabled
+        && status == ConversionStatus::Waiting
+        && crate::cached_path_exists(&expected_out);
     let eff_group_preset = group.effective_preset(global_preset);
     let group_preset_label = eff_group_preset.resolved_display_name(options);
     let has_group_preset_override = group.preset.is_some();
@@ -220,12 +221,8 @@ pub fn render_group_card(
         .iter()
         .map(|i| i.trimmed_duration())
         .sum();
-    let group_videoloop_long = group.concat_enabled
-        && matches!(
-            eff_group_preset,
-            ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
-        )
-        && group_total_dur > 15.0;
+    let group_videoloop_long =
+        group.concat_enabled && eff_group_preset.exceeds_video_loop_warning(group_total_dur);
     let drag_group_label = group.name.clone();
 
     let on_select = callbacks.on_select;

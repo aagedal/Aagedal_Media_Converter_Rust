@@ -982,7 +982,11 @@ impl AnalyticsView {
                 })
                 .await;
             if let Some(path) = picked {
-                let res = std::fs::write(&path, contents);
+                let path_bg = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&path_bg, contents) })
+                    .await;
                 let _ = this.update(cx, |view, cx| {
                     view.notice = Some(match res {
                         Ok(()) => format!("Exported analytics to {}", path.display()),
@@ -3203,7 +3207,26 @@ impl Render for AnalyticsView {
                                                         rgb(0x93c5fd)
                                                     }),
                                                     cx,
-                                                )),
+                                                ))
+                                                .when_some(p.channel_balance_db, |row, bal| {
+                                                    let sub = match (p.left_rms_dbfs, p.right_rms_dbfs) {
+                                                        (Some(l), Some(r)) => {
+                                                            format!("L {l:.1} / R {r:.1} dBFS")
+                                                        }
+                                                        _ => "Right − Left RMS".into(),
+                                                    };
+                                                    row.child(self.metric_tile(
+                                                        "L/R Balance",
+                                                        format!("{bal:+.2} dB"),
+                                                        sub,
+                                                        Some(if bal.abs() > 3.0 {
+                                                            rgb(0xfbbf24)
+                                                        } else {
+                                                            rgb(0x86efac)
+                                                        }),
+                                                        cx,
+                                                    ))
+                                                }),
                                         )
                                         .when(!peak_bars.is_empty(), |col| {
                                             col.child(
@@ -3291,15 +3314,18 @@ impl Render for AnalyticsView {
                                         let bad = ph.out_of_phase_percent > 1.0;
                                         let phase_bars = downsample_phase_bars_timed(&ph.samples, 64);
                                         let sel_for_phase = self.selected_item_id;
-                                        // Estimated mono fold-down attenuation from average correlation r: 10*log10((1+r)/2)
-                                        let mono_ratio = ((1.0 + ph.average_phase.clamp(-0.999, 1.0)) * 0.5).max(0.001);
-                                        let mono_delta_db = 10.0 * mono_ratio.log10();
-                                        let mono_label = if ph.average_phase >= 0.5 {
-                                            "Mono Safe"
-                                        } else if ph.average_phase >= 0.0 {
-                                            "Check Mono"
+                                        let mono_delta_db = ph.effective_mono_folddown_db();
+                                        let mono_kind = if ph.mono_folddown_measured {
+                                            "Measured"
                                         } else {
-                                            "Phase Risk"
+                                            "Estimated"
+                                        };
+                                        let mono_label = if ph.average_phase >= 0.5 {
+                                            format!("Mono Safe ({mono_kind})")
+                                        } else if ph.average_phase >= 0.0 {
+                                            format!("Check Mono ({mono_kind})")
+                                        } else {
+                                            format!("Phase Risk ({mono_kind})")
                                         };
                                         el.child(
                                             div()
@@ -4381,6 +4407,7 @@ mod tests {
                     rms_dbfs: -30.0,
                 },
             ],
+            ..Default::default()
         };
         let bars = downsample_audio_peak_bars(&report, 2);
         assert_eq!(bars.len(), 2);

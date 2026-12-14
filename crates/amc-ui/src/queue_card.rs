@@ -279,13 +279,17 @@ pub fn render_queue_card(
         .unwrap_or("output")
         .to_string();
     let will_overwrite_existing =
-        item.status == ConversionStatus::Waiting && expected_out.exists();
+        item.status == ConversionStatus::Waiting && crate::cached_path_exists(&expected_out);
     let exported_size_label = if item.status == ConversionStatus::Done {
-        item.output_path
+        item.output_metadata
             .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .filter(|m| m.is_file())
-            .map(|m| format!("Export: {}", format_bytes(m.len())))
+            .and_then(|m| m.size_bytes)
+            .or_else(|| {
+                item.output_path
+                    .as_deref()
+                    .and_then(crate::cached_file_size)
+            })
+            .map(|sz| format!("Export: {}", format_bytes(sz)))
     } else {
         None
     };
@@ -321,10 +325,7 @@ pub fn render_queue_card(
             | ExportPreset::XdcamHd422
     );
     let effective_dur_secs = item.trimmed_duration();
-    let videoloop_long_warning = matches!(
-        eff_preset,
-        ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
-    ) && effective_dur_secs > 15.0;
+    let videoloop_long_warning = eff_preset.exceeds_video_loop_warning(effective_dur_secs);
     let trimmed_dur_label = if item.trim.start.is_some()
         || item.trim.end.is_some()
         || item
@@ -363,10 +364,8 @@ pub fn render_queue_card(
         }
     } else if is_partial_download {
         info_parts.push("Partial file on disk".to_string());
-        if let Ok(md) = std::fs::metadata(&item.source_path)
-            && md.is_file()
-        {
-            info_parts.push(format_bytes(md.len()));
+        if let Some(sz) = crate::cached_file_size(&item.source_path) {
+            info_parts.push(format_bytes(sz));
         }
     } else if is_incomplete_download {
         info_parts.push(if item.status == ConversionStatus::Cancelled {

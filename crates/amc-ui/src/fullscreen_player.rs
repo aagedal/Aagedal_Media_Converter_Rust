@@ -1339,6 +1339,10 @@ impl FullscreenPlayerView {
         self.waveform = None;
         self.audio_meter = None;
         self.session_lufs = None;
+        self.markers.clear();
+        self.keyframes = KeyframeIndex::default();
+        self.peak_hold_l_db = METER_FLOOR_DB;
+        self.peak_hold_r_db = METER_FLOOR_DB;
         self.state.position = self.trim.start.unwrap_or(0.0);
         self.state.duration = entry
             .duration
