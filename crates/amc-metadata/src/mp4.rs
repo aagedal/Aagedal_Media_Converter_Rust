@@ -622,6 +622,24 @@ fn parse_trak(
             if let Some(stsd) = stsd_data {
                 parse_video_stsd(stsd, &mut vt);
             }
+            if matches!(vt.codec.as_str(), "ap4h" | "ap4x")
+                && vt.has_alpha.is_none()
+                && let Some(offset) = first_chunk_offset(stco_data, co64_data)
+                && offset.saturating_add(26) <= file_len
+            {
+                let mut frame_hdr = [0u8; 26];
+                if file.seek(SeekFrom::Start(offset)).is_ok()
+                    && file.read_exact(&mut frame_hdr).is_ok()
+                    && let Some(has_alpha) = detect_prores_frame_alpha(&frame_hdr)
+                {
+                    vt.has_alpha = Some(has_alpha);
+                    vt.pixel_format = Some(if has_alpha {
+                        "yuva444p12le".to_string()
+                    } else {
+                        "yuv444p12le".to_string()
+                    });
+                }
+            }
             if vt.width.is_none()
                 && let Some((w, h)) = tkhd_dims
             {
@@ -859,6 +877,29 @@ fn parse_video_stsd(stsd: &[u8], track: &mut NativeVideoTrack) {
     }
 }
 
+fn first_chunk_offset(stco: Option<&[u8]>, co64: Option<&[u8]>) -> Option<u64> {
+    stco.and_then(|d| {
+        if d.len() >= 12 {
+            let count = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+            (count >= 1).then(|| u32::from_be_bytes([d[8], d[9], d[10], d[11]]) as u64)
+        } else {
+            None
+        }
+    })
+    .or_else(|| {
+        co64.and_then(|d| {
+            if d.len() >= 16 {
+                let count = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+                (count >= 1).then(|| {
+                    u64::from_be_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]])
+                })
+            } else {
+                None
+            }
+        })
+    })
+}
+
 fn parse_tmcd_track(
     stsd: &[u8],
     stco: Option<&[u8]>,
@@ -888,27 +929,7 @@ fn parse_tmcd_track(
         return None;
     }
 
-    let sample_offset = stco
-        .and_then(|d| {
-            if d.len() >= 12 {
-                let count = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
-                (count >= 1).then(|| u32::from_be_bytes([d[8], d[9], d[10], d[11]]) as u64)
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            co64.and_then(|d| {
-                if d.len() >= 16 {
-                    let count = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
-                    (count >= 1).then(|| {
-                        u64::from_be_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]])
-                    })
-                } else {
-                    None
-                }
-            })
-        })?;
+    let sample_offset = first_chunk_offset(stco, co64)?;
 
     if sample_offset.saturating_add(4) > file_len {
         return None;

@@ -25,6 +25,7 @@ pub enum CameraCardEvent {
         master_name: String,
         preset: ExportPreset,
         preferred_mode: MergeMode,
+        conformance_ref_idx: Option<usize>,
     },
     ImportAsGroups {
         /// `(group_name, clip_paths, per_group_concat_enabled)`
@@ -293,6 +294,17 @@ impl CameraCardImportView {
         compat: MergeCompatibility,
         cx: &mut Context<Self>,
     ) {
+        self.open_clips_in_timeline_with_conformance(group_clips, group_name, compat, None, cx);
+    }
+
+    fn open_clips_in_timeline_with_conformance(
+        &mut self,
+        group_clips: Vec<CardClipEntry>,
+        group_name: String,
+        compat: MergeCompatibility,
+        conformance_ref_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         if group_clips.is_empty() || self.is_preparing_p2 {
             return;
         }
@@ -319,11 +331,20 @@ impl CameraCardImportView {
                 master_name: group_name,
                 preset: target_preset,
                 preferred_mode,
+                conformance_ref_idx,
             });
             return;
         }
 
-        self.prepare_and_dispatch(group_clips, true, group_name, target_preset, preferred_mode, cx);
+        self.prepare_and_dispatch(
+            group_clips,
+            true,
+            group_name,
+            target_preset,
+            preferred_mode,
+            conformance_ref_idx,
+            cx,
+        );
     }
 
     fn import_groups_to_queue(&mut self, cx: &mut Context<Self>) {
@@ -495,10 +516,12 @@ impl CameraCardImportView {
             master_name,
             self.selected_preset,
             MergeMode::StreamCopy,
+            None,
             cx,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_and_dispatch(
         &mut self,
         entries: Vec<CardClipEntry>,
@@ -506,6 +529,7 @@ impl CameraCardImportView {
         master_name: String,
         preset: ExportPreset,
         preferred_mode: MergeMode,
+        conformance_ref_idx: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -585,6 +609,7 @@ impl CameraCardImportView {
                         master_name,
                         preset,
                         preferred_mode,
+                        conformance_ref_idx,
                     });
                 } else {
                     cx.emit(CameraCardEvent::ImportToQueue {
@@ -1511,9 +1536,10 @@ impl Render for CameraCardImportView {
                                                                     .xsmall()
                                                                     .label("Open Conformance Merge")
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                                        // Preserve natural clip order — do not move reference clip to index 0
+                                                                        // Preserve natural clip order and forward user-selected conformance reference clip
+                                                                        let chosen_ref = this.force_merge_ref_idx;
                                                                         this.force_merge_group_idx = None;
-                                                                        this.open_clips_in_timeline(
+                                                                        this.open_clips_in_timeline_with_conformance(
                                                                             clips_for_launch.clone(),
                                                                             label_for_launch.clone(),
                                                                             MergeCompatibility::Incompatible {
@@ -1521,6 +1547,7 @@ impl Render for CameraCardImportView {
                                                                                     "Conformance merge requested".into(),
                                                                                 ],
                                                                             },
+                                                                            Some(chosen_ref),
                                                                             cx,
                                                                         );
                                                                     })),

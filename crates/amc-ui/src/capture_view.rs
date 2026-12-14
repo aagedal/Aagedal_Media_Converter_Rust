@@ -236,12 +236,25 @@ impl CaptureView {
         settings: CaptureSettings,
         cx: &mut Context<Self>,
     ) {
-        self.binaries = binaries;
-        self.caps = CaptureCapabilities::discover(&self.binaries);
-        if self.selected_backend.is_none() {
-            self.selected_backend = self.caps.preferred_backend();
-        }
+        let binaries_changed = self.binaries.ffmpeg != binaries.ffmpeg;
+        self.binaries = binaries.clone();
         self.settings = settings;
+        if binaries_changed || self.selected_backend.is_none() {
+            cx.spawn(async move |this, cx| {
+                let caps = cx
+                    .background_executor()
+                    .spawn(async move { CaptureCapabilities::discover(&binaries) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.caps = caps;
+                    if view.selected_backend.is_none() {
+                        view.selected_backend = view.caps.preferred_backend();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -795,19 +808,38 @@ fn now_epoch_secs() -> u64 {
 }
 
 fn local_utc_offset_secs() -> i64 {
-    let Ok(out) = std::process::Command::new("date").arg("+%z").output() else {
-        return 0;
-    };
-    let s = String::from_utf8_lossy(&out.stdout);
-    let trimmed = s.trim();
-    if trimmed.len() == 5
-        && (trimmed.starts_with('+') || trimmed.starts_with('-'))
-        && let (Ok(hh), Ok(mm)) = (trimmed[1..3].parse::<i64>(), trimmed[3..5].parse::<i64>())
+    #[cfg(unix)]
     {
-        let sign = if trimmed.starts_with('-') { -1 } else { 1 };
-        return sign * (hh * 3600 + mm * 60);
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const std::ffi::c_char,
+        }
+        unsafe extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let now = now_epoch_secs() as i64;
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        let ptr = unsafe { localtime_r(&now, tm.as_mut_ptr()) };
+        if !ptr.is_null() {
+            let tm = unsafe { tm.assume_init() };
+            return tm.tm_gmtoff as i64;
+        }
+        0
     }
-    0
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 
 fn reveal_path_in_os(path: &std::path::Path) {

@@ -347,13 +347,13 @@ where
             scope.spawn(move || {
                 loop {
                     if cancel_ref.load(Ordering::Relaxed) {
-                        let mut guard = fatal_ref.lock().unwrap();
+                        let mut guard = fatal_ref.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.is_none() {
                             *guard = Some(SubtitleOcrError::Cancelled);
                         }
                         break;
                     }
-                    if fatal_ref.lock().unwrap().is_some() {
+                    if fatal_ref.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                         break;
                     }
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -364,7 +364,7 @@ where
                     let png_bytes = match encode_frame_for_ocr_png(frame) {
                         Ok(b) => b,
                         Err(e) => {
-                            let mut guard = fatal_ref.lock().unwrap();
+                            let mut guard = fatal_ref.lock().unwrap_or_else(|e| e.into_inner());
                             if guard.is_none() {
                                 *guard = Some(e);
                             }
@@ -372,7 +372,7 @@ where
                         }
                     };
                     if let Err(e) = fs::write(&png_path, &png_bytes) {
-                        let mut guard = fatal_ref.lock().unwrap();
+                        let mut guard = fatal_ref.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.is_none() {
                             *guard = Some(SubtitleOcrError::Io(e));
                         }
@@ -393,7 +393,7 @@ where
                     ) {
                         Ok(o) => o,
                         Err(e) => {
-                            let mut guard = fatal_ref.lock().unwrap();
+                            let mut guard = fatal_ref.lock().unwrap_or_else(|e| e.into_inner());
                             if guard.is_none() {
                                 *guard = Some(e);
                             }
@@ -410,7 +410,7 @@ where
                         };
                         let fails = consec_ref.fetch_add(1, Ordering::Relaxed) + 1;
                         if fails >= MAX_CONSECUTIVE_FAILURES || total == 1 {
-                            let mut guard = fatal_ref.lock().unwrap();
+                            let mut guard = fatal_ref.lock().unwrap_or_else(|e| e.into_inner());
                             if guard.is_none() {
                                 *guard = Some(SubtitleOcrError::TesseractFailed(detail));
                             }
@@ -420,7 +420,7 @@ where
                         consec_ref.store(0, Ordering::Relaxed);
                         let text = cleanup_ocr_text(&String::from_utf8_lossy(&out.stdout));
                         if !text.is_empty() {
-                            results_ref.lock().unwrap()[idx] = Some(text);
+                            results_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(text);
                         }
                     }
 
@@ -440,10 +440,13 @@ where
         }
     });
 
-    if let Some(err) = fatal_error.into_inner().unwrap() {
+    if let Some(err) = fatal_error
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+    {
         return Err(err);
     }
-    let ordered_texts = results.into_inner().unwrap();
+    let ordered_texts = results.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut segments = Vec::with_capacity(total);
     for (idx, text_opt) in ordered_texts.into_iter().enumerate() {
         if let Some(text) = text_opt {
@@ -519,12 +522,20 @@ fn resolve_ocr_output_target(output_srt_path: &Path, input: &Path) -> (PathBuf, 
 }
 
 /// Resolves `TESSDATA_PREFIX` so user-installed `.traineddata` packs in
-/// `user_tesseract_tessdata_dir()` take precedence when present for the requested language.
+/// `user_tesseract_tessdata_dir()` take precedence ONLY when every requested language
+/// (e.g. `eng+nor`) exists there, preventing partial multi-language lookup failures.
 fn resolve_tessdata_prefix_for_lang(tesseract_path: &Path, lang: &str) -> Option<PathBuf> {
-    let primary_lang = lang.split('+').next().unwrap_or(lang).trim();
-    if let Some(user_dir) = user_tesseract_tessdata_dir()
+    let langs: Vec<&str> = lang
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !langs.is_empty()
+        && let Some(user_dir) = user_tesseract_tessdata_dir()
         && user_dir.is_dir()
-        && user_dir.join(format!("{primary_lang}.traineddata")).is_file()
+        && langs
+            .iter()
+            .all(|l| user_dir.join(format!("{l}.traineddata")).is_file())
     {
         return Some(user_dir);
     }

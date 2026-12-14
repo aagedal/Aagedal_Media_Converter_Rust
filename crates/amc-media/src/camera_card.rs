@@ -358,8 +358,12 @@ pub fn prepare_p2_shot(
     if !audio_only
         && let Some(bmx) = binaries.bmxtranswrap.as_deref()
     {
+        let mxf_tmp = cache_dir.join(format!(
+            "{cache_key}.tmp.{}.mxf",
+            uuid::Uuid::new_v4()
+        ));
         let mut cmd = Command::new(bmx);
-        cmd.arg("-t").arg("op1a").arg("-o").arg(&mxf_out);
+        cmd.arg("-t").arg("op1a").arg("-o").arg(&mxf_tmp);
         for src in &sources {
             cmd.arg(src);
         }
@@ -379,10 +383,14 @@ pub fn prepare_p2_shot(
             let wait_res = crate::converter::wait_child_cancellable(&mut child, &cancel);
             let _ = stderr_handle.join();
             if cancel.load(Ordering::Relaxed) {
-                let _ = std::fs::remove_file(&mxf_out);
+                let _ = std::fs::remove_file(&mxf_tmp);
                 return Err(CameraCardError::Cancelled);
             }
-            if wait_res.is_ok_and(|s| s.success()) && mxf_out.is_file() {
+            if wait_res.is_ok_and(|s| s.success())
+                && mxf_tmp.is_file()
+                && std::fs::metadata(&mxf_tmp).is_ok_and(|m| m.len() > 0)
+                && std::fs::rename(&mxf_tmp, &mxf_out).is_ok()
+            {
                 // Retire superseded legacy MKV cache + marker if present.
                 let _ = std::fs::remove_file(&mkv_out);
                 let _ = std::fs::remove_file(&fallback_marker);
@@ -390,7 +398,7 @@ pub fn prepare_p2_shot(
                 return Ok(mxf_out);
             }
         }
-        let _ = std::fs::remove_file(&mxf_out);
+        let _ = std::fs::remove_file(&mxf_tmp);
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -461,8 +469,9 @@ pub fn prepare_p2_shot(
     for idx in 0..mapped_inputs {
         cmd.arg("-map").arg(idx.to_string());
     }
+    let mkv_tmp = cache_dir.join(format!("{cache_key}.tmp.{}.mkv", uuid::Uuid::new_v4()));
     cmd.args(["-c", "copy"])
-        .arg(&mkv_out)
+        .arg(&mkv_tmp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -481,15 +490,19 @@ pub fn prepare_p2_shot(
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&mkv_out);
+        let _ = std::fs::remove_file(&mkv_tmp);
         return Err(CameraCardError::Cancelled);
     }
-    if status.success() && mkv_out.is_file() {
+    if status.success()
+        && mkv_tmp.is_file()
+        && std::fs::metadata(&mkv_tmp).is_ok_and(|m| m.len() > 0)
+    {
+        std::fs::rename(&mkv_tmp, &mkv_out)?;
         let _ = std::fs::write(&fallback_marker, b"fallback\n");
         write_p2_card_root_marker(&mkv_out, &sources);
         Ok(mkv_out)
     } else {
-        let _ = std::fs::remove_file(&mkv_out);
+        let _ = std::fs::remove_file(&mkv_tmp);
         Err(CameraCardError::PrepareFailed {
             name: shot.name().to_string(),
             detail: amc_core::extract_ffmpeg_error_reason(&stderr_text, status.code()),

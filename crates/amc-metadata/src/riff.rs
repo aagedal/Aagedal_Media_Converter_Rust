@@ -217,7 +217,11 @@ pub fn read_wav_metadata(path: &Path) -> Result<WavMetadata> {
         && sr > 0
     {
         let fps = ixml_fps.unwrap_or(25.0);
-        meta.start_timecode = Some(samples_to_timecode(bwf.time_reference, sr, fps));
+        let drop_frame = meta
+            .tags
+            .get("ixml.timecode_flag")
+            .is_some_and(|f| f.eq_ignore_ascii_case("DF"));
+        meta.start_timecode = Some(samples_to_timecode(bwf.time_reference, sr, fps, drop_frame));
     }
 
     Ok(meta)
@@ -703,16 +707,12 @@ fn wav_format_tag_name(tag: u16, bits: u32) -> String {
     }
 }
 
-fn samples_to_timecode(samples: u64, sample_rate: u32, fps: f64) -> String {
+fn samples_to_timecode(samples: u64, sample_rate: u32, fps: f64, drop_frame: bool) -> String {
     let total_secs = samples as f64 / sample_rate as f64;
-    let nominal = fps.round().max(1.0) as u64;
-    let total_frames = (total_secs * nominal as f64).round() as u64;
-    let frames = total_frames % nominal;
-    let secs_total = total_frames / nominal;
-    let secs = secs_total % 60;
-    let mins = (secs_total / 60) % 60;
-    let hours = (secs_total / 3600) % 24;
-    format!("{hours:02}:{mins:02}:{secs:02}:{frames:02}")
+    let effective_fps = if fps.is_finite() && fps > 0.0 { fps } else { 25.0 };
+    let nominal = effective_fps.round().max(1.0) as u64;
+    let total_frames = (total_secs * effective_fps).round().max(0.0) as u64;
+    crate::mp4::format_frame_count_timecode(total_frames, nominal, drop_frame)
 }
 
 #[cfg(test)]

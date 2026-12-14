@@ -479,6 +479,20 @@ pub fn pick_region_interactive(caps: &CaptureCapabilities) -> Result<CaptureRegi
     parse_slurp_region(&stdout).ok_or(CaptureError::Cancelled)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_screencapture_display_arg(display: &CaptureDisplay) -> Option<String> {
+    // AVFoundation lists screens as `Capture screen 0`, `Capture screen 1`, ... while its
+    // device index `display.id` may be offset by cameras (e.g. webcam=0, screen 0=1).
+    // `screencapture -D` expects a 1-based display ordinal (1, 2, ...).
+    if let Some(rest) = display.name.split("Capture screen").nth(1)
+        && let Some(tok) = rest.split_whitespace().next()
+        && let Ok(screen_num) = tok.parse::<u32>()
+    {
+        return Some((screen_num + 1).to_string());
+    }
+    None
+}
+
 /// Captures a single PNG preview frame of the selected display or region.
 pub fn capture_preview_png(
     caps: &CaptureCapabilities,
@@ -496,9 +510,8 @@ pub fn capture_preview_png(
         if let Some(r) = region.filter(|r| r.is_valid()) {
             let n = r.normalized();
             cmd.args(["-R", &format!("{},{},{},{}", n.x, n.y, n.width, n.height)]);
-        } else if let Ok(idx) = display.id.trim().parse::<u32>() {
-            // macOS `screencapture -D` uses 1-based display indices.
-            cmd.args(["-D", &(idx + 1).to_string()]);
+        } else if let Some(d_arg) = macos_screencapture_display_arg(display) {
+            cmd.args(["-D", &d_arg]);
         }
         cmd.arg(tmp.path());
         if let Ok(out) = cmd.output()
@@ -589,8 +602,8 @@ pub fn take_screenshot_to_file(
         if let Some(r) = region.filter(|r| r.is_valid()) {
             let n = r.normalized();
             cmd.args(["-R", &format!("{},{},{},{}", n.x, n.y, n.width, n.height)]);
-        } else if let Ok(idx) = display.id.trim().parse::<u32>() {
-            cmd.args(["-D", &(idx + 1).to_string()]);
+        } else if let Some(d_arg) = macos_screencapture_display_arg(display) {
+            cmd.args(["-D", &d_arg]);
         }
         cmd.arg(output_path);
         if let Ok(out) = cmd.output()
@@ -732,11 +745,22 @@ impl ScreenCaptureSession {
 
         let stderr = child.stderr.take();
         let stderr_handle = std::thread::spawn(move || {
-            let mut buf = String::new();
+            const MAX_STDERR_BYTES: usize = 16 * 1024;
+            let mut ring: Vec<u8> = Vec::with_capacity(4096);
             if let Some(mut err) = stderr {
-                let _ = err.read_to_string(&mut buf);
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = err.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    ring.extend_from_slice(&chunk[..n]);
+                    if ring.len() > MAX_STDERR_BYTES {
+                        let drop_n = ring.len() - MAX_STDERR_BYTES;
+                        ring.drain(..drop_n);
+                    }
+                }
             }
-            buf
+            String::from_utf8_lossy(&ring).into_owned()
         });
 
         let reg_path = crate::system::GrowingRecordingRegistry::default_path();
@@ -859,8 +883,30 @@ impl Drop for ScreenCaptureSession {
     fn drop(&mut self) {
         if !self.stopped {
             if self.child.try_wait().ok().flatten().is_none() {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                #[cfg(unix)]
+                {
+                    let pid = self.child.id();
+                    if pid > 0 && pid <= i32::MAX as u32 {
+                        unsafe extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        const SIGINT: i32 = 2;
+                        unsafe {
+                            let _ = kill(pid as i32, SIGINT);
+                        }
+                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        while Instant::now() < deadline {
+                            if self.child.try_wait().ok().flatten().is_some() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                }
+                if self.child.try_wait().ok().flatten().is_none() {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
             }
             self.clear_registry();
             let _ = self.stderr_handle.take();

@@ -136,14 +136,18 @@ pub fn next_subtitle_language_iso639_2(current: &str) -> &'static str {
 }
 
 /// Infers an ISO 639-2 language code from a subtitle filename such as `movie.nor.srt` or `clip_en.vtt`.
+/// Only matches recognized ISO 639-1 / ISO 639-2 / BCP-47 language tokens so common 3-letter words
+/// (`new`, `cut`, `raw`, `sub`, `old`, `fix`, `end`, etc.) are not misclassified as languages.
 pub fn infer_language_from_subtitle_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     for sep in ['.', '_', '-'] {
         if let Some((_, suffix)) = stem.rsplit_once(sep) {
             let trimmed = suffix.trim().to_ascii_lowercase();
-            if trimmed.len() >= 2 && trimmed.len() <= 5 && trimmed != "srt" && trimmed != "vtt" && trimmed != "ass" {
+            let base = trimmed.split(['-', '_']).next().unwrap_or("");
+            if base.len() >= 2 && base.len() <= 3 {
                 let iso = normalize_subtitle_language_iso639_2(&trimmed);
-                if iso != "und" {
+                let is_known = SUBTITLE_LANGUAGES.iter().any(|(code, _, _)| *code == iso && *code != "und");
+                if is_known {
                     return Some(iso);
                 }
             }

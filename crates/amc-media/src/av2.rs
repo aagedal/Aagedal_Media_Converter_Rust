@@ -925,7 +925,10 @@ where
                             latest_frame_bg.fetch_max(frame, Ordering::Relaxed);
                         }
                         if tail.len() > 256 {
-                            let keep = tail.len() - 128;
+                            let mut keep = tail.len() - 128;
+                            while keep < tail.len() && !tail.is_char_boundary(keep) {
+                                keep += 1;
+                            }
                             tail.drain(..keep);
                         }
                     }

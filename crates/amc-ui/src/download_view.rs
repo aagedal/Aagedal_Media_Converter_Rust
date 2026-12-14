@@ -2069,10 +2069,40 @@ impl Render for DownloadView {
                                                                                 ..Default::default()
                                                                             },
                                                                         );
+                                                                        let sched_id = item.id;
+                                                                        let sched_at = item.scheduled_at_utc;
+                                                                        let audio_only = matches!(
+                                                                            this.quality,
+                                                                            YtDlpQuality::AudioMp3
+                                                                                | YtDlpQuality::AudioM4a
+                                                                                | YtDlpQuality::AudioOpus
+                                                                        );
+                                                                        let hint_title = this
+                                                                            .inspect_result
+                                                                            .as_ref()
+                                                                            .map(|i| i.title.clone())
+                                                                            .unwrap_or_else(|| sched_url.clone());
+                                                                        let hint_thumb = this
+                                                                            .inspect_result
+                                                                            .as_ref()
+                                                                            .and_then(|i| i.thumbnail.clone());
+                                                                        let auto_encode = this.auto_encode;
+                                                                        let auto_upload = this.auto_upload;
                                                                         this.scheduled.schedule(item);
                                                                         if this.scheduled_storage_warning.is_none() {
                                                                             let _ = this.scheduled.save_default();
                                                                         }
+                                                                        cx.emit(DownloadEvent::Scheduled {
+                                                                            job_id: sched_id,
+                                                                            url: sched_url.clone(),
+                                                                            title: hint_title,
+                                                                            scheduled_at_utc: sched_at,
+                                                                            thumbnail_url: hint_thumb,
+                                                                            requested_section: None,
+                                                                            audio_only,
+                                                                            auto_encode,
+                                                                            auto_upload,
+                                                                        });
                                                                         this.notice = Some(format!(
                                                                             "Scheduled for premiere at {} (--live-from-start).",
                                                                             format_utc_timestamp(rel)

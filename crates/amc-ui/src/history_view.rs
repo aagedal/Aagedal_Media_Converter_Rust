@@ -649,7 +649,7 @@ impl HistoryView {
                             .into_any_element()
                     }),
             )
-            .when(entries.len() > 150, |el| {
+            .when(!self.show_all_history && entries.len() > 150, |el| {
                 el.child(
                     div()
                         .text_xs()

@@ -949,7 +949,15 @@ where
         let segment_size_offset = ebml_begin(&mut out, 0x18538067)?;
         let segment_start = out.stream_position()?;
 
+        // Reserve 128 bytes at the start of the Segment for a SeekHead (padded with EBML Void)
+        // so parsers that stop at the first Cluster can still jump to post-Cluster Cues & Tags.
+        const SEEK_HEAD_RESERVE: usize = 128;
+        let seek_head_file_offset = out.stream_position()?;
+        out.write_all(&[0u8; SEEK_HEAD_RESERVE])?;
+
+        let info_pos = out.stream_position()? - segment_start;
         out.write_all(&ebml_elem(0x1549A966, &info))?;
+        let tracks_pos = out.stream_position()? - segment_start;
         out.write_all(&ebml_elem(0x1654AE6B, &tracks))?;
 
         let mut cluster_size_offset: Option<u64> = None;
@@ -1026,7 +1034,8 @@ where
             }
         }
 
-        if !cues.is_empty() {
+        let cues_pos = if !cues.is_empty() {
+            let pos = out.stream_position()? - segment_start;
             let cues_off = ebml_begin(&mut out, 0x1C53BB6B)?;
             for (time, pos) in cues {
                 let mut track_pos = ebml_elem(0xF7, &ebml_uint(1));
@@ -1036,12 +1045,52 @@ where
                 out.write_all(&ebml_elem(0xBB, &point))?;
             }
             ebml_finish(&mut out, cues_off)?;
-        }
+            Some(pos)
+        } else {
+            None
+        };
 
         let tags = build_matroska_tags(metadata);
-        if !tags.is_empty() {
+        let tags_pos = if !tags.is_empty() {
+            let pos = out.stream_position()? - segment_start;
             out.write_all(&tags)?;
+            Some(pos)
+        } else {
+            None
+        };
+
+        // Back-patch the reserved SeekHead + Void padding at the beginning of the Segment.
+        let end_pos = out.stream_position()?;
+        let mut seek_entries = Vec::new();
+        let mut push_seek = |id_bytes: &[u8], rel_pos: u64| {
+            let mut body = ebml_elem(0x53AB, id_bytes);
+            body.extend_from_slice(&ebml_elem(0x53AC, &ebml_uint(rel_pos)));
+            seek_entries.extend_from_slice(&ebml_elem(0x4DBB, &body));
+        };
+        push_seek(&[0x15, 0x49, 0xA9, 0x66], info_pos);
+        push_seek(&[0x16, 0x54, 0xAE, 0x6B], tracks_pos);
+        if let Some(cp) = cues_pos {
+            push_seek(&[0x1C, 0x53, 0xBB, 0x6B], cp);
         }
+        if let Some(tp) = tags_pos {
+            push_seek(&[0x12, 0x54, 0xC3, 0x67], tp);
+        }
+        let seek_head = ebml_elem(0x114D9B74, &seek_entries);
+        out.seek(SeekFrom::Start(seek_head_file_offset))?;
+        if seek_head.len() + 2 <= SEEK_HEAD_RESERVE {
+            out.write_all(&seek_head)?;
+            let rem = SEEK_HEAD_RESERVE - seek_head.len();
+            // 1-byte Void ID (0xEC) + 1-byte VINT size (rem - 2, always < 127)
+            let void_payload_len = rem - 2;
+            out.write_all(&[0xEC, 0x80 | (void_payload_len as u8)])?;
+            out.write_all(&vec![0u8; void_payload_len])?;
+        } else {
+            // Fallback: fill entire reserve with a single Void element (1 + 2 + 125 = 128)
+            let payload_len = SEEK_HEAD_RESERVE - 3;
+            out.write_all(&[0xEC, 0x40, payload_len as u8])?;
+            out.write_all(&vec![0u8; payload_len])?;
+        }
+        out.seek(SeekFrom::Start(end_pos))?;
 
         ebml_finish(&mut out, segment_size_offset)?;
         out.sync_all()?;
@@ -1051,6 +1100,10 @@ where
     drop(out);
     match res {
         Ok(()) => {
+            #[cfg(windows)]
+            if output.exists() {
+                let _ = fs::remove_file(output);
+            }
             fs::rename(&tmp_path, output)?;
             Ok(())
         }

@@ -3,16 +3,18 @@ use amc_core::{
     AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, LoudnessConfig, LoudnessMeasurement,
     QualityFrameSample, SilenceInterval, TrimPlan, VideoEventReport, VideoQualityMetrics,
     downsample_quality_frames, escape_ffmpeg_filter_path, parse_audio_peak_output,
-    parse_audio_phase_output, parse_bitrate_packets_json, parse_ebur128_timeline_stderr,
+    parse_audio_phase_output, parse_ebur128_timeline_stderr,
     parse_loudnorm_json, parse_psnr_details_stderr, parse_psnr_stats_file,
     parse_silencedetect_stderr,
     parse_ssim_stats_file, parse_ssim_stderr, parse_ssimulacra2_score, parse_video_events_stderr,
     parse_vmaf_json_frames, parse_vmaf_stderr, parse_xpsnr_stderr, summarize_ssimulacra2_scores,
 };
-use std::io::Read;
-use std::path::Path;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use thiserror::Error;
 
@@ -36,8 +38,55 @@ pub enum AnalyticsError {
     NoAudioPhaseData,
 }
 
-/// Checks whether the given FFmpeg binary supports a named filter (e.g. `libvmaf`, `loudnorm`).
+/// Audio track / channel-group target for EBU R128 loudness analysis (SwiftUI parity).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LoudnessAudioSelector {
+    /// Default primary audio stream (`[0:a]`).
+    #[default]
+    Default,
+    /// Specific audio stream index (`[0:a:<idx>]`).
+    StreamIndex(usize),
+    /// Two mono streams merged as a stereo pair (`[0:a:<a>][0:a:<b>]amerge=inputs=2`).
+    MonoPair(usize, usize),
+    /// Six mono streams merged into a 5.1 surround group.
+    Surround51([usize; 6]),
+}
+
+impl LoudnessAudioSelector {
+    fn build_input_prefix(&self) -> (String, String) {
+        match self {
+            Self::Default => (String::new(), "[0:a]".to_string()),
+            Self::StreamIndex(idx) => (String::new(), format!("[0:a:{idx}]")),
+            Self::MonoPair(a, b) => (
+                format!("[0:a:{a}][0:a:{b}]amerge=inputs=2[sel];"),
+                "[sel]".to_string(),
+            ),
+            Self::Surround51(idxs) => {
+                let inputs: String = idxs.iter().map(|i| format!("[0:a:{i}]")).collect();
+                (
+                    format!("{inputs}amerge=inputs=6[sel];"),
+                    "[sel]".to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// Checks whether the given FFmpeg binary supports a named filter (e.g. `libvmaf`, `loudnorm`),
+/// caching the probed filter list per FFmpeg binary path.
 pub fn ffmpeg_supports_filter(ffmpeg_path: &Path, filter_name: &str) -> bool {
+    static FILTER_CACHE: OnceLock<Mutex<HashMap<PathBuf, std::collections::HashSet<String>>>> =
+        OnceLock::new();
+    let cache = FILTER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = ffmpeg_path.to_path_buf();
+    if let Some(set) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return set.contains(filter_name);
+    }
+
     let Ok(out) = Command::new(ffmpeg_path)
         .args(["-hide_banner", "-filters"])
         .stdin(Stdio::null())
@@ -51,11 +100,16 @@ pub fn ffmpeg_supports_filter(ffmpeg_path: &Path, filter_name: &str) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().any(|line| {
-        line.split_whitespace()
-            .nth(1)
-            .is_some_and(|name| name == filter_name)
-    })
+    let set: std::collections::HashSet<String> = text
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1).map(str::to_string))
+        .collect();
+    let supported = set.contains(filter_name);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, set);
+    supported
 }
 
 fn run_ffmpeg_stderr_capture(
@@ -117,6 +171,25 @@ pub fn analyze_loudness(
     trim: Option<&TrimPlan>,
     cancel: CancelFlag,
 ) -> Result<LoudnessMeasurement, AnalyticsError> {
+    analyze_loudness_with_selector(
+        ffmpeg_path,
+        input,
+        config,
+        trim,
+        &LoudnessAudioSelector::Default,
+        cancel,
+    )
+}
+
+/// Runs Pass-1 EBU R128 loudness analysis targeting a specific stream, mono pair, or 5.1 mono group.
+pub fn analyze_loudness_with_selector(
+    ffmpeg_path: &Path,
+    input: &Path,
+    config: &LoudnessConfig,
+    trim: Option<&TrimPlan>,
+    selector: &LoudnessAudioSelector,
+    cancel: CancelFlag,
+) -> Result<LoudnessMeasurement, AnalyticsError> {
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into()];
 
     if let Some(t) = trim
@@ -139,11 +212,12 @@ pub fn analyze_loudness(
         args.push(format!("{dur:.3}"));
     }
 
+    let (sel_prefix, sel_label) = selector.build_input_prefix();
     let use_ebur128 = ffmpeg_supports_filter(ffmpeg_path, "ebur128");
     let stderr = if use_ebur128 {
         let mut fc_args = args.clone();
         let graph = format!(
-            "[0:a]asplit=2[ln][eb];[ln]{}[o1];[eb]ebur128=peak=true[o2]",
+            "{sel_prefix}{sel_label}asplit=2[ln][eb];[ln]{}[o1];[eb]ebur128=peak=true[o2]",
             config.to_measure_filter()
         );
         fc_args.extend([
@@ -164,12 +238,15 @@ pub fn analyze_loudness(
             Ok(out) => out,
             Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
             Err(_) => {
+                let graph = format!("{sel_prefix}{sel_label}{}[o1]", config.to_measure_filter());
                 args.extend([
                     "-vn".into(),
                     "-sn".into(),
                     "-dn".into(),
-                    "-af".into(),
-                    config.to_measure_filter(),
+                    "-filter_complex".into(),
+                    graph,
+                    "-map".into(),
+                    "[o1]".into(),
                     "-f".into(),
                     "null".into(),
                     "-".into(),
@@ -178,12 +255,15 @@ pub fn analyze_loudness(
             }
         }
     } else {
+        let graph = format!("{sel_prefix}{sel_label}{}[o1]", config.to_measure_filter());
         args.extend([
             "-vn".into(),
             "-sn".into(),
             "-dn".into(),
-            "-af".into(),
-            config.to_measure_filter(),
+            "-filter_complex".into(),
+            graph,
+            "-map".into(),
+            "[o1]".into(),
             "-f".into(),
             "null".into(),
             "-".into(),
@@ -371,7 +451,13 @@ pub fn measure_video_quality_with_selection(
             .vmaf_model
             .as_deref()
             .map(str::trim)
-            .filter(|m| !m.is_empty() && *m != "auto" && *m != "default");
+            .filter(|m| {
+                !m.is_empty()
+                    && *m != "auto"
+                    && *m != "default"
+                    && m.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            });
         let mut opts: Vec<String> = Vec::new();
         if let Some(m) = model_opt {
             opts.push(format!("model=version={m}"));
@@ -648,6 +734,7 @@ pub fn measure_ssimulacra2_frames(
     let _ = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
 
     let mut scores = Vec::new();
+    let mut use_image_subcommand = true;
     for idx in 1..=max_frames {
         if cancel.load(Ordering::Relaxed) {
             return Err(AnalyticsError::Cancelled);
@@ -657,12 +744,15 @@ pub fn measure_ssimulacra2_frames(
         if !r_path.exists() || !d_path.exists() {
             break;
         }
-        let pair_args = vec![
-            "image".into(),
-            r_path.to_string_lossy().into_owned(),
-            d_path.to_string_lossy().into_owned(),
-        ];
-        match run_command_stdout_and_stderr_capture(ssimulacra2_path, &pair_args, cancel.clone()) {
+        let r_str = r_path.to_string_lossy().into_owned();
+        let d_str = d_path.to_string_lossy().into_owned();
+        let primary_args = if use_image_subcommand {
+            vec!["image".into(), r_str.clone(), d_str.clone()]
+        } else {
+            vec![r_str.clone(), d_str.clone()]
+        };
+        match run_command_stdout_and_stderr_capture(ssimulacra2_path, &primary_args, cancel.clone())
+        {
             Ok((stdout, stderr)) => {
                 if let Some(score) = parse_ssimulacra2_score(&stdout)
                     .or_else(|| parse_ssimulacra2_score(&stderr))
@@ -671,18 +761,17 @@ pub fn measure_ssimulacra2_frames(
                 }
             }
             Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
-            Err(_) => {
-                // Some builds accept positional `ssimulacra2_rs <ref> <dist>` without `image` subcommand
-                let fallback_args = vec![
-                    r_path.to_string_lossy().into_owned(),
-                    d_path.to_string_lossy().into_owned(),
-                ];
+            Err(_) if use_image_subcommand => {
+                // Some builds accept positional `ssimulacra2_rs <ref> <dist>` without `image` subcommand;
+                // remember this so subsequent frames don't fail and retry on every frame.
+                let fallback_args = vec![r_str, d_str];
                 match run_command_stdout_and_stderr_capture(
                     ssimulacra2_path,
                     &fallback_args,
                     cancel.clone(),
                 ) {
                     Ok((stdout, stderr)) => {
+                        use_image_subcommand = false;
                         if let Some(score) = parse_ssimulacra2_score(&stdout)
                             .or_else(|| parse_ssimulacra2_score(&stderr))
                         {
@@ -693,6 +782,7 @@ pub fn measure_ssimulacra2_frames(
                     Err(_) => {}
                 }
             }
+            Err(_) => {}
         }
     }
 
@@ -773,7 +863,8 @@ pub fn analyze_bitrate(
     analyze_bitrate_stream(ffprobe_path, input, "v:0", bucket_secs, cancel)
 }
 
-/// Runs packet-level bitrate analysis for an arbitrary ffprobe stream selector (e.g. `"v:0"` or `"a:0"`).
+/// Runs packet-level bitrate analysis for an arbitrary ffprobe stream selector (e.g. `"v:0"` or `"a:0"`),
+/// streaming CSV packets line-by-line in O(buckets) RAM instead of buffering multi-hundred-MB JSON DOMs.
 pub fn analyze_bitrate_stream(
     ffprobe_path: &Path,
     input: &Path,
@@ -781,6 +872,10 @@ pub fn analyze_bitrate_stream(
     bucket_secs: f64,
     cancel: CancelFlag,
 ) -> Result<BitrateAnalysisReport, AnalyticsError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AnalyticsError::Cancelled);
+    }
+    let bucket_dur = bucket_secs.clamp(0.1, 60.0);
     let args: Vec<String> = vec![
         "-v".into(),
         "error".into(),
@@ -790,11 +885,155 @@ pub fn analyze_bitrate_stream(
         "-show_entries".into(),
         "packet=pts_time,dts_time,size,flags".into(),
         "-of".into(),
-        "json".into(),
+        "csv=p=0".into(),
         input.to_string_lossy().into_owned(),
     ];
-    let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffprobe_path, &args, cancel)?;
-    parse_bitrate_packets_json(&stdout, bucket_secs).ok_or(AnalyticsError::NoBitrateData)
+    let mut child = Command::new(ffprobe_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let (finished_flag, watchdog) =
+        crate::converter::spawn_cancel_watchdog(child.id(), std::sync::Arc::clone(&cancel));
+
+    let mut packet_entries: Vec<(f64, u64, bool)> = Vec::new();
+    let mut min_t = f64::INFINITY;
+    let mut max_t = f64::NEG_INFINITY;
+
+    if let Some(out) = stdout {
+        let reader = BufReader::new(out);
+        for line in reader.lines() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split(',');
+            let pts_s = parts.next().unwrap_or("");
+            let dts_s = parts.next().unwrap_or("");
+            let size_s = parts.next().unwrap_or("");
+            let flags_s = parts.next().unwrap_or("");
+            let Some(t) = pts_s
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .or_else(|| dts_s.parse::<f64>().ok().filter(|v| v.is_finite()))
+            else {
+                continue;
+            };
+            let Some(sz) = size_s.parse::<u64>().ok() else {
+                continue;
+            };
+            let is_key = flags_s.contains('K');
+            if t < min_t {
+                min_t = t;
+            }
+            if t > max_t {
+                max_t = t;
+            }
+            packet_entries.push((t, sz, is_key));
+        }
+    }
+
+    finished_flag.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    let status = child.wait()?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AnalyticsError::Cancelled);
+    }
+    if !status.success() {
+        return Err(AnalyticsError::FfmpegFailed {
+            code: status.code(),
+            stderr: stderr_text.trim().to_string(),
+        });
+    }
+    if packet_entries.is_empty() || !min_t.is_finite() {
+        return Err(AnalyticsError::NoBitrateData);
+    }
+
+    let origin = min_t;
+    let span = (max_t - origin).max(bucket_dur);
+    let num_buckets = ((span / bucket_dur).ceil() as usize).clamp(1, 20_000);
+    let effective_bucket_dur = (span / num_buckets as f64).max(bucket_dur);
+    let mut bucket_bytes = vec![0u64; num_buckets];
+    let mut bucket_keys = vec![0u32; num_buckets];
+    let mut keyframe_times: Vec<f64> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for &(t, sz, is_key) in &packet_entries {
+        total_bytes = total_bytes.saturating_add(sz);
+        let rel = (t - origin).max(0.0);
+        let idx = ((rel / effective_bucket_dur).floor() as usize).min(num_buckets - 1);
+        bucket_bytes[idx] = bucket_bytes[idx].saturating_add(sz);
+        if is_key {
+            bucket_keys[idx] += 1;
+            keyframe_times.push(t);
+        }
+    }
+
+    let buckets: Vec<amc_core::BitrateBucket> = bucket_bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &bytes)| {
+            let start_secs = i as f64 * effective_bucket_dur;
+            let bps = ((bytes as f64 * 8.0) / effective_bucket_dur).round() as u64;
+            amc_core::BitrateBucket {
+                start_secs,
+                duration_secs: effective_bucket_dur,
+                bitrate_bps: bps,
+                keyframe_count: bucket_keys[i],
+            }
+        })
+        .collect();
+
+    let average_bps = ((total_bytes as f64 * 8.0) / span).round() as u64;
+    let min_bps = buckets
+        .iter()
+        .map(|b| b.bitrate_bps)
+        .filter(|&b| b > 0)
+        .min()
+        .unwrap_or(0);
+    let max_bps = buckets.iter().map(|b| b.bitrate_bps).max().unwrap_or(0);
+    let average_gop_secs = if keyframe_times.len() >= 2 {
+        let mut diffs = 0.0f64;
+        let mut count = 0usize;
+        for pair in keyframe_times.windows(2) {
+            let d = pair[1] - pair[0];
+            if d > 0.0 {
+                diffs += d;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| diffs / count as f64)
+    } else {
+        None
+    };
+
+    Ok(BitrateAnalysisReport {
+        duration_secs: span,
+        average_bps,
+        min_bps,
+        max_bps,
+        total_packets: packet_entries.len(),
+        total_keyframes: keyframe_times.len(),
+        average_gop_secs,
+        buckets,
+    })
 }
 
 /// Runs windowed audio peak & RMS analysis via FFmpeg `astats` + `ametadata`
@@ -823,8 +1062,8 @@ pub fn analyze_audio_peaks(
     parse_audio_peak_output(&stdout, clip_threshold_dbfs).ok_or(AnalyticsError::NoAudioPeakData)
 }
 
-/// Runs stereo phase correlation analysis via FFmpeg `aphasemeter` + `ametadata`
-/// (ported from Swift `AudioPhaseAnalysisService.swift`).
+/// Runs stereo phase correlation analysis via FFmpeg `aphasemeter` + `ametadata`,
+/// and measures real mono fold-down attenuation (`mono_rms - stereo_rms` in dB) when stereo.
 pub fn analyze_audio_phase(
     ffmpeg_path: &Path,
     input: &Path,
@@ -845,8 +1084,49 @@ pub fn analyze_audio_phase(
         "null".into(),
         "-".into(),
     ];
-    let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel)?;
-    parse_audio_phase_output(&stdout, warn_threshold).ok_or(AnalyticsError::NoAudioPhaseData)
+    let (stdout, _stderr) = run_command_stdout_and_stderr_capture(ffmpeg_path, &args, cancel.clone())?;
+    let mut report =
+        parse_audio_phase_output(&stdout, warn_threshold).ok_or(AnalyticsError::NoAudioPhaseData)?;
+
+    // Measure actual mono fold-down level change by comparing stereo integrated volume vs
+    // equal-gain L+R mono fold-down (`pan=mono|c0=0.5*c0+0.5*c1`) via `volumedetect`.
+    if !cancel.load(Ordering::Relaxed) {
+        let fold_args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-nostdin".into(),
+            "-i".into(),
+            input.to_string_lossy().into_owned(),
+            "-vn".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-filter_complex".into(),
+            "[0:a]asplit=2[st][mo];[st]volumedetect[o1];[mo]pan=mono|c0=0.5*c0+0.5*c1,volumedetect[o2]"
+                .into(),
+            "-map".into(),
+            "[o1]".into(),
+            "-map".into(),
+            "[o2]".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ];
+        if let Ok(fold_stderr) = run_ffmpeg_stderr_capture(ffmpeg_path, &fold_args, cancel) {
+            let means: Vec<f64> = fold_stderr
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.split("mean_volume:").nth(1)?;
+                    let num = rest.split_whitespace().next()?;
+                    num.parse::<f64>().ok().filter(|v| v.is_finite())
+                })
+                .collect();
+            if means.len() >= 2 {
+                report.mono_folddown_db = Some(means[1] - means[0]);
+                report.mono_folddown_measured = true;
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 /// Detects black frames, freeze frames, and scene cuts in a single FFmpeg pass

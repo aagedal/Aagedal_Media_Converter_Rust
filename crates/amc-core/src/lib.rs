@@ -46,10 +46,10 @@ pub use adjustments::{
 };
 pub use alignment::{AlignedWord, Wav2Vec2Vocab, ctc_forced_align_words};
 pub use analytics::{
-    AudioPeakReport, AudioPeakSample, AudioPhaseInterval, AudioPhaseReport, BitrateAnalysisReport,
-    BitrateBucket, CombinedAnalyticsReport, VideoEvent, VideoEventKind, VideoEventReport,
-    parse_audio_peak_output, parse_audio_phase_output, parse_bitrate_packets_json,
-    parse_video_events_stderr,
+    AudioPeakInterval, AudioPeakReport, AudioPeakSample, AudioPhaseInterval, AudioPhaseReport,
+    BitrateAnalysisReport, BitrateBucket, CombinedAnalyticsReport, VideoEvent, VideoEventKind,
+    VideoEventReport, parse_audio_peak_output, parse_audio_phase_output,
+    parse_bitrate_packets_json, parse_video_events_stderr,
 };
 pub use audio_routing::{
     AudioChannelOperation, AudioRoutingConfig, AudioTrackEncoding, AudioTrackMcaOverride,
@@ -109,7 +109,7 @@ pub use dcp_color::{
 };
 pub use dcp_essence::{
     J2kCodestreamInfo, MxfEssenceError, MxfEssenceInfo, MxfEssenceKind, decode_ber_length,
-    inspect_mxf_essence,
+    inspect_mxf_essence, inspect_mxf_essence_header,
 };
 pub use downloads::{
     DOWNLOAD_HISTORY_MAX_ITEMS, DownloadHistoryEntry, DownloadHistoryStore, DownloadRequestOptions,

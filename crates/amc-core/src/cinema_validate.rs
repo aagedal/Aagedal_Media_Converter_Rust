@@ -1,7 +1,9 @@
 use crate::cinema::Sha1Hasher;
 #[cfg(test)]
 use crate::cinema::sha1_base64;
-use crate::dcp_essence::{MxfEssenceKind, inspect_mxf_essence};
+use crate::dcp_essence::{
+    MxfEssenceInfo, MxfEssenceKind, inspect_mxf_essence, inspect_mxf_essence_header,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -488,7 +490,8 @@ where
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("mxf"))
                         {
-                            if let Ok(info) = inspect_mxf_essence(asset_path) {
+                            let inspected = inspect_mxf_essence(asset_path).ok();
+                            if let Some(info) = &inspected {
                                 if tag == "MainPicture"
                                     && picture_size.is_none()
                                     && let (Some(w), Some(h)) = (info.stored_width, info.stored_height)
@@ -502,7 +505,12 @@ where
                                     sound_channels = Some(ch);
                                 }
                             }
-                            validate_mxf_track_essence(tag, asset_path, &mut report.issues);
+                            validate_mxf_track_essence(
+                                tag,
+                                asset_path,
+                                inspected.as_ref(),
+                                &mut report.issues,
+                            );
                         }
                     }
                 }
@@ -555,13 +563,14 @@ where
 fn validate_mxf_track_essence(
     track_tag: &str,
     asset_path: &Path,
+    inspected: Option<&MxfEssenceInfo>,
     issues: &mut Vec<DcpValidationIssue>,
 ) {
     let fname = asset_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "essence.mxf".into());
-    let Ok(info) = inspect_mxf_essence(asset_path) else {
+    let Some(info) = inspected else {
         // Synthetic unit tests may write placeholder MXF bytes without KLV headers;
         // only flag as Warning when a file has real size (>64 bytes) and isn't valid MXF.
         if fs::metadata(asset_path).is_ok_and(|m| m.len() > 64) {
@@ -840,7 +849,7 @@ pub fn validate_imf_package(dir: &Path, verify_hashes: bool) -> ImfValidationRep
             });
             continue;
         }
-        if let Ok(info) = inspect_mxf_essence(&track.file_path) {
+        if let Ok(info) = inspect_mxf_essence_header(&track.file_path) {
             if track.kind == "Video" && info.kind == MxfEssenceKind::Sound {
                 issues.push(DcpValidationIssue {
                     severity: DcpValidationSeverity::Error,

@@ -1339,6 +1339,10 @@ impl FullscreenPlayerView {
         self.waveform = None;
         self.audio_meter = None;
         self.session_lufs = None;
+        self.markers.clear();
+        self.keyframes = KeyframeIndex::default();
+        self.peak_hold_l_db = METER_FLOOR_DB;
+        self.peak_hold_r_db = METER_FLOOR_DB;
         self.state.position = self.trim.start.unwrap_or(0.0);
         self.state.duration = entry
             .duration
@@ -2907,9 +2911,11 @@ impl Render for FullscreenPlayerView {
                 };
                 root.child(
                     div()
+                        .id("fs-track-popover")
                         .absolute()
                         .bottom(px(136.0))
                         .left(px(280.0))
+                        .occlude()
                         .min_w(px(230.0))
                         .max_w(px(360.0))
                         .p_2()

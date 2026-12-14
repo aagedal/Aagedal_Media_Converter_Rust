@@ -325,6 +325,15 @@ impl ExportPreset {
         }
     }
 
+    pub fn is_video_loop(self) -> bool {
+        matches!(self, Self::VideoLoop | Self::VideoLoopWithSound)
+    }
+
+    /// SwiftUI parity: warns when a VideoLoop clip/group exceeds 15 seconds for web autoplay rules.
+    pub fn exceeds_video_loop_warning(self, duration_secs: f64) -> bool {
+        self.is_video_loop() && duration_secs.is_finite() && duration_secs > 15.0
+    }
+
     pub fn output_extension(self, options: &PresetOptions, source_path: Option<&Path>) -> String {
         if let Some(idx) = self.custom_slot_index() {
             return options
@@ -358,7 +367,7 @@ impl ExportPreset {
             Self::AudioOnly => options.audio_only_format.extension().to_string(),
             Self::AnimatedStill => options.animated_still_format.extension().to_string(),
             Self::WaveformVideo => {
-                if options.waveform_style.is_native() && options.waveform_transparent {
+                if options.waveform_transparent {
                     "mov".to_string()
                 } else {
                     "mp4".to_string()

@@ -1617,6 +1617,12 @@ impl MpvPlayer {
 
     /// Renders the current video frame into an RGBA8 buffer (`width * height * 4`).
     pub fn render_rgba(&self, width: u32, height: u32) -> Result<MpvFrame, MpvError> {
+        if self.render_ctx.is_null() {
+            return Err(MpvError::MpvApi {
+                code: -1,
+                context: "render_rgba called with null render_ctx (native layer mode)".to_string(),
+            });
+        }
         #[cfg(target_os = "macos")]
         if let Some(gl) = &self.gl_offscreen {
             return self.render_gl_32bpp(
@@ -1633,6 +1639,12 @@ impl MpvPlayer {
     /// Renders the current video frame directly into a BGRA8 buffer (`width * height * 4`)
     /// matching GPUI's native `RenderImage` byte order with zero per-pixel channel swapping.
     pub fn render_bgra(&self, width: u32, height: u32) -> Result<MpvFrame, MpvError> {
+        if self.render_ctx.is_null() {
+            return Err(MpvError::MpvApi {
+                code: -1,
+                context: "render_bgra called with null render_ctx (native layer mode)".to_string(),
+            });
+        }
         #[cfg(target_os = "macos")]
         if let Some(gl) = &self.gl_offscreen {
             return self.render_gl_32bpp(
@@ -1736,15 +1748,30 @@ impl MpvPlayer {
                 code: -1,
                 context: "render_sw_32bpp pixel count overflow".to_string(),
             })?;
+        let byte_len = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| MpvError::MpvApi {
+                code: -1,
+                context: "render_sw_32bpp byte_len overflow".to_string(),
+            })?;
         let mut stride: usize = (width as usize)
             .checked_mul(4)
             .ok_or_else(|| MpvError::MpvApi {
                 code: -1,
                 context: "render_sw_32bpp stride overflow".to_string(),
             })?;
-        // libmpv requires `MPV_RENDER_PARAM_SW_POINTER` to be at least pixel-aligned (4 bytes for `rgb0`/`bgr0`).
-        // Allocate a `Vec<u32>` so alignment is guaranteed >= 4 bytes.
-        let mut aligned_pixels = vec![0u32; pixel_count];
+        // libmpv requires `MPV_RENDER_PARAM_SW_POINTER` to be at least 4-byte aligned.
+        // Render directly into `Vec<u8>` when 4-byte aligned (standard for all modern allocators),
+        // avoiding a redundant 33+ MiB intermediate `Vec<u32>` copy on 4K frames.
+        let mut direct_buf = vec![0u8; byte_len];
+        let mut aligned_fallback: Vec<u32> = Vec::new();
+        let use_direct = (direct_buf.as_ptr() as usize).is_multiple_of(4);
+        let sw_ptr = if use_direct {
+            direct_buf.as_mut_ptr() as *mut c_void
+        } else {
+            aligned_fallback.resize(pixel_count, 0);
+            aligned_fallback.as_mut_ptr() as *mut c_void
+        };
 
         let mut block_for_target_time: c_int = 0;
         let mut params = [
@@ -1762,7 +1789,7 @@ impl MpvPlayer {
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_SW_POINTER,
-                data: aligned_pixels.as_mut_ptr() as *mut c_void,
+                data: sw_ptr,
             },
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
@@ -1782,23 +1809,29 @@ impl MpvPlayer {
             });
         }
 
-        // Set alpha = 255 in-place (`rgb0`/`bgr0` leave the 4th byte undefined), then copy bytes in bulk.
-        #[cfg(target_endian = "little")]
-        const ALPHA_MASK: u32 = 0xFF00_0000;
-        #[cfg(target_endian = "big")]
-        const ALPHA_MASK: u32 = 0x0000_00FF;
-        for px in &mut aligned_pixels {
-            *px |= ALPHA_MASK;
-        }
-        let byte_len = pixel_count * 4;
-        let mut out = vec![0u8; byte_len];
-        unsafe {
-            ptr::copy_nonoverlapping(
-                aligned_pixels.as_ptr() as *const u8,
-                out.as_mut_ptr(),
-                byte_len,
-            );
-        }
+        // Set alpha = 255 in-place (`rgb0`/`bgr0` leave the 4th byte undefined).
+        let out = if use_direct {
+            for px in direct_buf.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            direct_buf
+        } else {
+            #[cfg(target_endian = "little")]
+            const ALPHA_MASK: u32 = 0xFF00_0000;
+            #[cfg(target_endian = "big")]
+            const ALPHA_MASK: u32 = 0x0000_00FF;
+            for px in &mut aligned_fallback {
+                *px |= ALPHA_MASK;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    aligned_fallback.as_ptr() as *const u8,
+                    direct_buf.as_mut_ptr(),
+                    byte_len,
+                );
+            }
+            direct_buf
+        };
 
         Ok(MpvFrame {
             width,

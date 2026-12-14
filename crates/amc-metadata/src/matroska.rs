@@ -249,9 +249,9 @@ fn read_element_header(file: &mut File, offset: u64, limit: u64) -> Result<(u32,
         });
     }
     let mut buf = [0u8; 16];
-    let n = file.read(&mut buf[..avail])?;
-    let (id, id_len) = decode_vint_id(&buf[..n])?;
-    let (size, size_len) = decode_vint_size(&buf[id_len..n])?;
+    file.read_exact(&mut buf[..avail])?;
+    let (id, id_len) = decode_vint_id(&buf[..avail])?;
+    let (size, size_len) = decode_vint_size(&buf[id_len..avail])?;
     Ok((id, size, (id_len + size_len) as u64))
 }
 

@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 
-/// Process-global mutex table keyed by normalized remote destination identity
-/// so concurrent uploads targeting the exact same remote file serialize safely.
-fn destination_locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+/// Process-global weak mutex table keyed by normalized remote destination identity
+/// so concurrent uploads targeting the exact same remote file serialize safely without leaking.
+fn destination_locks() -> &'static Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -23,9 +23,15 @@ fn acquire_destination_lock(identity_key: &str) -> Arc<Mutex<()>> {
     let mut map = destination_locks()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    map.entry(identity_key.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    if map.len() > 256 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    if let Some(existing) = map.get(identity_key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(identity_key.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 fn obscure_secret(rclone_path: &Path, raw: &str) -> Result<String, UploadError> {
@@ -87,6 +93,10 @@ pub fn build_profile_rclone_env(
                 .filter(|k| !k.is_empty())
             {
                 env.push((format!("{PREFIX}KEY_FILE"), key.into()));
+                if let Some(pass) = profile.password.as_deref().filter(|p| !p.is_empty()) {
+                    let obscured = obscure_secret(rclone_path, pass)?;
+                    env.push((format!("{PREFIX}KEY_FILE_PASS"), obscured));
+                }
             } else if let Some(pass) = profile.password.as_deref().filter(|p| !p.is_empty()) {
                 let obscured = obscure_secret(rclone_path, pass)?;
                 env.push((format!("{PREFIX}PASS"), obscured));

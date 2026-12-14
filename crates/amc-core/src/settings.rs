@@ -1677,6 +1677,11 @@ impl AppSettings {
         self.download_dir = local.download_dir.clone();
         self.watch_folder_path = local.watch_folder_path.clone();
         self.screenshot.output_dir = local.screenshot.output_dir.clone();
+        self.capture.output_dir = local.capture.output_dir.clone();
+        self.capture.system_audio_device_id = local.capture.system_audio_device_id.clone();
+        self.capture.microphone_device_id = local.capture.microphone_device_id.clone();
+        self.mcp_enabled = local.mcp_enabled;
+        self.mcp_approved_folders = local.mcp_approved_folders.clone();
         self.preset_options.hardware_accel = local.preset_options.hardware_accel;
         self.ffmpeg_path_override = local.ffmpeg_path_override.clone();
         self.ffprobe_path_override = local.ffprobe_path_override.clone();
@@ -1943,5 +1948,32 @@ mod tests {
         let imf_default = pkg.resolve_imf_metadata(None, &src);
         assert_eq!(imf_default.content_title, "My_Film_Master");
         assert_eq!(imf_default.content_kind, crate::cinema::ImfContentKind::Episode);
+    }
+
+    #[test]
+    fn toml_round_trips_settings_with_cleared_default_secondary_shortcut() {
+        let mut settings = AppSettings::default();
+        assert!(
+            crate::shortcuts::ShortcutCommand::PreviewClearTrim
+                .default_secondary_binding()
+                .is_some()
+        );
+        settings
+            .shortcuts
+            .set_secondary_binding(crate::shortcuts::ShortcutCommand::PreviewClearTrim, None);
+        let serialized = toml::to_string_pretty(&settings)
+            .expect("AppSettings with cleared secondary shortcut must serialize to TOML");
+        let loaded: AppSettings = toml::from_str(&serialized).expect("TOML must deserialize cleanly");
+        assert_eq!(
+            loaded
+                .shortcuts
+                .secondary_binding_for(crate::shortcuts::ShortcutCommand::PreviewClearTrim),
+            None
+        );
+        assert!(
+            loaded
+                .shortcuts
+                .is_customized(crate::shortcuts::ShortcutCommand::PreviewClearTrim)
+        );
     }
 }

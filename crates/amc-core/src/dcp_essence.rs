@@ -205,11 +205,39 @@ pub fn decode_ber_length(bytes: &[u8]) -> Option<(u64, usize)> {
 /// Inspects an MXF file in pure Rust (SMPTE ST 377-1 KLV scanner), extracting descriptor
 /// metadata, MCA label presence, encryption state, frame byte ranges, and first J2K frame header.
 pub fn inspect_mxf_essence(path: &Path) -> Result<MxfEssenceInfo, MxfEssenceError> {
+    inspect_mxf_essence_impl(path, false)
+}
+
+/// Fast header-only MXF inspection: parses header partition metadata descriptors and stops at the
+/// first essence element (O(1) disk seeks for multi-GB IMF/DCP tracks).
+pub fn inspect_mxf_essence_header(path: &Path) -> Result<MxfEssenceInfo, MxfEssenceError> {
+    inspect_mxf_essence_impl(path, true)
+}
+
+fn find_header_partition_offset(file: &mut File, file_size: u64) -> Result<u64, MxfEssenceError> {
+    // SMPTE ST 377-1 allows up to 64 KiB of run-in bytes before the Header Partition Pack UL.
+    const HEADER_PART_PREFIX: [u8; 14] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02,
+    ];
+    let probe_len = file_size.min(65_536) as usize;
+    if probe_len < 16 {
+        return Err(MxfEssenceError::NotMxf);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; probe_len];
+    file.read_exact(&mut buf)?;
+    buf.windows(HEADER_PART_PREFIX.len())
+        .position(|w| w == HEADER_PART_PREFIX)
+        .map(|p| p as u64)
+        .ok_or(MxfEssenceError::NotMxf)
+}
+
+fn inspect_mxf_essence_impl(path: &Path, header_only: bool) -> Result<MxfEssenceInfo, MxfEssenceError> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
 
     let mut info = MxfEssenceInfo::default();
-    let mut offset = 0u64;
+    let mut offset = find_header_partition_offset(&mut file, file_size)?;
     let mut saw_header_partition = false;
     let mut head_buf = [0u8; 25];
 
@@ -242,6 +270,9 @@ pub fn inspect_mxf_essence(path: &Path) -> Result<MxfEssenceInfo, MxfEssenceErro
         } else if key == ENCRYPTED_TRIPLET_KEY {
             info.is_encrypted = true;
             info.frame_ranges.push((value_start, value_end));
+            if header_only {
+                break;
+            }
         } else if key[4] == 0x01
             && key[8] == 0x0D
             && key[9] == 0x01
@@ -251,6 +282,9 @@ pub fn inspect_mxf_essence(path: &Path) -> Result<MxfEssenceInfo, MxfEssenceErro
         {
             // Generic Container essence element: 0x15 picture, 0x16 sound
             info.frame_ranges.push((value_start, value_end));
+            if header_only {
+                break;
+            }
         } else if key[4] == 0x02 && key[5] == 0x53 && length < 1_000_000 {
             file.seek(SeekFrom::Start(value_start))?;
             let mut val = vec![0u8; length as usize];

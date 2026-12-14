@@ -543,11 +543,17 @@ fn collect_watch_files(
         {
             continue;
         }
-        if path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             if include_subfolders {
                 collect_watch_files(&path, excluded_canon_dir, true, depth + 1, out);
             }
-        } else if path.is_file() && is_supported_media_file(&path) {
+        } else if ft.is_file() && is_supported_media_file(&path) {
             out.push(path);
         }
     }

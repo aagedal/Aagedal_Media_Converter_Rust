@@ -58,7 +58,7 @@ pub enum TranscriptionEvent {
         item_id: QueueItemId,
         time_secs: f64,
     },
-    ConfigChanged(WhisperConfig),
+    ConfigChanged(Box<WhisperConfig>),
     OcrLanguageChanged(String),
     ModelPathChanged(Option<PathBuf>),
     Close,
@@ -178,7 +178,7 @@ impl TranscriptionView {
         let sub_vocab = cx.subscribe_in(&vocab_input, window, |this, state, ev, _, cx| {
             if !this.syncing_vocab_input && matches!(ev, InputEvent::Change) {
                 this.config.vocabulary = state.read(cx).value().to_string();
-                cx.emit(TranscriptionEvent::ConfigChanged(this.config.clone()));
+                cx.emit(TranscriptionEvent::ConfigChanged(Box::new(this.config.clone())));
                 cx.notify();
             }
         });
@@ -441,7 +441,7 @@ impl TranscriptionView {
                     view.config.vad_enabled = true;
                     view.refresh_model_cache();
                     view.notice = Some(format!("Selected Silero VAD model: {}", path.display()));
-                    cx.emit(TranscriptionEvent::ConfigChanged(view.config.clone()));
+                    cx.emit(TranscriptionEvent::ConfigChanged(Box::new(view.config.clone())));
                     cx.notify();
                 });
             }
@@ -892,7 +892,7 @@ impl TranscriptionView {
                     view.config.wav2vec2_model_dir = Some(dir);
                     view.config.wav2vec2_enabled = true;
                     view.refresh_model_cache();
-                    cx.emit(TranscriptionEvent::ConfigChanged(view.config.clone()));
+                    cx.emit(TranscriptionEvent::ConfigChanged(Box::new(view.config.clone())));
                     cx.notify();
                 });
             }
@@ -1098,7 +1098,8 @@ impl TranscriptionView {
             .cloned()
             .collect();
         let multi_mode = selected_targets.len() > 1;
-        let mut jobs: Vec<(Option<usize>, String, String, Option<String>, WhisperConfig)> = Vec::new();
+        type TranscribeTrackJob = (Option<usize>, String, String, Option<String>, WhisperConfig);
+        let mut jobs: Vec<TranscribeTrackJob> = Vec::new();
         if selected_targets.is_empty() {
             let iso = if base_config.translate_to_english {
                 "eng".to_string()
@@ -2113,9 +2114,9 @@ impl Render for TranscriptionView {
                                             this.config.model = m;
                                             this.config.model_path = None;
                                             this.refresh_model_cache();
-                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                            cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                 this.config.clone(),
-                                            ));
+                                            )));
                                             cx.notify();
                                         }))
                                     }))
@@ -2212,9 +2213,9 @@ impl Render for TranscriptionView {
                                                 };
                                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                                     this.config.language = code.to_string();
-                                                    cx.emit(TranscriptionEvent::ConfigChanged(
+                                                    cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                         this.config.clone(),
-                                                    ));
+                                                    )));
                                                     cx.notify();
                                                 }))
                                             }),
@@ -2242,9 +2243,9 @@ impl Render for TranscriptionView {
                                         btn.on_click(cx.listener(|this, _, _, cx| {
                                             this.config.translate_to_english =
                                                 !this.config.translate_to_english;
-                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                            cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                 this.config.clone(),
-                                            ));
+                                            )));
                                             cx.notify();
                                         }))
                                     })
@@ -2261,9 +2262,9 @@ impl Render for TranscriptionView {
                                         btn.on_click(cx.listener(|this, _, _, cx| {
                                             this.config.faster_transcription =
                                                 !this.config.faster_transcription;
-                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                            cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                 this.config.clone(),
-                                            ));
+                                            )));
                                             cx.notify();
                                         }))
                                     }),
@@ -2322,9 +2323,9 @@ impl Render for TranscriptionView {
                                         };
                                         btn.on_click(cx.listener(|this, _, _, cx| {
                                             this.config.vad_enabled = !this.config.vad_enabled;
-                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                            cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                 this.config.clone(),
-                                            ));
+                                            )));
                                             cx.notify();
                                         }))
                                     })
@@ -2359,9 +2360,9 @@ impl Render for TranscriptionView {
                                         btn.on_click(cx.listener(|this, _, _, cx| {
                                             this.config.wav2vec2_enabled =
                                                 !this.config.wav2vec2_enabled;
-                                            cx.emit(TranscriptionEvent::ConfigChanged(
+                                            cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                 this.config.clone(),
-                                            ));
+                                            )));
                                             cx.notify();
                                         }))
                                     })
@@ -2430,7 +2431,7 @@ impl Render for TranscriptionView {
                                                             this.config.format = fmt;
                                                             cx.emit(
                                                                 TranscriptionEvent::ConfigChanged(
-                                                                    this.config.clone(),
+                                                                    Box::new(this.config.clone()),
                                                                 ),
                                                             );
                                                             cx.notify();
@@ -2508,10 +2509,19 @@ impl Render for TranscriptionView {
                                                                         words: Vec::new(),
                                                                     })
                                                                     .collect();
+                                                                this.sync_active_result_segments();
+                                                                if let Some(srt_path) = this.last_srt_path.clone() {
+                                                                    let srt_body = amc_core::format_srt(&this.segments);
+                                                                    cx.background_executor()
+                                                                        .spawn(async move {
+                                                                            let _ = amc_core::atomic_write_string(&srt_path, &srt_body);
+                                                                        })
+                                                                        .detach();
+                                                                }
                                                             }
                                                             cx.emit(
                                                                 TranscriptionEvent::ConfigChanged(
-                                                                    this.config.clone(),
+                                                                    Box::new(this.config.clone()),
                                                                 ),
                                                             );
                                                             cx.notify();

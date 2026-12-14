@@ -1234,11 +1234,7 @@ impl SavedQueueItem {
         {
             lines.push("Adjustments".to_string());
         }
-        if self.audio_routing.as_ref().is_some_and(|r| {
-            r.mute_all
-                || r.channel_operation.is_some()
-                || r.tracks.iter().any(|t| !t.enabled)
-        }) {
+        if self.audio_routing.as_ref().is_some_and(|r| r.is_custom()) {
             lines.push("Audio routing".to_string());
         }
         if let Some(badge) = self

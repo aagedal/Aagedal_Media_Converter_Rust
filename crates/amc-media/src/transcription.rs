@@ -247,10 +247,12 @@ pub fn total_whisper_models_bytes() -> u64 {
         .sum()
 }
 
-/// Deletes an installed Whisper model `.bin` file from local storage.
+/// Deletes an installed Whisper model `.bin` file ONLY from AMC's managed models directory
+/// (never touches external user models in `~/Models/` or `~/.cache/whisper/`).
 pub fn delete_whisper_model(model: WhisperModel) -> Result<bool, std::io::Error> {
-    if let Some(path) = find_local_whisper_model_by_variant(model) {
-        std::fs::remove_file(path)?;
+    let managed_path = whisper_models_dir().join(model.ggml_filename());
+    if managed_path.is_file() {
+        std::fs::remove_file(managed_path)?;
         Ok(true)
     } else {
         Ok(false)
@@ -767,7 +769,7 @@ where
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&stem);
+        .unwrap_or(stem);
     let clean_suffix: Option<String> = config
         .output_suffix
         .as_deref()
