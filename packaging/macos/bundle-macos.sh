@@ -36,7 +36,10 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --media-dir) MEDIA_DIR="$2"; BIN_SRC_DIR="${MEDIA_DIR}/bin"; shift ;;
+        --media-dir)
+            if [ $# -lt 2 ]; then echo "ERROR: --media-dir requires a path argument" >&2; exit 1; fi
+            MEDIA_DIR="$2"; BIN_SRC_DIR="${MEDIA_DIR}/bin"; shift
+            ;;
         --skip-cargo) SKIP_CARGO=1 ;;
         --core-only) CORE_ONLY=1 ;;
         --allow-system-binaries) ALLOW_SYSTEM_BINARIES=1 ;;
@@ -79,6 +82,8 @@ mkdir -p \
 cp "${ROOT_DIR}/packaging/macos/Info.plist" "${OUT_DIR}/Contents/Info.plist"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter-mcp" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter-mcp"
+verify_macos_macho_portable "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
+verify_macos_macho_portable "${OUT_DIR}/Contents/MacOS/aagedal-media-converter-mcp"
 cp "${ROOT_DIR}/assets/AppIcon.icns" "${OUT_DIR}/Contents/Resources/AppIcon.icns"
 cp "${ROOT_DIR}/assets/icon.png" "${OUT_DIR}/Contents/Resources/icon.png"
 cp "${ROOT_DIR}/assets/icon.svg" "${OUT_DIR}/Contents/Resources/icon.svg"
@@ -168,11 +173,21 @@ elif [ -x "${OUT_DIR}/Contents/MacOS/bin/tesseract" ]; then
     echo "WARNING: tesseract was bundled but ${MEDIA_DIR}/tessdata is missing." >&2
 fi
 
-# 5. Sign the assembled .app bundle (ad-hoc by default; set AMC_CODESIGN_IDENTITY for Developer ID)
+# 5. Sign the assembled .app bundle inside-out (ad-hoc by default; set AMC_CODESIGN_IDENTITY for Developer ID)
 if command -v codesign >/dev/null 2>&1; then
     SIGN_ID="${AMC_CODESIGN_IDENTITY:--}"
-    echo "Signing ${OUT_DIR} with identity '${SIGN_ID}'..."
-    codesign --force --deep --sign "${SIGN_ID}" "${OUT_DIR}"
+    SIGN_OPTS=(--force --sign "${SIGN_ID}")
+    if [ "${SIGN_ID}" != "-" ]; then
+        SIGN_OPTS+=(--options runtime --timestamp)
+    fi
+    echo "Signing ${OUT_DIR} inside-out with identity '${SIGN_ID}'..."
+    for f in "${OUT_DIR}/Contents/Frameworks/"*.dylib "${OUT_DIR}/Contents/MacOS/bin/"*; do
+        [ -f "${f}" ] && [ ! -L "${f}" ] || continue
+        codesign "${SIGN_OPTS[@]}" "${f}"
+    done
+    codesign "${SIGN_OPTS[@]}" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter-mcp"
+    codesign "${SIGN_OPTS[@]}" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
+    codesign "${SIGN_OPTS[@]}" "${OUT_DIR}"
 fi
 
 echo "Built self-contained macOS bundle at: ${OUT_DIR}"

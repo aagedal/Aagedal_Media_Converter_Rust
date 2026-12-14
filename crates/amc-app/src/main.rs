@@ -244,8 +244,11 @@ fn is_image_sequence_ext(path: &std::path::Path) -> bool {
         })
 }
 
-fn collect_headless_inputs(paths: &[PathBuf]) -> Vec<(PathBuf, Option<ImageSequenceImport>)> {
+fn collect_headless_inputs(
+    paths: &[PathBuf],
+) -> (Vec<(PathBuf, Option<ImageSequenceImport>)>, Vec<PathBuf>) {
     let mut files = Vec::new();
+    let mut missing = Vec::new();
     for p in paths {
         if p.is_file() {
             let seq = if is_image_sequence_ext(p) {
@@ -259,21 +262,30 @@ fn collect_headless_inputs(paths: &[PathBuf]) -> Vec<(PathBuf, Option<ImageSeque
         {
             let mut sub: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             sub.sort();
-            if let Some(first_img) = sub.iter().find(|c| c.is_file() && is_image_sequence_ext(c))
-                && let Some(seq) = detect_image_sequence(first_img)
-                && seq.frame_count >= 2
-            {
-                files.push((first_img.clone(), Some(seq)));
-                continue;
-            }
-            for c in sub {
-                if c.is_file() && is_supported_media_file(&c) {
-                    files.push((c, None));
+            let mut claimed_patterns: std::collections::HashSet<PathBuf> =
+                std::collections::HashSet::new();
+            for c in &sub {
+                if !c.is_file() {
+                    continue;
+                }
+                if is_image_sequence_ext(c)
+                    && let Some(seq) = detect_image_sequence(c)
+                    && seq.frame_count >= 2
+                {
+                    if claimed_patterns.insert(seq.pattern_path.clone()) {
+                        files.push((c.clone(), Some(seq)));
+                    }
+                    continue;
+                }
+                if is_supported_media_file(c) {
+                    files.push((c.clone(), None));
                 }
             }
+        } else {
+            missing.push(p.clone());
         }
     }
-    files
+    (files, missing)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,7 +454,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         eprintln!("Error: ffmpeg binary not found. Install FFmpeg or configure its path in Settings.");
         return 1;
     };
-    let inputs = collect_headless_inputs(&launch.files);
+    let (inputs, missing_paths) = collect_headless_inputs(&launch.files);
+    for m in &missing_paths {
+        eprintln!("Error: input path not found or unreadable: {}", m.display());
+    }
     if inputs.is_empty() {
         eprintln!("Error: --headless requires at least one supported input file or folder.");
         return 2;
@@ -470,7 +485,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
     let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     install_headless_sigint_handler(Arc::clone(&cancel));
-    let mut failed = 0usize;
+    let mut failed = missing_paths.len();
 
     for (idx, (input, image_seq)) in inputs.iter().enumerate() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -503,25 +518,38 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             failed += 1;
             continue;
         }
+        let source_fps = meta
+            .as_ref()
+            .and_then(|m| m.primary_video())
+            .and_then(|v| v.frame_rate.as_ref())
+            .map(|f| f.as_f64());
+        let fps_label = source_fps.map(|f| {
+            if (f - f.round()).abs() < 0.01 {
+                format!("{}fps", f.round() as u32)
+            } else {
+                format!("{f:.2}fps")
+            }
+        });
         let output = resolve_output_path_with_processing(
             input,
             &target_dir,
             preset,
             &options,
-            &effective_template,
+            effective_template,
             None,
             None,
-            None,
-            None,
+            fps_label.as_deref(),
+            Some((idx + 1) as u64),
             &effective_processing,
             overwrite,
         );
+        let display_target = amc_media::effective_output_target(preset, &output);
         eprintln!(
             "[{}/{}] Converting {} -> {}",
             idx + 1,
             inputs.len(),
             input.display(),
-            output.display()
+            display_target.display()
         );
 
         let result: Result<PathBuf, String> = match preset {
@@ -547,11 +575,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                             background_gradient_end: options
                                 .effective_waveform_bg_gradient_rgb()
                                 .map(|(r, g, b)| Rgb::new(r, g, b)),
-                            band_count: options.waveform_bands,
+                            band_count: options.waveform_bands.clamp(8, 128),
                             normalize: options.waveform_normalize,
-                            opacity: options.waveform_opacity,
+                            opacity: options.waveform_opacity.clamp(0.1, 1.0),
                             transparent_background: options.waveform_transparent,
-                            ..Default::default()
                         };
                         render_native_waveform_av2(
                             ffmpeg,
@@ -687,11 +714,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     background_gradient_end: options
                         .effective_waveform_bg_gradient_rgb()
                         .map(|(r, g, b)| Rgb::new(r, g, b)),
-                    band_count: options.waveform_bands,
+                    band_count: options.waveform_bands.clamp(8, 128),
                     normalize: options.waveform_normalize,
-                    opacity: options.waveform_opacity,
+                    opacity: options.waveform_opacity.clamp(0.1, 1.0),
                     transparent_background: options.waveform_transparent,
-                    ..Default::default()
                 };
                 render_native_waveform_video(
                     ffmpeg,
@@ -706,52 +732,71 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 .map_err(|e| e.to_string())
             }
             _ => {
-                let measured = if options.loudness.is_enabled()
-                    && options.loudness.two_pass
-                    && preset_supports_two_pass_loudness(preset, false)
-                {
-                    analyze_loudness(ffmpeg, input, &options.loudness, None, cancel.clone()).ok()
-                } else {
-                    None
-                };
-                let cmd = FfmpegCommandBuilder::build_with_extras(
-                    input,
-                    &output,
-                    preset,
-                    &options,
-                    &TrimPlan::default(),
-                    &CommandExtras {
-                        image_sequence: image_seq.as_ref(),
-                        loudness: Some(&options.loudness),
-                        loudness_measurement: measured.as_ref(),
-                        keep_subtitles: settings.keep_subtitles,
-                        source_metadata: meta.as_ref(),
-                        source_subtitle_codecs: meta
-                            .as_ref()
-                            .map(|m| {
-                                m.subtitle_streams
-                                    .iter()
-                                    .filter_map(|s| s.codec.clone())
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                        source_fps: meta
-                            .as_ref()
-                            .and_then(|m| m.primary_video())
-                            .and_then(|v| v.frame_rate.as_ref())
-                            .map(|f| f.as_f64()),
-                        ..Default::default()
-                    },
-                    dims,
-                    dur,
-                )
-                .map_err(|e| e.to_string());
+                let measured_res: Result<Option<amc_core::LoudnessMeasurement>, String> =
+                    if options.loudness.is_enabled()
+                        && options.loudness.two_pass
+                        && preset_supports_two_pass_loudness(preset, false)
+                    {
+                        match analyze_loudness(
+                            ffmpeg,
+                            input,
+                            &options.loudness,
+                            None,
+                            cancel.clone(),
+                        ) {
+                            Ok(m) => Ok(Some(m)),
+                            Err(amc_media::AnalyticsError::Cancelled) => {
+                                Err("Conversion cancelled".into())
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Warning: pass-1 loudness analysis failed ({err}); falling back to single-pass."
+                                );
+                                Ok(None)
+                            }
+                        }
+                    } else {
+                        Ok(None)
+                    };
 
-                cmd.and_then(|c| {
+                measured_res.and_then(|measured| {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err("Conversion cancelled".into());
+                    }
+                    let c = FfmpegCommandBuilder::build_with_extras(
+                        input,
+                        &output,
+                        preset,
+                        &options,
+                        &TrimPlan::default(),
+                        &CommandExtras {
+                            image_sequence: image_seq.as_ref(),
+                            loudness: Some(&options.loudness),
+                            loudness_measurement: measured.as_ref(),
+                            keep_subtitles: settings.keep_subtitles,
+                            source_metadata: meta.as_ref(),
+                            source_subtitle_codecs: meta
+                                .as_ref()
+                                .map(|m| {
+                                    m.subtitle_streams
+                                        .iter()
+                                        .filter_map(|s| s.codec.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            source_attachment_count: meta.as_ref().map(|m| m.attachments.len()),
+                            source_fps,
+                            ..Default::default()
+                        },
+                        dims,
+                        dur,
+                    )
+                    .map_err(|e| e.to_string())?;
+
                     run_conversion(ffmpeg, &c, cancel.clone(), |_| {})
                         .map_err(|e| e.to_string())?;
                     let mut final_out = output.clone();
-                    if let Ok(mxf_res) = apply_post_encode_mxf_processing_with_mca_defaults(
+                    match apply_post_encode_mxf_processing_with_mca_defaults(
                         Some(ffmpeg),
                         binaries.bmxtranswrap.as_deref(),
                         preset,
@@ -765,7 +810,20 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                         cancel.clone(),
                         |_| {},
                     ) {
-                        final_out = mxf_res.output_path;
+                        Ok(mxf_res) => {
+                            final_out = mxf_res.output_path;
+                        }
+                        Err(amc_media::BmxError::Cancelled) => {
+                            return Err("Conversion cancelled".into());
+                        }
+                        Err(err) if options.mxf_wrapper != amc_core::MxfWrapperMode::AutoBmx => {
+                            return Err(format!("MXF post-processing failed: {err}"));
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Warning: BMX post-processing failed ({err}); keeping FFmpeg MXF output."
+                            );
+                        }
                     }
                     Ok(final_out)
                 })

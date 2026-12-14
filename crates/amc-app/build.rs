@@ -9,10 +9,13 @@
 //! - `AMC_FORCE_BUILD_LIBMPV=1`: force rebuilding `libmpv.2.dylib` from MPVKit even if installed
 //! - `AMC_LIBMPV_PATH=/path/to/libmpv.2.dylib`: use a custom `libmpv` path (skips auto-build)
 
-#[cfg(target_os = "macos")]
 fn ensure_macos_libmpv() {
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
 
     println!("cargo:rerun-if-env-changed=AMC_LIBMPV_PATH");
     println!("cargo:rerun-if-env-changed=AMC_SKIP_LIBMPV_BUILD");
@@ -80,10 +83,11 @@ fn ensure_macos_libmpv() {
     }
 
     // MPVKit-GPL release artifacts target Apple Silicon (arm64).
-    if std::env::consts::ARCH != "aarch64" {
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_arch != "aarch64" {
         println!(
             "cargo:warning=libmpv.2.dylib not found for macOS {}; install via `brew install mpv` or set AMC_LIBMPV_PATH for embedded preview playback.",
-            std::env::consts::ARCH
+            target_arch
         );
         return;
     }
@@ -119,6 +123,5 @@ fn ensure_macos_libmpv() {
 }
 
 fn main() {
-    #[cfg(target_os = "macos")]
     ensure_macos_libmpv();
 }

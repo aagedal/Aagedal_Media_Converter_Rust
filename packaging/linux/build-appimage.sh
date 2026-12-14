@@ -33,7 +33,10 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --bundle-dir) BUNDLE_DIR="$2"; shift ;;
+        --bundle-dir)
+            if [ $# -lt 2 ]; then echo "ERROR: --bundle-dir requires a path argument" >&2; exit 1; fi
+            BUNDLE_DIR="$2"; SKIP_BUNDLE=1; shift
+            ;;
         --skip-bundle) SKIP_BUNDLE=1 ;;
         --core-only) CORE_ONLY=1 ;;
         --appdir-only) APPDIR_ONLY=1 ;;
@@ -48,7 +51,7 @@ if [ "${SKIP_BUNDLE}" -eq 0 ]; then
     if [ "${CORE_ONLY}" -eq 1 ]; then
         BUNDLE_ARGS+=(--core-only)
     fi
-    bash "${ROOT_DIR}/packaging/linux/bundle-linux.sh" "${BUNDLE_ARGS[@]}"
+    bash "${ROOT_DIR}/packaging/linux/bundle-linux.sh" ${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}
 fi
 
 if [ ! -x "${BUNDLE_DIR}/aagedal-media-converter" ]; then
