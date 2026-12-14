@@ -200,10 +200,15 @@ pub fn detect_format(header: &[u8], path: Option<&Path>) -> Option<MediaFormat> 
             return Some(MediaFormat::Video(VideoFormat::Matroska));
         }
 
-        // MXF SMPTE 377 partition pack KLV key: 06 0E 2B 34 02 05 01 01 0D 01 02 01
-        if header.starts_with(&[
+        // MXF SMPTE 377 partition pack KLV key (allowing SMPTE run-in bytes before the UL)
+        const MXF_PARTITION_PREFIX: [u8; 12] = [
             0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01,
-        ]) {
+        ];
+        if header.starts_with(&MXF_PARTITION_PREFIX)
+            || header
+                .windows(MXF_PARTITION_PREFIX.len())
+                .any(|w| w == MXF_PARTITION_PREFIX)
+        {
             return Some(MediaFormat::Video(VideoFormat::Mxf));
         }
 
@@ -312,7 +317,7 @@ pub fn detect_format(header: &[u8], path: Option<&Path>) -> Option<MediaFormat> 
         }
 
         // MPEG-TS (0x47 sync every 188 bytes) or M2TS (0x47 at byte 4, every 192 bytes)
-        if header[0] == 0x47 && (header.len() < 189 || header[188] == 0x47) {
+        if header.len() >= 189 && header[0] == 0x47 && header[188] == 0x47 {
             return Some(MediaFormat::Video(VideoFormat::MpegTs));
         }
         if header.len() >= 197 && header[4] == 0x47 && header[196] == 0x47 {

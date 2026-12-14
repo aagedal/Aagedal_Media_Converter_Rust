@@ -1004,7 +1004,15 @@ fn parse_mca_label(data: &[u8], meta: &mut MxfMetadata) {
 }
 
 fn decode_utf16be_or_ascii(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[0] == 0 {
+    // SMPTE ST 377-4 UTF-16BE strings: even length and either start with NUL high byte
+    // (Latin-1), contain NUL high bytes on even offsets, or contain invalid UTF-8 sequences
+    // that decode cleanly as UTF-16BE (e.g., CJK / Cyrillic / Greek labels).
+    let looks_utf16be = bytes.len() >= 2
+        && bytes.len().is_multiple_of(2)
+        && (bytes[0] == 0
+            || bytes.as_chunks::<2>().0.iter().any(|c| c[0] == 0 && c[1] != 0)
+            || std::str::from_utf8(bytes.split(|&b| b == 0).next().unwrap_or(bytes)).is_err());
+    if looks_utf16be {
         let units: Vec<u16> = bytes
             .as_chunks::<2>()
             .0

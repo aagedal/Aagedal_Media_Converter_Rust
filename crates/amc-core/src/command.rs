@@ -472,6 +472,7 @@ impl FfmpegCommandBuilder {
                 ExportPreset::VideoLoop
                     | ExportPreset::AnimatedStill
                     | ExportPreset::ImageSequence
+                    | ExportPreset::WaveformVideo
             )
         {
             args.push("-i".into());
@@ -519,6 +520,25 @@ impl FfmpegCommandBuilder {
             args.push("-i".into());
             args.push(rep_path.to_string_lossy().into_owned());
             replacement_audio_input = Some((next_input_idx, rep_mode));
+            next_input_idx += 1;
+        }
+
+        // Optional background image input for classic FFmpeg Waveform Video (placed BEFORE `-t` so
+        // `-t` remains an output duration limit rather than an input option on the background image).
+        let mut waveform_bg_input_idx: Option<usize> = None;
+        if preset == ExportPreset::WaveformVideo
+            && !options.waveform_transparent
+            && let Some(bg_path) = extras
+                .waveform_background_image
+                .filter(|p| !p.as_os_str().is_empty())
+        {
+            args.extend([
+                "-loop".into(),
+                "1".into(),
+                "-i".into(),
+                bg_path.to_string_lossy().into_owned(),
+            ]);
+            waveform_bg_input_idx = Some(next_input_idx);
         }
 
         // Duration limit when end trim is set (with optional B-frame-safe Stream Copy cut)
@@ -540,7 +560,7 @@ impl FfmpegCommandBuilder {
             }
         }
 
-        Self::append_preset_args(&mut args, preset, options, extras.waveform_background_image);
+        Self::append_preset_args(&mut args, preset, options, waveform_bg_input_idx);
 
         // ProRes 4444 / 4444 XQ: use `yuv444p10le` for opaque sources and `yuva444p10le` only
         // when the source video stream actually carries alpha (Swift FFMPEGCommandBuilder parity).
@@ -577,12 +597,16 @@ impl FfmpegCommandBuilder {
             Self::inject_crop_filter(&mut args, &crop_filter);
         }
 
-        // Inject picture geometry & deinterlace adjustments (deinterlace, rotation, flips)
-        // BEFORE broadcast scaling/padding and mod-16 padding so rotated clips still fit frame constraints.
+        // Inject picture geometry & deinterlace adjustments.
+        // Manual `deinterlace` MUST run at the very start of `-vf` BEFORE desqueeze/scale/crop so
+        // vertical scaling never blends opposite fields; rotation/flips run before broadcast pad.
         if preset.supports_video_filters()
             && let Some(adj) = adjustments
         {
-            for vf_clause in adj.transform_video_filters() {
+            if let Some(deint) = adj.deinterlace_video_filter() {
+                Self::prepend_video_filter(&mut args, deint);
+            }
+            for vf_clause in adj.geometry_video_filters() {
                 Self::insert_video_transform_filter(&mut args, &vf_clause);
             }
             for vf_clause in adj.color_video_filters() {
@@ -754,13 +778,37 @@ impl FfmpegCommandBuilder {
             && routing.is_custom()
             && preset.supports_audio_routing(options)
         {
-            Self::apply_audio_routing(
-                &mut args,
-                preset,
-                routing,
-                options,
-                extras.source_metadata,
-            );
+            if matches!(preset, ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422)
+                && !routing.mute_all
+                && routing.channel_operation.is_none()
+                && let Some(meta) = extras.source_metadata
+            {
+                let target_ch = match preset {
+                    ExportPreset::TvAvcIntra => options.avc_intra_audio_channels.count() as usize,
+                    ExportPreset::XdcamHd422 => options.xdcam_audio_channels.count() as usize,
+                    _ => 8,
+                };
+                let selected_positions: Vec<usize> = routing
+                    .enabled_tracks()
+                    .iter()
+                    .map(|t| t.source_audio_index)
+                    .collect();
+                Self::apply_broadcast_mono_pcm_split_for_positions(
+                    &mut args,
+                    meta,
+                    effective_duration,
+                    target_ch,
+                    Some(&selected_positions),
+                );
+            } else {
+                Self::apply_audio_routing(
+                    &mut args,
+                    preset,
+                    routing,
+                    options,
+                    extras.source_metadata,
+                );
+            }
         } else if matches!(preset, ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422)
             && let Some(meta) = extras.source_metadata
         {
@@ -809,6 +857,9 @@ impl FfmpegCommandBuilder {
                         args.extend(["-map".into(), format!("0:a:{}", decodable_indices[0])]);
                     }
                 }
+            } else if decodable_indices.len() == 1 && meta.audio_streams.len() > 1 {
+                // Source has undecodable streams (e.g. Apple `apac`): map the sole decodable stream explicitly.
+                args.extend(["-map".into(), format!("0:a:{}", decodable_indices[0])]);
             } else {
                 Self::filter_unsupported_audio_streams(&mut args, meta);
             }
@@ -1469,6 +1520,19 @@ impl FfmpegCommandBuilder {
             .position(|a| matches!(a.as_str(), "-vf" | "-filter:v" | "-filter:v:0"))
     }
 
+    /// Prepends a filter clause to the very beginning of `-vf` (e.g., manual `bwdif` deinterlacing).
+    fn prepend_video_filter(args: &mut Vec<String>, vf_clause: &str) {
+        if let Some(vf_idx) = Self::find_video_filter_arg_index(args)
+            && vf_idx + 1 < args.len()
+        {
+            let existing = &args[vf_idx + 1];
+            args[vf_idx + 1] = format!("{vf_clause},{existing}");
+        } else {
+            args.push("-vf".into());
+            args.push(vf_clause.to_string());
+        }
+    }
+
     /// Inserts picture geometry/deinterlace filters BEFORE forced 16:9 broadcast scale+pad,
     /// CineForm mod-16 pad, GIF palette split, broadcast re-interlacing, or hardware upload so
     /// rotated clips still conform to target frame dimensions.
@@ -1651,6 +1715,16 @@ impl FfmpegCommandBuilder {
         duration: Option<f64>,
         target_channels: usize,
     ) {
+        Self::apply_broadcast_mono_pcm_split_for_positions(args, meta, duration, target_channels, None);
+    }
+
+    fn apply_broadcast_mono_pcm_split_for_positions(
+        args: &mut Vec<String>,
+        meta: &MediaMetadata,
+        duration: Option<f64>,
+        target_channels: usize,
+        selected_positions: Option<&[usize]>,
+    ) {
         if target_channels == 0 || args.iter().any(|a| a == "-filter_complex") {
             return;
         }
@@ -1667,13 +1741,24 @@ impl FfmpegCommandBuilder {
             i += 1;
         }
 
-        let decodable: Vec<(usize, usize)> = meta
-            .audio_streams
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_decodable())
-            .map(|(pos, s)| (pos, s.channels.unwrap_or(2).max(1) as usize))
-            .collect();
+        let decodable: Vec<(usize, usize)> = if let Some(selected) = selected_positions {
+            selected
+                .iter()
+                .filter_map(|&pos| {
+                    meta.audio_streams
+                        .get(pos)
+                        .filter(|s| s.is_decodable())
+                        .map(|s| (pos, s.channels.unwrap_or(2).max(1) as usize))
+                })
+                .collect()
+        } else {
+            meta.audio_streams
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_decodable())
+                .map(|(pos, s)| (pos, s.channels.unwrap_or(2).max(1) as usize))
+                .collect()
+        };
 
         let mut filter_parts = Vec::new();
         let mut maps = Vec::new();
@@ -1891,6 +1976,10 @@ impl FfmpegCommandBuilder {
             ]
         } else {
             let std_name = if src_h == 576 { "bt470bg" } else { "smpte170m" };
+            Self::append_video_filter(
+                args,
+                &format!("scale=in_color_matrix={std_name}:out_color_matrix=bt709"),
+            );
             vec![
                 "-colorspace".into(),
                 std_name.into(),
@@ -1955,7 +2044,7 @@ impl FfmpegCommandBuilder {
         args: &mut Vec<String>,
         preset: ExportPreset,
         options: &PresetOptions,
-        waveform_bg_image: Option<&Path>,
+        waveform_bg_input_idx: Option<usize>,
     ) {
         match preset {
             ExportPreset::VideoLoop => {
@@ -2502,15 +2591,28 @@ impl FfmpegCommandBuilder {
             }
             ExportPreset::TvAvcIntra => {
                 // SMPTE RP 2027 AVC-Intra 50/100/200 supports HD (1080/720); clamp 4K to 1080p.
-                let (w, h) = match options.tv_resolution.dimensions() {
-                    Some((1280, 720)) => (1280, 720),
-                    _ => (1920, 1080),
-                };
-                let vf = Self::desqueeze_forced_16x9(w, h);
+                // AVC-Intra Class 50 requires 4:2:0 10-bit (`high10`) at anamorphic 1440x1080 / 960x720 (SAR 4:3).
                 let cls = options.avc_intra_class;
+                let is_class_50 = cls == crate::preset::AvcIntraClass::Class50;
+                let (w, h) = match (options.tv_resolution.dimensions(), is_class_50) {
+                    (Some((1280, 720)), true) => (960, 720),
+                    (Some((1280, 720)), false) => (1280, 720),
+                    (_, true) => (1440, 1080),
+                    (_, false) => (1920, 1080),
+                };
+                let mut vf = Self::desqueeze_forced_16x9(w, h);
+                if is_class_50 {
+                    vf.push_str(",setsar=4/3");
+                }
+                let pix_fmt = if is_class_50 {
+                    "yuv420p10le"
+                } else {
+                    "yuv422p10le"
+                };
+                let profile = if is_class_50 { "high10" } else { "high422" };
                 args.extend([
                     "-pix_fmt".into(),
-                    "yuv422p10le".into(),
+                    pix_fmt.into(),
                     "-c:v".into(),
                     "libx264".into(),
                     "-x264opts".into(),
@@ -2527,7 +2629,7 @@ impl FfmpegCommandBuilder {
                     "-bf".into(),
                     "0".into(),
                     "-profile:v".into(),
-                    "high422".into(),
+                    profile.into(),
                     "-level:v".into(),
                     "4.1".into(),
                     "-map".into(),
@@ -2910,25 +3012,15 @@ impl FfmpegCommandBuilder {
                     ""
                 };
                 let wave_h = ((h as f64) * 0.45).round() as u32;
-                let bg_image = waveform_bg_image
-                    .filter(|p| !options.waveform_transparent && !p.as_os_str().is_empty());
-                if let Some(bg_path) = bg_image {
-                    args.extend([
-                        "-loop".into(),
-                        "1".into(),
-                        "-i".into(),
-                        bg_path.to_string_lossy().into_owned(),
-                    ]);
-                }
                 let graph = if options.waveform_transparent {
                     format!(
                         "color=c=black@0.0:s={w}x{h}:r={fps},format=rgba[bg];\
                          [0:a]{audio_pre}showwaves=s={w}x{wave_h}:mode={mode}:rate={fps}:colors={color_spec},format=rgba[wave];\
                          [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuva444p10le[vout]"
                     )
-                } else if bg_image.is_some() {
+                } else if let Some(bg_idx) = waveform_bg_input_idx {
                     format!(
-                        "[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}[bg];\
+                        "[{bg_idx}:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}[bg];\
                          [0:a]{audio_pre}showwaves=s={w}x{wave_h}:mode={mode}:rate={fps}:colors={color_spec}[wave];\
                          [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[vout]"
                     )

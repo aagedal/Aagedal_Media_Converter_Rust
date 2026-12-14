@@ -572,8 +572,22 @@ pub fn build_clip_conformance_command_with_hw(
 
         // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder, honoring hardware_accel when applicable
         let codec_lc = target.video_codec.to_ascii_lowercase();
+        let effective_hw = hw.effective_for_current_platform();
+        let prores_profile = match codec_lc.as_str() {
+            "apco" => "0",
+            "apcs" => "1",
+            "apcn" => "2",
+            "ap4h" => "4",
+            "ap4x" => "5",
+            _ => "3",
+        };
+        let dnxhr_profile = match target.pixel_format.as_deref() {
+            Some(p) if p.contains("444") => "dnxhr_444",
+            Some(p) if p.contains("10") => "dnxhr_hqx",
+            _ => "dnxhr_hq",
+        };
         let (v_enc, extra_v): (&str, Vec<&str>) = match codec_lc.as_str() {
-            "hevc" | "h265" | "hvc1" | "hev1" => match hw {
+            "hevc" | "h265" | "hvc1" | "hev1" => match effective_hw {
                 crate::preset::HardwareAccel::VideoToolbox => (
                     "hevc_videotoolbox",
                     vec!["-q:v", "65", "-tag:v", "hvc1"],
@@ -582,19 +596,31 @@ pub fn build_clip_conformance_command_with_hw(
                     "hevc_nvenc",
                     vec!["-cq", "20", "-preset", "p5", "-tag:v", "hvc1"],
                 ),
+                crate::preset::HardwareAccel::Vaapi => (
+                    "hevc_vaapi",
+                    vec!["-qp", "20", "-tag:v", "hvc1"],
+                ),
+                crate::preset::HardwareAccel::Qsv => (
+                    "hevc_qsv",
+                    vec!["-global_quality", "20", "-tag:v", "hvc1"],
+                ),
+                crate::preset::HardwareAccel::Amf => (
+                    "hevc_amf",
+                    vec!["-rc", "cqp", "-qp_i", "20", "-qp_p", "20", "-tag:v", "hvc1"],
+                ),
                 _ => (
                     "libx265",
                     vec!["-crf", "18", "-preset", "medium", "-tag:v", "hvc1"],
                 ),
             },
             "prores" | "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
-                if hw == crate::preset::HardwareAccel::VideoToolbox {
-                    ("prores_videotoolbox", vec!["-profile:v", "3"])
+                if effective_hw == crate::preset::HardwareAccel::VideoToolbox {
+                    ("prores_videotoolbox", vec!["-profile:v", prores_profile])
                 } else {
-                    ("prores_ks", vec!["-profile:v", "3"])
+                    ("prores_ks", vec!["-profile:v", prores_profile])
                 }
             }
-            "dnxhd" | "dnxhr" => ("dnxhd", vec!["-profile:v", "dnxhr_hq"]),
+            "dnxhd" | "dnxhr" => ("dnxhd", vec!["-profile:v", dnxhr_profile]),
             "mpeg2video" => (
                 "mpeg2video",
                 vec!["-b:v", "50M", "-maxrate", "50M", "-bufsize", "17825792"],
@@ -602,13 +628,21 @@ pub fn build_clip_conformance_command_with_hw(
             "vp9" => ("libvpx-vp9", vec!["-crf", "24", "-b:v", "0"]),
             "av1" | "av01" => ("libsvtav1", vec!["-crf", "26", "-preset", "6"]),
             "cfhd" | "cineform" => ("cfhd", vec!["-quality", "film1"]),
-            _ => match hw {
+            _ => match effective_hw {
                 crate::preset::HardwareAccel::VideoToolbox => {
                     ("h264_videotoolbox", vec!["-q:v", "65"])
                 }
                 crate::preset::HardwareAccel::Nvenc => {
                     ("h264_nvenc", vec!["-cq", "19", "-preset", "p5"])
                 }
+                crate::preset::HardwareAccel::Vaapi => ("h264_vaapi", vec!["-qp", "19"]),
+                crate::preset::HardwareAccel::Qsv => {
+                    ("h264_qsv", vec!["-global_quality", "19"])
+                }
+                crate::preset::HardwareAccel::Amf => (
+                    "h264_amf",
+                    vec!["-rc", "cqp", "-qp_i", "19", "-qp_p", "19"],
+                ),
                 _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
             },
         };
@@ -1316,6 +1350,11 @@ impl MergePlan {
         let merge_pix_fmt = match self.preset {
             ExportPreset::ProRes => options.prores_profile.pixel_format(),
             ExportPreset::DnxHr => options.dnxhr_profile.pixel_format(),
+            ExportPreset::TvHevc => "yuv422p10le",
+            ExportPreset::CineForm => options.cineform_profile.pixel_format(),
+            ExportPreset::Vp9 if options.vp9_bit_depth == crate::preset::Vp9BitDepth::Bit10 => {
+                "yuv420p10le"
+            }
             ExportPreset::H265 | ExportPreset::Av1 if !uses_vaapi => "yuv420p10le",
             _ => "yuv420p",
         };

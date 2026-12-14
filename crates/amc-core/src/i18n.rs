@@ -145,7 +145,8 @@ impl UiLanguage {
         None
     }
 
-    /// Detects the active OS locale from standard POSIX environment variables.
+    /// Detects the active OS locale from POSIX env vars, with macOS `AppleLanguages` fallback
+    /// for `.app` GUI launches where `LANG`/`LC_*` are unset.
     pub fn detect_system() -> Self {
         for var in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
             if let Ok(val) = std::env::var(var)
@@ -153,6 +154,24 @@ impl UiLanguage {
                 && lang != Self::System
             {
                 return lang;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleLanguages"])
+                .output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
+                    if let Some(lang) = Self::from_locale_tag(trimmed)
+                        && lang != Self::System
+                    {
+                        return lang;
+                    }
+                }
             }
         }
         Self::English

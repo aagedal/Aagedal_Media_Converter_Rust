@@ -96,7 +96,7 @@ impl HdrTonemapAlgorithm {
             Self::Bt2390 => "mobius",
         };
         Some(format!(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap={algo}:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap={algo}:desat=0,zscale=t=bt709:m=bt709:r=tv"
         ))
     }
 
@@ -472,13 +472,14 @@ impl MediaAdjustments {
         }
     }
 
-    /// Picture geometry & deinterlace filters that must run BEFORE broadcast scaling/padding
-    /// and BEFORE upright subtitle burn-in.
-    pub fn transform_video_filters(&self) -> Vec<String> {
+    /// Deinterlace filter (`bwdif`) that must run at the very start of `-vf` BEFORE any scaling or cropping.
+    pub fn deinterlace_video_filter(&self) -> Option<&'static str> {
+        self.deinterlace.then_some("bwdif=mode=0:parity=-1:deint=1")
+    }
+
+    /// Picture geometry filters (rotation & flips) that run after deinterlacing/crop and before broadcast scaling/padding.
+    pub fn geometry_video_filters(&self) -> Vec<String> {
         let mut filters = Vec::new();
-        if self.deinterlace {
-            filters.push("bwdif=mode=0:parity=-1:deint=1".to_string());
-        }
         if let Some(rot) = self.rotation.ffmpeg_filter() {
             filters.push(rot.to_string());
         }
@@ -488,6 +489,17 @@ impl MediaAdjustments {
         if self.flip_vertical {
             filters.push("vflip".to_string());
         }
+        filters
+    }
+
+    /// Picture geometry & deinterlace filters that must run BEFORE broadcast scaling/padding
+    /// and BEFORE upright subtitle burn-in.
+    pub fn transform_video_filters(&self) -> Vec<String> {
+        let mut filters = Vec::new();
+        if let Some(deint) = self.deinterlace_video_filter() {
+            filters.push(deint.to_string());
+        }
+        filters.extend(self.geometry_video_filters());
         filters
     }
 
@@ -668,18 +680,16 @@ impl MediaAdjustments {
     }
 }
 
-/// Escapes a filesystem path for safe embedding inside FFmpeg filter arguments (`lut3d=file='...'`).
+/// Escapes a filesystem path for safe embedding inside single-quoted FFmpeg filter arguments
+/// (e.g., `lut3d=file='...'`, `subtitles='...'`). Inside Level-1 single quotes, `[`, `]`, `,`, `;`
+/// are already literal; only `\`, `:`, and `'` require Level-2 escaping.
 pub fn escape_ffmpeg_filter_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 8);
     for ch in path.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             ':' => out.push_str("\\:"),
-            '\'' => out.push_str("'\\''"),
-            '[' => out.push_str("\\["),
-            ']' => out.push_str("\\]"),
-            ',' => out.push_str("\\,"),
-            ';' => out.push_str("\\;"),
+            '\'' => out.push_str("'\\\\\\''"),
             _ => out.push(ch),
         }
     }

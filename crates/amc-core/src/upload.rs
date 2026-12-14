@@ -774,7 +774,7 @@ impl RcloneConfig {
             .active_profile()
             .is_some_and(|p| p.backend != UploadBackendType::RcloneRemote)
         {
-            args.push("--config=/dev/null".into());
+            args.push("--config=".into());
         }
         if self.verify_checksum {
             args.push("--checksum".into());

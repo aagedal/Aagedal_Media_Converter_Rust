@@ -246,12 +246,26 @@ fn find_element_attrs(xml: &str, tag: &str) -> Option<Vec<(String, String)>> {
 fn find_element_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
-    let pos = xml.find(&open)?;
-    let after = &xml[pos + open.len()..];
-    let gt = after.find('>')?;
-    let body = &after[gt + 1..];
-    let end = body.find(&close)?;
-    Some(xml_unescape(body[..end].trim()))
+    let mut search = xml;
+    while let Some(pos) = search.find(&open) {
+        let after = &search[pos + open.len()..];
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            let gt = after.find('>')?;
+            if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
+                search = &after[gt + 1..];
+                continue;
+            }
+            let body = &after[gt + 1..];
+            let end = body.find(&close)?;
+            return Some(xml_unescape(body[..end].trim()));
+        }
+        search = after;
+    }
+    None
 }
 
 #[cfg(test)]

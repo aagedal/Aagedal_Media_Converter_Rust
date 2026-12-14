@@ -119,7 +119,8 @@ pub fn export_timeline_markers(
             .unwrap_or(25.0)
     };
     let records = collect_timeline_markers(clips, markers, transition);
-    let total_dur = StitchingTimeline::total_duration(clips);
+    let overlap_secs = transition.duration_secs() * clips.len().saturating_sub(1) as f64;
+    let total_dur = (StitchingTimeline::total_duration(clips) - overlap_secs).max(0.0);
 
     match format {
         MarkerExportFormat::Cmx3600Edl => render_edl(&records, title, rate),
@@ -202,18 +203,22 @@ fn render_edl(markers: &[ExportMarkerRecord], title: &str, fps: f64) -> String {
     }
 
     for (idx, m) in coalesced.iter().take(999).enumerate() {
+        let span_secs = m.duration_secs.max(frame_step);
         let rec_in = format_edl_timecode(m.start_secs, fps);
-        let rec_out = format_edl_timecode(
-            m.start_secs + m.duration_secs.max(frame_step),
-            fps,
-        );
+        let rec_out = format_edl_timecode(m.start_secs + span_secs, fps);
+        let src_in_secs = m
+            .source_timecode
+            .as_deref()
+            .and_then(|tc| parse_timecode_secs(tc, fps))
+            .unwrap_or(0.0);
         let src_in = m
             .source_timecode
             .clone()
             .unwrap_or_else(|| if drop { "00:00:00;00".into() } else { "00:00:00:00".into() });
+        let src_out = format_edl_timecode(src_in_secs + span_secs, fps);
         let color = resolve_edl_color(m.color.as_deref(), m.is_manual);
         out.push_str(&format!(
-            "{:03}  001      V     C        {src_in} {rec_out} {rec_in} {rec_out}\r\n",
+            "{:03}  001      V     C        {src_in} {src_out} {rec_in} {rec_out}\r\n",
             idx + 1
         ));
         out.push_str(&format!(
@@ -222,6 +227,19 @@ fn render_edl(markers: &[ExportMarkerRecord], title: &str, fps: f64) -> String {
         ));
     }
     out
+}
+
+fn parse_timecode_secs(tc: &str, fps: f64) -> Option<f64> {
+    let parts: Vec<&str> = tc.trim().split([':', ';']).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let s: f64 = parts[2].parse().ok()?;
+    let f: f64 = parts[3].parse().ok()?;
+    let nominal = fps.round().max(1.0);
+    Some(h * 3600.0 + m * 60.0 + s + f / nominal)
 }
 
 fn resolve_edl_color(color: Option<&str>, is_manual: bool) -> &'static str {
@@ -275,29 +293,43 @@ fn render_resolve_csv(markers: &[ExportMarkerRecord], fps: f64) -> String {
     out
 }
 
+fn fcpxml_frame_fraction(fps: f64) -> (u64, u64) {
+    if (fps - 23.976).abs() < 0.02 {
+        (1001, 24000)
+    } else if (fps - 29.97).abs() < 0.02 {
+        (1001, 30000)
+    } else if (fps - 59.94).abs() < 0.04 {
+        (1001, 60000)
+    } else {
+        (1, fps.round().max(1.0) as u64)
+    }
+}
+
 fn render_fcpxml(markers: &[ExportMarkerRecord], title: &str, fps: f64, total_dur: f64) -> String {
-    let fps_int = fps.round().max(1.0) as u64;
+    let (fd_num, fd_den) = fcpxml_frame_fraction(fps);
     let total_frames = (total_dur * fps).round().max(1.0) as u64;
+    let total_num = total_frames * fd_num;
     let mut out = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE fcpxml>
 <fcpxml version="1.10">
   <resources>
-    <format id="r1" frameDuration="1/{fps_int}s"/>
+    <format id="r1" frameDuration="{fd_num}/{fd_den}s"/>
   </resources>
   <library>
     <event name="{title}">
       <project name="{title}">
-        <sequence format="r1" duration="{total_frames}/{fps_int}s">
+        <sequence format="r1" duration="{total_num}/{fd_den}s">
           <spine>
-            <gap name="{title}" offset="0s" duration="{total_frames}/{fps_int}s">
+            <gap name="{title}" offset="0s" duration="{total_num}/{fd_den}s">
 "#,
         title = xml_escape(title),
     );
     for m in markers {
         let start_f = (m.start_secs * fps).round().max(0.0) as u64;
+        let start_num = start_f * fd_num;
         out.push_str(&format!(
-            "              <marker start=\"{start_f}/{fps_int}s\" duration=\"1/{fps_int}s\" value=\"{}\"/>\n",
+            "              <marker start=\"{start_num}/{fd_den}s\" duration=\"{fd_num}/{fd_den}s\" value=\"{}\"/>\n",
             xml_escape(&m.label)
         ));
     }
@@ -491,5 +523,33 @@ mod tests {
         );
         assert!(ffmeta.contains(r"title=Title\=With\;Chars\#1"));
         assert!(ffmeta.contains(r"title=Scene\=1\; \#A\\B"));
+    }
+
+    #[test]
+    fn edl_computes_source_out_from_source_timecode_and_fcpxml_uses_ntsc_fraction() {
+        let mut clips = sample_clips();
+        clips[0].start_timecode = Some("01:00:00:00".into());
+        let edl = export_timeline_markers(
+            &clips,
+            &[],
+            MergeTransition::Cut,
+            "SRC_OUT_TEST",
+            25.0,
+            MarkerExportFormat::Cmx3600Edl,
+        );
+        assert!(
+            edl.contains("01:00:00:00 01:00:10:00 00:00:00:00 00:00:10:00"),
+            "Expected src_out = src_in + clip_duration, got:\n{edl}"
+        );
+
+        let fcpxml = export_timeline_markers(
+            &clips,
+            &[],
+            MergeTransition::Crossfade05s,
+            "NTSC_TEST",
+            29.97,
+            MarkerExportFormat::Fcpxml,
+        );
+        assert!(fcpxml.contains(r#"frameDuration="1001/30000s""#));
     }
 }

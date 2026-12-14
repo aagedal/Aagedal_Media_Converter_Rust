@@ -163,6 +163,20 @@ pub struct AudioPeakSample {
     pub rms_dbfs: f64,
 }
 
+/// Contiguous interval where audio peak met or exceeded the clip threshold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioPeakInterval {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub max_peak_dbfs: f64,
+}
+
+impl AudioPeakInterval {
+    pub fn duration_secs(&self) -> f64 {
+        (self.end_secs - self.start_secs).max(0.0)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioPeakReport {
     pub max_peak_dbfs: f64,
@@ -170,14 +184,31 @@ pub struct AudioPeakReport {
     pub clipped_windows: usize,
     pub clip_threshold_dbfs: f64,
     pub samples: Vec<AudioPeakSample>,
+    /// Contiguous clipped peak intervals (where peak >= `clip_threshold_dbfs`).
+    #[serde(default)]
+    pub clipped_intervals: Vec<AudioPeakInterval>,
+    /// Mean left-channel RMS level (dBFS) for stereo/multi-channel tracks.
+    #[serde(default)]
+    pub left_rms_dbfs: Option<f64>,
+    /// Mean right-channel RMS level (dBFS) for stereo/multi-channel tracks.
+    #[serde(default)]
+    pub right_rms_dbfs: Option<f64>,
+    /// L/R channel balance delta (`right_rms_dbfs - left_rms_dbfs`, in dB).
+    #[serde(default)]
+    pub channel_balance_db: Option<f64>,
 }
 
-/// Parses FFmpeg `astats=metadata=1:reset=1,ametadata=print:file=-` output lines into peak/RMS samples.
+/// Parses FFmpeg `astats=metadata=1:reset=1,ametadata=print:file=-` output lines into peak/RMS samples,
+/// clipped peak intervals, and L/R channel balance.
 pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option<AudioPeakReport> {
     let mut samples = Vec::new();
     let mut cur_time: Option<f64> = None;
     let mut cur_peak: Option<f64> = None;
     let mut cur_rms: Option<f64> = None;
+    let mut ch1_rms_sum = 0.0f64;
+    let mut ch1_rms_cnt = 0usize;
+    let mut ch2_rms_sum = 0.0f64;
+    let mut ch2_rms_cnt = 0usize;
 
     let flush = |time: &mut Option<f64>,
                  peak: &mut Option<f64>,
@@ -204,6 +235,18 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
             cur_peak = parse_db_value(val);
         } else if let Some(val) = line.strip_prefix("lavfi.astats.Overall.RMS_level=") {
             cur_rms = parse_db_value(val);
+        } else if let Some(val) = line.strip_prefix("lavfi.astats.1.RMS_level=")
+            && let Some(db) = parse_db_value(val)
+            && db > -110.0
+        {
+            ch1_rms_sum += db;
+            ch1_rms_cnt += 1;
+        } else if let Some(val) = line.strip_prefix("lavfi.astats.2.RMS_level=")
+            && let Some(db) = parse_db_value(val)
+            && db > -110.0
+        {
+            ch2_rms_sum += db;
+            ch2_rms_cnt += 1;
         }
     }
     flush(&mut cur_time, &mut cur_peak, &mut cur_rms, &mut samples);
@@ -222,12 +265,50 @@ pub fn parse_audio_peak_output(output: &str, clip_threshold_dbfs: f64) -> Option
         .filter(|s| s.peak_dbfs >= clip_threshold_dbfs)
         .count();
 
+    let mut clipped_intervals: Vec<AudioPeakInterval> = Vec::new();
+    let mut open_clip: Option<AudioPeakInterval> = None;
+    for s in &samples {
+        if s.peak_dbfs >= clip_threshold_dbfs {
+            match &mut open_clip {
+                Some(iv) => {
+                    iv.end_secs = s.time_secs;
+                    if s.peak_dbfs > iv.max_peak_dbfs {
+                        iv.max_peak_dbfs = s.peak_dbfs;
+                    }
+                }
+                None => {
+                    open_clip = Some(AudioPeakInterval {
+                        start_secs: s.time_secs,
+                        end_secs: s.time_secs,
+                        max_peak_dbfs: s.peak_dbfs,
+                    });
+                }
+            }
+        } else if let Some(iv) = open_clip.take() {
+            clipped_intervals.push(iv);
+        }
+    }
+    if let Some(iv) = open_clip.take() {
+        clipped_intervals.push(iv);
+    }
+
+    let left_rms_dbfs = (ch1_rms_cnt > 0).then(|| ch1_rms_sum / ch1_rms_cnt as f64);
+    let right_rms_dbfs = (ch2_rms_cnt > 0).then(|| ch2_rms_sum / ch2_rms_cnt as f64);
+    let channel_balance_db = match (left_rms_dbfs, right_rms_dbfs) {
+        (Some(l), Some(r)) => Some(r - l),
+        _ => None,
+    };
+
     Some(AudioPeakReport {
         max_peak_dbfs,
         mean_rms_dbfs,
         clipped_windows,
         clip_threshold_dbfs,
         samples,
+        clipped_intervals,
+        left_rms_dbfs,
+        right_rms_dbfs,
+        channel_balance_db,
     })
 }
 
@@ -257,6 +338,27 @@ pub struct AudioPhaseReport {
     /// for visual phase correlation charts.
     #[serde(default)]
     pub samples: Vec<(f64, f64)>,
+    /// Mono fold-down level change in dB (measured `mono_lufs - stereo_lufs` when available,
+    /// otherwise estimated analytically as `10 * log10((1 + average_phase) / 2)`).
+    #[serde(default)]
+    pub mono_folddown_db: Option<f64>,
+    /// True when `mono_folddown_db` was measured directly via FFmpeg mono-sum instead of estimated.
+    #[serde(default)]
+    pub mono_folddown_measured: bool,
+}
+
+impl AudioPhaseReport {
+    /// Returns the measured mono fold-down attenuation if present, otherwise computes the
+    /// analytical estimate `10 * log10((1 + avg_phase) / 2)` from average correlation.
+    pub fn effective_mono_folddown_db(&self) -> f64 {
+        if let Some(db) = self.mono_folddown_db
+            && db.is_finite()
+        {
+            return db;
+        }
+        let ratio = ((1.0 + self.average_phase) / 2.0).clamp(1e-6, 1.0);
+        10.0 * ratio.log10()
+    }
 }
 
 /// Parses `aphasemeter=video=0,ametadata=print:file=-` output lines into a phase correlation report.
@@ -341,14 +443,19 @@ pub fn parse_audio_phase_output(output: &str, warn_threshold: f64) -> Option<Aud
             .collect()
     };
 
+    let average_phase = sum / points.len() as f64;
+    let estimated_folddown = 10.0 * ((1.0 + average_phase) / 2.0).clamp(1e-6, 1.0).log10();
+
     Some(AudioPhaseReport {
-        average_phase: sum / points.len() as f64,
+        average_phase,
         min_phase: min_p,
         max_phase: max_p,
         sample_count: points.len(),
         out_of_phase_intervals: intervals,
         out_of_phase_percent: (bad_count as f64 / points.len() as f64) * 100.0,
         samples,
+        mono_folddown_db: Some(estimated_folddown),
+        mono_folddown_measured: false,
     })
 }
 
@@ -776,18 +883,38 @@ impl CombinedAnalyticsReport {
         if let Some(p) = &self.audio_peak {
             md.push_str("## Audio Peak & RMS\n");
             md.push_str(&format!(
-                "- Max Peak: {:.2} dBFS | Mean RMS: {:.2} dBFS | Clipped windows (>= {:.1} dBFS): {}\n\n",
-                p.max_peak_dbfs, p.mean_rms_dbfs, p.clip_threshold_dbfs, p.clipped_windows
+                "- Max Peak: {:.2} dBFS | Mean RMS: {:.2} dBFS | Clipped windows (>= {:.1} dBFS): {} ({} interval(s))\n",
+                p.max_peak_dbfs,
+                p.mean_rms_dbfs,
+                p.clip_threshold_dbfs,
+                p.clipped_windows,
+                p.clipped_intervals.len()
             ));
+            if let (Some(l), Some(r), Some(bal)) =
+                (p.left_rms_dbfs, p.right_rms_dbfs, p.channel_balance_db)
+            {
+                md.push_str(&format!(
+                    "- L/R Balance: {:+.2} dB (L {:.2} dBFS / R {:.2} dBFS)\n",
+                    bal, l, r
+                ));
+            }
+            md.push('\n');
         }
         if let Some(ph) = &self.audio_phase {
             md.push_str("## Audio Stereo Phase\n");
+            let fold = ph.effective_mono_folddown_db();
+            let fold_kind = if ph.mono_folddown_measured {
+                "measured"
+            } else {
+                "estimated"
+            };
             md.push_str(&format!(
-                "- Avg Correlation: {:+.3} | Min: {:+.3} | Out-of-phase: {:.1}% ({} interval(s))\n\n",
+                "- Avg Correlation: {:+.3} | Min: {:+.3} | Out-of-phase: {:.1}% ({} interval(s)) | Mono Fold-Down ({fold_kind}): {:+.2} dB\n\n",
                 ph.average_phase,
                 ph.min_phase,
                 ph.out_of_phase_percent,
-                ph.out_of_phase_intervals.len()
+                ph.out_of_phase_intervals.len(),
+                fold
             ));
         }
         if let Some(ev) = &self.video_events {

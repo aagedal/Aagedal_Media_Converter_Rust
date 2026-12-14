@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Context in which a keyboard shortcut is active (mirrors Swift `ShortcutRegistry.swift`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -684,13 +684,52 @@ fn pretty_key_name(key: &str) -> String {
 
 /// Persisted custom shortcut overrides; supports up to 2 bindings (Primary + Secondary) per command.
 /// Any omitted command falls back to its built-in defaults.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ShortcutMap {
     #[serde(default)]
     pub overrides: BTreeMap<ShortcutCommand, KeyBinding>,
-    /// Optional secondary binding overrides (`Some(None)` explicitly clears a default secondary binding).
+    /// Custom secondary binding overrides (TOML-safe: stores only concrete `KeyBinding` values).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub secondary_overrides: BTreeMap<ShortcutCommand, Option<KeyBinding>>,
+    pub secondary_overrides: BTreeMap<ShortcutCommand, KeyBinding>,
+    /// Commands whose built-in default secondary binding was explicitly cleared.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleared_secondary: BTreeSet<ShortcutCommand>,
+}
+
+impl<'de> Deserialize<'de> for ShortcutMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawShortcutMap {
+            #[serde(default)]
+            overrides: BTreeMap<ShortcutCommand, KeyBinding>,
+            #[serde(default)]
+            secondary_overrides: BTreeMap<ShortcutCommand, Option<KeyBinding>>,
+            #[serde(default)]
+            cleared_secondary: BTreeSet<ShortcutCommand>,
+        }
+        let raw = RawShortcutMap::deserialize(deserializer)?;
+        let mut secondary_overrides = BTreeMap::new();
+        let mut cleared_secondary = raw.cleared_secondary;
+        for (cmd, opt) in raw.secondary_overrides {
+            match opt {
+                Some(b) => {
+                    cleared_secondary.remove(&cmd);
+                    secondary_overrides.insert(cmd, b);
+                }
+                None => {
+                    cleared_secondary.insert(cmd);
+                }
+            }
+        }
+        Ok(Self {
+            overrides: raw.overrides,
+            secondary_overrides,
+            cleared_secondary,
+        })
+    }
 }
 
 /// Named user-saved shortcut layout preset (mirrors Swift `ShortcutPreset`).
@@ -719,9 +758,12 @@ impl ShortcutMap {
     }
 
     pub fn secondary_binding_for(&self, cmd: ShortcutCommand) -> Option<KeyBinding> {
-        match self.secondary_overrides.get(&cmd) {
-            Some(opt) => opt.clone(),
-            None => cmd.default_secondary_binding(),
+        if let Some(b) = self.secondary_overrides.get(&cmd) {
+            Some(b.clone())
+        } else if self.cleared_secondary.contains(&cmd) {
+            None
+        } else {
+            cmd.default_secondary_binding()
         }
     }
 
@@ -740,10 +782,7 @@ impl ShortcutMap {
             .overrides
             .get(&cmd)
             .is_some_and(|b| *b != cmd.default_binding());
-        let secondary_custom = self
-            .secondary_overrides
-            .get(&cmd)
-            .is_some_and(|b| *b != cmd.default_secondary_binding());
+        let secondary_custom = self.secondary_binding_for(cmd) != cmd.default_secondary_binding();
         primary_custom || secondary_custom
     }
 
@@ -775,8 +814,18 @@ impl ShortcutMap {
     pub fn set_secondary_binding(&mut self, cmd: ShortcutCommand, binding: Option<KeyBinding>) {
         if binding == cmd.default_secondary_binding() {
             self.secondary_overrides.remove(&cmd);
+            self.cleared_secondary.remove(&cmd);
         } else {
-            self.secondary_overrides.insert(cmd, binding);
+            match binding {
+                Some(b) => {
+                    self.cleared_secondary.remove(&cmd);
+                    self.secondary_overrides.insert(cmd, b);
+                }
+                None => {
+                    self.secondary_overrides.remove(&cmd);
+                    self.cleared_secondary.insert(cmd);
+                }
+            }
         }
     }
 
@@ -796,11 +845,13 @@ impl ShortcutMap {
     pub fn reset_command(&mut self, cmd: ShortcutCommand) {
         self.overrides.remove(&cmd);
         self.secondary_overrides.remove(&cmd);
+        self.cleared_secondary.remove(&cmd);
     }
 
     pub fn reset_all(&mut self) {
         self.overrides.clear();
         self.secondary_overrides.clear();
+        self.cleared_secondary.clear();
     }
 
     /// Resolves which command in `scope` matches a keystroke event (checking both Primary and Secondary slots).

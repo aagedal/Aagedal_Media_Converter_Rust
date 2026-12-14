@@ -480,7 +480,36 @@ impl CaptureRequest {
                     );
                 }
             }
-            CaptureBackend::FfmpegX11Grab | CaptureBackend::FfmpegAvFoundation => {}
+            CaptureBackend::FfmpegX11Grab => {
+                if self.settings.color_space.is_hdr() {
+                    warnings.push(
+                        "X11 capture (x11grab) is SDR only; HDR PQ/HLG requires Wayland + gpu-screen-recorder."
+                            .into(),
+                    );
+                }
+            }
+            CaptureBackend::FfmpegAvFoundation => {
+                if self.settings.color_space.is_hdr() {
+                    warnings.push(
+                        "macOS FFmpeg AVFoundation capture is SDR only; HDR capture requires ScreenCaptureKit."
+                            .into(),
+                    );
+                }
+                if self.settings.include_system_audio
+                    && self
+                        .settings
+                        .system_audio_device_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(self.system_audio_source.as_deref().filter(|s| !s.is_empty()))
+                        .is_none()
+                {
+                    warnings.push(
+                        "macOS system audio capture via FFmpeg requires a virtual loopback device (e.g. BlackHole or Loopback) selected as System Audio."
+                            .into(),
+                    );
+                }
+            }
         }
         if self.settings.color_space.is_hdr() && self.settings.preset == CapturePreset::AvcGrowing {
             warnings.push(
@@ -604,15 +633,26 @@ impl CaptureRequest {
             _ => "hevc",
         };
         args.extend(["--codec".into(), codec.into()]);
+        args.extend(["--max-fps".into(), self.resolved_fps().to_string()]);
+        if self.settings.hide_cursor {
+            args.push("--no-cursor".into());
+        }
         if self.settings.include_system_audio || self.settings.include_microphone {
             args.push("--audio".into());
-            if let Some(dev) = self
-                .settings
-                .include_microphone
-                .then_some(self.settings.microphone_device_id.as_deref())
-                .flatten()
-                .or(self.system_audio_source.as_deref())
-            {
+            let selected_audio = if self.settings.include_system_audio {
+                self.settings
+                    .system_audio_device_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(self.system_audio_source.as_deref().filter(|s| !s.is_empty()))
+                    .or(self.settings.microphone_device_id.as_deref().filter(|s| !s.is_empty()))
+            } else {
+                self.settings
+                    .microphone_device_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            };
+            if let Some(dev) = selected_audio {
                 args.extend(["--audio-device".into(), dev.to_string()]);
             }
         }
@@ -640,15 +680,28 @@ impl CaptureRequest {
         args.extend(["-c".into(), codec.into()]);
         if self.settings.include_system_audio || self.settings.include_microphone {
             let selected_audio = if self.settings.include_system_audio {
-                self.system_audio_source.as_deref()
+                self.settings
+                    .system_audio_device_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(self.system_audio_source.as_deref().filter(|s| !s.is_empty()))
             } else {
-                self.settings.microphone_device_id.as_deref()
+                self.settings
+                    .microphone_device_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
             };
             if let Some(dev) = selected_audio {
                 args.push(format!("--audio={dev}"));
             } else {
                 args.push("--audio".into());
             }
+        }
+        if self.settings.preset.is_growing() {
+            args.extend([
+                "-p".into(),
+                "movflags=+frag_keyframe+empty_moov+default_base_moof".into(),
+            ]);
         }
         args.extend(["-f".into(), self.output_path.to_string_lossy().into_owned()]);
         args
@@ -720,6 +773,7 @@ impl CaptureRequest {
     }
 
     /// Builds FFmpeg `avfoundation` arguments for macOS screen capture.
+    /// Supports separate system-audio (loopback device) and microphone tracks when both are configured.
     pub fn build_avfoundation_args(&self) -> Vec<String> {
         let fps = self.resolved_fps();
         let screen_idx = if self.display.id.is_empty() || self.display.id == "focused" {
@@ -727,13 +781,31 @@ impl CaptureRequest {
         } else {
             &self.display.id
         };
-        let audio_part = if self.settings.include_microphone {
+        let sys_audio = if self.settings.include_system_audio {
             self.settings
-                .microphone_device_id
+                .system_audio_device_id
                 .as_deref()
-                .unwrap_or("0")
+                .filter(|s| !s.is_empty())
+                .or(self.system_audio_source.as_deref().filter(|s| !s.is_empty()))
         } else {
-            "none"
+            None
+        };
+        let mic_audio = if self.settings.include_microphone {
+            Some(
+                self.settings
+                    .microphone_device_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("0"),
+            )
+        } else {
+            None
+        };
+        let primary_audio = sys_audio.or(mic_audio).unwrap_or("none");
+        let secondary_mic = if sys_audio.is_some() && mic_audio.is_some() && sys_audio != mic_audio {
+            mic_audio
+        } else {
+            None
         };
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
@@ -746,8 +818,22 @@ impl CaptureRequest {
             "-capture_cursor".into(),
             if self.settings.hide_cursor { "0" } else { "1" }.into(),
             "-i".into(),
-            format!("{screen_idx}:{audio_part}"),
+            format!("{screen_idx}:{primary_audio}"),
         ];
+        if let Some(mic_idx) = secondary_mic {
+            args.extend([
+                "-f".into(),
+                "avfoundation".into(),
+                "-i".into(),
+                format!("none:{mic_idx}"),
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "0:a:0".into(),
+                "-map".into(),
+                "1:a:0".into(),
+            ]);
+        }
         if let Some(region) = self.active_region() {
             let n = region.normalized();
             args.extend([
@@ -755,7 +841,7 @@ impl CaptureRequest {
                 format!("crop={}:{}:{}:{}", n.width, n.height, n.x, n.y),
             ]);
         }
-        self.append_ffmpeg_output_codec_args(&mut args, audio_part != "none", true);
+        self.append_ffmpeg_output_codec_args(&mut args, primary_audio != "none", true);
         args
     }
 

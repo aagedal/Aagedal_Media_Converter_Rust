@@ -148,10 +148,14 @@ pub fn parse_exif(raw: &[u8]) -> Result<ExifData> {
                     }
                 }
                 0x8827 => {
-                    exif.iso = entry
-                        .as_u16(tiff, endian)
-                        .map(u32::from)
-                        .or_else(|| entry.as_u32(tiff, endian));
+                    exif.iso = if entry.field_type == 4 {
+                        entry.as_u32(tiff, endian)
+                    } else {
+                        entry
+                            .as_u16(tiff, endian)
+                            .map(u32::from)
+                            .or_else(|| entry.as_u32(tiff, endian))
+                    };
                 }
                 0x9003 => exif.date_time_original = entry.read_ascii(tiff, endian),
                 0x920A => {

@@ -281,11 +281,13 @@ pub fn parse_xmp(raw: &str) -> Result<XmpData> {
     Ok(data)
 }
 
-/// Reads an adjacent `.xmp` sidecar if present (`<stem>.xmp` or `<file>.xmp`).
+/// Reads an adjacent `.xmp` sidecar if present (`<stem>.xmp`, `<stem>.XMP`, `<file>.xmp`, or `<file>.XMP`).
 pub fn read_xmp_sidecar_for(path: &Path) -> Option<XmpData> {
     let candidates = [
         path.with_extension("xmp"),
+        path.with_extension("XMP"),
         Path::new(&format!("{}.xmp", path.display())).to_path_buf(),
+        Path::new(&format!("{}.XMP", path.display())).to_path_buf(),
     ];
     for c in candidates {
         if c != path
@@ -397,15 +399,20 @@ fn find_open_tag(xml: &str, tag: &str) -> Option<usize> {
 fn extract_element_inner(xml: &str, tag: &str) -> Option<String> {
     let open_len = tag.len() + 1;
     let close = format!("</{tag}>");
-    let start_idx = find_open_tag(xml, tag)?;
-    let after_open = &xml[start_idx + open_len..];
-    let gt = after_open.find('>')?;
-    if gt > 0 && after_open.as_bytes()[gt - 1] == b'/' {
-        return None; // self-closing
+    let mut search_from = 0usize;
+    while let Some(rel) = find_open_tag(&xml[search_from..], tag) {
+        let start_idx = search_from + rel;
+        let after_open = &xml[start_idx + open_len..];
+        let gt = after_open.find('>')?;
+        if gt > 0 && after_open.as_bytes()[gt - 1] == b'/' {
+            search_from = start_idx + open_len + gt + 1;
+            continue; // skip self-closing and keep searching
+        }
+        let body_start = start_idx + open_len + gt + 1;
+        let rel_end = xml[body_start..].find(&close)?;
+        return Some(xml[body_start..body_start + rel_end].to_string());
     }
-    let body_start = start_idx + open_len + gt + 1;
-    let rel_end = xml[body_start..].find(&close)?;
-    Some(xml[body_start..body_start + rel_end].to_string())
+    None
 }
 
 fn extract_element_text(xml: &str, tag: &str) -> Option<String> {
@@ -424,7 +431,32 @@ fn non_empty_text(raw: &str) -> Option<String> {
 }
 
 fn first_rdf_li(block: &str) -> Option<String> {
-    all_rdf_li(block).into_iter().next()
+    let mut fallback = None;
+    let mut rest = block;
+    while let Some(pos) = rest.find("<rdf:li") {
+        let after = &rest[pos + "<rdf:li".len()..];
+        let Some(gt) = after.find('>') else { break };
+        let attrs = &after[..gt];
+        if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
+            rest = &after[gt + 1..];
+            continue;
+        }
+        let body = &after[gt + 1..];
+        let Some(end) = body.find("</rdf:li>") else {
+            break;
+        };
+        let text = xml_unescape(body[..end].trim());
+        if !text.is_empty() {
+            if attrs.contains("x-default") {
+                return Some(text);
+            }
+            if fallback.is_none() {
+                fallback = Some(text);
+            }
+        }
+        rest = &body[end + "</rdf:li>".len()..];
+    }
+    fallback
 }
 
 fn all_rdf_li(block: &str) -> Vec<String> {
