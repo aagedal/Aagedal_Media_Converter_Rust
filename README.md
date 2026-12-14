@@ -47,3 +47,7 @@ cargo run -p amc-mcp
 
 # Or build a Flatpak using packaging/linux/flatpak/com.aagedal.MediaConverter.yml
 ```
+
+## License
+
+Aagedal Media Converter is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE) for the full license text and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attributions, SPDX licenses, and GPLv3 corresponding source details for all bundled and auto-downloaded components.

@@ -73,12 +73,19 @@ mkdir -p \
     "${OUT_DIR}/Contents/MacOS/bin" \
     "${OUT_DIR}/Contents/Resources/models" \
     "${OUT_DIR}/Contents/Resources/tessdata" \
+    "${OUT_DIR}/Contents/Resources/licenses" \
     "${OUT_DIR}/Contents/Frameworks"
 
 cp "${ROOT_DIR}/packaging/macos/Info.plist" "${OUT_DIR}/Contents/Info.plist"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter-mcp" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter-mcp"
 cp "${ROOT_DIR}/assets/icon.svg" "${OUT_DIR}/Contents/Resources/icon.svg"
+cp "${ROOT_DIR}/LICENSE" "${OUT_DIR}/Contents/Resources/licenses/LICENSE"
+cp "${ROOT_DIR}/THIRD_PARTY_LICENSES.md" "${OUT_DIR}/Contents/Resources/licenses/THIRD_PARTY_LICENSES.md"
+for lic in "${ROOT_DIR}/LICENSES/"*.txt; do
+    [ -f "${lic}" ] || continue
+    cp "${lic}" "${OUT_DIR}/Contents/Resources/licenses/$(basename "${lic}")"
+done
 
 # 1. Bundle self-contained libmpv.2.dylib
 LIBMPV_SRC="${AMC_LIBMPV_PATH:-${MEDIA_DIR}/lib/libmpv.2.dylib}"

@@ -9,6 +9,7 @@ This Flatpak bundles the entire self-contained Aagedal Media Converter stack int
 - `/app/lib/libmpv.so.2`
 - `/app/share/aagedal-media-converter/models/ggml-silero-v6.2.0.bin`
 - `/app/share/aagedal-media-converter/tessdata/eng.traineddata`
+- `/app/share/licenses/com.aagedal.MediaConverter/` (`LICENSE`, `THIRD_PARTY_LICENSES.md`, and full SPDX texts)
 
 `yt-dlp` and `deno` are automatically downloaded (and updatable in-app) into the writable Flatpak app data directory (`$XDG_DATA_HOME/AagedalMediaConverter/bin`), and Whisper GGML weights download into `$XDG_DATA_HOME/AagedalMediaConverter/whisper-models`.
 

@@ -35,4 +35,9 @@ package() {
     "$pkgdir/usr/share/metainfo/com.aagedal.MediaConverter.metainfo.xml"
   install -Dm644 "assets/icon.svg" \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/aagedal-media-converter.svg"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "THIRD_PARTY_LICENSES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES.md"
+  for lic in LICENSES/*.txt; do
+    install -Dm644 "$lic" "$pkgdir/usr/share/licenses/$pkgname/$(basename "$lic")"
+  done
 }

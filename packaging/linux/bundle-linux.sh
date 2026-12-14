@@ -94,6 +94,7 @@ mkdir -p \
     "${OUT_DIR}/lib" \
     "${OUT_DIR}/models" \
     "${OUT_DIR}/tessdata" \
+    "${OUT_DIR}/licenses" \
     "${OUT_DIR}/share/applications" \
     "${OUT_DIR}/share/metainfo" \
     "${OUT_DIR}/share/icons/hicolor/scalable/apps"
@@ -121,6 +122,13 @@ fi
 if [ -f "${MEDIA_DIR}/README.md" ]; then
     install -m644 "${MEDIA_DIR}/README.md" "${OUT_DIR}/MEDIA_BUILD.md"
 fi
+
+install -m644 "${ROOT_DIR}/LICENSE" "${OUT_DIR}/LICENSE"
+install -m644 "${ROOT_DIR}/THIRD_PARTY_LICENSES.md" "${OUT_DIR}/THIRD_PARTY_LICENSES.md"
+for lic in "${ROOT_DIR}/LICENSES/"*.txt; do
+    [ -f "${lic}" ] || continue
+    install -m644 "${lic}" "${OUT_DIR}/licenses/$(basename "${lic}")"
+done
 
 install -m644 "${ROOT_DIR}/packaging/linux/aagedal-media-converter.desktop" \
     "${OUT_DIR}/share/applications/aagedal-media-converter.desktop"

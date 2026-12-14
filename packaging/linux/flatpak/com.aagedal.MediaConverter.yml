@@ -50,6 +50,13 @@ modules:
           [ -f "${td}" ] || continue
           install -Dm644 "${td}" "/app/share/aagedal-media-converter/tessdata/$(basename "${td}")"
         done
+      - install -Dm644 LICENSE /app/share/licenses/com.aagedal.MediaConverter/LICENSE
+      - install -Dm644 THIRD_PARTY_LICENSES.md /app/share/licenses/com.aagedal.MediaConverter/THIRD_PARTY_LICENSES.md
+      - |
+        for lic in licenses/*.txt; do
+          [ -f "${lic}" ] || continue
+          install -Dm644 "${lic}" "/app/share/licenses/com.aagedal.MediaConverter/$(basename "${lic}")"
+        done
       - install -Dm644 share/applications/aagedal-media-converter.desktop /app/share/applications/com.aagedal.MediaConverter.desktop
       - sed -i 's/^Icon=.*/Icon=com.aagedal.MediaConverter/' /app/share/applications/com.aagedal.MediaConverter.desktop
       - install -Dm644 share/metainfo/com.aagedal.MediaConverter.metainfo.xml /app/share/metainfo/com.aagedal.MediaConverter.metainfo.xml
