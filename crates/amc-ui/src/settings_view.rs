@@ -1,4 +1,5 @@
 use crate::design;
+use crate::history_view::{HistorySubTab, HistoryView};
 use crate::icons::{AmcIcon, icon};
 use crate::mpv_preview::mpv_frame_to_render_image;
 use amc_core::{
@@ -45,50 +46,128 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    EncodingGroups,
+    History,
+    Statistics,
+    FileNames,
+    Metadata,
     Presets,
-    CustomSlots,
-    Shortcuts,
+    Screenshots,
+    ScreenCapture,
+    AudioWaveform,
     WatchFolder,
-    Integrations,
-    Agent,
-    Tools,
+    Downloads,
+    Upload,
+    Transcription,
+    Ocr,
+    Analytics,
+    Sync,
+    Updates,
+    Shortcuts,
+    AgentAccess,
+    ToolDiagnostics,
 }
 
 impl SettingsTab {
     pub const ALL: &'static [Self] = &[
         Self::General,
+        Self::EncodingGroups,
+        Self::History,
+        Self::Statistics,
+        Self::FileNames,
+        Self::Metadata,
         Self::Presets,
-        Self::CustomSlots,
-        Self::Shortcuts,
+        Self::Screenshots,
+        Self::ScreenCapture,
+        Self::AudioWaveform,
         Self::WatchFolder,
-        Self::Integrations,
-        Self::Agent,
-        Self::Tools,
+        Self::Downloads,
+        Self::Upload,
+        Self::Transcription,
+        Self::Ocr,
+        Self::Analytics,
+        Self::Sync,
+        Self::Updates,
+        Self::Shortcuts,
+        Self::AgentAccess,
+        Self::ToolDiagnostics,
     ];
+
+    pub fn icon(self) -> AmcIcon {
+        match self {
+            Self::General => AmcIcon::Settings,
+            Self::EncodingGroups => AmcIcon::EncodingGroups,
+            Self::History => AmcIcon::History,
+            Self::Statistics => AmcIcon::BarChartOutline,
+            Self::FileNames => AmcIcon::FileNames,
+            Self::Metadata => AmcIcon::Info,
+            Self::Presets => AmcIcon::Sliders,
+            Self::Screenshots => AmcIcon::CameraOnRectangle,
+            Self::ScreenCapture => AmcIcon::RecordCircle,
+            Self::AudioWaveform => AmcIcon::Waveform,
+            Self::WatchFolder => AmcIcon::EyeFill,
+            Self::Downloads => AmcIcon::DownloadCircle,
+            Self::Upload => AmcIcon::CloudUpload,
+            Self::Transcription => AmcIcon::CaptionsBubble,
+            Self::Ocr => AmcIcon::Ocr,
+            Self::Analytics => AmcIcon::BarChartFill,
+            Self::Sync => AmcIcon::CloudSync,
+            Self::Updates => AmcIcon::Updates,
+            Self::Shortcuts => AmcIcon::Keyboard,
+            Self::AgentAccess => AmcIcon::Globe,
+            Self::ToolDiagnostics => AmcIcon::Stethoscope,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::General => "General & Naming",
-            Self::Presets => "Presets & Hardware",
-            Self::CustomSlots => "Custom FFmpeg Slots",
-            Self::Shortcuts => "Shortcuts",
+            Self::General => "General",
+            Self::EncodingGroups => "Encoding Groups",
+            Self::History => "History",
+            Self::Statistics => "Statistics",
+            Self::FileNames => "File Names",
+            Self::Metadata => "Metadata",
+            Self::Presets => "Presets",
+            Self::Screenshots => "Screenshots",
+            Self::ScreenCapture => "Screen Capture",
+            Self::AudioWaveform => "Audio Waveform",
             Self::WatchFolder => "Watch Folder",
-            Self::Integrations => "Web, Cloud & Whisper",
-            Self::Agent => "Agent / MCP",
-            Self::Tools => "Tools & Diagnostics",
+            Self::Downloads => "Downloads",
+            Self::Upload => "Upload",
+            Self::Transcription => "Transcription",
+            Self::Ocr => "OCR",
+            Self::Analytics => "Analytics",
+            Self::Sync => "Sync",
+            Self::Updates => "Updates",
+            Self::Shortcuts => "Shortcuts",
+            Self::AgentAccess => "Agent Access",
+            Self::ToolDiagnostics => "Tool Diagnostics",
         }
     }
 
     pub fn label_for(self, lang: UiLanguage) -> &'static str {
         match self {
             Self::General => tr(lang, UiKey::SettingsTabGeneral),
+            Self::EncodingGroups => tr(lang, UiKey::SettingsTabEncodingGroups),
+            Self::History => tr(lang, UiKey::SettingsTabHistory),
+            Self::Statistics => tr(lang, UiKey::SettingsTabStatistics),
+            Self::FileNames => tr(lang, UiKey::SettingsTabFileNames),
+            Self::Metadata => tr(lang, UiKey::SettingsTabMetadata),
             Self::Presets => tr(lang, UiKey::SettingsTabPresets),
-            Self::CustomSlots => tr(lang, UiKey::SettingsTabCustomSlots),
-            Self::Shortcuts => tr(lang, UiKey::SettingsTabShortcuts),
+            Self::Screenshots => tr(lang, UiKey::SettingsTabScreenshots),
+            Self::ScreenCapture => tr(lang, UiKey::SettingsTabScreenCapture),
+            Self::AudioWaveform => tr(lang, UiKey::SettingsTabAudioWaveform),
             Self::WatchFolder => tr(lang, UiKey::SettingsTabWatchFolder),
-            Self::Integrations => tr(lang, UiKey::SettingsTabIntegrations),
-            Self::Agent => tr(lang, UiKey::SettingsTabAgent),
-            Self::Tools => tr(lang, UiKey::SettingsTabTools),
+            Self::Downloads => tr(lang, UiKey::SettingsTabDownloads),
+            Self::Upload => tr(lang, UiKey::SettingsTabUpload),
+            Self::Transcription => tr(lang, UiKey::SettingsTabTranscription),
+            Self::Ocr => tr(lang, UiKey::SettingsTabOcr),
+            Self::Analytics => tr(lang, UiKey::SettingsTabAnalytics),
+            Self::Sync => tr(lang, UiKey::SettingsTabSync),
+            Self::Updates => tr(lang, UiKey::SettingsTabUpdates),
+            Self::Shortcuts => tr(lang, UiKey::SettingsTabShortcuts),
+            Self::AgentAccess => tr(lang, UiKey::SettingsTabAgent),
+            Self::ToolDiagnostics => tr(lang, UiKey::SettingsTabTools),
         }
     }
 
@@ -110,39 +189,73 @@ impl SettingsTab {
                 "chinese",
                 "output folder",
                 "subfolder",
-                "filename template",
+                "next to original",
+                "compact list",
+                "reset clears edits",
+                "preview cache",
+                "overwrite",
+                "sleep",
+                "notification",
+                "sound",
+                "timecode display",
+                "auto-clear",
+                "quit while encoding",
+            ],
+            Self::EncodingGroups => &[
+                "encoding group",
+                "merge default",
+                "sequential naming",
+                "stitch",
+                "chapter markers",
+                "mxf merge",
+                "trim offset",
+                "group preset",
+            ],
+            Self::History => &[
+                "history",
+                "encode history",
+                "retention",
+                "last session",
+                "session restore",
+                "requeue",
+            ],
+            Self::Statistics => &[
+                "statistics",
+                "stats",
+                "charts",
+                "savings",
+                "compression ratio",
+                "total encoded",
+            ],
+            Self::FileNames => &[
+                "filename",
+                "file name",
+                "template",
                 "scandinavian",
                 "underscores",
                 "special chars",
                 "counter",
                 "preset suffix",
-                "compact list",
-                "reset clears edits",
+                "sanitization",
+                "date format",
+            ],
+            Self::Metadata => &[
+                "metadata",
+                "preserve",
+                "strip",
+                "sidecar",
                 "date tag",
                 "comment prefix",
                 "comment suffix",
-                "screenshot",
-                "preview cache",
-                "metadata sidecar",
-                "settings sync",
-                "overwrite",
-                "sleep",
-                "notification",
-                "sound",
+                "separator",
+                "start timecode",
+                "manual timecode",
                 "dcp issuer",
                 "imf issuer",
-                "keep subtitles",
-                "analytics",
-                "vmaf",
-                "psnr",
-                "ssim",
-                "ssimulacra2",
-                "screen capture",
-                "recording",
-                "history",
-                "session restore",
+                "package annotation",
             ],
             Self::Presets => &[
+                "preset",
                 "hardware accel",
                 "vaapi",
                 "nvenc",
@@ -159,29 +272,52 @@ impl SettingsTab {
                 "loudness",
                 "lufs",
                 "ebu r128",
-                "waveform",
                 "dcp",
                 "imf",
                 "image sequence",
-                "encoding group",
-                "merge default",
-                "sequential naming",
-            ],
-            Self::CustomSlots => &[
+                "keep subtitles",
                 "custom preset",
                 "ffmpeg args",
                 "custom slot",
-                "export slot",
-                "import slot",
             ],
-            Self::Shortcuts => &[
-                "keyboard",
-                "hotkey",
-                "keybinding",
-                "shortcut",
-                "azerty",
-                "player keys",
-                "queue keys",
+            Self::Screenshots => &[
+                "screenshot",
+                "still frame",
+                "png",
+                "jpeg",
+                "jxl",
+                "tiff",
+                "alpha channel",
+                "10-bit",
+                "12-bit",
+            ],
+            Self::ScreenCapture => &[
+                "screen capture",
+                "recording",
+                "microphone",
+                "system audio",
+                "hdr",
+                "cursor",
+                "auto-stop",
+            ],
+            Self::AudioWaveform => &[
+                "waveform",
+                "audio visualizer",
+                "visualizer",
+                "spectrum",
+                "capsules",
+                "bars",
+                "wire",
+                "halo",
+                "orb",
+                "ridgeline",
+                "led meter",
+                "transparent",
+                "prores 4444",
+                "bands",
+                "gradient",
+                "hex color",
+                "log scale",
             ],
             Self::WatchFolder => &[
                 "watch folder",
@@ -191,34 +327,95 @@ impl SettingsTab {
                 "delete source",
                 "cleanup old outputs",
             ],
-            Self::Integrations => &[
+            Self::Downloads => &[
                 "yt-dlp",
                 "yt-dlp-rs",
+                "download",
                 "cookies",
                 "private network",
                 "lan",
+                "deno",
+                "growing file",
+            ],
+            Self::Upload => &[
                 "rclone",
                 "cloud upload",
+                "ftp",
+                "sftp",
+                "smb",
+                "s3",
+                "webdav",
+                "filezilla",
                 "bandwidth",
+                "sidecar",
+            ],
+            Self::Transcription => &[
                 "whisper",
                 "transcription",
                 "subtitles",
                 "diarization",
                 "wav2vec2",
                 "silero vad",
+                "srt",
+                "vocabulary",
+                "embed srt",
+            ],
+            Self::Ocr => &[
                 "ocr",
                 "tesseract",
+                "bitmap subtitle",
+                "pgs",
+                "vobsub",
+                "tessdata",
             ],
-            Self::Agent => &[
+            Self::Analytics => &[
+                "analytics",
+                "vmaf",
+                "psnr",
+                "xpsnr",
+                "ssim",
+                "ssimulacra2",
+                "quality report",
+                "reference resolution",
+            ],
+            Self::Sync => &[
+                "sync",
+                "settings sync",
+                "shared folder",
+                "cloud folder",
+                "export settings",
+                "import settings",
+                "history sync",
+            ],
+            Self::Updates => &[
+                "updates",
+                "release",
+                "auto-update",
+                "github",
+                "version",
+            ],
+            Self::Shortcuts => &[
+                "keyboard",
+                "hotkey",
+                "keybinding",
+                "shortcut",
+                "azerty",
+                "player keys",
+                "queue keys",
+                "amckeys",
+            ],
+            Self::AgentAccess => &[
                 "mcp",
                 "claude",
                 "cursor",
                 "codex",
+                "opencode",
                 "agent",
                 "self test",
                 "json-rpc",
+                "approved folders",
             ],
-            Self::Tools => &[
+            Self::ToolDiagnostics => &[
                 "binaries",
                 "ffmpeg path",
                 "ffprobe",
@@ -230,9 +427,6 @@ impl SettingsTab {
                 "diagnostics",
                 "versions",
                 "models",
-                "updates",
-                "release",
-                "auto-update",
             ],
         }
     }
@@ -361,6 +555,7 @@ pub struct SettingsView {
     search_input: Entity<InputState>,
     settings: AppSettings,
     binaries: MediaBinaries,
+    history_view: Option<Entity<HistoryView>>,
     libmpv_ok: bool,
     versions: ToolVersions,
     tool_diagnostics: Vec<ToolDiagnostic>,
@@ -1077,6 +1272,7 @@ impl SettingsView {
             search_input,
             settings,
             binaries,
+            history_view: None,
             libmpv_ok,
             versions: ToolVersions::default(),
             tool_diagnostics: Vec::new(),
@@ -1214,6 +1410,26 @@ impl SettingsView {
         self.synced_history_devices.clear();
     }
 
+    pub fn set_history_view(&mut self, hv: Entity<HistoryView>) {
+        self.history_view = Some(hv);
+    }
+
+    fn sync_embedded_history_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(hv) = &self.history_view {
+            match self.tab {
+                SettingsTab::History => {
+                    hv.update(cx, |v, cx| v.set_embedded_tab(Some(HistorySubTab::History), cx));
+                }
+                SettingsTab::Statistics => {
+                    hv.update(cx, |v, cx| {
+                        v.set_embedded_tab(Some(HistorySubTab::Statistics), cx)
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn start_waveform_preview_loop(&mut self, cx: &mut Context<Self>) {
         self.render_waveform_preview_frame();
         self._waveform_timer_task = Some(cx.spawn(async move |this, cx| {
@@ -1223,9 +1439,9 @@ impl SettingsView {
                     .await;
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        let visible = view.tab == SettingsTab::Presets
-                            && view.selected_preset == ExportPreset::WaveformVideo
-                            && view.settings.preset_options.waveform_style.is_native()
+                        let visible = (view.tab == SettingsTab::AudioWaveform
+                            || (view.tab == SettingsTab::Presets
+                                && view.selected_preset == ExportPreset::WaveformVideo))
                             && !view.waveform_preview_paused;
                         if visible {
                             view.waveform_preview_time += 0.066;
@@ -1243,9 +1459,6 @@ impl SettingsView {
 
     fn render_waveform_preview_frame(&mut self) {
         let opts = &self.settings.preset_options;
-        if !opts.waveform_style.is_native() {
-            return;
-        }
         let (src_w, src_h) = opts.waveform_resolution.dimensions();
         // Scale preview nicely inside a compact 320x180 max viewport while preserving aspect ratio
         let (pw, ph) = if src_w > src_h {
@@ -1449,10 +1662,14 @@ impl SettingsView {
             });
         }
         self.tab = tab;
+        self.sync_embedded_history_tab(cx);
+        if tab == SettingsTab::AudioWaveform {
+            self.render_waveform_preview_frame();
+        }
         cx.notify();
     }
 
-    /// Jump directly to the Presets tab (or Custom FFmpeg Slots tab for custom slots)
+    /// Jump directly to the Presets tab (or Audio Waveform tab for WaveformVideo)
     /// with the requested preset focused.
     pub fn open_preset_settings(
         &mut self,
@@ -1467,8 +1684,12 @@ impl SettingsView {
                 inp.set_value(String::new(), window, cx);
             });
         }
-        if let Some(slot_idx) = preset.custom_slot_index() {
-            self.tab = SettingsTab::CustomSlots;
+        if preset == ExportPreset::WaveformVideo {
+            self.tab = SettingsTab::AudioWaveform;
+            self.render_waveform_preview_frame();
+        } else if let Some(slot_idx) = preset.custom_slot_index() {
+            self.tab = SettingsTab::Presets;
+            self.selected_preset = preset;
             self.active_slot = slot_idx;
             self.load_slot_into_inputs(slot_idx, window, cx);
         } else {

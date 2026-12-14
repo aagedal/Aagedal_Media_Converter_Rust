@@ -377,13 +377,13 @@ pub fn render_waveform_frame_with_background(
     let opacity = cfg.opacity.clamp(0.05, 1.0);
 
     match cfg.style {
-        WaveformStyle::Capsules | WaveformStyle::Cline => {
+        WaveformStyle::Capsules => {
             render_capsules(canvas, cfg, magnitudes, opacity);
         }
-        WaveformStyle::Bars | WaveformStyle::P2p => {
+        WaveformStyle::Bars => {
             render_bars(canvas, cfg, magnitudes, &state.peaks, opacity);
         }
-        WaveformStyle::Wire | WaveformStyle::Line | WaveformStyle::Point => {
+        WaveformStyle::Wire => {
             render_wire(canvas, cfg, magnitudes, &state.previous, opacity);
         }
         WaveformStyle::Halo => {
@@ -397,6 +397,18 @@ pub fn render_waveform_frame_with_background(
         }
         WaveformStyle::LedMeter => {
             render_led_meter(canvas, cfg, magnitudes, &state.peaks, opacity);
+        }
+        WaveformStyle::Cline => {
+            render_classic_cline(canvas, cfg, magnitudes, opacity);
+        }
+        WaveformStyle::Line => {
+            render_classic_line(canvas, cfg, magnitudes, time, opacity);
+        }
+        WaveformStyle::P2p => {
+            render_classic_p2p(canvas, cfg, magnitudes, time, opacity);
+        }
+        WaveformStyle::Point => {
+            render_classic_point(canvas, cfg, magnitudes, time, opacity);
         }
     }
 
@@ -750,6 +762,124 @@ fn render_led_meter(
                 canvas.fill_rounded_rect(x, y, bar_w, seg_h, 2.0, col, 0.08 * opacity);
             }
         }
+    }
+}
+
+fn render_classic_cline(
+    canvas: &mut BgraCanvas,
+    cfg: &NativeWaveformRenderConfig,
+    magnitudes: &[f32],
+    opacity: f32,
+) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let mid_y = h * 0.5;
+    let max_half = h * 0.42;
+    let samples = (canvas.width / 2).clamp(24, 180);
+    let n = magnitudes.len().max(1);
+    let step = w / samples as f32;
+    let bar_w = (step * 0.72).max(1.2);
+    for i in 0..samples {
+        let u = i as f32 / (samples - 1).max(1) as f32;
+        let idx = ((u * (n - 1) as f32).round() as usize).min(n - 1);
+        let mag = magnitudes[idx].clamp(0.02, 1.0);
+        let half_h = (mag * max_half).max(1.5);
+        let x = i as f32 * step;
+        let col = palette_color(cfg, u);
+        canvas.fill_rounded_rect(x, mid_y - half_h, bar_w, half_h * 2.0, bar_w * 0.4, col, opacity);
+    }
+}
+
+fn render_classic_line(
+    canvas: &mut BgraCanvas,
+    cfg: &NativeWaveformRenderConfig,
+    magnitudes: &[f32],
+    time: f32,
+    opacity: f32,
+) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let mid_y = h * 0.5;
+    let amp = h * 0.38;
+    let pts = 96usize;
+    let n = magnitudes.len().max(1);
+    let stroke = (h * 0.012).clamp(1.6, 3.5);
+    let mut prev: Option<(f32, f32)> = None;
+    for i in 0..pts {
+        let u = i as f32 / (pts - 1) as f32;
+        let idx = ((u * (n - 1) as f32).round() as usize).min(n - 1);
+        let env = magnitudes[idx].clamp(0.04, 1.0);
+        let carrier = (u * PI * 14.0 + time * 9.0).sin() * 0.65
+            + (u * PI * 27.0 - time * 13.0).cos() * 0.35;
+        let x = u * w;
+        let y = mid_y + carrier * env * amp;
+        if let Some((px, py)) = prev {
+            canvas.stroke_capsule(px, py, x, y, stroke, palette_color(cfg, u), opacity);
+        }
+        prev = Some((x, y));
+    }
+}
+
+fn render_classic_p2p(
+    canvas: &mut BgraCanvas,
+    cfg: &NativeWaveformRenderConfig,
+    magnitudes: &[f32],
+    time: f32,
+    opacity: f32,
+) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let mid_y = h * 0.5;
+    let amp = h * 0.40;
+    let pts = 84usize;
+    let n = magnitudes.len().max(1);
+    let stroke = (h * 0.010).clamp(1.5, 3.0);
+    let mut prev_top: Option<(f32, f32)> = None;
+    let mut prev_bot: Option<(f32, f32)> = None;
+    for i in 0..pts {
+        let u = i as f32 / (pts - 1) as f32;
+        let idx = ((u * (n - 1) as f32).round() as usize).min(n - 1);
+        let env = magnitudes[idx].clamp(0.05, 1.0);
+        let ripple = 0.72 + 0.28 * (u * PI * 16.0 + time * 7.5).sin().abs();
+        let x = u * w;
+        let dy = env * ripple * amp;
+        let top = (x, mid_y - dy);
+        let bot = (x, mid_y + dy);
+        let col = palette_color(cfg, u);
+        if let (Some(pt), Some(pb)) = (prev_top, prev_bot) {
+            canvas.stroke_capsule(pt.0, pt.1, top.0, top.1, stroke, col, opacity);
+            canvas.stroke_capsule(pb.0, pb.1, bot.0, bot.1, stroke, col, opacity);
+        }
+        canvas.stroke_capsule(x, top.1, x, bot.1, stroke * 0.65, col, opacity * 0.35);
+        prev_top = Some(top);
+        prev_bot = Some(bot);
+    }
+}
+
+fn render_classic_point(
+    canvas: &mut BgraCanvas,
+    cfg: &NativeWaveformRenderConfig,
+    magnitudes: &[f32],
+    time: f32,
+    opacity: f32,
+) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let mid_y = h * 0.5;
+    let amp = h * 0.38;
+    let pts = 64usize;
+    let n = magnitudes.len().max(1);
+    let radius = (h * 0.014).clamp(1.8, 4.0);
+    for i in 0..pts {
+        let u = i as f32 / (pts - 1) as f32;
+        let idx = ((u * (n - 1) as f32).round() as usize).min(n - 1);
+        let env = magnitudes[idx].clamp(0.05, 1.0);
+        let carrier = (u * PI * 12.0 + time * 8.5).sin();
+        let x = w * 0.04 + u * (w * 0.92);
+        let y = mid_y + carrier * env * amp;
+        let col = palette_color(cfg, u);
+        canvas.fill_circle(x, y, radius, col, opacity);
+        canvas.fill_circle(x, mid_y - (y - mid_y) * 0.7, radius * 0.75, col, opacity * 0.55);
     }
 }
 

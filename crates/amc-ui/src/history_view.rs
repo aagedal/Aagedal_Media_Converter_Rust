@@ -22,7 +22,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistorySubTab {
+pub enum HistorySubTab {
     History,
     Statistics,
     LastSession,
@@ -62,6 +62,7 @@ pub enum HistoryEvent {
 
 pub struct HistoryView {
     tab: HistorySubTab,
+    embedded_tab: Option<HistorySubTab>,
     store: EncodeHistoryStore,
     last_session: Option<LastSessionSnapshot>,
     current_session_id: Uuid,
@@ -113,6 +114,7 @@ impl HistoryView {
         });
         Self {
             tab: HistorySubTab::History,
+            embedded_tab: None,
             store,
             last_session,
             current_session_id: Uuid::new_v4(),
@@ -148,7 +150,17 @@ impl HistoryView {
     }
 
     pub fn open_last_session_tab(&mut self, cx: &mut Context<Self>) {
+        self.embedded_tab = None;
         self.tab = HistorySubTab::LastSession;
+        cx.notify();
+    }
+
+    /// Switches between standalone full-page mode (`None`) and embedded Settings-tab mode (`Some(tab)`).
+    pub fn set_embedded_tab(&mut self, embedded: Option<HistorySubTab>, cx: &mut Context<Self>) {
+        self.embedded_tab = embedded;
+        if let Some(t) = embedded {
+            self.tab = t;
+        }
         cx.notify();
     }
 
@@ -2720,6 +2732,46 @@ impl Render for HistoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
 
+        if let Some(sub) = self.embedded_tab {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .when_some(self.notice.clone(), |el, msg| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(design::radius::MD)
+                            .bg(design::banner::INFO.bg)
+                            .border(design::HAIRLINE)
+                            .border_color(design::banner::INFO.border)
+                            .text_xs()
+                            .text_color(design::banner::INFO.fg)
+                            .child(msg),
+                    )
+                })
+                .child(match sub {
+                    HistorySubTab::History => self.render_history_tab(cx),
+                    HistorySubTab::Statistics => self.render_statistics_tab(cx),
+                    HistorySubTab::LastSession => self.render_last_session_tab(cx),
+                    HistorySubTab::PackageTools => self.render_package_tools_tab(cx),
+                })
+                .when(
+                    self.store.entries.is_empty() && sub == HistorySubTab::Statistics,
+                    |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Tip: Statistics update live after every encode."),
+                        )
+                    },
+                )
+                .into_any_element();
+        }
+
         div()
             .size_full()
             .bg(design::surface::CANVAS)
@@ -2801,5 +2853,6 @@ impl Render for HistoryView {
                         .child("Tip: Statistics update live after every encode."),
                 )
             })
+            .into_any_element()
     }
 }
