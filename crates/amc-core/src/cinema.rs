@@ -186,8 +186,9 @@ pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport>
     }
     let stem = sample_frame.file_stem()?.to_str()?;
     let digit_start = stem
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map(|i| i + 1)
+        .char_indices()
+        .rfind(|&(_, c)| !c.is_ascii_digit())
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let prefix = &stem[..digit_start];
     let digits = &stem[digit_start..];
@@ -1101,9 +1102,13 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
             "http://www.smpte-ra.org/ns/2067-21/2020",
             "urn:smpte:ul:060e2b34.04010107.04010202.03010104",
         ),
-        ImfProfile::Rdd45ProResHq | ImfProfile::Rdd45ProRes4444 => (
+        ImfProfile::Rdd45ProResHq => (
             "http://www.smpte-ra.org/ns/2067-21/2020#RDD45",
-            "urn:smpte:ul:060e2b34.0401010d.04010202.03060300",
+            "urn:smpte:ul:060e2b34.0401010d.04010202.03060400",
+        ),
+        ImfProfile::Rdd45ProRes4444 => (
+            "http://www.smpte-ra.org/ns/2067-21/2020#RDD45",
+            "urn:smpte:ul:060e2b34.0401010d.04010202.03060500",
         ),
     };
 
@@ -1366,5 +1371,13 @@ mod tests {
         assert_eq!(seq.end_number, 4);
         assert!(seq.has_gaps);
         assert_eq!(seq.total_size_bytes, 6);
+
+        // Non-ASCII multi-byte UTF-8 filename prefix before frame digits must not panic
+        let utf8_dir = tempfile::tempdir().unwrap();
+        std::fs::write(utf8_dir.path().join("fjord_ø0001.png"), b"a").unwrap();
+        std::fs::write(utf8_dir.path().join("fjord_ø0002.png"), b"b").unwrap();
+        let utf8_seq = detect_image_sequence(&utf8_dir.path().join("fjord_ø0001.png")).unwrap();
+        assert_eq!(utf8_seq.frame_count, 2);
+        assert_eq!(utf8_seq.start_number, 1);
     }
 }

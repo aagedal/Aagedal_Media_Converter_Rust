@@ -565,30 +565,48 @@ where
         "pipe:1".into(),
     ]);
 
-    let dec_out = Command::new(ffmpeg_path)
+    let mut dec_child = Command::new(ffmpeg_path)
         .args(&dec_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
+        .spawn()?;
+    let dec_stdout = dec_child.stdout.take();
+    let dec_stderr = dec_child.stderr.take();
+    let dec_out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = dec_stdout {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let dec_err_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut e) = dec_stderr {
+            let _ = e.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let dec_status = wait_child_cancellable(&mut dec_child, &cancel)?;
+    let dec_stdout_bytes = dec_out_handle.join().unwrap_or_default();
+    let dec_stderr_text = dec_err_handle.join().unwrap_or_default();
     if cancel.load(Ordering::Relaxed) {
         return Err(WaveformError::Cancelled);
     }
-    if !dec_out.status.success() {
-        let stderr = String::from_utf8_lossy(&dec_out.stderr);
+    if !dec_status.success() {
         return Err(WaveformError::EncodeFailed(extract_ffmpeg_error_reason(
-            &stderr,
-            dec_out.status.code(),
+            &dec_stderr_text,
+            dec_status.code(),
         )));
     }
-    if dec_out.stdout.len() < 4 {
+    if dec_stdout_bytes.len() < 4 {
         return Err(WaveformError::EncodeFailed(
             "Input contains no decodable audio samples".into(),
         ));
     }
 
-    let mut samples = Vec::with_capacity(dec_out.stdout.len() / 4);
-    for chunk in dec_out.stdout.as_chunks::<4>().0 {
+    let mut samples = Vec::with_capacity(dec_stdout_bytes.len() / 4);
+    for chunk in dec_stdout_bytes.as_chunks::<4>().0 {
         samples.push(f32::from_le_bytes(*chunk));
     }
     if config.normalize {
@@ -692,6 +710,11 @@ where
     let fft_len = analyzer.fft_size();
     let mut write_err: Option<std::io::Error> = None;
 
+    let (ff_wd_done, ff_wd) =
+        crate::converter::spawn_cancel_watchdog(ff_child.id(), std::sync::Arc::clone(&cancel));
+    let (avm_wd_done, avm_wd) =
+        crate::converter::spawn_cancel_watchdog(avm_child.id(), std::sync::Arc::clone(&cancel));
+
     if let Some(mut stdin) = ff_child.stdin.take() {
         for frame_idx in 0..total_frames {
             if cancel.load(Ordering::Relaxed) {
@@ -722,17 +745,24 @@ where
         let _ = stdin.flush();
     }
 
+    ff_wd_done.store(true, Ordering::Release);
+    avm_wd_done.store(true, Ordering::Release);
+    let _ = ff_wd.join();
+    let _ = avm_wd.join();
+
     if cancel.load(Ordering::Relaxed) {
         let _ = ff_child.kill();
         let _ = avm_child.kill();
     }
-    let avm_status = wait_child_cancellable(&mut avm_child, &cancel)?;
-    if !avm_status.success() {
+    let avm_status_res = wait_child_cancellable(&mut avm_child, &cancel);
+    if avm_status_res.as_ref().map(|s| !s.success()).unwrap_or(true) {
         let _ = ff_child.kill();
     }
-    let ff_status = wait_child_cancellable(&mut ff_child, &cancel)?;
+    let ff_status_res = wait_child_cancellable(&mut ff_child, &cancel);
     let avm_err_text = avm_err_handle.join().unwrap_or_default();
     let ff_err_text = ff_err_handle.join().unwrap_or_default();
+    let avm_status = avm_status_res?;
+    let ff_status = ff_status_res?;
 
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(output);
@@ -779,7 +809,10 @@ where
             audio_bitrate_kbps,
             &cancel,
         )
-        .map_err(|e| WaveformError::EncodeFailed(e.to_string()))?;
+        .map_err(|e| match e {
+            crate::av2::Av2RunError::Cancelled => WaveformError::Cancelled,
+            other => WaveformError::EncodeFailed(other.to_string()),
+        })?;
 
         let key_indices = amc_core::detect_ivf_keyframe_indices(&target_ivf)
             .unwrap_or_else(|_| vec![0]);

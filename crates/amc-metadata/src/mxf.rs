@@ -666,7 +666,7 @@ fn parse_picture_descriptor(
                     component_depth = Some(bits);
                 }
             }
-            0x3407 if val.len() == 4 => {
+            0x3309 if val.len() == 4 => {
                 alpha_sample_depth = Some(u32::from_be_bytes(val.try_into().unwrap()));
             }
             _ => {}
@@ -1249,7 +1249,7 @@ mod tests {
         push_tag(&mut pic_set, 0x3201, &prores4444_ul);
         push_tag(&mut pic_set, 0x3203, &1920u32.to_be_bytes());
         push_tag(&mut pic_set, 0x3202, &1080u32.to_be_bytes());
-        push_tag(&mut pic_set, 0x3407, &16u32.to_be_bytes()); // AlphaSampleDepth = 16
+        push_tag(&mut pic_set, 0x3309, &16u32.to_be_bytes()); // AlphaSampleDepth = 16
         write_klv(&mut mxf, &pic_key, &pic_set);
 
         // Sound descriptor (WaveAudio 0x48)

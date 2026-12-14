@@ -326,7 +326,7 @@ impl AnalyticsView {
         if let Some(target_id) = focus_item_id
             && self.items.iter().any(|i| i.id == target_id)
         {
-            if self.selected_item_id != Some(target_id) {
+            if self.selected_item_id != Some(target_id) || self.custom_file_path.is_some() {
                 self.cancel_active_job();
                 self.selected_item_id = Some(target_id);
                 self.custom_file_path = None;
@@ -1983,13 +1983,14 @@ impl Render for AnalyticsView {
                                                     .border_color(design::ring::SUBTLE)
                                                     .children(intervals.iter().map(|seg| {
                                                         let start_frac = (seg.start / active_dur)
-                                                            .clamp(0.0, 1.0)
+                                                            .clamp(0.0, 0.992)
                                                             as f32;
                                                         let end_s = seg.end.unwrap_or(active_dur);
+                                                        let rem = (1.0 - start_frac as f64).max(0.0);
                                                         let width_frac = ((end_s - seg.start)
                                                             .max(0.0)
                                                             / active_dur)
-                                                            .clamp(0.008, 1.0 - start_frac as f64)
+                                                            .clamp(0.008_f64.min(rem), rem)
                                                             as f32;
                                                         div()
                                                             .absolute()
@@ -3926,15 +3927,16 @@ impl Render for AnalyticsView {
                                             .border_color(design::ring::SUBTLE)
                                             .children(filtered_events.iter().take(200).map(|e| {
                                                 let left_f =
-                                                    (e.start_secs / ev_dur).clamp(0.0, 0.995) as f32;
+                                                    (e.start_secs / ev_dur).clamp(0.0, 0.994) as f32;
+                                                let rem = (1.0 - left_f as f64).max(0.0);
                                                 let w_f = e
                                                     .end_secs
                                                     .map(|end| {
                                                         ((end - e.start_secs).max(0.0) / ev_dur)
-                                                            .clamp(0.006, 1.0 - left_f as f64)
+                                                            .clamp(0.006_f64.min(rem), rem)
                                                             as f32
                                                     })
-                                                    .unwrap_or(0.006);
+                                                    .unwrap_or(0.006_f32.min(rem as f32));
                                                 let col = match e.kind {
                                                     VideoEventKind::BlackFrame => rgb(0xef4444),
                                                     VideoEventKind::FreezeFrame => rgb(0xf59e0b),

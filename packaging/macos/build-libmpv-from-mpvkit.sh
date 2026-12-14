@@ -111,8 +111,9 @@ fi
 echo "Linking self-contained ${OUT_DYLIB} ($(wc -l < "${EXPORTS_FILE}" | tr -d ' ') exported mpv symbols)..."
 
 SWIFT_LIB_ARGS=()
-XCODE_SWIFT_DIR="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx"
-if [ -d "${XCODE_SWIFT_DIR}" ]; then
+XCODE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+XCODE_SWIFT_DIR="${XCODE_DEV_DIR}/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx"
+if [ -n "${XCODE_DEV_DIR}" ] && [ -d "${XCODE_SWIFT_DIR}" ]; then
   SWIFT_LIB_ARGS+=("-L${XCODE_SWIFT_DIR}")
 fi
 if [ -d "/usr/lib/swift" ]; then
@@ -124,7 +125,7 @@ clang -arch arm64 -dynamiclib \
   -install_name "@rpath/libmpv.2.dylib" \
   -compatibility_version 2.0.0 \
   -current_version 2.5.0 \
-  "${SWIFT_LIB_ARGS[@]}" \
+  ${SWIFT_LIB_ARGS[@]+"${SWIFT_LIB_ARGS[@]}"} \
   -Wl,-exported_symbols_list,"${EXPORTS_FILE}" \
   -Wl,-dead_strip \
   -Wl,-force_load,"${LIBMPV_ARCHIVE}" \
@@ -165,8 +166,9 @@ done
 
 BAD_DEPS="$(otool -L "${OUT_DYLIB}" | tail -n +3 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
 if [ -n "${BAD_DEPS}" ]; then
-  echo "WARNING: Non-system dynamic dependencies detected:" >&2
+  echo "ERROR: Non-system dynamic dependencies detected in ${OUT_DYLIB}:" >&2
   echo "${BAD_DEPS}" >&2
+  exit 1
 fi
 
 echo "Success! Built self-contained libmpv.2.dylib ($(du -h "${OUT_DYLIB}" | awk '{print $1}')):"

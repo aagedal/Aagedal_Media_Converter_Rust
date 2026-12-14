@@ -503,6 +503,20 @@ pub fn build_clip_conformance_command(
     )
 }
 
+fn format_conformance_fps_expr(fps: f64) -> String {
+    if (fps - 24000.0 / 1001.0).abs() < 0.02 {
+        "24000/1001".to_string()
+    } else if (fps - 30000.0 / 1001.0).abs() < 0.02 {
+        "30000/1001".to_string()
+    } else if (fps - 60000.0 / 1001.0).abs() < 0.02 {
+        "60000/1001".to_string()
+    } else if (fps - fps.round()).abs() < 0.001 {
+        format!("{}", fps.round().max(1.0) as u32)
+    } else {
+        format!("{fps:.3}")
+    }
+}
+
 pub fn build_clip_conformance_command_with_hw(
     clip: &MergeClip,
     target: &ConformanceTarget,
@@ -579,9 +593,9 @@ pub fn build_clip_conformance_command_with_hw(
     if target.has_video {
         let w = target.width;
         let h = target.height;
-        let fps = target.fps;
+        let fps_expr = format_conformance_fps_expr(target.fps);
         let mut vf = format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:.3}"
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps_expr}"
         );
 
         // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder, honoring hardware_accel when applicable
@@ -1398,6 +1412,7 @@ impl MergePlan {
                 }
             }
             ExportPreset::DnxHr => options.dnxhr_profile.pixel_format(),
+            ExportPreset::XdcamHd422 => "yuv422p",
             ExportPreset::TvHevc => {
                 if effective_hw == HardwareAccel::VideoToolbox {
                     "p210le"
@@ -1409,8 +1424,27 @@ impl MergePlan {
             ExportPreset::Vp9 if options.vp9_bit_depth == crate::preset::Vp9BitDepth::Bit10 => {
                 "yuv420p10le"
             }
-            ExportPreset::H265 if effective_hw == HardwareAccel::VideoToolbox => "p010le",
+            ExportPreset::H265
+                if matches!(
+                    effective_hw,
+                    HardwareAccel::VideoToolbox
+                        | HardwareAccel::Nvenc
+                        | HardwareAccel::Qsv
+                        | HardwareAccel::Amf
+                ) =>
+            {
+                "p010le"
+            }
+            ExportPreset::Av1
+                if matches!(
+                    effective_hw,
+                    HardwareAccel::Nvenc | HardwareAccel::Qsv | HardwareAccel::Amf
+                ) =>
+            {
+                "p010le"
+            }
             ExportPreset::H265 | ExportPreset::Av1 if !uses_vaapi => "yuv420p10le",
+            _ if effective_hw == HardwareAccel::Qsv => "nv12",
             _ => "yuv420p",
         };
 
@@ -1861,7 +1895,9 @@ impl MergePlan {
                         ]);
                     }
                 }
-                if hw != HardwareAccel::Vaapi {
+                if hw == HardwareAccel::Qsv {
+                    args.extend(["-pix_fmt".into(), "nv12".into()]);
+                } else if hw != HardwareAccel::Vaapi {
                     args.extend(["-pix_fmt".into(), "yuv420p".into()]);
                 }
             }

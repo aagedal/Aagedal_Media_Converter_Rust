@@ -699,6 +699,7 @@ where
     }
 
     std::fs::create_dir_all(download_dir)?;
+    let preexisting_inner = snapshot_download_dir(download_dir);
     let args = build_ytdlp_args_with_options(
         clean_url,
         download_dir,
@@ -730,6 +731,7 @@ where
         crate::converter::spawn_cancel_watchdog(child.id(), Arc::clone(&cancel));
 
     let mut output_path: Option<PathBuf> = None;
+    let mut seen_paths: Vec<String> = Vec::new();
     if let Some(out) = stdout {
         let reader = BufReader::new(out);
         for line in reader.lines() {
@@ -738,12 +740,28 @@ where
                 break;
             }
             let Ok(line) = line else { break };
-            if let Some(fp) = line.trim().strip_prefix(FILEPATH_MARKER) {
-                let p = PathBuf::from(fp.trim());
-                if !fp.trim().is_empty() {
-                    output_path = Some(p);
+            let trimmed = line.trim();
+            if let Some(fp) = trimmed.strip_prefix(FILEPATH_MARKER) {
+                let fp_trimmed = fp.trim();
+                if !fp_trimmed.is_empty() {
+                    seen_paths.push(fp_trimmed.to_string());
+                    output_path = Some(PathBuf::from(fp_trimmed));
                 }
                 continue;
+            }
+            if let Some(dest) = trimmed
+                .strip_prefix("[download] Destination:")
+                .or_else(|| trimmed.strip_prefix("[ExtractAudio] Destination:"))
+            {
+                let d = dest.trim();
+                if !d.is_empty() {
+                    seen_paths.push(d.to_string());
+                }
+            } else if let Some(dest) = trimmed.strip_prefix("[Merger] Merging formats into") {
+                let d = dest.trim().trim_matches('"');
+                if !d.is_empty() {
+                    seen_paths.push(d.to_string());
+                }
             }
             if let Some(progress) = parse_ytdlp_progress_line(&line) {
                 on_progress(progress);
@@ -751,22 +769,27 @@ where
         }
     }
 
-    if cancel.load(Ordering::Relaxed) {
-        let _ = crate::converter::wait_child_cancellable(&mut child, &cancel);
-        finished_flag.store(true, Ordering::Release);
-        let _ = watchdog.join();
+    // Stop and join watchdog BEFORE reaping child to prevent PID-reuse signals.
+    finished_flag.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    let status = if cancel.load(Ordering::Relaxed) {
+        crate::converter::wait_child_cancellable(&mut child, &cancel)?
     } else {
-        finished_flag.store(true, Ordering::Release);
-        let _ = watchdog.join();
-    }
-    let status = child.wait()?;
+        child.wait()?
+    };
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
+        if !seen_paths.is_empty() {
+            let _ = cleanup_failed_ytdlp_leftovers(download_dir, &seen_paths, &preexisting_inner);
+        }
         return Err(YtDlpError::Cancelled);
     }
 
     if !status.success() {
+        if !seen_paths.is_empty() {
+            let _ = cleanup_failed_ytdlp_leftovers(download_dir, &seen_paths, &preexisting_inner);
+        }
         let tail: String = stderr_text
             .lines()
             .rev()

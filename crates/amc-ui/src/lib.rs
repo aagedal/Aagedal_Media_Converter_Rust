@@ -286,6 +286,7 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
         let reopen_entity = app_entity_open.clone();
         cx.on_app_quit(move |_cx| {
             *reopen_entity.borrow_mut() = None;
+            cleanup_single_instance_socket();
             async {}
         })
         .detach();
@@ -356,11 +357,45 @@ pub(crate) fn cached_file_size(path: &Path) -> Option<u64> {
     (st.exists && st.is_file).then_some(st.size_bytes)
 }
 
+static OWNS_SINGLE_INSTANCE_SOCKET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn cleanup_single_instance_socket() {
+    #[cfg(unix)]
+    if OWNS_SINGLE_INSTANCE_SOCKET.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let sock = single_instance_socket_path();
+        let _ = std::fs::remove_file(sock);
+    }
+}
+
 /// Returns the path to the local Unix domain socket used for single-instance CLI forwarding.
 pub fn single_instance_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    let uid_suffix = {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        format!("-{}", unsafe { geteuid() })
+    };
+    #[cfg(not(unix))]
+    let uid_suffix = String::new();
     amc_core::AppSettings::config_path()
         .and_then(|p| p.parent().map(|d| d.join("amc-single-instance.sock")))
-        .unwrap_or_else(|| std::env::temp_dir().join("amc-single-instance.sock"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("amc-single-instance{uid_suffix}.sock"))
+        })
+}
+
+fn absolutize_cli_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Attempts to forward CLI launch options (files + preset/output/auto-start/quit flags) to an
@@ -368,19 +403,17 @@ pub fn single_instance_socket_path() -> PathBuf {
 pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
     #[cfg(unix)]
     {
-        use std::io::Write as _;
+        use std::io::{BufRead as _, Write as _};
         use std::os::unix::net::UnixStream;
         let sock = single_instance_socket_path();
         if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let timeout = Some(std::time::Duration::from_millis(800));
+            let _ = stream.set_read_timeout(timeout);
+            let _ = stream.set_write_timeout(timeout);
             let paths: Vec<String> = opts
                 .initial_files
                 .iter()
-                .map(|p| {
-                    std::fs::canonicalize(p)
-                        .unwrap_or_else(|_| p.clone())
-                        .to_string_lossy()
-                        .into_owned()
-                })
+                .map(|p| absolutize_cli_path(p).to_string_lossy().into_owned())
                 .collect();
             let preset_json = opts
                 .preset_override
@@ -388,7 +421,7 @@ pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
             let out_dir_str = opts
                 .output_dir_override
                 .as_ref()
-                .map(|p| p.to_string_lossy().into_owned());
+                .map(|p| absolutize_cli_path(p).to_string_lossy().into_owned());
             let payload = serde_json::json!({
                 "files": paths,
                 "preset_override": preset_json,
@@ -398,7 +431,11 @@ pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
                 "overwrite": opts.overwrite,
             });
             if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
-                return true;
+                let mut reader = std::io::BufReader::new(stream);
+                let mut ack = String::new();
+                if reader.read_line(&mut ack).is_ok() && ack.trim() == "ok" {
+                    return true;
+                }
             }
         }
     }
@@ -410,66 +447,100 @@ pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
 fn start_single_instance_listener() {
     #[cfg(unix)]
     {
-        use std::io::BufRead as _;
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::net::{UnixListener, UnixStream};
         let sock = single_instance_socket_path();
         if let Some(parent) = sock.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        // If a stale socket file exists with no active listener, remove it before binding.
-        if sock.exists() && UnixStream::connect(&sock).is_err() {
-            let _ = std::fs::remove_file(&sock);
-        }
-        if let Ok(listener) = UnixListener::bind(&sock) {
+        // Serialize stale-socket detection and bind across concurrent startups with a lockfile.
+        let lock_path = sock.with_extension("lock");
+        let _lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok()
+            .and_then(|f| {
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                f.lock().ok().map(|()| f)
+            });
+
+        let listener = match UnixListener::bind(&sock) {
+            Ok(l) => Some(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if UnixStream::connect(&sock).is_err() {
+                    let _ = std::fs::remove_file(&sock);
+                    UnixListener::bind(&sock).ok()
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        if let Some(listener) = listener {
+            let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+            OWNS_SINGLE_INSTANCE_SOCKET.store(true, std::sync::atomic::Ordering::Release);
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let reader = std::io::BufReader::new(stream);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                            let initial_files: Vec<PathBuf> = val
-                                .get("files")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|v| v.as_str())
-                                        .filter(|s| !s.trim().is_empty())
-                                        .map(PathBuf::from)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let preset_override: Option<ExportPreset> = val
-                                .get("preset_override")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok());
-                            let output_dir_override: Option<PathBuf> = val
-                                .get("output_dir_override")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(PathBuf::from);
-                            let auto_start = val
-                                .get("auto_start")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let quit_on_complete = val
-                                .get("quit_on_complete")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let overwrite = val
-                                .get("overwrite")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let opts = CliLaunchOptions {
-                                initial_files,
-                                preset_override,
-                                output_dir_override,
-                                auto_start,
-                                quit_on_complete,
-                                overwrite,
-                            };
-                            // Always enqueue forwarded launches (even zero-file launches) so the
-                            // running GUI window focuses itself rather than spawning duplicates.
-                            if let Ok(mut pending) = PENDING_IPC_LAUNCHES.lock() {
-                                pending.push(opts);
-                            }
+                    let timeout = Some(std::time::Duration::from_millis(500));
+                    let _ = stream.set_read_timeout(timeout);
+                    let _ = stream.set_write_timeout(timeout);
+                    let mut reply_stream = stream.try_clone().ok();
+                    let mut line = String::new();
+                    let mut limited = std::io::BufReader::new(stream.take(256 * 1024));
+                    if limited.read_line(&mut line).is_ok()
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+                    {
+                        let initial_files: Vec<PathBuf> = val
+                            .get("files")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(PathBuf::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let preset_override: Option<ExportPreset> = val
+                            .get("preset_override")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let output_dir_override: Option<PathBuf> = val
+                            .get("output_dir_override")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from);
+                        let auto_start = val
+                            .get("auto_start")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let quit_on_complete = val
+                            .get("quit_on_complete")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let overwrite = val
+                            .get("overwrite")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let opts = CliLaunchOptions {
+                            initial_files,
+                            preset_override,
+                            output_dir_override,
+                            auto_start,
+                            quit_on_complete,
+                            overwrite,
+                        };
+                        // Always enqueue forwarded launches (even zero-file launches) so the
+                        // running GUI window focuses itself rather than spawning duplicates.
+                        if let Ok(mut pending) = PENDING_IPC_LAUNCHES.lock() {
+                            pending.push(opts);
+                        }
+                        if let Some(ref mut rs) = reply_stream {
+                            let _ = rs.write_all(b"ok\n");
+                            let _ = rs.flush();
                         }
                     }
                 }

@@ -608,11 +608,14 @@ where
         };
 
         let mut stderr_tail = Vec::new();
-        if let Some(err) = child.stderr.take() {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    break;
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let mut chunk = [0u8; 1024];
+            let mut line_buf = Vec::new();
+            let mut handle_line = |raw_line: &str| {
+                let line = raw_line.trim().to_string();
+                if line.is_empty() {
+                    return;
                 }
                 let progress_opt = parse_whisper_progress_line(&line).or_else(|| {
                     let total = expected_dur_secs.filter(|d| d.is_finite() && *d > 0.1)?;
@@ -628,6 +631,30 @@ where
                     stderr_tail.remove(0);
                 }
                 stderr_tail.push(line);
+            };
+            while let Ok(n) = err.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    break;
+                }
+                for &b in &chunk[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if !line_buf.is_empty() {
+                            let s = String::from_utf8_lossy(&line_buf);
+                            handle_line(&s);
+                            line_buf.clear();
+                        }
+                    } else if line_buf.len() < 4096 {
+                        line_buf.push(b);
+                    }
+                }
+            }
+            if !line_buf.is_empty() {
+                let s = String::from_utf8_lossy(&line_buf);
+                handle_line(&s);
             }
         }
 
@@ -675,7 +702,7 @@ where
         let (align_input, align_stream_idx) = if staged_wav.is_file() {
             (staged_wav.as_path(), None)
         } else if config.trim_start.is_some() || config.trim_end.is_some() {
-            if extract_whisper_wav_track_trimmed(
+            match extract_whisper_wav_track_trimmed(
                 ffmpeg_path,
                 input,
                 &staged_wav,
@@ -683,13 +710,10 @@ where
                 config.trim_start,
                 config.trim_end,
                 cancel.clone(),
-            )
-            .is_ok()
-                && staged_wav.is_file()
-            {
-                (staged_wav.as_path(), None)
-            } else {
-                (input, config.audio_stream_index)
+            ) {
+                Ok(()) if staged_wav.is_file() => (staged_wav.as_path(), None),
+                Err(TranscriptionError::Cancelled) => return Err(TranscriptionError::Cancelled),
+                _ => (input, config.audio_stream_index),
             }
         } else {
             (input, config.audio_stream_index)
@@ -790,10 +814,13 @@ where
         }
         TranscriptFormat::Vtt => {
             // Avoid polluting output_dir with an unrequested `.srt`; keep a companion `.srt` in
-            // temp cache for subtitle attach/embed operations.
+            // temp cache for subtitle attach/embed operations with a unique suffix to avoid races.
             let cache_dir = std::env::temp_dir().join("amc_transcript_srt");
             let _ = std::fs::create_dir_all(&cache_dir);
-            let companion_srt = cache_dir.join(format!("{output_stem_with_suffix}.srt"));
+            let companion_srt = cache_dir.join(format!(
+                "{output_stem_with_suffix}_{}.srt",
+                uuid::Uuid::new_v4().simple()
+            ));
             let _ = amc_core::atomic_write_string(&companion_srt, &srt_content);
             let p = output_dir.join(format!("{output_stem_with_suffix}.vtt"));
             amc_core::atomic_write_string(&p, &vtt_content)?;
@@ -802,7 +829,10 @@ where
         TranscriptFormat::Txt => {
             let cache_dir = std::env::temp_dir().join("amc_transcript_srt");
             let _ = std::fs::create_dir_all(&cache_dir);
-            let companion_srt = cache_dir.join(format!("{output_stem_with_suffix}.srt"));
+            let companion_srt = cache_dir.join(format!(
+                "{output_stem_with_suffix}_{}.srt",
+                uuid::Uuid::new_v4().simple()
+            ));
             let _ = amc_core::atomic_write_string(&companion_srt, &srt_content);
             let p = output_dir.join(format!("{output_stem_with_suffix}.txt"));
             amc_core::atomic_write_string(&p, &format_txt(&segments))?;

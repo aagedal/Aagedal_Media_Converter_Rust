@@ -530,20 +530,31 @@ impl FullscreenPlayerView {
                             next_in_flight = None;
                         }
 
-                        let (seek_req, pause_req, is_dragging) = scrub_bg
+                        let (seek_req, pause_req, is_dragging, surface_size_req) = scrub_bg
                             .lock()
                             .map(|mut g| {
                                 let dragging = g.dragging;
                                 let pause = g.set_paused.take();
+                                #[cfg(target_os = "macos")]
+                                let surface_size = g.surface_size.take();
+                                #[cfg(not(target_os = "macos"))]
+                                let surface_size: Option<(u32, u32)> = None;
                                 let allow_seek = match g.seek {
                                     Some((_, true)) => true,
                                     Some((_, false)) => next_in_flight.is_none(),
                                     None => false,
                                 };
                                 let seek = if allow_seek { g.seek.take() } else { None };
-                                (seek, pause, dragging)
+                                (seek, pause, dragging, surface_size)
                             })
-                            .unwrap_or((None, None, false));
+                            .unwrap_or((None, None, false, None));
+
+                        #[cfg(target_os = "macos")]
+                        if let Some((dw, dh)) = surface_size_req {
+                            guard.set_native_surface_size(dw, dh);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = surface_size_req;
 
                         if let Some(paused) = pause_req {
                             let _ = guard.set_paused(paused);
@@ -590,31 +601,50 @@ impl FullscreenPlayerView {
                     let newly_loaded = state.file_loaded && !view.state.file_loaded;
                     if newly_loaded {
                         let p_diag = view.player.clone();
-                        #[cfg(target_os = "macos")]
-                        let host_diag = view.metal_host.clone();
-                        cx.spawn(async move |_, cx| {
+                        cx.spawn(async move |this, cx| {
                             cx.background_executor()
                                 .timer(Duration::from_millis(250))
                                 .await;
                             #[cfg(target_os = "macos")]
-                            if let Some(h) = &host_diag {
-                                h.refresh_edr_state();
+                            if this
+                                .update(cx, |view, _| {
+                                    if let Some(h) = &view.metal_host {
+                                        h.refresh_edr_state();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
                             }
                             cx.background_executor()
                                 .timer(Duration::from_millis(1000))
                                 .await;
-                            let mpv_info = p_diag
-                                .and_then(|p| p.lock().ok().map(|g| g.debug_video_color_state()))
-                                .unwrap_or_default();
-                            #[cfg(target_os = "macos")]
-                            let layer_info = host_diag
-                                .map(|h| h.debug_layer_state())
-                                .unwrap_or_else(|| "no-metal-host".to_string());
-                            #[cfg(not(target_os = "macos"))]
-                            let layer_info = String::new();
-                            tracing::debug!(
-                                "Fullscreen MPV color state: {mpv_info} | {layer_info}"
-                            );
+                            let mpv_info = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    p_diag
+                                        .and_then(|p| {
+                                            p.lock().ok().map(|g| g.debug_video_color_state())
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .await;
+                            let _ = this.update(cx, |view, _| {
+                                #[cfg(target_os = "macos")]
+                                let layer_info = view
+                                    .metal_host
+                                    .as_ref()
+                                    .map(|h| h.debug_layer_state())
+                                    .unwrap_or_else(|| "no-metal-host".to_string());
+                                #[cfg(not(target_os = "macos"))]
+                                let layer_info = {
+                                    let _ = view;
+                                    String::new()
+                                };
+                                tracing::debug!(
+                                    "Fullscreen MPV color state: {mpv_info} | {layer_info}"
+                                );
+                            });
                         })
                         .detach();
                     }
@@ -934,7 +964,8 @@ impl FullscreenPlayerView {
                 orig_start,
                 orig_end,
             } => {
-                let span = (orig_end - orig_start).clamp(0.1, dur);
+                let min_span = 0.1_f64.min(dur);
+                let span = (orig_end - orig_start).clamp(min_span, dur);
                 let new_start = (orig_start + (target - anchor_secs)).clamp(0.0, (dur - span).max(0.0));
                 let new_end = (new_start + span).min(dur);
                 self.trim.start = if new_start <= 0.02 { None } else { Some(new_start) };
@@ -1526,6 +1557,8 @@ impl FullscreenPlayerView {
                     }
                 }
             }
+            cx.stop_propagation();
+            return;
         }
 
         if !primary
@@ -1826,6 +1859,8 @@ impl Render for FullscreenPlayerView {
                         #[cfg(target_os = "macos")]
                         let player_paint = self.player.clone();
                         #[cfg(target_os = "macos")]
+                        let pending_scrub_paint = self.pending_scrub.clone();
+                        #[cfg(target_os = "macos")]
                         let hide_metal = self.init_error.is_some();
                         canvas(
                             move |bounds, window, _| {
@@ -1834,10 +1869,14 @@ impl Render for FullscreenPlayerView {
                                 if let Some(host) = &metal_host_paint
                                     && let Some((dw, dh)) =
                                         host.sync_bounds(bounds, window.scale_factor(), hide_metal)
-                                    && let Some(player) = &player_paint
-                                    && let Ok(guard) = player.try_lock()
                                 {
-                                    guard.set_native_surface_size(dw, dh);
+                                    if let Some(player) = &player_paint
+                                        && let Ok(guard) = player.try_lock()
+                                    {
+                                        guard.set_native_surface_size(dw, dh);
+                                    } else if let Ok(mut pending) = pending_scrub_paint.lock() {
+                                        pending.surface_size = Some((dw, dh));
+                                    }
                                 }
                                 #[cfg(not(target_os = "macos"))]
                                 let _ = window;

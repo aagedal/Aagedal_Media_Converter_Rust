@@ -777,7 +777,7 @@ impl HistoryView {
                 let all_missing_sources: Vec<PathBuf> = entries
                     .iter()
                     .map(|e| e.source_path.clone())
-                    .filter(|p| !self.resolve_path(p).exists())
+                    .filter(|p| !crate::cached_path_exists(&self.resolve_path(p)))
                     .collect();
 
                 // Group consecutive entries by session_id (or UTC date when session_id is None)
@@ -819,9 +819,11 @@ impl HistoryView {
                             let id = e.id;
                             let entry_clone = e.clone();
                             let resolved_src = self.resolve_path(&e.source_path);
-                            let src_exists = resolved_src.exists();
+                            let src_exists = crate::cached_path_exists(&resolved_src);
                             let out_opt = e.output_path.clone();
-                            let out_exists = out_opt.as_ref().is_some_and(|p| p.exists());
+                            let out_exists = out_opt
+                                .as_ref()
+                                .is_some_and(|p| crate::cached_path_exists(p));
                             let is_expanded = self.expanded_entries.contains(&id);
                             let status_color = match e.outcome {
                                 EncodeOutcome::Succeeded => rgb(0x4ade80),
@@ -1841,7 +1843,7 @@ impl HistoryView {
                     let avail = grp
                         .items
                         .iter()
-                        .filter(|it| self.resolve_path(&it.source_path).exists())
+                        .filter(|it| crate::cached_path_exists(&self.resolve_path(&it.source_path)))
                         .count();
                     let all_missing_cl = all_missing.clone();
                     div()
@@ -1909,7 +1911,7 @@ impl HistoryView {
                         )
                         .children(grp.items.iter().enumerate().map(|(ci, child)| {
                             let resolved = self.resolve_path(&child.source_path);
-                            let exists = resolved.exists();
+                            let exists = crate::cached_path_exists(&resolved);
                             let orig = child.source_path.clone();
                             let am = all_missing_cl.clone();
                             let name = resolved
@@ -1993,7 +1995,7 @@ impl HistoryView {
                 )
                 .children(snap.items.iter().enumerate().map(|(i, item)| {
                     let resolved = self.resolve_path(&item.source_path);
-                    let exists = resolved.exists();
+                    let exists = crate::cached_path_exists(&resolved);
                     let is_checked = !self.session_deselected_items.contains(&i);
                     let orig = item.source_path.clone();
                     let all_missing_cl = all_missing.clone();

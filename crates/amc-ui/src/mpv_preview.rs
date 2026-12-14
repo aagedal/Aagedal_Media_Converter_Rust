@@ -286,21 +286,21 @@ fn apply_crop_drag_with_options(
                 ),
                 CropDragMode::ResizeNE => (
                     start.x,
-                    (start.y + dy).clamp(0.0, bottom0 - MIN_DIM),
-                    (right0 + dx).clamp(start.x + MIN_DIM, 1.0),
+                    (start.y + dy).clamp(0.0, (bottom0 - MIN_DIM).max(0.0)),
+                    (right0 + dx).clamp((start.x + MIN_DIM).min(1.0), 1.0),
                     bottom0,
                 ),
                 CropDragMode::ResizeSW => (
-                    (start.x + dx).clamp(0.0, right0 - MIN_DIM),
+                    (start.x + dx).clamp(0.0, (right0 - MIN_DIM).max(0.0)),
                     start.y,
                     right0,
-                    (bottom0 + dy).clamp(start.y + MIN_DIM, 1.0),
+                    (bottom0 + dy).clamp((start.y + MIN_DIM).min(1.0), 1.0),
                 ),
                 CropDragMode::ResizeSE => (
                     start.x,
                     start.y,
-                    (right0 + dx).clamp(start.x + MIN_DIM, 1.0),
-                    (bottom0 + dy).clamp(start.y + MIN_DIM, 1.0),
+                    (right0 + dx).clamp((start.x + MIN_DIM).min(1.0), 1.0),
+                    (bottom0 + dy).clamp((start.y + MIN_DIM).min(1.0), 1.0),
                 ),
                 _ => unreachable!(),
             };
@@ -550,6 +550,9 @@ pub(crate) struct PendingScrubState {
     pub(crate) set_paused: Option<bool>,
     /// `true` while the user is actively dragging the timeline scrubber or trim handles.
     pub(crate) dragging: bool,
+    /// Deferred native macOS `CAMetalLayer` drawable size applied on the render thread when `try_lock()` misses.
+    #[cfg(target_os = "macos")]
+    pub(crate) surface_size: Option<(u32, u32)>,
 }
 
 /// Converts an RGBA8 `MpvFrame` into a GPUI `RenderImage` ready to paint via `img(...)`.
@@ -690,7 +693,7 @@ impl MpvPreviewView {
             Err(e) => (None, Some(e.to_string())),
         };
 
-        let mut view = Self {
+        Self {
             focus_handle: cx.focus_handle(),
             player,
             native_metal,
@@ -764,17 +767,15 @@ impl MpvPreviewView {
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             _poll_task: None,
-        };
-
-        if view.player.is_some() {
-            view.start_render_loop(cx);
         }
-
-        view
     }
 
     pub fn is_available(&self) -> bool {
         self.player.is_some()
+    }
+
+    pub fn active_item_id(&self) -> Option<QueueItemId> {
+        self.active_item_id
     }
 
     pub fn is_native_metal(&self) -> bool {
@@ -1212,6 +1213,7 @@ impl MpvPreviewView {
         let generation = self.load_generation;
         self.active_item_id = Some(item_id);
         self.loaded_file = Some(path.to_path_buf());
+        self.capturing_screenshot = false;
         self.source_fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(25.0);
         self.source_dimensions = dimensions;
         self.trim = trim.clone();
@@ -1579,7 +1581,8 @@ impl MpvPreviewView {
                 orig_start,
                 orig_end,
             } => {
-                let span = (orig_end - orig_start).clamp(0.1, dur);
+                let min_span = 0.1_f64.min(dur);
+                let span = (orig_end - orig_start).clamp(min_span, dur);
                 let delta = target - anchor_secs;
                 let new_start = (orig_start + delta).clamp(0.0, (dur - span).max(0.0));
                 let new_end = (new_start + span).min(dur);
@@ -1683,6 +1686,7 @@ impl MpvPreviewView {
         self._poll_task = None;
         self.active_item_id = None;
         self.loaded_file = None;
+        self.capturing_screenshot = false;
         self.timeline_drag = TimelineDragMode::None;
         self.last_drag_target = None;
         self.resume_after_drag = false;
@@ -1982,31 +1986,37 @@ impl MpvPreviewView {
         rect.y = (rect.y + dy_px as f64 / sh_f).clamp(0.0, (1.0 - rect.height).max(0.0));
         // Preserve active aspect-ratio lock when nudging a single axis (Swift CropControlsView parity).
         let locked_ratio = rect.preset.and_then(|p| p.ratio());
+        let max_w = (1.0 - rect.x).max(0.0);
+        let max_h = (1.0 - rect.y).max(0.0);
+        let min_w = 0.08_f64.min(max_w);
+        let min_h = 0.08_f64.min(max_h);
         if let Some(ratio) = locked_ratio
             && (dw_px != 0) ^ (dh_px != 0)
         {
             if dw_px != 0 {
-                let mut new_w_px = (rect.width * sw_f + dw_px as f64).clamp(sw_f * 0.08, sw_f * (1.0 - rect.x));
+                let mut new_w_px =
+                    (rect.width * sw_f + dw_px as f64).clamp(sw_f * min_w, sw_f * max_w);
                 let mut new_h_px = new_w_px / ratio;
-                if new_h_px > sh_f * (1.0 - rect.y) {
-                    new_h_px = sh_f * (1.0 - rect.y);
+                if new_h_px > sh_f * max_h {
+                    new_h_px = sh_f * max_h;
                     new_w_px = new_h_px * ratio;
                 }
-                rect.width = (new_w_px / sw_f).clamp(0.08, 1.0 - rect.x);
-                rect.height = (new_h_px / sh_f).clamp(0.08, 1.0 - rect.y);
+                rect.width = (new_w_px / sw_f).clamp(min_w, max_w);
+                rect.height = (new_h_px / sh_f).clamp(min_h, max_h);
             } else {
-                let mut new_h_px = (rect.height * sh_f + dh_px as f64).clamp(sh_f * 0.08, sh_f * (1.0 - rect.y));
+                let mut new_h_px =
+                    (rect.height * sh_f + dh_px as f64).clamp(sh_f * min_h, sh_f * max_h);
                 let mut new_w_px = new_h_px * ratio;
-                if new_w_px > sw_f * (1.0 - rect.x) {
-                    new_w_px = sw_f * (1.0 - rect.x);
+                if new_w_px > sw_f * max_w {
+                    new_w_px = sw_f * max_w;
                     new_h_px = new_w_px / ratio;
                 }
-                rect.width = (new_w_px / sw_f).clamp(0.08, 1.0 - rect.x);
-                rect.height = (new_h_px / sh_f).clamp(0.08, 1.0 - rect.y);
+                rect.width = (new_w_px / sw_f).clamp(min_w, max_w);
+                rect.height = (new_h_px / sh_f).clamp(min_h, max_h);
             }
         } else {
-            rect.width = (rect.width + dw_px as f64 / sw_f).clamp(0.08, 1.0 - rect.x);
-            rect.height = (rect.height + dh_px as f64 / sh_f).clamp(0.08, 1.0 - rect.y);
+            rect.width = (rect.width + dw_px as f64 / sw_f).clamp(min_w, max_w);
+            rect.height = (rect.height + dh_px as f64 / sh_f).clamp(min_h, max_h);
             if dw_px != 0 || dh_px != 0 {
                 rect.preset = None;
             }
@@ -2075,6 +2085,8 @@ impl MpvPreviewView {
                     }
                 }
             }
+            cx.stop_propagation();
+            return;
         }
 
         if let Some(cmd) = self.shortcuts.resolve(
@@ -2223,15 +2235,15 @@ impl MpvPreviewView {
                 let dur = self.state.duration.max(0.0);
                 self.seek_absolute((self.state.position + step).min(dur), cx);
             }
-            // SwiftUI PreviewPlayerView: Up / Down step ±10 frames
+            // SwiftUI PreviewPlayerView: Up steps -10 frames, Down steps +10 frames
             "up" => {
                 let step = 10.0 / self.source_fps.max(1.0);
-                let dur = self.state.duration.max(0.0);
-                self.seek_absolute((self.state.position + step).min(dur), cx);
+                self.seek_absolute((self.state.position - step).max(0.0), cx);
             }
             "down" => {
                 let step = 10.0 / self.source_fps.max(1.0);
-                self.seek_absolute((self.state.position - step).max(0.0), cx);
+                let dur = self.state.duration.max(0.0);
+                self.seek_absolute((self.state.position + step).min(dur), cx);
             }
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
             "end" => {
@@ -2328,20 +2340,31 @@ impl MpvPreviewView {
                             next_in_flight = None;
                         }
 
-                        let (seek_req, pause_req, is_dragging) = scrub_bg
+                        let (seek_req, pause_req, is_dragging, surface_size_req) = scrub_bg
                             .lock()
                             .map(|mut g| {
                                 let dragging = g.dragging;
                                 let pause = g.set_paused.take();
+                                #[cfg(target_os = "macos")]
+                                let surface_size = g.surface_size.take();
+                                #[cfg(not(target_os = "macos"))]
+                                let surface_size: Option<(u32, u32)> = None;
                                 let allow_seek = match g.seek {
                                     Some((_, true)) => true, // Final exact settle always runs promptly
                                     Some((_, false)) => next_in_flight.is_none(),
                                     None => false,
                                 };
                                 let seek = if allow_seek { g.seek.take() } else { None };
-                                (seek, pause, dragging)
+                                (seek, pause, dragging, surface_size)
                             })
-                            .unwrap_or((None, None, false));
+                            .unwrap_or((None, None, false, None));
+
+                        #[cfg(target_os = "macos")]
+                        if let Some((dw, dh)) = surface_size_req {
+                            guard.set_native_surface_size(dw, dh);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = surface_size_req;
 
                         if let Some(p) = pause_req {
                             let _ = guard.set_paused(p);
@@ -2388,31 +2411,50 @@ impl MpvPreviewView {
                     let newly_loaded = state.file_loaded && !view.state.file_loaded;
                     if newly_loaded {
                         let p_diag = view.player.clone();
-                        #[cfg(target_os = "macos")]
-                        let host_diag = view.metal_host.clone();
-                        cx.spawn(async move |_, cx| {
+                        cx.spawn(async move |this, cx| {
                             cx.background_executor()
                                 .timer(Duration::from_millis(250))
                                 .await;
                             #[cfg(target_os = "macos")]
-                            if let Some(h) = &host_diag {
-                                h.refresh_edr_state();
+                            if this
+                                .update(cx, |view, _| {
+                                    if let Some(h) = &view.metal_host {
+                                        h.refresh_edr_state();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
                             }
                             cx.background_executor()
                                 .timer(Duration::from_millis(1000))
                                 .await;
-                            let mpv_info = p_diag
-                                .and_then(|p| p.lock().ok().map(|g| g.debug_video_color_state()))
-                                .unwrap_or_default();
-                            #[cfg(target_os = "macos")]
-                            let layer_info = host_diag
-                                .map(|h| h.debug_layer_state())
-                                .unwrap_or_else(|| "no-metal-host".to_string());
-                            #[cfg(not(target_os = "macos"))]
-                            let layer_info = String::new();
-                            tracing::debug!(
-                                "Trim MPV color state: {mpv_info} | {layer_info}"
-                            );
+                            let mpv_info = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    p_diag
+                                        .and_then(|p| {
+                                            p.lock().ok().map(|g| g.debug_video_color_state())
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .await;
+                            let _ = this.update(cx, |view, _| {
+                                #[cfg(target_os = "macos")]
+                                let layer_info = view
+                                    .metal_host
+                                    .as_ref()
+                                    .map(|h| h.debug_layer_state())
+                                    .unwrap_or_else(|| "no-metal-host".to_string());
+                                #[cfg(not(target_os = "macos"))]
+                                let layer_info = {
+                                    let _ = view;
+                                    String::new()
+                                };
+                                tracing::debug!(
+                                    "Trim MPV color state: {mpv_info} | {layer_info}"
+                                );
+                            });
                         })
                         .detach();
                     }
@@ -3146,7 +3188,10 @@ impl Render for MpvPreviewView {
                                     || self.init_error.is_some()
                                     || self.capturing_screenshot
                                     || self.native_layer_suppressed
+                                    || self.open_track_menu.is_some()
                                     || is_ivf_paint;
+                                #[cfg(target_os = "macos")]
+                                let pending_scrub_paint = self.pending_scrub.clone();
                                 #[cfg(target_os = "macos")]
                                 let crop_paint = self.crop.clone();
                                 #[cfg(target_os = "macos")]
@@ -3164,10 +3209,16 @@ impl Render for MpvPreviewView {
                                                 bounds,
                                                 window.scale_factor(),
                                                 hide_metal,
-                                            ) && let Some(player) = &player_paint
-                                                && let Ok(guard) = player.try_lock()
-                                            {
-                                                guard.set_native_surface_size(dw, dh);
+                                            ) {
+                                                if let Some(player) = &player_paint
+                                                    && let Ok(guard) = player.try_lock()
+                                                {
+                                                    guard.set_native_surface_size(dw, dh);
+                                                } else if let Ok(mut pending) =
+                                                    pending_scrub_paint.lock()
+                                                {
+                                                    pending.surface_size = Some((dw, dh));
+                                                }
                                             }
                                             let vp_w = f32::from(bounds.size.width).max(1.0);
                                             let vp_h = f32::from(bounds.size.height).max(1.0);

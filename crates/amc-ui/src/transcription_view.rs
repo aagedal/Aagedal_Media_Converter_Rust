@@ -1228,6 +1228,9 @@ impl TranscriptionView {
                     }
                     if let Some(p) = latest {
                         let ok = poll_this.update(cx, |view, cx| {
+                            if view.generation != run_gen {
+                                return;
+                            }
                             view.progress = p.fraction;
                             view.stage = p.stage;
                             cx.notify();

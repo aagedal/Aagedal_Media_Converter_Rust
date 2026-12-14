@@ -282,13 +282,9 @@ fn main() {
         }
     }
 
-    // Wait for any in-flight tool responses before cancelling remaining background jobs on EOF.
-    for handle in active_handlers {
-        let _ = handle.join();
-    }
-
-    // Cancel and reap any active background jobs on stdin EOF so no orphaned FFmpeg/AVM/BMX
-    // child processes keep running after the MCP client disconnects.
+    // Signal server shutdown and cancel active background jobs BEFORE joining worker threads
+    // so `wait_for_job` and synchronous FFmpeg/AVM/BMX calls abort promptly on client EOF.
+    server_shutdown_flag().store(true, Ordering::Release);
     let mut had_active = false;
     if let Ok(mut guard) = mcp_jobs().lock() {
         for rec in guard.values_mut() {
@@ -298,6 +294,9 @@ fn main() {
                 had_active = true;
             }
         }
+    }
+    for handle in active_handlers {
+        let _ = handle.join();
     }
     if had_active {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -314,25 +313,28 @@ fn main() {
     }
 }
 
+static SERVER_SHUTDOWN: OnceLock<CancelFlag> = OnceLock::new();
+
+fn server_shutdown_flag() -> CancelFlag {
+    SERVER_SHUTDOWN
+        .get_or_init(|| Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
 pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinaries) -> Option<Value> {
     let method_opt = req.get("method").and_then(Value::as_str);
     let id = req.get("id").cloned();
 
     let Some(method) = method_opt else {
-        return id.map(|req_id| {
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32600, "message": "Invalid Request: missing `method`" }
-            })
-        });
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "error": { "code": -32600, "message": "Invalid Request: missing `method`" }
+        }));
     };
 
     // JSON-RPC notifications have no `id` and expect no response.
-    if id.is_none() || method.starts_with("notifications/") {
-        return None;
-    }
-    let id = id.unwrap_or(Value::Null);
+    let id = id?;
 
     let result = match method {
         "initialize" => {
@@ -1260,57 +1262,42 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn lexical_clean_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let mut out = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
-                out.push(comp.as_os_str());
-            }
-        }
-    }
-    out
-}
-
 fn normalize_policy_path(path: &Path) -> PathBuf {
-    let cleaned = lexical_clean_path(path);
-    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+    // Always canonicalize existing paths directly first so symlinks are resolved BEFORE `..`
+    // (matching the OS kernel and preventing `/approved/symlink/../secret` sandbox escapes).
+    if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    // Canonicalize the nearest existing ancestor and re-attach remaining normal components
-    // so non-existent output paths and symlinked parents resolve safely without `..` escapes.
-    let mut tail = Vec::new();
-    let mut cur = cleaned.as_path();
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cur) {
-            let mut joined = canon;
-            for part in tail.into_iter().rev() {
-                joined.push(part);
+    // For non-existent paths, walk components left-to-right canonicalizing each existing prefix
+    // BEFORE applying `..` so symlinks followed by `..` resolve identically to the OS kernel.
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                cur.pop();
             }
-            return lexical_clean_path(&joined);
-        }
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
-            _ => break,
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+            }
         }
     }
-    cleaned
+    cur
 }
 
 fn is_agent_exposed_preset(preset: ExportPreset) -> bool {
@@ -1401,6 +1388,40 @@ fn enforce_mcp_approved_folders(
                 }
             }
         }
+        // Nested subtitle track paths (`embed_subtitles` `tracks[*].srt_path`)
+        if let Some(tracks) = obj.get("tracks").and_then(Value::as_array) {
+            for track in tracks {
+                for key in ["srt_path", "path", "subtitle_path"] {
+                    if let Some(s) = track.get(key).and_then(Value::as_str)
+                        && !s.trim().is_empty()
+                    {
+                        read_paths.push(s.to_string());
+                    }
+                }
+            }
+        }
+        // Nested external subtitle paths inside `subtitle_routing.tracks[*].source`
+        if let Some(routing) = obj.get("subtitle_routing")
+            && let Some(tracks) = routing.get("tracks").and_then(Value::as_array)
+        {
+            for track in tracks {
+                if let Some(src) = track.get("source") {
+                    if let Some(s) = src
+                        .get("ExternalFile")
+                        .and_then(|ef| ef.get("path"))
+                        .and_then(Value::as_str)
+                        && !s.trim().is_empty()
+                    {
+                        read_paths.push(s.to_string());
+                    }
+                    if let Some(s) = src.get("path").and_then(Value::as_str)
+                        && !s.trim().is_empty()
+                    {
+                        read_paths.push(s.to_string());
+                    }
+                }
+            }
+        }
     }
 
     let uses_implicit_dir = matches!(
@@ -1462,12 +1483,20 @@ fn parse_preset(raw: &str, options: &PresetOptions) -> Option<ExportPreset> {
 }
 
 fn parse_loudness_target(raw: &str) -> Option<LoudnessTarget> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "-23" => return Some(LoudnessTarget::EbuR128),
+        "-24" => return Some(LoudnessTarget::AtscA85),
+        "-14" => return Some(LoudnessTarget::Streaming),
+        "-16" => return Some(LoudnessTarget::Podcast),
+        _ => {}
+    }
+    match trimmed.replace('-', "_").as_str() {
         "off" | "none" => Some(LoudnessTarget::Off),
-        "ebu_r128" | "ebu" | "r128" | "-23" => Some(LoudnessTarget::EbuR128),
-        "atsc_a85" | "atsc" | "a85" | "-24" => Some(LoudnessTarget::AtscA85),
-        "streaming" | "youtube" | "web" | "-14" => Some(LoudnessTarget::Streaming),
-        "podcast" | "-16" => Some(LoudnessTarget::Podcast),
+        "ebu_r128" | "ebu" | "r128" => Some(LoudnessTarget::EbuR128),
+        "atsc_a85" | "atsc" | "a85" => Some(LoudnessTarget::AtscA85),
+        "streaming" | "youtube" | "web" => Some(LoudnessTarget::Streaming),
+        "podcast" => Some(LoudnessTarget::Podcast),
         _ => None,
     }
 }
@@ -1489,11 +1518,10 @@ fn resolve_mcp_output_dir(
     input_path: &Path,
     preset: ExportPreset,
     settings: &AppSettings,
-) -> PathBuf {
-    if let Some(dir) = args.get("output_dir").and_then(Value::as_str) {
-        return PathBuf::from(dir);
-    }
-    if let Some(save_next) = args.get("save_next_to_original").and_then(Value::as_bool) {
+) -> Result<PathBuf, String> {
+    let resolved = if let Some(dir) = args.get("output_dir").and_then(Value::as_str) {
+        PathBuf::from(dir)
+    } else if let Some(save_next) = args.get("save_next_to_original").and_then(Value::as_bool) {
         let subfolder = args
             .get("subfolder")
             .and_then(Value::as_str)
@@ -1506,9 +1534,26 @@ fn resolve_mcp_output_dir(
             custom_subfolder_name: subfolder.unwrap_or("Converted").to_string(),
         };
         let suffix = preset.file_suffix(&settings.preset_options);
-        return dest.resolve_dir_for_source(input_path, &settings.output_dir, &suffix);
+        dest.resolve_dir_for_source(input_path, &settings.output_dir, &suffix)
+    } else {
+        settings.resolved_output_dir_for(input_path, preset)
+    };
+    if !settings.mcp_approved_folders.is_empty() {
+        let mut write_roots: Vec<PathBuf> = settings
+            .mcp_approved_folders
+            .iter()
+            .map(|p| normalize_policy_path(p))
+            .collect();
+        write_roots.push(normalize_policy_path(&settings.output_dir));
+        let norm = normalize_policy_path(&resolved);
+        if !write_roots.iter().any(|root| norm.starts_with(root)) {
+            return Err(format!(
+                "Access denied: resolved output directory `{}` is outside approved MCP folders and configured output folder.",
+                resolved.display()
+            ));
+        }
     }
-    settings.resolved_output_dir_for(input_path, preset)
+    Ok(resolved)
 }
 
 fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> Result<(), String> {
@@ -1846,7 +1891,7 @@ fn dispatch_tool(
     settings: &AppSettings,
     binaries: &MediaBinaries,
 ) -> Result<Value, String> {
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = server_shutdown_flag();
     match name {
         "list_presets" => {
             let include_all = args
@@ -2064,7 +2109,7 @@ fn dispatch_tool(
             }
             let started_at = std::time::Instant::now();
 
-            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
+            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings)?;
             let overwrite = args
                 .get("overwrite")
                 .and_then(Value::as_bool)
@@ -2135,17 +2180,19 @@ fn dispatch_tool(
                 return Err(format!("Preflight check failed: {reason}"));
             }
 
+            let eff_tpl = settings.effective_filename_template();
+            let eff_proc = settings.effective_filename_processing();
             let output_path = resolve_output_path_with_processing(
                 &input_path,
                 &out_dir,
                 preset,
                 &options,
-                &settings.filename_template,
+                eff_tpl,
                 None,
                 args.get("comment").and_then(Value::as_str),
                 None,
                 None,
-                &settings.filename_processing,
+                &eff_proc,
                 overwrite,
             );
 
@@ -2634,7 +2681,8 @@ fn dispatch_tool(
                 ssimulacra2_max_frames: args
                     .get("ssimulacra2_max_frames")
                     .and_then(Value::as_u64)
-                    .unwrap_or(30) as usize,
+                    .unwrap_or(30)
+                    .clamp(1, 120) as usize,
                 ..Default::default()
             };
             let ffmpeg = binaries
@@ -2660,6 +2708,9 @@ fn dispatch_tool(
                 .get("inputs")
                 .and_then(Value::as_array)
                 .ok_or("Missing array `inputs`")?;
+            if inputs.len() < 2 {
+                return Err("`merge_clips` requires at least 2 input paths".into());
+            }
             let out_str = args
                 .get("output_path")
                 .and_then(Value::as_str)
@@ -2739,6 +2790,11 @@ fn dispatch_tool(
                 })
                 .transpose()?
                 .unwrap_or(ExportPreset::H264);
+            if !is_agent_exposed_preset(preset) {
+                return Err(format!(
+                    "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
+                ));
+            }
 
             let plan = MergePlan {
                 clips,
@@ -2914,7 +2970,7 @@ fn dispatch_tool(
                 vad_threshold: args
                     .get("vad_threshold")
                     .and_then(Value::as_f64)
-                    .map(|v| v as f32)
+                    .map(|v| (v as f32).clamp(0.05, 0.95))
                     .unwrap_or(settings.whisper_vad_threshold),
                 vad_min_speech_ms: 100,
                 vad_min_silence_ms: 500,
@@ -3036,7 +3092,17 @@ fn dispatch_tool(
                 let remote_name = args
                     .get("remote_name")
                     .and_then(Value::as_str)
-                    .ok_or("Missing `remote_name` (or provide `profile_name`)")?;
+                    .ok_or("Missing `remote_name` (or provide `profile_name`)")?
+                    .trim();
+                if remote_name.is_empty()
+                    || remote_name.starts_with('-')
+                    || remote_name.contains([':', '/', '\\', ','])
+                    || remote_name.chars().any(char::is_whitespace)
+                {
+                    return Err(format!(
+                        "Invalid `remote_name` `{remote_name}`: must be a configured rclone remote name (connection strings and paths are disallowed)."
+                    ));
+                }
                 RcloneConfig {
                     remote_name: remote_name.to_string(),
                     remote_path: args
@@ -3558,9 +3624,11 @@ fn dispatch_tool(
                 .transpose()?;
             let cfg = NativeWaveformRenderConfig {
                 style,
-                width: args.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32,
-                height: args.get("height").and_then(Value::as_u64).unwrap_or(720) as u32,
-                fps: args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32,
+                width: (args.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32)
+                    .clamp(16, 7680),
+                height: (args.get("height").and_then(Value::as_u64).unwrap_or(720) as u32)
+                    .clamp(16, 4320),
+                fps: (args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32).clamp(1, 120),
                 foreground: Rgb::from_waveform_color(fg),
                 foreground_gradient_end: grad,
                 transparent_background: args
@@ -3718,8 +3786,13 @@ fn dispatch_tool(
             }
             let cues = builder.build_cues(&words);
             let formatted = match fmt {
+                "srt" => amc_core::SubtitleCueBuilder::format_cues_srt(&cues),
                 "vtt" => amc_core::SubtitleCueBuilder::format_cues_vtt(&cues),
-                _ => amc_core::SubtitleCueBuilder::format_cues_srt(&cues),
+                other => {
+                    return Err(format!(
+                        "Unknown subtitle format `{other}` (expected `srt` or `vtt`)"
+                    ));
+                }
             };
             Ok(json!({
                 "script": format!("{script:?}"),
@@ -3748,7 +3821,7 @@ fn dispatch_tool(
                     "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
                 ));
             }
-            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
+            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings)?;
             let overwrite = args
                 .get("overwrite")
                 .and_then(Value::as_bool)
@@ -3789,17 +3862,19 @@ fn dispatch_tool(
             if let Some(adj) = &adjustments_opt {
                 adj.validate_for_preset(preset)?;
             }
+            let eff_tpl = settings.effective_filename_template();
+            let eff_proc = settings.effective_filename_processing();
             let output_path = resolve_output_path_with_processing(
                 &input_path,
                 &out_dir,
                 preset,
                 &options,
-                &settings.filename_template,
+                eff_tpl,
                 None,
                 args.get("comment").and_then(Value::as_str),
                 None,
                 None,
-                &settings.filename_processing,
+                &eff_proc,
                 overwrite,
             );
             let effective_out = amc_media::effective_output_target(preset, &output_path);
@@ -3984,7 +4059,7 @@ fn dispatch_tool(
             if let Err(reason) = check_conversion_preflight(preset, &options, binaries) {
                 return Err(format!("Preflight check failed: {reason}"));
             }
-            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
+            let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings)?;
             let overwrite = args
                 .get("overwrite")
                 .and_then(Value::as_bool)
@@ -4041,17 +4116,19 @@ fn dispatch_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(settings.keep_subtitles);
             let comment = args.get("comment").and_then(Value::as_str).map(str::to_string);
+            let eff_tpl = settings.effective_filename_template();
+            let eff_proc = settings.effective_filename_processing();
             let output_path = resolve_output_path_with_processing(
                 &input_path,
                 &out_dir,
                 preset,
                 &options,
-                &settings.filename_template,
+                eff_tpl,
                 None,
                 comment.as_deref(),
                 None,
                 None,
-                &settings.filename_processing,
+                &eff_proc,
                 overwrite,
             );
             let rating_label_arg = args
@@ -4130,6 +4207,7 @@ fn dispatch_tool(
                     {
                         rec.state = McpJobState::Cancelled;
                         rec.finished_at_utc = Some(now_utc_secs());
+                        save_persisted_mcp_jobs(&guard);
                     }
                     return;
                 }
@@ -4495,16 +4573,44 @@ fn dispatch_tool(
                     Err(_) => Err("Internal worker panic during conversion job".into()),
                 };
 
-                let was_cancelling = mcp_jobs()
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&job_id).map(|r| r.state == McpJobState::Cancelling))
-                    .unwrap_or(false)
-                    || job_cancel.load(Ordering::Acquire);
-
-                if !was_cancelling
-                    && let Ok(ref final_path) = run_res
+                // Atomically commit terminal job state before recording history/ledger/sidecars
+                // so a concurrent `cancel_job` never causes a Cancelled job to be logged as Done.
+                let mut completed_final_path: Option<PathBuf> = None;
+                if let Ok(mut guard) = mcp_jobs().lock()
+                    && let Some(rec) = guard.get_mut(&job_id)
                 {
+                    rec.warnings = warnings;
+                    rec.finished_at_utc = Some(now_utc_secs());
+                    let cancelled = rec.state == McpJobState::Cancelling
+                        || rec.state == McpJobState::Cancelled
+                        || job_cancel.load(Ordering::Acquire);
+                    if cancelled {
+                        rec.state = McpJobState::Cancelled;
+                        rec.eta = None;
+                    } else {
+                        match run_res {
+                            Ok(final_path) => {
+                                rec.output_path = final_path.clone();
+                                rec.progress = 1.0;
+                                rec.eta = None;
+                                rec.state = McpJobState::Done;
+                                completed_final_path = Some(final_path);
+                            }
+                            Err(msg) if msg == "__CANCELLED__" => {
+                                rec.state = McpJobState::Cancelled;
+                                rec.eta = None;
+                            }
+                            Err(err) => {
+                                rec.state = McpJobState::Failed;
+                                rec.error = Some(err);
+                                rec.eta = None;
+                            }
+                        }
+                    }
+                    save_persisted_mcp_jobs(&guard);
+                }
+
+                if let Some(ref final_path) = completed_final_path {
                     if gen_sidecar {
                         let sc_path = sidecar_path_for(final_path, sidecar_fmt);
                         let content = render_metadata_sidecar(
@@ -4524,36 +4630,6 @@ fn dispatch_tool(
                         duration,
                         job_started.elapsed().as_secs_f64(),
                     );
-                }
-
-                if let Ok(mut guard) = mcp_jobs().lock()
-                    && let Some(rec) = guard.get_mut(&job_id)
-                {
-                    rec.warnings = warnings;
-                    rec.finished_at_utc = Some(now_utc_secs());
-                    if rec.state == McpJobState::Cancelling {
-                        rec.state = McpJobState::Cancelled;
-                        rec.eta = None;
-                    } else if rec.state != McpJobState::Cancelled {
-                        match run_res {
-                            Ok(final_path) => {
-                                rec.output_path = final_path;
-                                rec.progress = 1.0;
-                                rec.eta = None;
-                                rec.state = McpJobState::Done;
-                            }
-                            Err(msg) if msg == "__CANCELLED__" => {
-                                rec.state = McpJobState::Cancelled;
-                                rec.eta = None;
-                            }
-                            Err(err) => {
-                                rec.state = McpJobState::Failed;
-                                rec.error = Some(err);
-                                rec.eta = None;
-                            }
-                        }
-                    }
-                    save_persisted_mcp_jobs(&guard);
                 }
             });
 
@@ -4642,7 +4718,11 @@ fn dispatch_tool(
                         .to_ascii_lowercase();
                     !cur.is_empty() && cur != ks
                 });
-                if is_terminal || state_changed || std::time::Instant::now() >= deadline {
+                if is_terminal
+                    || state_changed
+                    || cancel.load(Ordering::Acquire)
+                    || std::time::Instant::now() >= deadline
+                {
                     let mut payload = snapshot.1;
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("timed_out".into(), json!(!is_terminal && !state_changed));
@@ -4749,6 +4829,9 @@ fn dispatch_tool(
                 .and_then(Value::as_array)
                 .ok_or("Missing array `inputs`")?;
             if inputs.len() < 2 {
+                return Err("`merge_clips` requires at least 2 input paths".into());
+            }
+            if inputs.len() < 2 {
                 return Err("`conformance_merge_clips` requires at least 2 input paths".into());
             }
             let out_str = args
@@ -4772,6 +4855,11 @@ fn dispatch_tool(
                 })
                 .transpose()?
                 .unwrap_or(ExportPreset::H264);
+            if !is_agent_exposed_preset(preset) {
+                return Err(format!(
+                    "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
+                ));
+            }
 
             let mut clips = Vec::new();
             for item in inputs {
@@ -6041,7 +6129,125 @@ mod tests {
             )
             .unwrap();
             assert!(!list_resp.to_string().contains("secret.mp4"));
+
+            // 12. Symlink + `..` escape MUST NOT bypass approved folders
+            let symlink_dotdot = escape_link
+                .join("..")
+                .join(forbidden_dir.path().file_name().unwrap())
+                .join("secret.mp4");
+            let sym_blocked = handle_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 16,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "probe_media",
+                        "arguments": { "path": symlink_dotdot.to_string_lossy() }
+                    }
+                }),
+                &scoped_settings,
+                &binaries,
+            )
+            .unwrap();
+            assert_eq!(sym_blocked["result"]["isError"], true);
+            assert!(
+                sym_blocked["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Access denied")
+            );
         }
+
+        // 13. Nested `tracks[*].srt_path` and `subtitle_routing` ExternalFile MUST be policy-checked
+        let nested_sub_blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {
+                    "name": "embed_subtitles",
+                    "arguments": {
+                        "video_path": allowed_file.to_string_lossy(),
+                        "tracks": [{ "srt_path": forbidden_file.to_string_lossy(), "language": "eng" }]
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(nested_sub_blocked["result"]["isError"], true);
+
+        let routing_sub_blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_conversion",
+                    "arguments": {
+                        "input_path": allowed_file.to_string_lossy(),
+                        "subtitle_routing": {
+                            "tracks": [{
+                                "source": { "ExternalFile": { "path": forbidden_file.to_string_lossy() } },
+                                "enabled": true
+                            }]
+                        }
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(routing_sub_blocked["result"]["isError"], true);
+
+        // 14. `upload_rclone` rejects connection-string remote_name (e.g. `:local`)
+        let rclone_blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "tools/call",
+                "params": {
+                    "name": "upload_rclone",
+                    "arguments": {
+                        "local_path": allowed_file.to_string_lossy(),
+                        "remote_name": ":local",
+                        "remote_path": "/tmp/pwn"
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(rclone_blocked["result"]["isError"], true);
+
+        // 15. `merge_clips` rejects empty inputs cleanly without panicking
+        let empty_merge = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "merge_clips",
+                    "arguments": {
+                        "inputs": [],
+                        "output_path": allowed_dir.path().join("merged.mp4").to_string_lossy()
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(empty_merge["result"]["isError"], true);
+
+        // 16. Numeric loudness aliases (`-23`, `-24`, `-14`, `-16`) parse properly
+        assert_eq!(parse_loudness_target("-23"), Some(LoudnessTarget::EbuR128));
+        assert_eq!(parse_loudness_target("-24"), Some(LoudnessTarget::AtscA85));
+        assert_eq!(parse_loudness_target("-14"), Some(LoudnessTarget::Streaming));
+        assert_eq!(parse_loudness_target("-16"), Some(LoudnessTarget::Podcast));
     }
 
     #[test]

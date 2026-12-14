@@ -794,6 +794,9 @@ where
     if segments.is_empty() {
         return Ok(0);
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Wav2Vec2Error::Cancelled);
+    }
     on_progress(0.05, "Loading wav2vec2 model (Candle)…".to_string());
     let model = Wav2Vec2ForCtc::load_from_dir(model_dir)?;
 
@@ -864,10 +867,21 @@ where
         let curr_start = segments[i].start_secs;
         if prev_end > curr_start {
             let midpoint = (prev_end + curr_start) * 0.5;
-            segments[i - 1].end_secs = midpoint.max(segments[i - 1].start_secs + 0.01);
-            segments[i].start_secs = segments[i - 1].end_secs;
+            let clamped_prev_end = midpoint.max(segments[i - 1].start_secs + 0.01);
+            segments[i - 1].end_secs = clamped_prev_end;
+            for w in &mut segments[i - 1].words {
+                w.end_secs = w.end_secs.min(clamped_prev_end);
+                w.start_secs = w.start_secs.min(w.end_secs);
+            }
+            segments[i].start_secs = clamped_prev_end;
             if segments[i].end_secs < segments[i].start_secs + 0.02 {
                 segments[i].end_secs = segments[i].start_secs + 0.02;
+            }
+            let curr_min = segments[i].start_secs;
+            let curr_max = segments[i].end_secs;
+            for w in &mut segments[i].words {
+                w.start_secs = w.start_secs.clamp(curr_min, curr_max);
+                w.end_secs = w.end_secs.clamp(w.start_secs, curr_max);
             }
         }
     }

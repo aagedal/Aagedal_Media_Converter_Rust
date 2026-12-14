@@ -409,7 +409,7 @@ where
                             err
                         };
                         let fails = consec_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                        if fails >= MAX_CONSECUTIVE_FAILURES || total == 1 {
+                        if fails >= MAX_CONSECUTIVE_FAILURES.min(total) {
                             let mut guard = fatal_ref.lock().unwrap_or_else(|e| e.into_inner());
                             if guard.is_none() {
                                 *guard = Some(SubtitleOcrError::TesseractFailed(detail));

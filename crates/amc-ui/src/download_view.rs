@@ -2389,7 +2389,9 @@ impl Render for DownloadView {
                         let url = entry.url.clone();
                         let q = entry.quality;
                         let out_path = entry.output_path.clone();
-                        let exists = out_path.as_ref().is_some_and(|p| p.is_file());
+                        let exists = out_path
+                            .as_ref()
+                            .is_some_and(|p| crate::cached_file_size(p).is_some());
                         let ts = format_utc_timestamp(entry.downloaded_at_utc);
                         div()
                             .w_full()

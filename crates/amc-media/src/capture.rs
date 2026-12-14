@@ -99,10 +99,10 @@ impl CaptureCapabilities {
             if self.gpu_screen_recorder.is_some() {
                 out.push(CaptureBackend::GpuScreenRecorder);
             }
-            if self.wl_screenrec.is_some() {
+            if self.is_wayland && self.wl_screenrec.is_some() {
                 out.push(CaptureBackend::WlScreenrec);
             }
-            if self.wf_recorder.is_some() {
+            if self.is_wayland && self.wf_recorder.is_some() {
                 out.push(CaptureBackend::WfRecorder);
             }
             if self.ffmpeg.is_some() && self.x11_display.is_some() && self.ffmpeg_x11grab {
@@ -117,11 +117,11 @@ impl CaptureCapabilities {
     }
 
     pub fn can_pick_region(&self) -> bool {
-        self.slurp.is_some()
+        self.is_wayland && self.slurp.is_some()
     }
 
     pub fn can_preview(&self) -> bool {
-        self.grim.is_some()
+        (self.is_wayland && self.grim.is_some())
             || (self.ffmpeg.is_some()
                 && ((self.x11_display.is_some() && self.ffmpeg_x11grab) || cfg!(target_os = "macos")))
     }
@@ -886,7 +886,9 @@ pub fn take_screenshot_to_file(
     region: Option<CaptureRegion>,
     output_path: &Path,
 ) -> Result<PathBuf, CaptureError> {
-    if let Some(parent) = output_path.parent() {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
 
@@ -909,7 +911,10 @@ pub fn take_screenshot_to_file(
         }
     }
 
-    if let Some(grim) = &caps.grim {
+    let mut grim_err: Option<String> = None;
+    if caps.is_wayland
+        && let Some(grim) = &caps.grim
+    {
         let mut cmd = Command::new(grim);
         if let Some(r) = region.filter(|r| r.is_valid()) {
             cmd.args(["-g", &r.wl_geometry()]);
@@ -924,13 +929,16 @@ pub fn take_screenshot_to_file(
         if out.status.success() && output_path.is_file() {
             return Ok(output_path.to_path_buf());
         }
-        return Err(CaptureError::ProcessFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !(caps.ffmpeg.is_some() && caps.x11_display.is_some() && caps.ffmpeg_x11grab) {
+            return Err(CaptureError::ProcessFailed(msg));
+        }
+        grim_err = Some(msg);
     }
 
     // Full-resolution X11 fallback via FFmpeg x11grab (do not downscale like capture_preview_png).
     if let (Some(ffmpeg), Some(x11)) = (&caps.ffmpeg, &caps.x11_display) {
+        let _ = &grim_err;
         let (x, y, w, h) = if let Some(r) = region.filter(|r| r.is_valid()) {
             let n = r.normalized();
             (n.x, n.y, n.width, n.height)
@@ -992,7 +1000,9 @@ impl ScreenCaptureSession {
         caps: &CaptureCapabilities,
         request: &CaptureRequest,
     ) -> Result<Self, CaptureError> {
-        if let Some(parent) = request.output_path.parent() {
+        if let Some(parent) = request.output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
 
@@ -1101,7 +1111,6 @@ impl ScreenCaptureSession {
     /// Gracefully stops the recording (`SIGINT` on Unix so the container header/trailer
     /// is properly finalized) and returns the finished capture metadata.
     pub fn stop(mut self) -> Result<CaptureCompleted, CaptureError> {
-        self.stopped = true;
         let elapsed = self.elapsed_secs();
 
         if self.child.try_wait()?.is_none() {
@@ -1135,7 +1144,7 @@ impl ScreenCaptureSession {
                 let _ = self.child.wait();
             }
         }
-
+        self.stopped = true;
         self.clear_registry();
 
         let stderr_buf = self
@@ -1149,6 +1158,7 @@ impl ScreenCaptureSession {
             .unwrap_or(0);
 
         if size_bytes == 0 {
+            let _ = std::fs::remove_file(&self.output_path);
             let detail = stderr_buf.trim();
             let msg = if detail.is_empty() {
                 "Recording exited without producing a video file.".to_string()

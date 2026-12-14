@@ -1097,11 +1097,11 @@ fn resolve_filezilla_password(block: &str, logon_type: i32) -> (Option<String>, 
         (None, FileZillaImportStatus::Importable)
     } else {
         let plain = raw
-            .replace("&amp;", "&")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
-            .replace("&apos;", "'");
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
         (Some(plain), FileZillaImportStatus::Importable)
     }
 }
@@ -1125,11 +1125,15 @@ pub fn parse_filezilla_sitemanager_xml(xml: &str) -> Vec<FileZillaServer> {
         let protocol_code = extract_xml_value(block, "Protocol")
             .and_then(|p| p.parse::<i32>().ok())
             .unwrap_or(0);
-        let Some((backend, _use_ftps)) = map_filezilla_protocol(protocol_code) else {
+        let Some((backend, use_ftps)) = map_filezilla_protocol(protocol_code) else {
             continue;
         };
         let (protocol, default_port) = match backend {
             UploadBackendType::Sftp => ("sftp".to_string(), 22),
+            UploadBackendType::WebDav => (
+                "webdav".to_string(),
+                if use_ftps { 443 } else { 80 },
+            ),
             _ => ("ftp".to_string(), 21),
         };
         let port = extract_xml_value(block, "Port")
@@ -1178,11 +1182,11 @@ fn extract_xml_value(block: &str, tag: &str) -> Option<String> {
         None
     } else {
         Some(
-            text.replace("&amp;", "&")
-                .replace("&lt;", "<")
+            text.replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&quot;", "\"")
-                .replace("&apos;", "'"),
+                .replace("&apos;", "'")
+                .replace("&amp;", "&"),
         )
     }
 }
@@ -1217,11 +1221,11 @@ fn extract_filezilla_pass(block: &str) -> Option<String> {
         decode_base64_utf8(raw)
     } else {
         Some(
-            raw.replace("&amp;", "&")
-                .replace("&lt;", "<")
+            raw.replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&quot;", "\"")
-                .replace("&apos;", "'"),
+                .replace("&apos;", "'")
+                .replace("&amp;", "&"),
         )
     }
 }

@@ -886,7 +886,9 @@ pub fn validate_imf_package(dir: &Path, verify_hashes: bool) -> ImfValidationRep
                 (extract_tag_text(&block, "Id"), extract_tag_text(&block, "Path"))
                 && let Some(full) = resolve_safe_package_path(dir, &rel)
             {
-                if block.contains("PackingList") {
+                if extract_tag_text(&block, "PackingList")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                {
                     pkl_paths.push(full.clone());
                 }
                 id_to_path.insert(id, full);

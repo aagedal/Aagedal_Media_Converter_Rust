@@ -212,9 +212,64 @@ pub fn check_conversion_preflight(
 
 /// Moves a file or directory to the user's OS Trash (XDG Trash on Linux, `~/.Trash` / Finder on macOS).
 /// Never silently deletes files across volumes (`EXDEV`) on macOS.
+fn unique_trash_entry(dir: &Path, name: &str) -> (String, std::path::PathBuf) {
+    let direct = dir.join(name);
+    if !direct.exists() {
+        return (name.to_string(), direct);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let candidate_name = format!("{ts}_{name}");
+    let candidate = dir.join(&candidate_name);
+    if !candidate.exists() {
+        return (candidate_name, candidate);
+    }
+    for n in 2u32..=10_000 {
+        let next_name = format!("{ts}_{n}_{name}");
+        let next = dir.join(&next_name);
+        if !next.exists() {
+            return (next_name, next);
+        }
+    }
+    let fallback_name = format!("{ts}_{}_{name}", uuid::Uuid::new_v4());
+    let fallback = dir.join(&fallback_name);
+    (fallback_name, fallback)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TRASH_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_trash_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(Option<std::path::PathBuf>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TEST_TRASH_DIR.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_TRASH_DIR.with(|slot| slot.borrow_mut().replace(dir.to_path_buf()));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
 pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(test_dir) = TEST_TRASH_DIR.with(|slot| slot.borrow().clone()) {
+        std::fs::create_dir_all(&test_dir)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename"))?;
+        let (_dest_name, dest) = unique_trash_entry(&test_dir, name);
+        return std::fs::rename(path, &dest);
     }
     #[cfg(target_os = "macos")]
     {
@@ -224,14 +279,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
             if trash_dir.is_dir()
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
             {
-                let mut dest = trash_dir.join(name);
-                if dest.exists() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    dest = trash_dir.join(format!("{ts}_{name}"));
-                }
+                let (_dest_name, dest) = unique_trash_entry(&trash_dir, name);
                 match std::fs::rename(path, &dest) {
                     Ok(()) => return Ok(()),
                     Err(e) => rename_err = Some(e),
@@ -259,17 +307,20 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
         {
             return Ok(());
         }
-        if let Some(err) = rename_err
-            && err.raw_os_error() == Some(18)
-        {
-            return Err(std::io::Error::new(
-                err.kind(),
-                format!(
-                    "Refusing to permanently delete '{}' after cross-volume Trash move failed",
-                    path.display()
-                ),
-            ));
-        }
+        let kind = rename_err
+            .as_ref()
+            .map(|e| e.kind())
+            .unwrap_or(std::io::ErrorKind::Other);
+        let detail = rename_err
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        Err(std::io::Error::new(
+            kind,
+            format!(
+                "Refusing to permanently delete '{}' after macOS Trash move failed{detail}",
+                path.display()
+            ),
+        ))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -286,6 +337,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         // Pure-Rust Freedesktop Trash fallback (`$XDG_DATA_HOME/Trash/files` + `info/*.trashinfo`).
+        let mut rename_err: Option<std::io::Error> = None;
         let data_home = std::env::var("XDG_DATA_HOME")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -303,16 +355,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
             {
                 let orig = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                let mut dest_name = name.to_string();
-                let mut dest = files_dir.join(&dest_name);
-                if dest.exists() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    dest_name = format!("{ts}_{name}");
-                    dest = files_dir.join(&dest_name);
-                }
+                let (dest_name, dest) = unique_trash_entry(&files_dir, name);
                 match std::fs::rename(path, &dest) {
                     Ok(()) => {
                         let encoded_path = percent_encode_trash_path(&orig.to_string_lossy());
@@ -326,24 +369,34 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
                         );
                         return Ok(());
                     }
-                    Err(err) if err.raw_os_error() == Some(18) => {
-                        return Err(std::io::Error::new(
-                            err.kind(),
-                            format!(
-                                "Refusing to permanently delete '{}' after cross-volume Trash move failed",
-                                path.display()
-                            ),
-                        ));
-                    }
-                    Err(_) => {}
+                    Err(err) => rename_err = Some(err),
                 }
             }
         }
+        let kind = rename_err
+            .as_ref()
+            .map(|e| e.kind())
+            .unwrap_or(std::io::ErrorKind::Other);
+        let detail = rename_err
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        Err(std::io::Error::new(
+            kind,
+            format!(
+                "Refusing to permanently delete '{}' after Freedesktop Trash move failed{detail}",
+                path.display()
+            ),
+        ))
     }
-    if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
+    #[cfg(not(unix))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "OS Trash is unsupported on this platform; refusing to permanently delete '{}'",
+                path.display()
+            ),
+        ))
     }
 }
 

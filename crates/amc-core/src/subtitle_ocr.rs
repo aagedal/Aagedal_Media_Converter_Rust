@@ -297,6 +297,18 @@ pub fn parse_pgs_sup(data: &[u8]) -> Result<Vec<BitmapSubtitleFrame>, SubtitleOc
                         objects.clear();
                     }
                     current_object_count = payload[10];
+                    let mut pos = 11usize;
+                    for _ in 0..current_object_count {
+                        if pos + 8 > payload.len() {
+                            break;
+                        }
+                        let obj_id = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
+                        let cropped_flag = payload[pos + 3];
+                        if !display_set_object_ids.contains(&obj_id) {
+                            display_set_object_ids.push(obj_id);
+                        }
+                        pos += if (cropped_flag & 0x80) != 0 { 16 } else { 8 };
+                    }
                 } else {
                     current_object_count = 0;
                 }
@@ -802,6 +814,17 @@ fn decode_dvd_spu(
                         field_offsets[1] = u16::from_be_bytes([spu[p + 2], spu[p + 3]]) as usize;
                     }
                     p += 4;
+                }
+                0x07 => {
+                    // CHG_COLCON: 2-byte big-endian parameter length (inclusive of the 2 length bytes)
+                    if p + 2 > spu.len() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([spu[p], spu[p + 1]]) as usize;
+                    if len < 2 || p + len > spu.len() {
+                        break;
+                    }
+                    p += len;
                 }
                 0xFF => break,
                 _ => break,

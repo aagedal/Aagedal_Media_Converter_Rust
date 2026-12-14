@@ -60,6 +60,7 @@ modules:
       - install -Dm644 share/applications/aagedal-media-converter.desktop /app/share/applications/com.aagedal.MediaConverter.desktop
       - sed -i 's/^Icon=.*/Icon=com.aagedal.MediaConverter/' /app/share/applications/com.aagedal.MediaConverter.desktop
       - install -Dm644 share/metainfo/com.aagedal.MediaConverter.metainfo.xml /app/share/metainfo/com.aagedal.MediaConverter.metainfo.xml
+      - sed -i 's|<launchable type="desktop-id">.*</launchable>|<launchable type="desktop-id">com.aagedal.MediaConverter.desktop</launchable>|' /app/share/metainfo/com.aagedal.MediaConverter.metainfo.xml
       - install -Dm644 share/icons/hicolor/scalable/apps/aagedal-media-converter.svg /app/share/icons/hicolor/scalable/apps/com.aagedal.MediaConverter.svg
     sources:
       # Built via `./packaging/linux/media-build/build.sh` + `./packaging/linux/bundle-linux.sh`

@@ -498,8 +498,12 @@ impl WatchFolderScanner {
                 continue;
             }
             if entry.imported_at_utc <= cutoff
-                && entry.modified_secs.is_none_or(|mtime| mtime <= cutoff)
                 && key.is_file()
+                && let Some(fp) = file_fingerprint(key)
+                && fp.size == entry.size
+                && fp.modified_secs == entry.modified_secs
+                && fp.modified_nanos == entry.modified_nanos
+                && fp.modified_secs.is_some_and(|mtime| mtime <= cutoff)
             {
                 to_delete.push(key.clone());
             }
@@ -581,17 +585,20 @@ pub fn cleanup_old_outputs(
 ) -> OutputCleanupReport {
     let ledger_path = crate::system::CompletedOutputLedger::default_path();
     let mut ledger = crate::system::CompletedOutputLedger::load_from(&ledger_path);
-    let report = cleanup_old_outputs_with_ledger(
+    let mut removed_canon_keys = Vec::new();
+    let report = cleanup_old_outputs_with_ledger_inner(
         output_dir,
         max_age_days,
         protected_paths,
         Some(&ledger),
         false,
+        Some(&mut removed_canon_keys),
     );
-    if !report.removed_paths.is_empty() {
+    if !report.removed_paths.is_empty() || !removed_canon_keys.is_empty() {
+        for canon_key in &removed_canon_keys {
+            ledger.entries.remove(canon_key);
+        }
         for removed in &report.removed_paths {
-            let key = normalize_key(removed).to_string_lossy().into_owned();
-            ledger.entries.remove(&key);
             let raw_key = removed.to_string_lossy().into_owned();
             ledger.entries.remove(&raw_key);
         }
@@ -608,6 +615,24 @@ pub fn cleanup_old_outputs_with_ledger(
     protected_paths: &HashSet<PathBuf>,
     ownership_ledger: Option<&crate::system::CompletedOutputLedger>,
     dry_run: bool,
+) -> OutputCleanupReport {
+    cleanup_old_outputs_with_ledger_inner(
+        output_dir,
+        max_age_days,
+        protected_paths,
+        ownership_ledger,
+        dry_run,
+        None,
+    )
+}
+
+fn cleanup_old_outputs_with_ledger_inner(
+    output_dir: &Path,
+    max_age_days: u32,
+    protected_paths: &HashSet<PathBuf>,
+    ownership_ledger: Option<&crate::system::CompletedOutputLedger>,
+    dry_run: bool,
+    removed_canon_keys: Option<&mut Vec<String>>,
 ) -> OutputCleanupReport {
     let mut report = OutputCleanupReport::default();
     if !output_dir.is_dir() || max_age_days == 0 {
@@ -627,10 +652,12 @@ pub fn cleanup_old_outputs_with_ledger(
         dry_run,
         0,
         &mut report,
+        removed_canon_keys,
     );
     report
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cleanup_old_outputs_recursive(
     dir: &Path,
     protected_canon: &HashSet<PathBuf>,
@@ -639,6 +666,7 @@ fn cleanup_old_outputs_recursive(
     dry_run: bool,
     depth: usize,
     report: &mut OutputCleanupReport,
+    mut removed_canon_keys: Option<&mut Vec<String>>,
 ) {
     if depth > 8 {
         return;
@@ -671,6 +699,7 @@ fn cleanup_old_outputs_recursive(
                     dry_run,
                     depth + 1,
                     report,
+                    removed_canon_keys.as_deref_mut(),
                 );
             }
             continue;
@@ -707,6 +736,9 @@ fn cleanup_old_outputs_recursive(
                     Ok(()) => {
                         report.removed_files += 1;
                         report.reclaimed_bytes += size;
+                        if let Some(keys) = removed_canon_keys.as_deref_mut() {
+                            keys.push(canon.to_string_lossy().into_owned());
+                        }
                         report.removed_paths.push(path);
                     }
                     Err(err) => {
@@ -854,22 +886,27 @@ mod tests {
             true,
             0,
             &mut dry_report,
+            None,
         );
         assert_eq!(dry_report.removed_files, 1);
         assert_eq!(dry_report.skipped_unowned, 1);
         assert!(owned.is_file(), "dry run must not delete files");
         assert!(foreign.is_file());
 
+        let trash_dir = tempfile::tempdir().unwrap();
         let mut real_report = OutputCleanupReport::default();
-        cleanup_old_outputs_recursive(
-            dir.path(),
-            &HashSet::new(),
-            Some(&ledger),
-            u64::MAX,
-            false,
-            0,
-            &mut real_report,
-        );
+        crate::system::with_test_trash_dir(trash_dir.path(), || {
+            cleanup_old_outputs_recursive(
+                dir.path(),
+                &HashSet::new(),
+                Some(&ledger),
+                u64::MAX,
+                false,
+                0,
+                &mut real_report,
+                None,
+            );
+        });
         assert_eq!(real_report.removed_files, 1);
         assert_eq!(real_report.skipped_unowned, 1);
         assert!(!owned.exists(), "owned old encode should be removed");
@@ -900,25 +937,43 @@ mod tests {
         let ready = scanner.poll_with_options(dir.path(), None, immediate);
         assert_eq!(ready, vec![clip.clone()]);
 
-        // Backdate ledger entry and verify protected vs eligible cleanup
+        // Backdate ledger entry and verify a freshly modified file is NOT trashed,
+        // then backdate the real file mtime to match and verify protected vs eligible cleanup.
         let key = normalize_key(&clip);
         if let Some(entry) = scanner.ledger.get_mut(&key) {
             entry.imported_at_utc = 1;
             entry.modified_secs = Some(1);
+            entry.modified_nanos = Some(0);
         }
-        let mut protected = HashSet::new();
-        protected.insert(clip.clone());
-        assert_eq!(
-            scanner.cleanup_old_watch_sources(dir.path(), 1, &protected),
-            0
-        );
-        assert!(clip.exists());
+        let trash_dir = tempfile::tempdir().unwrap();
+        crate::system::with_test_trash_dir(trash_dir.path(), || {
+            // File on disk has newer mtime than ledger entry -> must NOT be trashed
+            assert_eq!(
+                scanner.cleanup_old_watch_sources(dir.path(), 1, &HashSet::new()),
+                0
+            );
+            assert!(clip.exists());
 
-        assert_eq!(
-            scanner.cleanup_old_watch_sources(dir.path(), 1, &HashSet::new()),
-            1
-        );
-        assert!(!clip.exists());
+            // Backdate real file mtime to match ledger entry
+            let f = std::fs::OpenOptions::new().write(true).open(&clip).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                .unwrap();
+            drop(f);
+
+            let mut protected = HashSet::new();
+            protected.insert(clip.clone());
+            assert_eq!(
+                scanner.cleanup_old_watch_sources(dir.path(), 1, &protected),
+                0
+            );
+            assert!(clip.exists());
+
+            assert_eq!(
+                scanner.cleanup_old_watch_sources(dir.path(), 1, &HashSet::new()),
+                1
+            );
+            assert!(!clip.exists());
+        });
     }
 
     #[test]

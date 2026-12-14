@@ -36,7 +36,10 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --media-dir) MEDIA_DIR="$2"; shift ;;
+        --media-dir)
+            if [ $# -lt 2 ]; then echo "ERROR: --media-dir requires a path argument" >&2; exit 1; fi
+            MEDIA_DIR="$2"; shift
+            ;;
         --skip-cargo) SKIP_CARGO=1 ;;
         --core-only) CORE_ONLY=1 ;;
         -h|--help) usage; exit 0 ;;
