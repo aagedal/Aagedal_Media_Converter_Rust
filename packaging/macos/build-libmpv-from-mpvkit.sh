@@ -8,7 +8,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CACHE_DIR="${SCRIPT_DIR}/mpvkit-cache"
+CACHE_DIR="${AMC_MPVKIT_CACHE_DIR:-${SCRIPT_DIR}/mpvkit-cache}"
 EXTRACT_DIR="${CACHE_DIR}/extracted"
 OUT_DIR="${SCRIPT_DIR}/dist/lib"
 OUT_DYLIB="${OUT_DIR}/libmpv.2.dylib"
