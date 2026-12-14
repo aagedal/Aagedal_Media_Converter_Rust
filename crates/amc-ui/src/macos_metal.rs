@@ -968,8 +968,8 @@ impl MacMetalVideoHost {
         if self.last_state.get() == state_key {
             return None;
         }
-        self.last_state.set(state_key);
 
+        let mut committed_state = false;
         let mut new_drawable = None;
         unsafe {
             with_disabled_ca_actions(|| {
@@ -984,6 +984,7 @@ impl MacMetalVideoHost {
                     if let Some(crop) = &self.crop_overlay {
                         crop.set_hidden(true);
                     }
+                    committed_state = true;
                     return;
                 }
 
@@ -991,6 +992,7 @@ impl MacMetalVideoHost {
                 if content_view.is_null() {
                     return;
                 }
+                committed_state = true;
                 let content_bounds = msg_cgrect(content_view, sel(c"bounds"));
 
                 match self.placement {
@@ -1069,6 +1071,9 @@ impl MacMetalVideoHost {
                     }
                 }
             });
+        }
+        if committed_state {
+            self.last_state.set(state_key);
         }
 
         new_drawable

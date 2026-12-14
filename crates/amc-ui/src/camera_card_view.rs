@@ -86,6 +86,7 @@ pub struct CameraCardImportView {
     auto_encode_enabled: bool,
 
     is_scanning: bool,
+    scan_generation: u64,
     is_preparing_p2: bool,
     p2_progress: f32,
     p2_status: Option<String>,
@@ -136,6 +137,7 @@ impl CameraCardImportView {
             selected_upload_profile_id: None,
             auto_encode_enabled: false,
             is_scanning: false,
+            scan_generation: 0,
             is_preparing_p2: false,
             p2_progress: 0.0,
             p2_status: None,
@@ -206,6 +208,8 @@ impl CameraCardImportView {
         self.card_root = Some(root.clone());
         self.folder_name = folder_name;
         self.entries.clear();
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let scan_gen = self.scan_generation;
         self.is_scanning = true;
         self.notice = None;
         cx.notify();
@@ -222,6 +226,9 @@ impl CameraCardImportView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if view.scan_generation != scan_gen {
+                    return;
+                }
                 view.card_kind = scan.kind;
                 view.removable = scan.removable;
                 view.entries = entries;

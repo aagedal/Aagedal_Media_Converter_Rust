@@ -585,6 +585,7 @@ pub struct SettingsView {
     waveform_preview_state: WaveformAnimationState,
     waveform_preview_time: f32,
     waveform_preview_paused: bool,
+    page_visible: bool,
     wf_fg_hex_input: Entity<InputState>,
     wf_grad_hex_input: Entity<InputState>,
     wf_bg_hex_input: Entity<InputState>,
@@ -1303,6 +1304,7 @@ impl SettingsView {
             waveform_preview_state: WaveformAnimationState::new(32),
             waveform_preview_time: 0.0,
             waveform_preview_paused: false,
+            page_visible: false,
             wf_fg_hex_input,
             wf_grad_hex_input,
             wf_bg_hex_input,
@@ -1435,6 +1437,20 @@ impl SettingsView {
         }
     }
 
+    pub fn set_page_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.page_visible == visible {
+            return;
+        }
+        self.page_visible = visible;
+        if visible {
+            if self._waveform_timer_task.is_none() {
+                self.start_waveform_preview_loop(cx);
+            }
+        } else {
+            self._waveform_timer_task = None;
+        }
+    }
+
     fn start_waveform_preview_loop(&mut self, cx: &mut Context<Self>) {
         self.render_waveform_preview_frame();
         self._waveform_timer_task = Some(cx.spawn(async move |this, cx| {
@@ -1444,9 +1460,10 @@ impl SettingsView {
                     .await;
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        let visible = (view.tab == SettingsTab::AudioWaveform
-                            || (view.tab == SettingsTab::Presets
-                                && view.selected_preset == ExportPreset::WaveformVideo))
+                        let visible = view.page_visible
+                            && (view.tab == SettingsTab::AudioWaveform
+                                || (view.tab == SettingsTab::Presets
+                                    && view.selected_preset == ExportPreset::WaveformVideo))
                             && !view.waveform_preview_paused;
                         if visible {
                             view.waveform_preview_time += 0.066;
@@ -2251,11 +2268,12 @@ impl SettingsView {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
 
+        type SettingsToggleCb = Box<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
         let switch_row = |id: &'static str,
                           title: &'static str,
                           subtitle: Option<&'static str>,
                           enabled: bool,
-                          on_toggle: Box<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>,
+                          on_toggle: SettingsToggleCb,
                           cx: &mut Context<Self>| {
             div()
                 .w_full()

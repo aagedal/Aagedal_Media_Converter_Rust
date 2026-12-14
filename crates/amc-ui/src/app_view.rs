@@ -361,6 +361,8 @@ pub struct ConverterAppView {
     last_session_dismissed: bool,
     watch_scanner: Arc<Mutex<WatchFolderScanner>>,
     watch_ingested_count: usize,
+    watch_pending_count: usize,
+    last_synced_page: ActivePage,
     _watch_task: Option<Task<()>>,
     status_notice: Option<String>,
     status_notice_tracked: Option<String>,
@@ -608,6 +610,8 @@ impl ConverterAppView {
         self.items.retain(|i| i.status != ConversionStatus::Done);
         self.groups
             .retain(|g| g.effective_status() != ConversionStatus::Done);
+        let removed_set: HashSet<QueueItemId> = removed_item_ids.iter().copied().collect();
+        self.selected_item_ids.retain(|id| !removed_set.contains(id));
         if self
             .selected_group_id
             .is_some_and(|gid| !self.groups.iter().any(|g| g.id == gid))
@@ -620,8 +624,14 @@ impl ConverterAppView {
         {
             self.selected_item_id = self.items.first().map(|i| i.id);
             if self.selected_item_id.is_none() {
+                self.close_active_sheet_if_open(cx);
                 self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
             }
+        }
+        if let Some(ActiveSheet::Preview(pid)) = self.active_sheet
+            && self.find_item(pid).is_none()
+        {
+            self.close_active_sheet_if_open(cx);
         }
         self.persist_last_session();
     }
@@ -2512,35 +2522,45 @@ impl ConverterAppView {
 
                     let mut queued_id = None;
                     if let Some(item_id) = existing_id {
-                        if let Some(item) = this.items.iter_mut().find(|i| i.id == item_id) {
-                            item.source_path = path.clone();
-                            item.source_url = Some(url.clone());
-                            item.status = ConversionStatus::Waiting;
-                            item.progress = 0.0;
-                            item.speed_label = None;
-                            item.eta_label = None;
-                            item.error_message = None;
-                            item.metadata_loaded = false;
-                            if *auto_upload {
-                                item.auto_upload = true;
+                        if *auto_enqueue {
+                            if let Some(item) = this.items.iter_mut().find(|i| i.id == item_id) {
+                                item.source_path = path.clone();
+                                item.source_url = Some(url.clone());
+                                item.status = ConversionStatus::Waiting;
+                                item.progress = 0.0;
+                                item.speed_label = None;
+                                item.eta_label = None;
+                                item.error_message = None;
+                                item.metadata_loaded = false;
+                                if *auto_upload {
+                                    item.auto_upload = true;
+                                }
+                                if let Some(sec) = requested_section {
+                                    let (trim_s, trim_e) =
+                                        sec.relative_trim_after_padding(*section_padding_secs);
+                                    item.trim.start = trim_s;
+                                    item.trim.end = trim_e;
+                                }
+                                if let Some(dl) = item.download.as_mut() {
+                                    dl.is_completed = true;
+                                    dl.progress = 1.0;
+                                    dl.stage = format!("Downloaded ({engine_label})");
+                                    dl.engine_label = Some(engine_label.clone());
+                                    dl.scheduled_at_utc = None;
+                                }
+                                queued_id = Some(item_id);
                             }
-                            if let Some(sec) = requested_section {
-                                let (trim_s, trim_e) =
-                                    sec.relative_trim_after_padding(*section_padding_secs);
-                                item.trim.start = trim_s;
-                                item.trim.end = trim_e;
+                            if let Some(id) = queued_id {
+                                this.spawn_probe_and_thumbnail(id, cx);
                             }
-                            if let Some(dl) = item.download.as_mut() {
-                                dl.is_completed = true;
-                                dl.progress = 1.0;
-                                dl.stage = format!("Downloaded ({engine_label})");
-                                dl.engine_label = Some(engine_label.clone());
-                                dl.scheduled_at_utc = None;
+                        } else {
+                            // Auto-enqueue is disabled: remove the temporary download card now that it finished.
+                            this.items.retain(|i| i.id != item_id);
+                            this.thumbnails.remove(&item_id);
+                            this.selected_item_ids.remove(&item_id);
+                            if this.selected_item_id == Some(item_id) {
+                                this.selected_item_id = this.items.first().map(|i| i.id);
                             }
-                            queued_id = Some(item_id);
-                        }
-                        if let Some(id) = queued_id {
-                            this.spawn_probe_and_thumbnail(id, cx);
                         }
                     } else if *auto_enqueue {
                         this.enqueue_paths(vec![path.clone()], cx);
@@ -2968,6 +2988,8 @@ impl ConverterAppView {
             last_session_dismissed: false,
             watch_scanner: Arc::new(Mutex::new(scanner)),
             watch_ingested_count: 0,
+            watch_pending_count: 0,
+            last_synced_page: ActivePage::Queue,
             _watch_task: None,
             status_notice: (recovered_interrupted > 0).then(|| {
                 format!(
@@ -3243,12 +3265,14 @@ impl ConverterAppView {
                     .await;
 
                 let pending_changed = pending_snapshot != last_pending_snapshot;
+                let pending_len = pending_snapshot.len();
                 last_pending_snapshot = pending_snapshot;
 
                 if !new_files.is_empty() {
                     let count = new_files.len();
                     let _ = this.update(cx, |view, cx| {
                         view.watch_ingested_count += count;
+                        view.watch_pending_count = pending_len;
                         view.enqueue_paths(new_files, cx);
                         if auto_convert && !view.is_converting {
                             view.start_conversion(cx);
@@ -3256,7 +3280,10 @@ impl ConverterAppView {
                         cx.notify();
                     });
                 } else if pending_changed {
-                    let _ = this.update(cx, |_, cx| cx.notify());
+                    let _ = this.update(cx, |view, cx| {
+                        view.watch_pending_count = pending_len;
+                        cx.notify();
+                    });
                 }
             }
         });
@@ -5167,9 +5194,9 @@ impl ConverterAppView {
                     }
                     item.metadata = meta;
                     item.metadata_loaded = true;
-                }
-                if let Some(img) = thumb {
-                    view.thumbnails.insert(id, img);
+                    if let Some(img) = thumb {
+                        view.thumbnails.insert(id, img);
+                    }
                 }
                 cx.notify();
             });
@@ -5880,11 +5907,15 @@ impl ConverterAppView {
         cx: &mut Context<Self>,
     ) {
         let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.mpv_preview
+                .update(cx, |pv, cx| pv.set_capturing_screenshot(false, cx));
             self.status_notice = Some("ffmpeg unavailable for frame capture.".into());
             cx.notify();
             return;
         };
         let Some(item) = self.find_item(item_id).cloned() else {
+            self.mpv_preview
+                .update(cx, |pv, cx| pv.set_capturing_screenshot(false, cx));
             return;
         };
         let dims = item
@@ -6918,7 +6949,6 @@ impl ConverterAppView {
                             normalize: options.waveform_normalize,
                             opacity: options.waveform_opacity,
                             transparent_background: options.waveform_transparent,
-                            ..Default::default()
                         };
                         let trim_clone = trim.clone();
                         cx.background_executor().spawn(async move {
@@ -11044,13 +11074,17 @@ impl ConverterAppView {
             return;
         }
 
-        if let Some(cmd) = self.settings.shortcuts.resolve(
-            ShortcutScope::Global,
-            &event.keystroke.key,
-            cmd_mod,
-            alt_mod,
-            shift_mod,
-        ) {
+        let allow_global_shortcut = self.confirm_action.is_none()
+            && (cmd_mod || !self.any_inspector_input_focused(window, cx));
+        if allow_global_shortcut
+            && let Some(cmd) = self.settings.shortcuts.resolve(
+                ShortcutScope::Global,
+                &event.keystroke.key,
+                cmd_mod,
+                alt_mod,
+                shift_mod,
+            )
+        {
             match cmd {
                 ShortcutCommand::OpenFiles => {
                     self.open_add_files_dialog(cx);
@@ -11107,7 +11141,7 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 ShortcutCommand::FocusSearch => {
-                    if self.active_page == ActivePage::Queue {
+                    if self.active_page == ActivePage::Queue && self.active_sheet.is_none() {
                         self.queue_search_input.update(cx, |inp, cx| {
                             inp.focus(window, cx);
                         });
@@ -11416,15 +11450,21 @@ impl ConverterAppView {
                             self.persist_last_session();
                             cx.notify();
                             cx.stop_propagation();
-                        } else if let Some(g) = self
+                        } else if let Some(g_idx) = self
                             .groups
-                            .iter_mut()
-                            .find(|g| g.items.iter().any(|c| c.id == sel_id))
-                            && g.effective_status() != ConversionStatus::Converting
+                            .iter()
+                            .position(|g| g.items.iter().any(|c| c.id == sel_id))
+                            && self.groups[g_idx].effective_status() != ConversionStatus::Converting
                         {
-                            g.items.retain(|c| c.id != sel_id);
+                            self.push_queue_undo_snapshot();
+                            self.groups[g_idx].items.retain(|c| c.id != sel_id);
                             self.thumbnails.remove(&sel_id);
+                            self.selected_item_ids.remove(&sel_id);
                             self.selected_item_id = None;
+                            if self.mpv_preview.read(cx).active_item_id() == Some(sel_id) {
+                                self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                            }
+                            self.clear_inspector_inputs(window, cx);
                             self.persist_last_session();
                             cx.notify();
                             cx.stop_propagation();
@@ -19444,7 +19484,7 @@ impl ConverterAppView {
         let watch_root = self.settings.watch_folder_path.as_deref();
         let pending = self
             .watch_scanner
-            .lock()
+            .try_lock()
             .map(|g| g.pending_details())
             .unwrap_or_default();
         let now = now_utc_secs();
@@ -19635,6 +19675,23 @@ impl Render for ConverterAppView {
         } else {
             "Aagedal Media Converter".to_string()
         };
+        if self.active_page != self.last_synced_page {
+            let prev_page = self.last_synced_page;
+            self.last_synced_page = self.active_page;
+            if prev_page == ActivePage::Merge {
+                self.merge_view.update(cx, |mv, cx| mv.pause_playback(cx));
+            }
+            if prev_page == ActivePage::Settings {
+                self.settings_view.update(cx, |sv, cx| {
+                    sv.cancel_shortcut_recording(cx);
+                    sv.set_page_visible(false, cx);
+                });
+            }
+            if self.active_page == ActivePage::Settings {
+                self.settings_view
+                    .update(cx, |sv, cx| sv.set_page_visible(true, cx));
+            }
+        }
         if self.last_window_title != desired_title {
             window.set_window_title(&desired_title);
             self.last_window_title = desired_title;
@@ -19659,9 +19716,9 @@ impl Render for ConverterAppView {
 
         let watch_pending_count = self
             .watch_scanner
-            .lock()
+            .try_lock()
             .map(|g| g.pending_files().len())
-            .unwrap_or(0);
+            .unwrap_or(self.watch_pending_count);
         let entity = cx.entity().clone();
         let group_cards: Vec<AnyElement> = self
             .groups
@@ -20912,9 +20969,10 @@ impl Render for ConverterAppView {
             }))
             .on_action(cx.listener(|this, _: &crate::SelectAllQueue, _, cx| {
                 if this.active_page == ActivePage::Queue {
-                    this.selected_item_ids = this.items.iter().map(|i| i.id).collect();
+                    let visible = this.visible_queue_item_ids();
+                    this.selected_item_ids = visible.iter().copied().collect();
                     if this.selected_item_id.is_none() {
-                        this.selected_item_id = this.items.first().map(|i| i.id);
+                        this.selected_item_id = visible.first().copied();
                     }
                     cx.notify();
                 }
