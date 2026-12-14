@@ -90,6 +90,7 @@ pub struct HistoryView {
     cinema_busy: bool,
     confirm_clear_history: bool,
     interrupted_banner_dismissed: bool,
+    preset_options: amc_core::PresetOptions,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -140,9 +141,14 @@ impl HistoryView {
             cinema_busy: false,
             confirm_clear_history: false,
             interrupted_banner_dismissed: false,
+            preset_options: amc_core::PresetOptions::default(),
             notice: None,
             _subscriptions: vec![sub],
         }
+    }
+
+    pub fn set_preset_options(&mut self, options: amc_core::PresetOptions) {
+        self.preset_options = options;
     }
 
     pub fn set_current_session_id(&mut self, id: Uuid) {
@@ -238,8 +244,7 @@ impl HistoryView {
     }
 
     fn requeue_entry(&self, entry: &EncodeHistoryEntry, cx: &mut Context<Self>) {
-        let fallback_preset =
-            amc_core::parse_preset_name(&entry.preset_name, &amc_core::PresetOptions::default());
+        let fallback_preset = amc_core::parse_preset_name(&entry.preset_name, &self.preset_options);
         if let Some(mut recipe) = entry.recipe.clone() {
             recipe.source_path = self.resolve_path(&recipe.source_path);
             if recipe.preset_override.is_none() {

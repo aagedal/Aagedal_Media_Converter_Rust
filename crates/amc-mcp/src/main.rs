@@ -1,39 +1,38 @@
 #![recursion_limit = "512"]
 
 use amc_core::{
-    AppSettings, Av2SourceGeometry, Av2TrimPlan, CardGroupingMode, CodecContainer,
-    CodecQualityLevel, CommandExtras, CropAspectPreset, CropRect, DcpConfig,
+    AppSettings, AudioRoutingConfig, Av2SourceGeometry, Av2TrimPlan, CardGroupingMode,
+    CodecContainer, CodecQualityLevel, CommandExtras, CropAspectPreset, CropRect, DcpConfig,
     DownloadRequestOptions, DownloadSection, EncodeHistoryEntry, EncodeHistoryStore, EncodeOutcome,
     ExportPreset, FfmpegCommandBuilder, HardwareAccel, HdrTonemapAlgorithm, ImfConfig,
-    LoudnessConfig, LoudnessTarget, MarkerExportFormat, MatroskaMetadata, McaInputStream,
-    MediaAdjustments, MergeClip, MergeMode, MergePlan, MergeResolution, MergeTransition,
-    MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig, OutputDestinationSettings,
-    OutputSubfolderMode, PresetOptions, ProResProfile, RcloneConfig, Rgb, ScreenshotAlphaHandling,
-    ScreenshotFormat, ScreenshotSettings, SubtitleAttachment, SubtitleMode, SubtitleOcrConfig,
+    LoudnessConfig, LoudnessTarget, MarkerExportFormat, MatroskaMetadata, MediaAdjustments,
+    MergeClip, MergeMode, MergePlan, MergeResolution, MergeTransition, MetadataEdits,
+    MxfWrapperMode, NativeWaveformRenderConfig, OutputDestinationSettings, OutputSubfolderMode,
+    PresetOptions, ProResProfile, RcloneConfig, Rgb, ScreenshotAlphaHandling, ScreenshotFormat,
+    ScreenshotSettings, SubtitleAttachment, SubtitleMode, SubtitleOcrConfig, SubtitleRoutingConfig,
     TargetFrameRate, TimelineMarker, TranscriptFormat, TrimPlan, VideoRotation, Vp9Container,
     WaveformColor, WaveformStyle, WhisperConfig, WhisperModel, YtDlpQuality,
-    assign_speaker_segments_to_words, build_mca_labels_file, export_timeline_markers,
-    local_history_device_identity, now_utc_secs, parse_diarization_auto, parse_imf_package,
-    parse_ivf_header_file, propose_card_groups, renumber_mxf_mpeg2_first_gop,
-    render_metadata_sidecar, resolve_output_path_with_processing, scan_ivf_frame_records,
-    sidecar_path_for, suggest_non_silent_trim, validate_dcp_directory,
+    assign_speaker_segments_to_words, export_timeline_markers, local_history_device_identity,
+    now_utc_secs, parse_diarization_auto, parse_imf_package, parse_ivf_header_file,
+    propose_card_groups, renumber_mxf_mpeg2_first_gop, render_metadata_sidecar,
+    resolve_output_path_with_processing, scan_ivf_frame_records, sidecar_path_for,
+    suggest_non_silent_trim, validate_dcp_directory,
 };
 use amc_media::{
-    CancelFlag, CompletedOutputLedger, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
-    analyze_audio_phase, analyze_bitrate, analyze_loudness,
-    apply_post_encode_mxf_processing_with_mca_defaults, capture_frame_screenshot,
+    CancelFlag, CompletedOutputLedger, MediaBinaries, MergeRunOptions, QualityMetricsSelection,
+    SubtitleEmbedTrack, analyze_audio_peaks, analyze_audio_phase, analyze_bitrate,
+    analyze_loudness, apply_post_encode_mxf_processing_with_mca_defaults, capture_frame_screenshot,
     check_conversion_preflight, cleanup_old_outputs_with_ledger, detect_silence,
-    detect_video_events, embed_subtitle_into_video, ffmpeg_supports_whisper,
-    find_local_wav2vec2_model, inspect_mxf, inspect_ytdlp_url_routed_with_policy,
-    list_bitmap_subtitle_tracks, list_rclone_remotes, list_tesseract_languages,
-    measure_video_quality_with_selection, probe_card_entries, probe_ffmpeg_capabilities,
-    probe_file, probe_file_native, probe_file_with_bmx, probe_keyframes,
+    detect_video_events, embed_subtitle_into_video, embed_subtitles_into_video,
+    ffmpeg_supports_whisper, find_local_wav2vec2_model, inspect_mxf,
+    inspect_ytdlp_url_routed_with_policy, list_bitmap_subtitle_tracks, list_rclone_remotes,
+    list_tesseract_languages, measure_video_quality_with_selection, probe_card_entries,
+    probe_ffmpeg_capabilities, probe_file, probe_file_native, probe_file_with_bmx, probe_keyframes,
     probe_stream_copy_clean_end_cut, render_native_waveform_video, rewrap_mxf_in_place,
-    run_av2_conversion,
-    run_bitmap_subtitle_ocr, run_conformance_merge, run_conversion, run_dcp_package,
-    run_download_routed_with_policy, run_image_sequence_export_full, run_imf_package,
-    run_merge_with_bmx, run_rclone_upload_with_sidecars, run_transcription, scan_camera_card,
-    transwrap_mxf,
+    run_av2_conversion, run_bitmap_subtitle_ocr, run_conformance_merge_with_options,
+    run_conversion, run_dcp_package, run_download_routed_with_policy,
+    run_image_sequence_export_full, run_imf_package, run_merge_with_options,
+    run_rclone_upload_with_sidecars, run_transcription, scan_camera_card, transwrap_mxf,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1547,6 +1546,8 @@ fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> R
             "software" | "cpu" => HardwareAccel::Software,
             "nvenc" => HardwareAccel::Nvenc,
             "vaapi" => HardwareAccel::Vaapi,
+            "qsv" => HardwareAccel::Qsv,
+            "amf" => HardwareAccel::Amf,
             #[cfg(target_os = "macos")]
             "videotoolbox" => HardwareAccel::VideoToolbox,
             other => {
@@ -1616,12 +1617,15 @@ fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> R
                 || s.label().to_ascii_lowercase().replace(' ', "_") == key
         }) {
             options.waveform_style = found;
+        } else {
+            return Err(format!("Unknown waveform_style `{st}`"));
         }
     }
     if let Some(wr) = args.get("waveform_resolution").and_then(Value::as_str) {
         options.waveform_resolution = match wr.trim().to_ascii_lowercase().as_str() {
             "1080p" | "fhd" | "hd1080" => amc_core::WaveformResolution::Fhd1080p,
             "720p" | "hd" | "hd720" => amc_core::WaveformResolution::Hd720p,
+            "4k" | "uhd" | "uhd4k" | "2160p" => amc_core::WaveformResolution::Uhd4k,
             "square" | "1:1" => amc_core::WaveformResolution::Square1080,
             "vertical" | "9:16" => amc_core::WaveformResolution::Vertical1080,
             other => return Err(format!("Unknown waveform_resolution `{other}`")),
@@ -1635,6 +1639,11 @@ fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> R
             "exr" => amc_core::ImageSequenceFormat::Exr,
             "dpx" => amc_core::ImageSequenceFormat::Dpx,
             "webp" => amc_core::ImageSequenceFormat::Webp,
+            "bmp" => amc_core::ImageSequenceFormat::Bmp,
+            "tga" => amc_core::ImageSequenceFormat::Tga,
+            "sgi" => amc_core::ImageSequenceFormat::Sgi,
+            "jxl" => amc_core::ImageSequenceFormat::Jxl,
+            "j2k" | "jp2" => amc_core::ImageSequenceFormat::J2k,
             other => return Err(format!("Unknown image_sequence_format `{other}`")),
         };
     }
@@ -1750,35 +1759,28 @@ fn parse_subtitle_attachment(args: &Value) -> Result<Option<SubtitleAttachment>,
     Ok(Some(s))
 }
 
-fn build_mcp_mca_labels(
-    preset: ExportPreset,
-    meta: Option<&amc_core::MediaMetadata>,
-) -> Option<String> {
-    if !matches!(
-        preset,
-        ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422 | ExportPreset::DnxHr
-    ) {
-        return None;
+fn parse_audio_routing(args: &Value) -> Result<Option<AudioRoutingConfig>, String> {
+    let Some(val) = args.get("audio_routing") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
     }
-    let streams: Vec<McaInputStream> = meta
-        .map(|m| {
-            m.audio_streams
-                .iter()
-                .map(|a| McaInputStream {
-                    channels: a.channels.unwrap_or(2) as usize,
-                    channel_layout: a.channel_layout.clone(),
-                    explicit_soundfield: None,
-                    audio_element: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if streams.is_empty() {
-        None
-    } else {
-        let total_ch: usize = streams.iter().map(|s| s.channels).sum();
-        build_mca_labels_file(&streams, total_ch)
+    serde_json::from_value::<AudioRoutingConfig>(val.clone())
+        .map(Some)
+        .map_err(|e| format!("Invalid `audio_routing` object: {e}"))
+}
+
+fn parse_subtitle_routing(args: &Value) -> Result<Option<SubtitleRoutingConfig>, String> {
+    let Some(val) = args.get("subtitle_routing") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
     }
+    serde_json::from_value::<SubtitleRoutingConfig>(val.clone())
+        .map(Some)
+        .map_err(|e| format!("Invalid `subtitle_routing` object: {e}"))
 }
 
 fn mcp_record_lock() -> &'static Mutex<()> {
@@ -2122,6 +2124,8 @@ fn dispatch_tool(
             let meta_edits_opt = (!meta_edits.is_empty()).then_some(meta_edits);
 
             let subtitle = parse_subtitle_attachment(args)?;
+            let audio_routing = parse_audio_routing(args)?;
+            let subtitle_routing = parse_subtitle_routing(args)?;
             let adjustments_opt = parse_media_adjustments(args)?;
             if let Some(ref adj) = adjustments_opt {
                 adj.validate_for_preset(preset)?;
@@ -2263,7 +2267,20 @@ fn dispatch_tool(
                             content_kind: settings.package_metadata.dcp_content_kind.clone(),
                             issuer: settings.package_metadata.issuer.clone(),
                             annotation: settings.package_metadata.annotation.clone(),
-                            ..Default::default()
+                            rating_label: args
+                                .get("rating_label")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            audio_language: args
+                                .get("audio_language")
+                                .and_then(Value::as_str)
+                                .unwrap_or("en")
+                                .to_string(),
+                            keep_intermediate_files: args
+                                .get("keep_intermediate_files")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         },
                         &trim,
                         has_audio,
@@ -2306,7 +2323,15 @@ fn dispatch_tool(
                             content_kind: settings.package_metadata.imf_content_kind.clone(),
                             issuer: settings.package_metadata.issuer.clone(),
                             annotation: settings.package_metadata.annotation.clone(),
-                            ..Default::default()
+                            audio_language: args
+                                .get("audio_language")
+                                .and_then(Value::as_str)
+                                .unwrap_or("en")
+                                .to_string(),
+                            keep_intermediate_files: args
+                                .get("keep_intermediate_files")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         },
                         &trim,
                         has_audio,
@@ -2404,8 +2429,8 @@ fn dispatch_tool(
                 &CommandExtras {
                     crop: crop.as_ref(),
                     adjustments: adjustments_opt.as_ref(),
-                    audio_routing: None,
-                    subtitle_routing: None,
+                    audio_routing: audio_routing.as_ref(),
+                    subtitle_routing: subtitle_routing.as_ref(),
                     loudness: Some(&loudness),
                     loudness_measurement: measured.as_ref(),
                     metadata_edits: meta_edits_opt.as_ref(),
@@ -2470,7 +2495,7 @@ fn dispatch_tool(
                     &options,
                     &final_output,
                     meta.as_ref(),
-                    None,
+                    audio_routing.as_ref(),
                     Some(&settings.avc_intra_mca_defaults),
                     tc,
                     clip_name,
@@ -2724,19 +2749,36 @@ fn dispatch_tool(
                 output_path: PathBuf::from(out_str),
                 preset,
             };
-            run_merge_with_bmx(
+            let started_at = std::time::Instant::now();
+            let merge_opts = MergeRunOptions {
+                native_mxf_trimmed_merge: settings.native_mxf_trimmed_merge,
+                export_stitch_markers: settings.export_stitch_markers,
+                ignore_stitch_timecode_trim_offset: settings.ignore_stitch_timecode_trim_offset,
+                markers: Vec::new(),
+            };
+            let first_input = plan.clips[0].path.clone();
+            let total_dur = plan.total_duration();
+            run_merge_with_options(
                 ffmpeg,
                 binaries.bmxtranswrap.as_deref(),
                 &plan,
                 &settings.preset_options,
+                &merge_opts,
                 cancel,
                 |_| {},
             )
             .map_err(|e| e.to_string())?;
+            record_mcp_completed_output(
+                &first_input,
+                &plan.output_path,
+                &preset.resolved_display_name(&settings.preset_options),
+                Some(total_dur),
+                started_at.elapsed().as_secs_f64(),
+            );
             Ok(json!({
                 "status": "done",
                 "output_path": out_str,
-                "duration": plan.total_duration(),
+                "duration": total_dur,
             }))
         }
         "download_url" => {
@@ -2973,38 +3015,65 @@ fn dispatch_tool(
                 .get("local_path")
                 .and_then(Value::as_str)
                 .ok_or("Missing `local_path`")?;
-            let remote_name = args
-                .get("remote_name")
-                .and_then(Value::as_str)
-                .ok_or("Missing `remote_name`")?;
             let rclone = binaries
                 .rclone
                 .as_deref()
                 .ok_or("rclone binary not found")?;
-            let cfg = RcloneConfig {
-                remote_name: remote_name.to_string(),
-                remote_path: args
-                    .get("remote_path")
+            let mut cfg = if let Some(profile_name) =
+                args.get("profile_name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                let profile = settings
+                    .rclone
+                    .profiles
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(profile_name))
+                    .ok_or_else(|| format!("Upload profile `{profile_name}` not found in settings"))?;
+                let mut c = settings.rclone.clone();
+                c.active_profile_id = Some(profile.id);
+                c.auto_upload_converted = false;
+                c
+            } else {
+                let remote_name = args
+                    .get("remote_name")
                     .and_then(Value::as_str)
-                    .unwrap_or(&settings.rclone.remote_path)
-                    .to_string(),
-                bandwidth_limit: args
-                    .get("bandwidth_limit")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| settings.rclone.bandwidth_limit.clone()),
-                auto_upload_converted: false,
-                verify_checksum: args
-                    .get("verify_checksum")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(settings.rclone.verify_checksum),
-                upload_sidecars: args
-                    .get("upload_sidecars")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(settings.rclone.upload_sidecars),
-                sidecar_filter: settings.rclone.sidecar_filter.clone(),
-                ..Default::default()
+                    .ok_or("Missing `remote_name` (or provide `profile_name`)")?;
+                RcloneConfig {
+                    remote_name: remote_name.to_string(),
+                    remote_path: args
+                        .get("remote_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&settings.rclone.remote_path)
+                        .to_string(),
+                    bandwidth_limit: args
+                        .get("bandwidth_limit")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| settings.rclone.bandwidth_limit.clone()),
+                    auto_upload_converted: false,
+                    verify_checksum: args
+                        .get("verify_checksum")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(settings.rclone.verify_checksum),
+                    upload_sidecars: args
+                        .get("upload_sidecars")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(settings.rclone.upload_sidecars),
+                    sidecar_filter: settings.rclone.sidecar_filter.clone(),
+                    ..Default::default()
+                }
             };
+            if let Some(rp) = args.get("remote_path").and_then(Value::as_str) {
+                cfg.remote_path = rp.to_string();
+            }
+            if let Some(bw) = args.get("bandwidth_limit").and_then(Value::as_str) {
+                cfg.bandwidth_limit = Some(bw.to_string());
+            }
+            if let Some(vc) = args.get("verify_checksum").and_then(Value::as_bool) {
+                cfg.verify_checksum = vc;
+            }
+            if let Some(us) = args.get("upload_sidecars").and_then(Value::as_bool) {
+                cfg.upload_sidecars = us;
+            }
             let (remote, sidecars) =
                 run_rclone_upload_with_sidecars(rclone, Path::new(local_str), &cfg, cancel, |_| {})
                     .map_err(|e| e.to_string())?;
@@ -3162,8 +3231,8 @@ fn dispatch_tool(
                 .unwrap_or_else(|| input.with_extension("ocr.srt"));
             let cfg = SubtitleOcrConfig {
                 language,
-                trim_start: None,
-                trim_end: None,
+                trim_start: args.get("trim_start").and_then(Value::as_f64),
+                trim_end: args.get("trim_end").and_then(Value::as_f64),
             };
             let res = run_bitmap_subtitle_ocr(
                 binaries.ffmpeg.as_deref(),
@@ -3757,6 +3826,8 @@ fn dispatch_tool(
             };
             let meta_edits_opt = (!meta_edits_val.is_empty()).then_some(meta_edits_val);
             let subtitle_opt = parse_subtitle_attachment(args)?;
+            let audio_routing_opt = parse_audio_routing(args)?;
+            let subtitle_routing_opt = parse_subtitle_routing(args)?;
             let source_subtitle_codecs: Vec<String> = meta
                 .as_ref()
                 .map(|m| {
@@ -3775,6 +3846,8 @@ fn dispatch_tool(
                 &CommandExtras {
                     crop: crop.as_ref(),
                     adjustments: adjustments_opt.as_ref(),
+                    audio_routing: audio_routing_opt.as_ref(),
+                    subtitle_routing: subtitle_routing_opt.as_ref(),
                     loudness: Some(&loudness),
                     metadata_edits: meta_edits_opt.as_ref(),
                     comment: args.get("comment").and_then(Value::as_str),
@@ -3957,6 +4030,8 @@ fn dispatch_tool(
             };
             let meta_edits_opt = (!meta_edits.is_empty()).then_some(meta_edits);
             let subtitle = parse_subtitle_attachment(args)?;
+            let audio_routing = parse_audio_routing(args)?;
+            let subtitle_routing = parse_subtitle_routing(args)?;
             let adjustments_opt = parse_media_adjustments(args)?;
             if let Some(ref adj) = adjustments_opt {
                 adj.validate_for_preset(preset)?;
@@ -3979,7 +4054,20 @@ fn dispatch_tool(
                 &settings.filename_processing,
                 overwrite,
             );
-            let mca_labels_opt = build_mcp_mca_labels(preset, meta.as_ref());
+            let rating_label_arg = args
+                .get("rating_label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let audio_language_arg = args
+                .get("audio_language")
+                .and_then(Value::as_str)
+                .unwrap_or("en")
+                .to_string();
+            let keep_intermediates_arg = args
+                .get("keep_intermediate_files")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let preset_display = preset.resolved_display_name(&options);
 
             let job_id = Uuid::new_v4();
@@ -4162,7 +4250,9 @@ fn dispatch_tool(
                                 content_kind: pkg_meta.dcp_content_kind.clone(),
                                 issuer: pkg_meta.issuer.clone(),
                                 annotation: pkg_meta.annotation.clone(),
-                                ..Default::default()
+                                rating_label: rating_label_arg.clone(),
+                                audio_language: audio_language_arg.clone(),
+                                keep_intermediate_files: keep_intermediates_arg,
                             },
                             &trim,
                             has_audio,
@@ -4194,7 +4284,8 @@ fn dispatch_tool(
                                 content_kind: pkg_meta.imf_content_kind.clone(),
                                 issuer: pkg_meta.issuer.clone(),
                                 annotation: pkg_meta.annotation.clone(),
-                                ..Default::default()
+                                audio_language: audio_language_arg.clone(),
+                                keep_intermediate_files: keep_intermediates_arg,
                             },
                             &trim,
                             has_audio,
@@ -4288,6 +4379,8 @@ fn dispatch_tool(
                             &CommandExtras {
                                 crop: crop.as_ref(),
                                 adjustments: adjustments_opt.as_ref(),
+                                audio_routing: audio_routing.as_ref(),
+                                subtitle_routing: subtitle_routing.as_ref(),
                                 loudness: Some(&loudness),
                                 loudness_measurement: measured.as_ref(),
                                 metadata_edits: meta_edits_opt.as_ref(),
@@ -4346,7 +4439,6 @@ fn dispatch_tool(
                                         let clip_name = meta_edits_opt
                                             .as_ref()
                                             .and_then(|e| e.title.as_deref());
-                                        let _ = &mca_labels_opt;
                                         match apply_post_encode_mxf_processing_with_mca_defaults(
                                             Some(&ffmpeg),
                                             bmx_bin.as_deref(),
@@ -4354,7 +4446,7 @@ fn dispatch_tool(
                                             &options,
                                             &final_out,
                                             meta.as_ref(),
-                                            None,
+                                            audio_routing.as_ref(),
                                             Some(&mca_defaults),
                                             tc,
                                             clip_name,
@@ -4569,18 +4661,80 @@ fn dispatch_tool(
                 .get("video_path")
                 .and_then(Value::as_str)
                 .ok_or("Missing required argument `video_path`")?;
+            if let Some(tracks_arr) = args.get("tracks").and_then(Value::as_array) {
+                if tracks_arr.is_empty() {
+                    return Err("`tracks` array must contain at least one subtitle track".into());
+                }
+                let mut tracks = Vec::with_capacity(tracks_arr.len());
+                for item in tracks_arr {
+                    let srt = item
+                        .get("srt_path")
+                        .and_then(Value::as_str)
+                        .ok_or("Each item in `tracks` requires `srt_path`")?;
+                    tracks.push(SubtitleEmbedTrack {
+                        srt_path: PathBuf::from(srt),
+                        language: item
+                            .get("language")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        title: item
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        is_default: item
+                            .get("is_default")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        is_forced: item
+                            .get("is_forced")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    });
+                }
+                let codec = embed_subtitles_into_video(
+                    ffmpeg,
+                    Path::new(video_path),
+                    &tracks,
+                    cancel,
+                )
+                .map_err(|e| e.to_string())?;
+                return Ok(json!({
+                    "status": "done",
+                    "video_path": video_path,
+                    "track_count": tracks.len(),
+                    "subtitle_codec": codec,
+                }));
+            }
             let srt_path = args
                 .get("srt_path")
                 .and_then(Value::as_str)
-                .ok_or("Missing required argument `srt_path`")?;
+                .ok_or("Missing required argument `srt_path` (or `tracks`)")?;
             let language = args.get("language").and_then(Value::as_str);
-            let codec = embed_subtitle_into_video(
-                ffmpeg,
-                Path::new(video_path),
-                Path::new(srt_path),
-                language,
-                cancel,
-            )
+            let title = args.get("title").and_then(Value::as_str).map(str::to_string);
+            let is_default = args.get("is_default").and_then(Value::as_bool).unwrap_or(false);
+            let is_forced = args.get("is_forced").and_then(Value::as_bool).unwrap_or(false);
+            let codec = if title.is_some() || is_default || is_forced {
+                embed_subtitles_into_video(
+                    ffmpeg,
+                    Path::new(video_path),
+                    &[SubtitleEmbedTrack {
+                        srt_path: PathBuf::from(srt_path),
+                        language: language.map(str::to_string),
+                        title,
+                        is_default,
+                        is_forced,
+                    }],
+                    cancel,
+                )
+            } else {
+                embed_subtitle_into_video(
+                    ffmpeg,
+                    Path::new(video_path),
+                    Path::new(srt_path),
+                    language,
+                    cancel,
+                )
+            }
             .map_err(|e| e.to_string())?;
             Ok(json!({
                 "status": "done",
@@ -4621,7 +4775,22 @@ fn dispatch_tool(
 
             let mut clips = Vec::new();
             for item in inputs {
-                let p = PathBuf::from(item.as_str().ok_or("Each input must be a string path")?);
+                let (p, trim) = if let Some(s) = item.as_str() {
+                    (PathBuf::from(s), TrimPlan::default())
+                } else if let Some(obj) = item.as_object() {
+                    let s = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or("Input object requires string `path`")?;
+                    let trim = TrimPlan::normalized(
+                        obj.get("trim_start").and_then(Value::as_f64),
+                        obj.get("trim_end").and_then(Value::as_f64),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (PathBuf::from(s), trim)
+                } else {
+                    return Err("Each input must be a string path or `{ path, trim_start?, trim_end? }`".into());
+                };
                 let meta = binaries
                     .ffprobe
                     .as_deref()
@@ -4629,7 +4798,7 @@ fn dispatch_tool(
                 clips.push(MergeClip::from_metadata(
                     Uuid::new_v4(),
                     p,
-                    TrimPlan::default(),
+                    trim,
                     meta.as_ref(),
                 ));
             }
@@ -4642,16 +4811,33 @@ fn dispatch_tool(
                 output_path: PathBuf::from(out_str),
                 preset,
             };
-            let conformed_count = run_conformance_merge(
+            let started_at = std::time::Instant::now();
+            let merge_opts = MergeRunOptions {
+                native_mxf_trimmed_merge: settings.native_mxf_trimmed_merge,
+                export_stitch_markers: settings.export_stitch_markers,
+                ignore_stitch_timecode_trim_offset: settings.ignore_stitch_timecode_trim_offset,
+                markers: Vec::new(),
+            };
+            let first_input = plan.clips[0].path.clone();
+            let total_dur = plan.total_duration();
+            let conformed_count = run_conformance_merge_with_options(
                 ffmpeg,
                 binaries.bmxtranswrap.as_deref(),
                 &plan,
                 ref_idx,
                 &settings.preset_options,
+                &merge_opts,
                 cancel,
                 |_| {},
             )
             .map_err(|e| e.to_string())?;
+            record_mcp_completed_output(
+                &first_input,
+                &plan.output_path,
+                &preset.resolved_display_name(&settings.preset_options),
+                Some(total_dur),
+                started_at.elapsed().as_secs_f64(),
+            );
             Ok(json!({
                 "status": "done",
                 "output_path": out_str,
@@ -5856,5 +6042,30 @@ mod tests {
             .unwrap();
             assert!(!list_resp.to_string().contains("secret.mp4"));
         }
+    }
+
+    #[test]
+    fn preset_option_overrides_validate_4k_hw_image_seq_and_waveform_style() {
+        let mut opts = PresetOptions::default();
+        apply_preset_option_overrides(
+            &json!({
+                "waveform_resolution": "4k",
+                "hardware_accel": "qsv",
+                "image_sequence_format": "jxl"
+            }),
+            &mut opts,
+        )
+        .unwrap();
+        assert_eq!(opts.waveform_resolution, amc_core::WaveformResolution::Uhd4k);
+        assert_eq!(opts.hardware_accel, HardwareAccel::Qsv);
+        assert_eq!(opts.image_sequence_format, amc_core::ImageSequenceFormat::Jxl);
+
+        assert!(
+            apply_preset_option_overrides(
+                &json!({ "waveform_style": "nonexistent_style" }),
+                &mut opts,
+            )
+            .is_err()
+        );
     }
 }

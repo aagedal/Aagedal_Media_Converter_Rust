@@ -307,6 +307,277 @@ pub fn parse_slurp_region(raw: &str) -> Option<CaptureRegion> {
     region.is_valid().then_some(region)
 }
 
+/// Parses `wlr-randr --json` output into `CaptureDisplay` entries (Sway / Niri / River / Wayfire).
+pub fn parse_wlr_randr_json(raw: &str) -> Vec<CaptureDisplay> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if item.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let current_mode = item
+            .get("modes")
+            .and_then(|v| v.as_array())
+            .and_then(|modes| {
+                modes
+                    .iter()
+                    .find(|m| m.get("current").and_then(|c| c.as_bool()) == Some(true))
+                    .or_else(|| modes.first())
+            });
+        let width = current_mode
+            .and_then(|m| m.get("width"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let height = current_mode
+            .and_then(|m| m.get("height"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let refresh_hz = current_mode
+            .and_then(|m| m.get("refresh"))
+            .and_then(|v| v.as_f64())
+            .filter(|r| *r > 1.0);
+        let x = item
+            .get("position")
+            .and_then(|p| p.get("x"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let y = item
+            .get("position")
+            .and_then(|p| p.get("y"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let desc = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(name);
+        out.push(CaptureDisplay {
+            id: name.to_string(),
+            name: if desc == name {
+                name.to_string()
+            } else {
+                format!("{name} ({desc})")
+            },
+            width,
+            height,
+            x,
+            y,
+            refresh_hz,
+            is_primary: out.is_empty(),
+            supports_hdr: false,
+        });
+    }
+    out
+}
+
+/// Parses `swaymsg -t get_outputs` JSON output into `CaptureDisplay` entries.
+pub fn parse_swaymsg_outputs_json(raw: &str) -> Vec<CaptureDisplay> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if item.get("active").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mode = item.get("current_mode");
+        let rect = item.get("rect");
+        let width = mode
+            .and_then(|m| m.get("width"))
+            .or_else(|| rect.and_then(|r| r.get("width")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let height = mode
+            .and_then(|m| m.get("height"))
+            .or_else(|| rect.and_then(|r| r.get("height")))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let refresh_hz = mode
+            .and_then(|m| m.get("refresh"))
+            .and_then(|v| v.as_f64())
+            .map(|mhz| if mhz > 1000.0 { mhz / 1000.0 } else { mhz })
+            .filter(|r| *r > 1.0);
+        let x = rect
+            .and_then(|r| r.get("x"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let y = rect
+            .and_then(|r| r.get("y"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let focused = item
+            .get("focused")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let model = item
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(name);
+        out.push(CaptureDisplay {
+            id: name.to_string(),
+            name: if model == name {
+                name.to_string()
+            } else {
+                format!("{name} ({model})")
+            },
+            width,
+            height,
+            x,
+            y,
+            refresh_hz,
+            is_primary: focused || out.is_empty(),
+            supports_hdr: false,
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+struct MacDisplayGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    refresh_hz: Option<f64>,
+    is_main: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_display_geometries() -> Vec<MacDisplayGeometry> {
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    type CGDirectDisplayID = u32;
+    type CGDisplayModeRef = *const std::ffi::c_void;
+
+    let Ok(lib) = (unsafe {
+        libloading::Library::new("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    }) else {
+        return Vec::new();
+    };
+
+    unsafe {
+        let Ok(get_active): Result<
+            libloading::Symbol<unsafe extern "C" fn(u32, *mut CGDirectDisplayID, *mut u32) -> i32>,
+            _,
+        > = lib.get(b"CGGetActiveDisplayList\0") else {
+            return Vec::new();
+        };
+        let Ok(main_id_fn): Result<
+            libloading::Symbol<unsafe extern "C" fn() -> CGDirectDisplayID>,
+            _,
+        > = lib.get(b"CGMainDisplayID\0") else {
+            return Vec::new();
+        };
+        let Ok(bounds_fn): Result<
+            libloading::Symbol<unsafe extern "C" fn(CGDirectDisplayID) -> CGRect>,
+            _,
+        > = lib.get(b"CGDisplayBounds\0") else {
+            return Vec::new();
+        };
+        let Ok(copy_mode_fn): Result<
+            libloading::Symbol<unsafe extern "C" fn(CGDirectDisplayID) -> CGDisplayModeRef>,
+            _,
+        > = lib.get(b"CGDisplayCopyDisplayMode\0") else {
+            return Vec::new();
+        };
+        let Ok(mode_pixel_w): Result<
+            libloading::Symbol<unsafe extern "C" fn(CGDisplayModeRef) -> usize>,
+            _,
+        > = lib.get(b"CGDisplayModeGetPixelWidth\0") else {
+            return Vec::new();
+        };
+        let Ok(mode_pixel_h): Result<
+            libloading::Symbol<unsafe extern "C" fn(CGDisplayModeRef) -> usize>,
+            _,
+        > = lib.get(b"CGDisplayModeGetPixelHeight\0") else {
+            return Vec::new();
+        };
+        let Ok(mode_refresh): Result<
+            libloading::Symbol<unsafe extern "C" fn(CGDisplayModeRef) -> f64>,
+            _,
+        > = lib.get(b"CGDisplayModeGetRefreshRate\0") else {
+            return Vec::new();
+        };
+        let Ok(mode_release): Result<
+            libloading::Symbol<unsafe extern "C" fn(CGDisplayModeRef)>,
+            _,
+        > = lib.get(b"CGDisplayModeRelease\0") else {
+            return Vec::new();
+        };
+
+        let mut ids = [0u32; 16];
+        let mut count = 0u32;
+        if get_active(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 || count == 0 {
+            return Vec::new();
+        }
+        let main_id = main_id_fn();
+        let mut out = Vec::with_capacity(count as usize);
+        for &id in &ids[..(count as usize).min(ids.len())] {
+            let bounds = bounds_fn(id);
+            let mode = copy_mode_fn(id);
+            let (width, height, refresh_hz) = if !mode.is_null() {
+                let pw = mode_pixel_w(mode) as u32;
+                let ph = mode_pixel_h(mode) as u32;
+                let hz = mode_refresh(mode);
+                mode_release(mode);
+                (
+                    if pw > 0 { pw } else { bounds.size.width.round().max(0.0) as u32 },
+                    if ph > 0 { ph } else { bounds.size.height.round().max(0.0) as u32 },
+                    (hz > 1.0).then_some(hz),
+                )
+            } else {
+                (
+                    bounds.size.width.round().max(0.0) as u32,
+                    bounds.size.height.round().max(0.0) as u32,
+                    None,
+                )
+            };
+            out.push(MacDisplayGeometry {
+                x: bounds.origin.x.round() as i32,
+                y: bounds.origin.y.round() as i32,
+                width,
+                height,
+                refresh_hz,
+                is_main: id == main_id,
+            });
+        }
+        out
+    }
+}
+
 /// Discovers available displays/monitors on the current system.
 pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDisplay> {
     let mut displays = Vec::new();
@@ -316,6 +587,22 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
         && out.status.success()
     {
         displays = parse_hyprctl_monitors_json(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    if displays.is_empty()
+        && let Ok(wlr_randr) = which::which("wlr-randr")
+        && let Ok(out) = Command::new(wlr_randr).arg("--json").output()
+        && out.status.success()
+    {
+        displays = parse_wlr_randr_json(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    if displays.is_empty()
+        && let Ok(swaymsg) = which::which("swaymsg")
+        && let Ok(out) = Command::new(swaymsg).args(["-t", "get_outputs"]).output()
+        && out.status.success()
+    {
+        displays = parse_swaymsg_outputs_json(&String::from_utf8_lossy(&out.stdout));
     }
 
     if displays.is_empty()
@@ -341,6 +628,7 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
             .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
             .output()
     {
+        let cg_geoms = query_macos_display_geometries();
         let stderr = String::from_utf8_lossy(&out.stderr);
         for line in stderr.lines() {
             if line.contains("Capture screen")
@@ -349,15 +637,22 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
             {
                 let idx_str = &line[open + 1..open + 1 + close];
                 let name = line[open + close + 2..].trim().to_string();
+                let screen_ordinal = name
+                    .split("Capture screen")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|tok| tok.parse::<usize>().ok())
+                    .unwrap_or(displays.len());
+                let geom = cg_geoms.get(screen_ordinal).copied();
                 displays.push(CaptureDisplay {
                     id: idx_str.to_string(),
                     name,
-                    width: 0,
-                    height: 0,
-                    x: 0,
-                    y: 0,
-                    refresh_hz: Some(60.0),
-                    is_primary: displays.is_empty(),
+                    width: geom.map(|g| g.width).unwrap_or(0),
+                    height: geom.map(|g| g.height).unwrap_or(0),
+                    x: geom.map(|g| g.x).unwrap_or(0),
+                    y: geom.map(|g| g.y).unwrap_or(0),
+                    refresh_hz: geom.and_then(|g| g.refresh_hz).or(Some(60.0)),
+                    is_primary: geom.map(|g| g.is_main).unwrap_or_else(|| displays.is_empty()),
                     supports_hdr: false,
                 });
             }
@@ -953,5 +1248,24 @@ mod tests {
         assert_eq!(xmons[0].width, 2560);
         assert!((xmons[0].refresh_hz.unwrap() - 143.91).abs() < 0.05);
         assert_eq!(xmons[1].x, 2560);
+
+        let wlr_json = r#"[
+            {"name":"DP-2","description":"Dell U2723QE","enabled":true,"position":{"x":0,"y":0},"modes":[{"width":3840,"height":2160,"refresh":59.997,"current":true}]},
+            {"name":"HDMI-A-2","enabled":false,"modes":[]}
+        ]"#;
+        let wlr_mons = parse_wlr_randr_json(wlr_json);
+        assert_eq!(wlr_mons.len(), 1);
+        assert_eq!(wlr_mons[0].id, "DP-2");
+        assert_eq!(wlr_mons[0].width, 3840);
+        assert!((wlr_mons[0].refresh_hz.unwrap() - 59.997).abs() < 0.01);
+
+        let sway_json = r#"[
+            {"name":"eDP-1","model":"Built-in","active":true,"focused":true,"rect":{"x":0,"y":0,"width":1920,"height":1200},"current_mode":{"width":2880,"height":1800,"refresh":120000}}
+        ]"#;
+        let sway_mons = parse_swaymsg_outputs_json(sway_json);
+        assert_eq!(sway_mons.len(), 1);
+        assert_eq!(sway_mons[0].width, 2880);
+        assert!((sway_mons[0].refresh_hz.unwrap() - 120.0).abs() < 0.01);
+        assert!(sway_mons[0].is_primary);
     }
 }

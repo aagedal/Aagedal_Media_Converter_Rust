@@ -1176,6 +1176,11 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         String::new()
     };
 
+    let video_ed_tag = match params.video_profile {
+        ImfProfile::Rdd45ProRes4444 => "RGBAEssenceDescriptor",
+        ImfProfile::App2eJ2k | ImfProfile::Rdd45ProResHq => "CDCIEssenceDescriptor",
+    };
+
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <CompositionPlaylist xmlns="http://www.smpte-ra.org/schemas/2067-3/2016" xmlns:cc="http://www.smpte-ra.org/schemas/2067-2/2016" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -1193,14 +1198,14 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
   <EssenceDescriptorList>
     <EssenceDescriptor>
       <Id>urn:uuid:{video_ed_uuid}</Id>
-      <r0:CDCIEssenceDescriptor xmlns:r0="http://www.smpte-ra.org/reg/395/2014/13/1/aaf" xmlns:r1="http://www.smpte-ra.org/reg/335/2012">
+      <r0:{video_ed_tag} xmlns:r0="http://www.smpte-ra.org/reg/395/2014/13/1/aaf" xmlns:r1="http://www.smpte-ra.org/reg/335/2012">
         <r1:SampleRate>{er_num}/{er_den}</r1:SampleRate>
         <r1:EssenceLength>{dur}</r1:EssenceLength>
         <r1:StoredWidth>{w}</r1:StoredWidth>
         <r1:StoredHeight>{h}</r1:StoredHeight>
         <r1:ComponentDepth>{bits}</r1:ComponentDepth>
         <r1:PictureCompression>{codec_label}</r1:PictureCompression>
-      </r0:CDCIEssenceDescriptor>
+      </r0:{video_ed_tag}>
     </EssenceDescriptor>
 {audio_ed_xml}  </EssenceDescriptorList>
   <SegmentList>
@@ -1314,6 +1319,29 @@ mod tests {
         });
         assert!(imf_xml.contains("<ContentKind>episode</ContentKind>"));
         assert!(imf_xml.contains("<r1:RFC5646SpokenLanguage>fr</r1:RFC5646SpokenLanguage>"));
+        assert!(imf_xml.contains("<r0:CDCIEssenceDescriptor"));
+
+        let imf_rgba = build_imf_cpl_xml(&ImfCplParams {
+            cpl_uuid: cpl_id,
+            title: "RGB Master".into(),
+            content_kind: ImfContentKind::Feature.as_str().into(),
+            issuer: "Studio".into(),
+            annotation: None,
+            edit_rate: (24, 1),
+            duration_frames: 240,
+            video_track_uuid: vid_id,
+            video_width: 1920,
+            video_height: 1080,
+            video_bit_depth: 12,
+            video_profile: ImfProfile::Rdd45ProRes4444,
+            audio_track_uuid: None,
+            audio_channels: 0,
+            audio_sample_rate: 48_000,
+            audio_bit_depth: 24,
+            audio_language: None,
+        });
+        assert!(imf_rgba.contains("<r0:RGBAEssenceDescriptor"));
+        assert!(!imf_rgba.contains("<r0:CDCIEssenceDescriptor"));
     }
 
     #[test]

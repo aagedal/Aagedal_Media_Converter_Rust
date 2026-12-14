@@ -69,7 +69,8 @@ impl Drop for PowerAssertionGuard {
 fn spawn_inhibitor(reason: &str) -> Option<Child> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(inhibit) = which::which("systemd-inhibit") {
+        let in_flatpak = Path::new("/.flatpak-info").exists();
+        if !in_flatpak && let Ok(inhibit) = which::which("systemd-inhibit") {
             return Command::new(inhibit)
                 .args([
                     "--what=idle:sleep",
@@ -78,6 +79,34 @@ fn spawn_inhibitor(reason: &str) -> Option<Child> {
                     "--mode=block",
                     "sleep",
                     "infinity",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok();
+        }
+        // Flatpak / non-systemd fallback: hold an org.freedesktop.portal.Inhibit request
+        // (flags: 4 = suspend, 8 = idle => 12) while keeping a D-Bus connection alive via gdbus.
+        if let Ok(gdbus) = which::which("gdbus") {
+            let sanitized_reason: String = reason
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | ':'))
+                .collect();
+            let options = format!("{{'reason': <'{sanitized_reason}'>}}");
+            return Command::new(gdbus)
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.portal.Desktop",
+                    "--object-path",
+                    "/org/freedesktop/portal/desktop",
+                    "--method",
+                    "org.freedesktop.portal.Inhibit.Inhibit",
+                    "",
+                    "12",
+                    &options,
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

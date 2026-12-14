@@ -36,7 +36,21 @@ pub(crate) fn app_icon_render_image() -> Option<std::sync::Arc<RenderImage>> {
         .clone()
 }
 
-gpui_kit::actions!(amc, [Quit]);
+gpui_kit::actions!(
+    amc,
+    [
+        Quit,
+        OpenFiles,
+        OpenSettings,
+        StartOrCancelConversion,
+        ToggleInspector,
+        ToggleMerge,
+        UndoQueue,
+        RedoQueue,
+        SelectAllQueue,
+        ShowAbout
+    ]
+);
 
 /// Reveals a file or directory in the native OS file manager (Finder / Explorer / xdg-open).
 pub(crate) fn reveal_path_on_disk(path: &Path) {
@@ -79,6 +93,7 @@ pub struct CliLaunchOptions {
     pub output_dir_override: Option<PathBuf>,
     pub auto_start: bool,
     pub quit_on_complete: bool,
+    pub overwrite: bool,
 }
 
 pub fn launch_app(initial_files: Vec<PathBuf>) {
@@ -123,22 +138,77 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         #[cfg(not(target_os = "macos"))]
         cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
-        cx.set_menus(vec![Menu {
-            name: "Aagedal Media Converter".into(),
-            items: vec![MenuItem::action("Quit Aagedal Media Converter", Quit)],
-            disabled: false,
-        }]);
+        cx.set_menus(vec![
+            Menu {
+                name: "Aagedal Media Converter".into(),
+                items: vec![
+                    MenuItem::action("About Aagedal Media Converter", ShowAbout),
+                    MenuItem::separator(),
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Aagedal Media Converter", Quit),
+                ],
+                disabled: false,
+            },
+            Menu {
+                name: "File".into(),
+                items: vec![
+                    MenuItem::action("Add Files…", OpenFiles),
+                    MenuItem::separator(),
+                    MenuItem::action("Start / Stop Conversion", StartOrCancelConversion),
+                ],
+                disabled: false,
+            },
+            Menu {
+                name: "Edit".into(),
+                items: vec![
+                    MenuItem::action("Undo Queue Change", UndoQueue),
+                    MenuItem::action("Redo Queue Change", RedoQueue),
+                    MenuItem::separator(),
+                    MenuItem::action("Select All Queue Items", SelectAllQueue),
+                ],
+                disabled: false,
+            },
+            Menu {
+                name: "View".into(),
+                items: vec![
+                    MenuItem::action("Toggle Clip Inspector", ToggleInspector),
+                    MenuItem::action("Toggle Merge & Timeline", ToggleMerge),
+                ],
+                disabled: false,
+            },
+        ]);
 
-        let bounds = Bounds::centered(None, size(px(1080.0), px(740.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Aagedal Media Converter".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.0), px(18.0))),
-            }),
-            window_min_size: Some(size(px(820.0), px(540.0))),
-            ..Default::default()
+        let make_window_options = |cx: &App| {
+            let saved_settings = amc_core::AppSettings::load();
+            let bounds = match (saved_settings.window_width, saved_settings.window_height) {
+                (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w >= 820.0 && h >= 540.0 => {
+                    let sz = size(px(w.min(4096.0)), px(h.min(2560.0)));
+                    if let (Some(x), Some(y)) = (saved_settings.window_x, saved_settings.window_y)
+                        && x.is_finite()
+                        && y.is_finite()
+                        && x >= -2000.0
+                        && y >= -1000.0
+                        && x <= 6000.0
+                        && y <= 4000.0
+                    {
+                        Bounds::new(point(px(x), px(y)), sz)
+                    } else {
+                        Bounds::centered(None, sz, cx)
+                    }
+                }
+                _ => Bounds::centered(None, size(px(1080.0), px(740.0)), cx),
+            };
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Aagedal Media Converter".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(18.0))),
+                }),
+                window_min_size: Some(size(px(820.0), px(540.0))),
+                ..Default::default()
+            }
         };
 
         let mut cli_opts = launch_opts.clone();
@@ -146,55 +216,79 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
             cli_opts.initial_files.extend(pending.drain(..));
         }
 
-        let app_entity_win = app_entity_open.clone();
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            design::apply_quiet_theme(cx);
-            let view = cx.new(|cx| ConverterAppView::new_with_options(cli_opts, window, cx));
-            *app_entity_win.borrow_mut() = Some(view.clone());
-            // Honor `confirm_quit_while_encoding` when closing the window via the titlebar X / red button.
-            let weak_close = view.downgrade();
-            window.on_window_should_close(cx, move |_window, cx| {
-                if let Some(v) = weak_close.upgrade() {
-                    let should_block = v.update(cx, |app, cx| app.should_block_window_close(cx));
-                    !should_block
-                } else {
-                    true
-                }
-            });
-            // Poll for macOS Finder "Open With" / Dock drops and single-instance CLI forwards.
-            let weak_view = view.downgrade();
-            cx.spawn(async move |cx| loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(350))
-                    .await;
-                let incoming_paths: Vec<PathBuf> = PENDING_OPEN_URLS
-                    .lock()
-                    .map(|mut g| g.drain(..).collect())
-                    .unwrap_or_default();
-                let incoming_ipc: Vec<CliLaunchOptions> = PENDING_IPC_LAUNCHES
-                    .lock()
-                    .map(|mut g| g.drain(..).collect())
-                    .unwrap_or_default();
-                if !incoming_paths.is_empty()
-                    && weak_view
-                        .update(cx, |v, cx| v.enqueue_external_paths(incoming_paths, cx))
-                        .is_err()
-                {
-                    break;
-                }
-                for ipc_opts in incoming_ipc {
-                    if weak_view
-                        .update(cx, |v, cx| v.apply_forwarded_cli_options(ipc_opts, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            view
+        let open_main_window = {
+            let app_entity_win = app_entity_open.clone();
+            move |cx: &mut App, initial_opts: CliLaunchOptions| {
+                let app_entity_slot = app_entity_win.clone();
+                let opts = make_window_options(cx);
+                gpui_kit::open_window(opts, cx, move |window, cx| {
+                    design::apply_quiet_theme(cx);
+                    let view =
+                        cx.new(|cx| ConverterAppView::new_with_options(initial_opts, window, cx));
+                    *app_entity_slot.borrow_mut() = Some(view.clone());
+                    // Honor `confirm_quit_while_encoding` and persist window bounds on close.
+                    let weak_close = view.downgrade();
+                    let slot_close = app_entity_slot.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        if let Some(v) = weak_close.upgrade() {
+                            let bounds = window.bounds();
+                            let should_block = v.update(cx, |app, cx| {
+                                app.save_window_bounds(bounds);
+                                app.should_block_window_close(cx)
+                            });
+                            if !should_block {
+                                *slot_close.borrow_mut() = None;
+                            }
+                            !should_block
+                        } else {
+                            true
+                        }
+                    });
+                    // Poll for macOS Finder "Open With" / Dock drops and single-instance CLI forwards.
+                    let weak_view = view.downgrade();
+                    cx.spawn(async move |cx| loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(350))
+                            .await;
+                        let incoming_paths: Vec<PathBuf> = PENDING_OPEN_URLS
+                            .lock()
+                            .map(|mut g| g.drain(..).collect())
+                            .unwrap_or_default();
+                        let incoming_ipc: Vec<CliLaunchOptions> = PENDING_IPC_LAUNCHES
+                            .lock()
+                            .map(|mut g| g.drain(..).collect())
+                            .unwrap_or_default();
+                        if !incoming_paths.is_empty()
+                            && weak_view
+                                .update(cx, |v, cx| v.enqueue_external_paths(incoming_paths, cx))
+                                .is_err()
+                        {
+                            break;
+                        }
+                        for ipc_opts in incoming_ipc {
+                            if weak_view
+                                .update(cx, |v, cx| v.apply_forwarded_cli_options(ipc_opts, cx))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    view
+                })
+                .expect("Failed to open Aagedal Media Converter window");
+            }
+        };
+
+        open_main_window(cx, cli_opts);
+
+        let reopen_entity = app_entity_open.clone();
+        cx.on_app_quit(move |_cx| {
+            *reopen_entity.borrow_mut() = None;
+            async {}
         })
-        .expect("Failed to open Aagedal Media Converter window");
+        .detach();
 
         cx.activate(true);
     });
@@ -301,6 +395,7 @@ pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
                 "output_dir_override": out_dir_str,
                 "auto_start": opts.auto_start,
                 "quit_on_complete": opts.quit_on_complete,
+                "overwrite": opts.overwrite,
             });
             if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
                 return true;
@@ -358,19 +453,21 @@ fn start_single_instance_listener() {
                                 .get("quit_on_complete")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
+                            let overwrite = val
+                                .get("overwrite")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
                             let opts = CliLaunchOptions {
                                 initial_files,
                                 preset_override,
                                 output_dir_override,
                                 auto_start,
                                 quit_on_complete,
+                                overwrite,
                             };
-                            if (!opts.initial_files.is_empty()
-                                || opts.preset_override.is_some()
-                                || opts.output_dir_override.is_some()
-                                || opts.auto_start)
-                                && let Ok(mut pending) = PENDING_IPC_LAUNCHES.lock()
-                            {
+                            // Always enqueue forwarded launches (even zero-file launches) so the
+                            // running GUI window focuses itself rather than spawning duplicates.
+                            if let Ok(mut pending) = PENDING_IPC_LAUNCHES.lock() {
                                 pending.push(opts);
                             }
                         }

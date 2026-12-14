@@ -923,8 +923,11 @@ impl MacMetalVideoHost {
                 if !self.host_view.is_null() {
                     msg_void_bool(self.host_view, sel(c"setHidden:"), hidden);
                 }
-                if !self.crop_view.is_null() {
-                    msg_void_bool(self.crop_view, sel(c"setHidden:"), hidden);
+                // Only hide `crop_view` when hiding the host; never unhide it unconditionally
+                // on `set_hidden(false)` so nothing sits over the EDR CAMetalLayer during normal
+                // playback. `sync_crop_overlay()` controls `crop_view` visibility when active.
+                if hidden && !self.crop_view.is_null() {
+                    msg_void_bool(self.crop_view, sel(c"setHidden:"), true);
                 }
                 msg_void_bool(self.metal_layer, sel(c"setHidden:"), hidden);
                 if hidden && let Some(crop) = &self.crop_overlay {

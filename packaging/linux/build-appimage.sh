@@ -107,16 +107,6 @@ done
 
 install -m644 "${ROOT_DIR}/packaging/linux/aagedal-media-converter.desktop" \
     "${APPDIR}/usr/share/applications/aagedal-media-converter.desktop"
-install -m644 "${ROOT_DIR}/LICENSE" \
-    "${APPDIR}/usr/share/licenses/aagedal-media-converter/LICENSE"
-install -m644 "${ROOT_DIR}/THIRD_PARTY_LICENSES.md" \
-    "${APPDIR}/usr/share/licenses/aagedal-media-converter/THIRD_PARTY_LICENSES.md"
-for lic in "${ROOT_DIR}/LICENSES/"*.txt; do
-    [ -f "${lic}" ] || continue
-    install -m644 "${lic}" \
-        "${APPDIR}/usr/share/licenses/aagedal-media-converter/$(basename "${lic}")"
-done
-
 install -m644 "${ROOT_DIR}/packaging/linux/aagedal-media-converter.desktop" \
     "${APPDIR}/aagedal-media-converter.desktop"
 install -m644 "${ROOT_DIR}/packaging/linux/com.aagedal.MediaConverter.metainfo.xml" \

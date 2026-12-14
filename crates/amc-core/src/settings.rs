@@ -1195,6 +1195,15 @@ pub struct AppSettings {
     /// User-saved named keyboard shortcut layout presets.
     #[serde(default)]
     pub shortcut_presets: Vec<ShortcutPreset>,
+    /// Persisted main window bounds (machine-local, not synced across machines).
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
+    #[serde(default)]
+    pub window_x: Option<f32>,
+    #[serde(default)]
+    pub window_y: Option<f32>,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1399,6 +1408,10 @@ impl Default for AppSettings {
             trim_waveform_log_scale: false,
             shortcuts: ShortcutMap::default(),
             shortcut_presets: Vec::new(),
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
         }
     }
 }
@@ -1681,6 +1694,10 @@ impl AppSettings {
         self.mcp_enabled = local.mcp_enabled;
         self.mcp_approved_folders = local.mcp_approved_folders.clone();
         self.preset_options.hardware_accel = local.preset_options.hardware_accel;
+        self.window_width = local.window_width;
+        self.window_height = local.window_height;
+        self.window_x = local.window_x;
+        self.window_y = local.window_y;
         self.ffmpeg_path_override = local.ffmpeg_path_override.clone();
         self.ffprobe_path_override = local.ffprobe_path_override.clone();
         self.mpv_path_override = local.mpv_path_override.clone();

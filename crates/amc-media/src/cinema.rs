@@ -102,7 +102,13 @@ fn write_smpte_manifests(
     let pkl_uuid = Uuid::new_v4();
     let map_uuid = Uuid::new_v4();
 
-    let duration_frames = ((duration_secs.max(0.1)) * (fps as f64)).round().max(1.0) as u64;
+    let probed_frames = amc_core::dcp_essence::inspect_mxf_essence(video_mxf)
+        .ok()
+        .and_then(|e| e.container_duration)
+        .filter(|&d| d > 0)
+        .map(|d| d as u64);
+    let duration_frames = probed_frames
+        .unwrap_or_else(|| ((duration_secs.max(0.1)) * (fps as f64)).round().max(1.0) as u64);
     let ann_opt = (!annotation.trim().is_empty()).then_some(annotation);
     let rating_opt = (!rating_label.trim().is_empty()).then_some(rating_label);
     let lang_opt = (!audio_language.trim().is_empty()).then_some(audio_language);
@@ -332,7 +338,7 @@ fn write_imf_smpte_manifests(
 
 /// Encodes audio from `input` into a SMPTE DCP/IMF PCM 48 kHz 24-bit MXF file.
 /// Uses `raw2bmx` when available to preserve multi-channel (stereo / 5.1 / 7.1) PCM in true
-/// SMPTE OPAtom MXF; otherwise falls back to FFmpeg's multi-channel MXF muxer (preserving channels).
+/// SMPTE OPAtom MXF; otherwise falls back to FFmpeg's mono `mxf_opatom` muxer.
 #[allow(clippy::too_many_arguments)]
 fn encode_cinema_audio_mxf<F>(
     ffmpeg_path: &Path,
@@ -410,7 +416,8 @@ where
         let _ = std::fs::remove_file(a_mxf);
     }
 
-    // Fallback when `raw2bmx` is absent: FFmpeg's `mxf_opatom` muxer only supports single-channel PCM audio.
+    // Fallback when `raw2bmx` is absent: FFmpeg's `mxf` muxer requires video, so audio-only MXF
+    // must use `mxf_opatom` (which FFmpeg restricts to single-channel PCM audio).
     let mut a_args = vec![
         "-hide_banner".into(),
         "-y".into(),
@@ -822,20 +829,62 @@ where
         "-stats_period".into(),
         "0.25".into(),
     ];
-    push_trim_input(&mut args, input, trim);
+    let has_speed_change = adjustments.is_some_and(|a| a.has_speed_change());
+    if let Some(start) = trim.start
+        && start > 0.0005
+    {
+        args.push("-ss".into());
+        args.push(format!("{start:.3}"));
+    }
+    if has_speed_change
+        && let Some(end) = trim.end
+        && end > 0.0005
+    {
+        let dur = (end - trim.start.unwrap_or(0.0)).max(0.05);
+        args.push("-t".into());
+        args.push(format!("{dur:.3}"));
+    }
+    args.push("-i".into());
+    args.push(input.to_string_lossy().into_owned());
+    if !has_speed_change
+        && let Some(end) = trim.end
+        && end > 0.0005
+    {
+        let dur = (end - trim.start.unwrap_or(0.0)).max(0.05);
+        args.push("-t".into());
+        args.push(format!("{dur:.3}"));
+    }
     args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
 
+    // Deinterlace MUST run before crop/geometry so opposite fields are never blended.
     let mut vf_parts: Vec<String> = Vec::new();
+    if let Some(adj) = adjustments
+        && let Some(deint) = adj.deinterlace_video_filter()
+    {
+        vf_parts.push(deint.to_string());
+    }
     if let Some(c) = crop
         && let Some(cf) = c.to_ffmpeg_filter(None)
     {
         vf_parts.push(cf);
     }
     if let Some(adj) = adjustments {
-        vf_parts.extend(adj.video_filters(eff_dur));
+        vf_parts.extend(adj.geometry_video_filters());
+        vf_parts.extend(adj.color_video_filters());
+        vf_parts.extend(adj.post_subtitle_video_filters(eff_dur));
     }
     if !vf_parts.is_empty() {
         args.extend(["-vf".into(), vf_parts.join(",")]);
+    }
+    if let Some(adj) = adjustments
+        && let Some(fps_val) = adj.target_fps.ffmpeg_rate()
+    {
+        args.extend([
+            "-r".into(),
+            fps_val.into(),
+            "-fps_mode".into(),
+            "cfr".into(),
+        ]);
     }
 
     args.extend(format.ffmpeg_codec_args_with_quality(jpeg_quality));

@@ -43,7 +43,8 @@ use amc_media::{
     embed_subtitle_into_video, embed_subtitles_into_video,
     extract_thumbnail_png, is_supported_media_file, measure_video_quality_with_selection,
     play_completion_sound, probe_file, probe_file_native, probe_file_with_bmx,
-    probe_stream_copy_clean_end_cut, render_native_waveform_video_with_background,
+    probe_stream_copy_clean_end_cut, render_native_waveform_av2,
+    render_native_waveform_video_with_background,
     run_av2_conversion, run_bitmap_subtitle_ocr, run_conformance_merge_with_options,
     run_conversion, run_dcp_package, run_image_sequence_export_full, run_imf_package,
     run_merge_with_options, run_transcription, send_desktop_notification,
@@ -68,12 +69,12 @@ const WORKFLOW_TIPS: &[&str] = &[
     "Tip: Press Ctrl/Cmd+U to open the Quick Download URL overlay (auto-pastes clipboard URLs).",
     "Tip: Alt+Click Play on the toolbar to pick a one-off output folder and start encoding immediately.",
     "Tip: Alt+Click Reset to invert the 'Reset Clears Edits' setting for a single reset.",
-    "Tip: In Preview, use J / K / L for reverse, pause, and fast-forward scrubbing (Shift+J / Shift+L for slow shuttle).",
+    "Tip: In Preview, use J / K / L for reverse, pause, and fast-forward scrubbing (Alt+J / Alt+L for slow shuttle).",
     "Tip: Start typing any digits, +, -, :, or ; in Preview or Fullscreen to jump straight to a timecode.",
-    "Tip: Use Up / Down arrows in Preview or Fullscreen to step ±10 frames at a time.",
+    "Tip: Use Up / Down arrows in Preview (or Shift+Up / Shift+Down in Fullscreen) to step ±10 frames at a time.",
     "Tip: Press Alt+I or Alt+O in Preview or Fullscreen to clear only Trim In or Trim Out.",
     "Tip: Press [ and ] in Preview to jump between keyframes, or Shift+K to snap trim points for lossless Stream Copy.",
-    "Tip: Press C in Preview to toggle Crop mode, R to reset crop, and Ctrl/Cmd+1–9 for crop aspect ratios.",
+    "Tip: Press C in Preview to toggle Crop mode, R to reset crop, and Ctrl/Cmd+1–7 for crop aspect ratios.",
     "Tip: Press S in Preview or Fullscreen to save a high-bit-depth still-frame screenshot.",
     "Tip: Toggle VU / FFT in the Preview audio meter to inspect live 24-band frequency spectrum.",
     "Tip: In Fullscreen Player, press A for Auto-Next and Ctrl/Cmd+L for Loop Queue across your playlist.",
@@ -270,12 +271,13 @@ pub struct ConverterAppView {
     binaries: MediaBinaries,
     settings: AppSettings,
     persisted_output_dir_before_cli: Option<PathBuf>,
+    persisted_overwrite_before_cli: Option<bool>,
     quit_on_complete: bool,
     selected_preset: ExportPreset,
     items: Vec<QueueItem>,
     groups: Vec<EncodingGroup>,
-    queue_undo_stack: Vec<Vec<QueueItem>>,
-    queue_redo_stack: Vec<Vec<QueueItem>>,
+    queue_undo_stack: Vec<(Vec<QueueItem>, Vec<EncodingGroup>)>,
+    queue_redo_stack: Vec<(Vec<QueueItem>, Vec<EncodingGroup>)>,
     copied_clip_settings: Option<CopiedClipSettings>,
     queue_filter: QueueFilter,
     queue_sort: QueueSortMode,
@@ -415,13 +417,59 @@ impl Drop for ConverterAppView {
 
 impl ConverterAppView {
     fn save_settings_safely(&self) {
-        if let Some(orig_dir) = &self.persisted_output_dir_before_cli {
+        if self.persisted_output_dir_before_cli.is_some()
+            || self.persisted_overwrite_before_cli.is_some()
+        {
             let mut copy = self.settings.clone();
-            copy.output_dir = orig_dir.clone();
+            if let Some(orig_dir) = &self.persisted_output_dir_before_cli {
+                copy.output_dir = orig_dir.clone();
+            }
+            if let Some(orig_overwrite) = self.persisted_overwrite_before_cli {
+                copy.overwrite_existing = orig_overwrite;
+            }
             let _ = copy.save();
         } else {
             let _ = self.settings.save();
         }
+    }
+
+    pub fn save_window_bounds(&mut self, bounds: Bounds<Pixels>) {
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        let x = f32::from(bounds.origin.x);
+        let y = f32::from(bounds.origin.y);
+        if w.is_finite() && h.is_finite() && w >= 640.0 && h >= 420.0 {
+            self.settings.window_width = Some(w);
+            self.settings.window_height = Some(h);
+            if x.is_finite() && y.is_finite() {
+                self.settings.window_x = Some(x);
+                self.settings.window_y = Some(y);
+            }
+            self.save_settings_safely();
+        }
+    }
+
+    fn sync_camera_card_view(&self, cx: &mut Context<Self>) {
+        let bins = self.binaries.clone();
+        let card_upload_profiles: Vec<(uuid::Uuid, String)> = self
+            .settings
+            .rclone
+            .profiles
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        let active_upload_profile_id = self.settings.rclone.active_profile_id;
+        self.camera_card_view.update(cx, |cv, cx| {
+            cv.sync_binaries(bins, cx);
+            cv.sync_upload_profiles(card_upload_profiles, active_upload_profile_id, cx);
+        });
+    }
+
+    fn close_active_sheet_if_open(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.active_sheet, Some(ActiveSheet::Preview(_))) {
+            self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+        }
+        self.active_sheet = None;
     }
 
     fn apply_default_item_flags(&mut self, item: &mut QueueItem) {
@@ -872,6 +920,7 @@ impl ConverterAppView {
         if self.is_converting || self.selected_item_ids.len() < 2 {
             return;
         }
+        self.push_queue_undo_snapshot();
         let selected = self.selected_item_ids.clone();
         let mut moved = Vec::new();
         let mut remaining = Vec::new();
@@ -983,6 +1032,7 @@ impl ConverterAppView {
         if !paths.is_empty() {
             self.enqueue_paths(paths, cx);
         }
+        cx.activate(true);
     }
 
     /// Applies CLI launch options forwarded from a second invocation via single-instance IPC.
@@ -994,24 +1044,64 @@ impl ConverterAppView {
         if let Some(preset) = opts.preset_override {
             self.select_preset(preset, cx);
         }
+        let mut settings_changed = false;
         if let Some(out_dir) = opts.output_dir_override {
+            if self.persisted_output_dir_before_cli.is_none() {
+                self.persisted_output_dir_before_cli = Some(self.settings.output_dir.clone());
+            }
             self.settings.output_dir = out_dir;
-            let _ = self.settings.save();
+            settings_changed = true;
+        }
+        if opts.overwrite {
+            if self.persisted_overwrite_before_cli.is_none() {
+                self.persisted_overwrite_before_cli = Some(self.settings.overwrite_existing);
+            }
+            self.settings.overwrite_existing = true;
+            settings_changed = true;
+        }
+        if settings_changed {
+            self.sync_all_child_views(cx);
         }
         if opts.quit_on_complete {
             self.quit_on_complete = true;
         }
-        if !opts.initial_files.is_empty() {
+        let had_new_files = !opts.initial_files.is_empty();
+        if had_new_files {
             self.enqueue_paths(opts.initial_files, cx);
         }
-        if opts.auto_start && !self.is_converting {
-            self.start_conversion(cx);
+        if opts.auto_start && !self.is_converting && !self.items.is_empty() {
+            if had_new_files {
+                // Allow async ffprobe tasks on newly enqueued files to complete before encoding.
+                cx.spawn(async move |this, cx| {
+                    for _ in 0..25 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        let ready = this
+                            .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
+                            .unwrap_or(true);
+                        if ready {
+                            break;
+                        }
+                    }
+                    let _ = this.update(cx, |v, cx| {
+                        if !v.is_converting && !v.items.is_empty() {
+                            v.start_conversion(cx);
+                        }
+                    });
+                })
+                .detach();
+            } else {
+                self.start_conversion(cx);
+            }
         }
+        cx.activate(true);
         cx.notify();
     }
 
     fn push_queue_undo_snapshot(&mut self) {
-        self.queue_undo_stack.push(self.items.clone());
+        self.queue_undo_stack
+            .push((self.items.clone(), self.groups.clone()));
         if self.queue_undo_stack.len() > 20 {
             self.queue_undo_stack.remove(0);
         }
@@ -1022,13 +1112,21 @@ impl ConverterAppView {
         if self.is_converting {
             return;
         }
-        let Some(prev) = self.queue_undo_stack.pop() else {
+        let Some((prev_items, prev_groups)) = self.queue_undo_stack.pop() else {
             return;
         };
-        self.queue_redo_stack.push(self.items.clone());
-        self.items = prev;
+        self.queue_redo_stack
+            .push((self.items.clone(), self.groups.clone()));
+        self.items = prev_items;
+        self.groups = prev_groups;
         self.selected_item_ids
             .retain(|id| self.items.iter().any(|i| i.id == *id));
+        if self
+            .selected_group_id
+            .is_some_and(|gid| !self.groups.iter().any(|g| g.id == gid))
+        {
+            self.selected_group_id = None;
+        }
         if self
             .selected_item_id
             .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
@@ -1050,13 +1148,21 @@ impl ConverterAppView {
         if self.is_converting {
             return;
         }
-        let Some(next) = self.queue_redo_stack.pop() else {
+        let Some((next_items, next_groups)) = self.queue_redo_stack.pop() else {
             return;
         };
-        self.queue_undo_stack.push(self.items.clone());
-        self.items = next;
+        self.queue_undo_stack
+            .push((self.items.clone(), self.groups.clone()));
+        self.items = next_items;
+        self.groups = next_groups;
         self.selected_item_ids
             .retain(|id| self.items.iter().any(|i| i.id == *id));
+        if self
+            .selected_group_id
+            .is_some_and(|gid| !self.groups.iter().any(|g| g.id == gid))
+        {
+            self.selected_group_id = None;
+        }
         if self
             .selected_item_id
             .is_none_or(|id| !self.items.iter().any(|i| i.id == id))
@@ -1267,6 +1373,13 @@ impl ConverterAppView {
         } else {
             None
         };
+        let persisted_overwrite_before_cli = if launch_opts.overwrite {
+            let orig = settings.overwrite_existing;
+            settings.overwrite_existing = true;
+            Some(orig)
+        } else {
+            None
+        };
         let quit_on_complete = launch_opts.quit_on_complete;
         let binaries = MediaBinaries::discover_from_settings(&settings);
         let selected_preset = launch_opts
@@ -1291,8 +1404,22 @@ impl ConverterAppView {
             );
             av
         });
-        let camera_card_view =
-            cx.new(|cx| CameraCardImportView::new(binaries.clone(), window, cx));
+        let init_card_upload_profiles: Vec<(uuid::Uuid, String)> = settings
+            .rclone
+            .profiles
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        let init_active_upload_profile_id = settings.rclone.active_profile_id;
+        let camera_card_view = cx.new(|cx| {
+            let mut cv = CameraCardImportView::new(binaries.clone(), window, cx);
+            cv.sync_upload_profiles(
+                init_card_upload_profiles,
+                init_active_upload_profile_id,
+                cx,
+            );
+            cv
+        });
         let capture_view =
             cx.new(|cx| CaptureView::new(binaries.clone(), settings.capture.clone(), window, cx));
         let merge_view = cx.new(|cx| {
@@ -1378,6 +1505,7 @@ impl ConverterAppView {
         let last_session = LastSessionSnapshot::load();
         let history_view = cx.new(|cx| {
             let mut hv = HistoryView::new(encode_history.clone(), last_session.clone(), window, cx);
+            hv.set_preset_options(settings.preset_options.clone());
             hv.set_current_session_id(app_session_id);
             hv
         });
@@ -1717,10 +1845,8 @@ impl ConverterAppView {
                 this.sync_merge_clips_from_queue(cx);
             }
             MergeEvent::RequestOpenCameraCard => {
-                let bins = this.binaries.clone();
-                this.camera_card_view.update(cx, |cv, cx| {
-                    cv.sync_binaries(bins, cx);
-                });
+                this.sync_camera_card_view(cx);
+                this.close_active_sheet_if_open(cx);
                 this.active_page = ActivePage::CameraCard;
                 cx.notify();
             }
@@ -2749,6 +2875,7 @@ impl ConverterAppView {
             binaries,
             settings,
             persisted_output_dir_before_cli,
+            persisted_overwrite_before_cli,
             quit_on_complete,
             selected_preset,
             items: Vec::new(),
@@ -3430,8 +3557,10 @@ impl ConverterAppView {
             uv.sync_config(bins.clone(), rclone_cfg, cx);
         });
         let tc_pref = self.settings.preferred_timecode_display_mode;
+        let log_scale = self.settings.trim_waveform_log_scale;
         self.mpv_preview.update(cx, |pv, cx| {
             pv.set_preferred_timecode_mode(tc_pref, cx);
+            pv.set_waveform_log_scale(log_scale, cx);
         });
         self.transcription_view.update(cx, |tv, cx| {
             tv.sync_settings(bins, out_dir, whisper_cfg, cx);
@@ -4248,7 +4377,9 @@ impl ConverterAppView {
     fn sync_history_view(&mut self, cx: &mut Context<Self>) {
         let store = self.encode_history.clone();
         let snap = self.last_session.clone();
+        let preset_opts = self.settings.preset_options.clone();
         self.history_view.update(cx, |hv, cx| {
+            hv.set_preset_options(preset_opts);
             hv.sync_data(store, snap, cx);
         });
         self.sync_encode_history_if_enabled(cx);
@@ -5638,7 +5769,7 @@ impl ConverterAppView {
                 }
                 if let Some((vol_pct, muted)) = latest_vol {
                     let _ = this.update(cx, |view, _cx| {
-                        view.settings.fullscreen_player_volume = (vol_pct / 100.0).clamp(0.0, 1.5);
+                        view.settings.fullscreen_player_volume = vol_pct.clamp(0.0, 150.0);
                         view.settings.fullscreen_player_muted = muted;
                         view.save_settings_safely();
                     });
@@ -5672,7 +5803,13 @@ impl ConverterAppView {
         let shot_settings_fs = self.settings.screenshot.clone();
         let shortcuts_fs = self.settings.shortcuts.clone();
         let tc_pref_fs = self.settings.preferred_timecode_display_mode;
-        let vol_pct_fs = (self.settings.fullscreen_player_volume * 100.0).clamp(0.0, 150.0);
+        let raw_fs_vol = self.settings.fullscreen_player_volume;
+        // Migrate legacy normalized values (`0.0..=1.5`) saved by earlier builds into `0..=150%`.
+        let vol_pct_fs = if raw_fs_vol > 0.0 && raw_fs_vol <= 1.5 {
+            (raw_fs_vol * 100.0).clamp(0.0, 150.0)
+        } else {
+            raw_fs_vol.clamp(0.0, 150.0)
+        };
         let muted_fs = self.settings.fullscreen_player_muted;
         let _ = cx.open_window(options, move |window, cx| {
             let fs_entity = cx.new(|cx| {
@@ -5860,8 +5997,10 @@ impl ConverterAppView {
             .or(self.selected_item_id)
             .or_else(|| options.first().map(|i| i.id));
         let tc_pref = self.settings.preferred_timecode_display_mode;
+        let log_scale = self.settings.trim_waveform_log_scale;
         self.mpv_preview.update(cx, |pv, cx| {
             pv.set_preferred_timecode_mode(tc_pref, cx);
+            pv.set_waveform_log_scale(log_scale, cx);
         });
         self.transcription_view.update(cx, |tv, cx| {
             tv.sync_from_app(bins, out_dir, options, target_id, cx);
@@ -6495,10 +6634,17 @@ impl ConverterAppView {
                             .metadata
                             .as_ref()
                             .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
-                        let preset = if is_audio_only_item && item.waveform_video_enabled {
+                        let effective_item_preset = item.effective_preset(base_preset);
+                        let is_audio_waveform_av2 = is_audio_only_item
+                            && item.waveform_video_enabled
+                            && effective_item_preset == ExportPreset::Av2;
+                        let preset = if is_audio_only_item
+                            && item.waveform_video_enabled
+                            && !is_audio_waveform_av2
+                        {
                             ExportPreset::WaveformVideo
                         } else {
-                            item.effective_preset(base_preset)
+                            effective_item_preset
                         };
                         let out_dir = settings_snapshot.resolved_output_dir_for(&item.source_path, preset);
                         let output_path = item.expected_output_path_with_processing(
@@ -6627,6 +6773,7 @@ impl ConverterAppView {
                             dcp_item_meta,
                             imf_item_meta,
                             waveform_bg_image,
+                            is_audio_waveform_av2,
                             recursive_generations,
                             settings_snapshot.avc_intra_mca_defaults.clone(),
                         ))
@@ -6662,6 +6809,7 @@ impl ConverterAppView {
                     dcp_item_meta,
                     imf_item_meta,
                     waveform_bg_image,
+                    is_audio_waveform_av2,
                     recursive_generations,
                     mca_defaults_for_mxf,
                 )) = next_job
@@ -6749,6 +6897,60 @@ impl ConverterAppView {
                     let trim_plan = Av2TrimPlan::new(trim.start, trim.end);
                     let crop_clone = crop.clone();
                     let av2_opts = options.av2.clone();
+                    if is_audio_waveform_av2 {
+                        let (w, h) = options.waveform_resolution.dimensions();
+                        let (fg_r, fg_g, fg_b) = options.effective_waveform_fg_rgb();
+                        let (bg_r, bg_g, bg_b) = options.effective_waveform_bg_rgb();
+                        let wf_cfg = NativeWaveformRenderConfig {
+                            style: options.waveform_style,
+                            width: w,
+                            height: h,
+                            fps: options.waveform_fps.clamp(15, 60),
+                            foreground: Rgb::new(fg_r, fg_g, fg_b),
+                            foreground_gradient_end: options
+                                .effective_waveform_fg_gradient_rgb()
+                                .map(|(r, g, b)| Rgb::new(r, g, b)),
+                            background: Rgb::new(bg_r, bg_g, bg_b),
+                            background_gradient_end: options
+                                .effective_waveform_bg_gradient_rgb()
+                                .map(|(r, g, b)| Rgb::new(r, g, b)),
+                            band_count: options.waveform_bands,
+                            normalize: options.waveform_normalize,
+                            opacity: options.waveform_opacity,
+                            transparent_background: options.waveform_transparent,
+                            ..Default::default()
+                        };
+                        let trim_clone = trim.clone();
+                        cx.background_executor().spawn(async move {
+                            let Some(avm) = avm_bin else {
+                                return Err(ConversionError::FfmpegFailed {
+                                    code: None,
+                                    stderr: "avmenc binary not found (install AVM or set path in Settings → Tools)".into(),
+                                });
+                            };
+                            render_native_waveform_av2(
+                                &ffmpeg_for_worker,
+                                &avm,
+                                &src_clone,
+                                &out_clone,
+                                &wf_cfg,
+                                &av2_opts,
+                                &trim_clone,
+                                cancel_for_worker,
+                                |prog| {
+                                    let _ = tx.send(prog);
+                                },
+                            )
+                            .map(|()| out_clone)
+                            .map_err(|e| match e {
+                                amc_media::WaveformError::Cancelled => ConversionError::Cancelled,
+                                other => ConversionError::FfmpegFailed {
+                                    code: None,
+                                    stderr: other.to_string(),
+                                },
+                            })
+                        })
+                    } else {
                     let pv = source_meta.as_ref().and_then(|m| m.primary_video());
                     let (w, h) = dims.unwrap_or((1920, 1080));
                     let (fps_num, fps_den) = pv
@@ -6772,7 +6974,9 @@ impl ConverterAppView {
                             timecode: metadata_edits
                                 .as_ref()
                                 .and_then(|m| m.timecode_override.clone()),
-                            description: None,
+                            description: metadata_edits
+                                .as_ref()
+                                .and_then(|m| m.description.clone()),
                             title: metadata_edits.as_ref().and_then(|m| m.title.clone()),
                             artist: metadata_edits.as_ref().and_then(|m| m.artist.clone()),
                             source_url: source_url.clone(),
@@ -6811,6 +7015,7 @@ impl ConverterAppView {
                             },
                         })
                     })
+                    }
                 } else if preset == ExportPreset::WaveformVideo
                     && options.waveform_style.is_native()
                 {
@@ -10874,6 +11079,7 @@ impl ConverterAppView {
                             .update(cx, |sv, cx| sv.cancel_shortcut_recording(cx));
                         self.active_page = ActivePage::Queue;
                     } else {
+                        self.close_active_sheet_if_open(cx);
                         self.sync_history_view(cx);
                         let s = self.settings.clone();
                         let b = self.binaries.clone();
@@ -11001,6 +11207,7 @@ impl ConverterAppView {
                 }
                 ShortcutCommand::OpenMetadata => {
                     if let Some(sel_id) = self.selected_item_id {
+                        self.close_active_sheet_if_open(cx);
                         let all_meta_items: Vec<QueueItem> = self
                             .items
                             .iter()
@@ -11029,6 +11236,7 @@ impl ConverterAppView {
                     if self.active_page == ActivePage::Merge {
                         self.active_page = ActivePage::Queue;
                     } else {
+                        self.close_active_sheet_if_open(cx);
                         let bins = self.binaries.clone();
                         let out_dir = self.settings.output_dir.clone();
                         let opts = self.settings.preset_options.clone();
@@ -15300,10 +15508,8 @@ impl ConverterAppView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_tools_menu = false;
-                            let bins = this.binaries.clone();
-                            this.camera_card_view.update(cx, |cv, cx| {
-                                cv.sync_binaries(bins, cx);
-                            });
+                            this.close_active_sheet_if_open(cx);
+                            this.sync_camera_card_view(cx);
                             this.active_page = ActivePage::CameraCard;
                             cx.notify();
                         })),
@@ -20618,7 +20824,8 @@ impl Render for ConverterAppView {
                 .justify_center()
         };
 
-        let suppress_preview_metal = !matches!(self.active_sheet, Some(ActiveSheet::Preview(_)))
+        let suppress_preview_metal = self.active_page != ActivePage::Queue
+            || !matches!(self.active_sheet, Some(ActiveSheet::Preview(_)))
             || self.confirm_action.is_some()
             || self.show_about_modal
             || self.preset_override_target.is_some()
@@ -20640,6 +20847,82 @@ impl Render for ConverterAppView {
             .on_action(cx.listener(|this, _: &crate::Quit, _, cx| {
                 this.request_quit(cx);
             }))
+            .on_action(cx.listener(|this, _: &crate::OpenFiles, _, cx| {
+                this.open_add_files_dialog(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenSettings, window, cx| {
+                if this.active_page == ActivePage::Settings {
+                    this.settings_view
+                        .update(cx, |sv, cx| sv.cancel_shortcut_recording(cx));
+                    this.active_page = ActivePage::Queue;
+                } else {
+                    this.close_active_sheet_if_open(cx);
+                    this.sync_history_view(cx);
+                    let s = this.settings.clone();
+                    let b = this.binaries.clone();
+                    let mpv = this.mpv_preview.read(cx).is_available();
+                    this.settings_view.update(cx, |sv, cx| {
+                        sv.sync_from_app(s, b, mpv, window, cx);
+                    });
+                    this.active_page = ActivePage::Settings;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::StartOrCancelConversion, _, cx| {
+                if this.is_converting {
+                    this.cancel_conversion(cx);
+                } else {
+                    this.start_conversion(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleInspector, _, cx| {
+                if this.active_sheet == Some(ActiveSheet::Inspector) {
+                    this.active_sheet = None;
+                } else {
+                    this.close_active_sheet_if_open(cx);
+                    this.active_sheet = Some(ActiveSheet::Inspector);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::ToggleMerge, window, cx| {
+                if this.active_page == ActivePage::Merge {
+                    this.active_page = ActivePage::Queue;
+                } else {
+                    this.close_active_sheet_if_open(cx);
+                    let bins = this.binaries.clone();
+                    let out_dir = this.settings.output_dir.clone();
+                    let opts = this.settings.preset_options.clone();
+                    let has_clips = this.merge_view.read(cx).has_clips();
+                    this.merge_view.update(cx, |mv, cx| {
+                        mv.sync_config(bins, out_dir, opts, cx);
+                        mv.focus_view(window, cx);
+                    });
+                    if !has_clips && !this.items.is_empty() {
+                        this.sync_merge_clips_from_queue(cx);
+                    }
+                    this.active_page = ActivePage::Merge;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::UndoQueue, window, cx| {
+                this.undo_queue(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::RedoQueue, window, cx| {
+                this.redo_queue(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::SelectAllQueue, _, cx| {
+                if this.active_page == ActivePage::Queue {
+                    this.selected_item_ids = this.items.iter().map(|i| i.id).collect();
+                    if this.selected_item_id.is_none() {
+                        this.selected_item_id = this.items.first().map(|i| i.id);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::ShowAbout, _, cx| {
+                this.show_about_modal = true;
+                cx.notify();
+            }))
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .flex()
             .flex_col()
@@ -20655,15 +20938,21 @@ impl Render for ConverterAppView {
                 let list = paths.paths();
                 if list.len() == 1 && is_camera_card_directory(&list[0]) {
                     let card_dir = list[0].clone();
-                    let bins = this.binaries.clone();
+                    this.sync_camera_card_view(cx);
                     this.camera_card_view.update(cx, |cv, cx| {
-                        cv.sync_binaries(bins, cx);
                         cv.scan_folder(card_dir, window, cx);
                     });
+                    this.close_active_sheet_if_open(cx);
                     this.active_page = ActivePage::CameraCard;
                     cx.notify();
                 } else {
                     this.enqueue_paths(list.to_vec(), cx);
+                    if this.active_page == ActivePage::Merge {
+                        this.sync_merge_clips_from_queue(cx);
+                    } else if this.active_page != ActivePage::Queue {
+                        this.active_page = ActivePage::Queue;
+                    }
+                    cx.notify();
                 }
             }))
             // Unified SwiftUI-style Titlebar + Grouped Icon Toolbar Capsules (Quiet polish)
@@ -20866,7 +21155,10 @@ impl Render for ConverterAppView {
                                             "watch-drawer-toggle",
                                             self.show_watch_drawer || watch_active,
                                         )
-                                        .tooltip(design::tooltip("Watch folder monitoring"))
+                                        .tooltip(design::tooltip(tr(
+                                            self.settings.app_language,
+                                            UiKey::ActionWatchFolder,
+                                        )))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_tools_menu = false;
                                             this.show_watch_drawer = !this.show_watch_drawer;
@@ -20879,7 +21171,10 @@ impl Render for ConverterAppView {
                                             "capture-toggle",
                                             active_page == ActivePage::Capture || cap_is_recording,
                                         )
-                                        .tooltip(design::tooltip("Screen & audio capture"))
+                                        .tooltip(design::tooltip(tr(
+                                            self.settings.app_language,
+                                            UiKey::NavCapture,
+                                        )))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_tools_menu = false;
                                             if this.active_page == ActivePage::Capture {
@@ -20899,7 +21194,10 @@ impl Render for ConverterAppView {
                                     )
                                     .child(
                                         capsule_btn("add-files", false)
-                                            .tooltip(design::tooltip("Import media files (Ctrl/Cmd+O)"))
+                                            .tooltip(design::tooltip(format!(
+                                                "{} (Ctrl/Cmd+O)",
+                                                tr(self.settings.app_language, UiKey::ActionAddFiles)
+                                            )))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_tools_menu = false;
                                                 this.open_add_files_dialog(cx);
@@ -20975,7 +21273,10 @@ impl Render for ConverterAppView {
                                     )
                                     .child(
                                         capsule_btn("clear-all-toolbar", false)
-                                            .tooltip(design::tooltip("Clear entire queue…"))
+                                            .tooltip(design::tooltip(tr(
+                                                self.settings.app_language,
+                                                UiKey::ActionClearQueue,
+                                            )))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if !this.is_converting
                                                     && (!this.items.is_empty()
@@ -21029,7 +21330,10 @@ impl Render for ConverterAppView {
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
-                                    .tooltip(design::tooltip("Select export preset (Ctrl/Cmd+P)"))
+                                    .tooltip(design::tooltip(format!(
+                                        "{} (Ctrl/Cmd+P)",
+                                        tr(self.settings.app_language, UiKey::ActionPresets)
+                                    )))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_tools_menu = false;
                                         this.show_preset_drawer = !this.show_preset_drawer;
@@ -21073,7 +21377,10 @@ impl Render for ConverterAppView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .tooltip(design::tooltip("Settings & Preferences (Ctrl/Cmd+,)"))
+                                    .tooltip(design::tooltip(format!(
+                                        "{} (Ctrl/Cmd+,)",
+                                        tr(self.settings.app_language, UiKey::NavSettings)
+                                    )))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_tools_menu = false;
                                         if this.active_page == ActivePage::Settings {
@@ -21633,13 +21940,19 @@ impl Render for ConverterAppView {
                                                         .text_lg()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(design::c_rgb(0xc8c8d0))
-                                                        .child("Drag and drop video files here"),
+                                                        .child(tr(
+                                                            self.settings.app_language,
+                                                            UiKey::QueueEmptyTitle,
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme_muted)
-                                                        .child("or double click to import"),
+                                                        .child(tr(
+                                                            self.settings.app_language,
+                                                            UiKey::QueueEmptyHint,
+                                                        )),
                                                 )
                                                 .child(
                                                     div()

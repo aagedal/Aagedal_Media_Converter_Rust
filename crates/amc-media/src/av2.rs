@@ -968,16 +968,29 @@ where
             cb(cur);
         }
     }
-    if cancel.load(Ordering::Relaxed) || !avm_status.success() {
+    // Check whether upstream ffmpeg already exited with an error before killing it, so an
+    // ffmpeg decode/filter failure isn't masked by avmenc's generic EOF error.
+    let ff_exited_before_kill = ff_child.try_wait().ok().flatten();
+    if ff_exited_before_kill.is_none() && (cancel.load(Ordering::Relaxed) || !avm_status.success())
+    {
         let _ = ff_child.kill();
     }
-    let ff_status = wait_child_cancellable(&mut ff_child, cancel)?;
+    let ff_status = match ff_exited_before_kill {
+        Some(status) => status,
+        None => wait_child_cancellable(&mut ff_child, cancel)?,
+    };
 
     let avm_err = avm_err_handle.join().unwrap_or_default();
     let ff_err = ff_err_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
         return Err(Av2RunError::Cancelled);
+    }
+    if ff_exited_before_kill.is_some_and(|s| !s.success()) {
+        return Err(Av2RunError::ProcessFailed(extract_ffmpeg_error_reason(
+            &ff_err,
+            ff_status.code(),
+        )));
     }
     if !avm_status.success() {
         return Err(Av2RunError::ProcessFailed(extract_avmenc_error_reason(

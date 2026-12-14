@@ -562,8 +562,8 @@ impl FfmpegCommandBuilder {
 
         Self::append_preset_args(&mut args, preset, options, waveform_bg_input_idx);
 
-        // ProRes 4444 / 4444 XQ: use `yuv444p10le` for opaque sources and `yuva444p10le` only
-        // when the source video stream actually carries alpha (Swift FFMPEGCommandBuilder parity).
+        // ProRes 4444 / 4444 XQ: use opaque 4:4:4 (`yuv444p10le` or `p410le` on VideoToolbox)
+        // when the source video stream has no alpha channel (Swift FFMPEGCommandBuilder parity).
         if preset == ExportPreset::ProRes
             && matches!(
                 options.prores_profile,
@@ -580,7 +580,16 @@ impl FfmpegCommandBuilder {
                 && let Some(pos) = args.iter().position(|a| a == "-pix_fmt")
                 && pos + 1 < args.len()
             {
-                args[pos + 1] = options.prores_profile.pixel_format_for_alpha(false).into();
+                let is_vt = options.hardware_accel.effective_for_current_platform()
+                    == HardwareAccel::VideoToolbox;
+                args[pos + 1] = if is_vt {
+                    options
+                        .prores_profile
+                        .videotoolbox_pixel_format_for_alpha(false)
+                } else {
+                    options.prores_profile.pixel_format_for_alpha(false)
+                }
+                .into();
             }
         }
 
@@ -781,6 +790,11 @@ impl FfmpegCommandBuilder {
             if matches!(preset, ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422)
                 && !routing.mute_all
                 && routing.channel_operation.is_none()
+                && !routing.mixdown_to_stereo
+                && routing
+                    .enabled_tracks()
+                    .iter()
+                    .all(|t| t.downmix == ChannelDownmix::Original)
                 && let Some(meta) = extras.source_metadata
             {
                 let target_ch = match preset {
@@ -788,8 +802,8 @@ impl FfmpegCommandBuilder {
                     ExportPreset::XdcamHd422 => options.xdcam_audio_channels.count() as usize,
                     _ => 8,
                 };
-                let selected_positions: Vec<usize> = routing
-                    .enabled_tracks()
+                let enabled_tracks = routing.enabled_tracks();
+                let selected_positions: Vec<usize> = enabled_tracks
                     .iter()
                     .map(|t| t.source_audio_index)
                     .collect();
@@ -800,6 +814,33 @@ impl FfmpegCommandBuilder {
                     target_ch,
                     Some(&selected_positions),
                 );
+                // Preserve any custom track titles on the corresponding mono broadcast channels
+                let mut out_ch_idx = 0usize;
+                for track in enabled_tracks {
+                    let ch_span = meta
+                        .audio_streams
+                        .get(track.source_audio_index)
+                        .and_then(|s| s.channels)
+                        .unwrap_or(2)
+                        .max(1) as usize;
+                    if let Some(title) =
+                        track.custom_title.as_deref().filter(|t| !t.trim().is_empty())
+                    {
+                        for offset in 0..ch_span {
+                            if out_ch_idx + offset >= target_ch {
+                                break;
+                            }
+                            args.extend([
+                                format!("-metadata:s:a:{}", out_ch_idx + offset),
+                                format!("title={}", title.trim()),
+                            ]);
+                        }
+                    }
+                    out_ch_idx += ch_span;
+                    if out_ch_idx >= target_ch {
+                        break;
+                    }
+                }
             } else {
                 Self::apply_audio_routing(
                     &mut args,
@@ -1364,7 +1405,8 @@ impl FfmpegCommandBuilder {
             }
         }
 
-        if routing.mixdown_to_stereo && enabled.len() >= 2 && preset != ExportPreset::StreamCopy {
+        if routing.mixdown_to_stereo && enabled.len() >= 2 {
+            let passthrough = preset == ExportPreset::StreamCopy;
             Self::promote_audio_copy_to_aac(args, options);
             let inputs: String = enabled
                 .iter()
@@ -1375,6 +1417,9 @@ impl FfmpegCommandBuilder {
                 enabled.len()
             );
             args.extend(["-filter_complex".into(), graph, "-map".into(), "[amc_aout]".into()]);
+            if passthrough {
+                args.extend(["-c:a:0".into(), "aac".into(), "-b:a:0".into(), "256k".into()]);
+            }
             return;
         }
 
@@ -1437,13 +1482,28 @@ impl FfmpegCommandBuilder {
     }
 
     fn promote_audio_copy_to_aac(args: &mut Vec<String>, options: &PresetOptions) {
-        if let Some(ca_idx) = args.iter().position(|a| a == "-c:a")
-            && ca_idx + 1 < args.len()
-            && args[ca_idx + 1] == "copy"
-        {
-            args[ca_idx + 1] = "aac".into();
-            args.insert(ca_idx + 2, "-b:a".into());
-            args.insert(ca_idx + 3, options.audio_bitrate.ffmpeg_value().into());
+        let bitrate = options.audio_bitrate.ffmpeg_value();
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == "-c:a" && args[i + 1] == "copy" {
+                args[i + 1] = "aac".into();
+                args.insert(i + 2, "-b:a".into());
+                args.insert(i + 3, bitrate.into());
+                i += 4;
+                continue;
+            }
+            if let Some(stream_suffix) = args[i].strip_prefix("-c:a:")
+                && !stream_suffix.is_empty()
+                && args[i + 1] == "copy"
+            {
+                let bitrate_flag = format!("-b:a:{stream_suffix}");
+                args[i + 1] = "aac".into();
+                args.insert(i + 2, bitrate_flag);
+                args.insert(i + 3, bitrate.into());
+                i += 4;
+                continue;
+            }
+            i += 1;
         }
     }
 
@@ -1577,6 +1637,16 @@ impl FfmpegCommandBuilder {
             // so filters (like subtitle burn-in) operate on true-color frames rather than `pal8`.
             if !is_hwupload && let Some(split_pos) = existing.find(",split[s0][s1]") {
                 let (before, after) = existing.split_at(split_pos);
+                args[vf_idx + 1] = format!("{before},{vf_clause}{after}");
+            } else if !is_hwupload
+                && let Some(hw_pos) = existing
+                    .find(",format=p010|nv12,hwupload")
+                    .or_else(|| existing.find(",format=nv12,hwupload"))
+                    .or_else(|| existing.find(",hwupload"))
+            {
+                // Keep all software filters (such as untagged SDR color-matrix scale) BEFORE
+                // VA-API hardware surface upload (`hwupload`).
+                let (before, after) = existing.split_at(hw_pos);
                 args[vf_idx + 1] = format!("{before},{vf_clause}{after}");
             } else if !is_hwupload
                 && let Some(interlace_pos) = existing
@@ -2475,11 +2545,13 @@ impl FfmpegCommandBuilder {
                 {
                     args.extend([
                         "-pix_fmt".into(),
-                        options.prores_profile.pixel_format().into(),
+                        options.prores_profile.videotoolbox_pixel_format().into(),
                         "-c:v".into(),
                         "prores_videotoolbox".into(),
                         "-profile:v".into(),
                         options.prores_profile.videotoolbox_name().into(),
+                        "-allow_sw".into(),
+                        "1".into(),
                     ]);
                 } else {
                     args.extend([
@@ -2824,6 +2896,8 @@ impl FfmpegCommandBuilder {
                                 "prores_videotoolbox".into(),
                                 "-profile:v".into(),
                                 "0".into(),
+                                "-allow_sw".into(),
+                                "1".into(),
                             ]);
                         } else {
                             args.extend([
@@ -4715,5 +4789,98 @@ mod tests {
         .unwrap();
         assert!(!strip_cmd.args.iter().any(|a| a.starts_with("-c:s")));
         assert!(!strip_cmd.args.iter().any(|a| a.contains("subtitles=")));
+    }
+
+    #[test]
+    fn per_track_audio_copy_promotes_with_af_and_stream_copy_honors_mixdown() {
+        use crate::audio_routing::{
+            AudioRoutingConfig, AudioTrackEncoding, AudioTrackRoute, ChannelDownmix,
+        };
+        use crate::loudness::LoudnessTarget;
+
+        let mut routing = AudioRoutingConfig {
+            tracks: vec![
+                AudioTrackRoute {
+                    source_audio_index: 0,
+                    enabled: true,
+                    downmix: ChannelDownmix::Original,
+                    encoding: AudioTrackEncoding::Copy,
+                    custom_title: None,
+                    mca_audio_element: None,
+                    mca_override: Default::default(),
+                },
+                AudioTrackRoute {
+                    source_audio_index: 1,
+                    enabled: true,
+                    downmix: ChannelDownmix::Original,
+                    encoding: AudioTrackEncoding::Copy,
+                    custom_title: None,
+                    mca_audio_element: None,
+                    mca_override: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut opts = PresetOptions::default();
+        opts.loudness.target = LoudnessTarget::EbuR128;
+        opts.loudness.two_pass = false;
+
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::H264,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                loudness: Some(&opts.loudness),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        // Per-track `-c:a:0 copy` / `-c:a:1 copy` must be promoted to `aac` when `-af loudnorm` is present
+        assert!(cmd.args.iter().any(|a| a == "-af"));
+        assert!(!cmd.args.windows(2).any(|w| w[0].starts_with("-c:a:") && w[1] == "copy"));
+        assert!(cmd.args.windows(2).any(|w| w == ["-c:a:0", "aac"]));
+        assert!(cmd.args.windows(2).any(|w| w == ["-c:a:1", "aac"]));
+
+        // StreamCopy with mixdown_to_stereo emits amix + AAC 256k
+        routing.mixdown_to_stereo = true;
+        let sc_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mov"),
+            ExportPreset::StreamCopy,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        let fc_idx = sc_cmd.args.iter().position(|a| a == "-filter_complex").unwrap();
+        assert!(sc_cmd.args[fc_idx + 1].contains("amix=inputs=2"));
+        assert!(sc_cmd.args.windows(2).any(|w| w == ["-c:a:0", "aac"]));
+        assert!(sc_cmd.args.windows(2).any(|w| w == ["-b:a:0", "256k"]));
+    }
+
+    #[test]
+    fn vaapi_inserts_untagged_sdr_color_scale_before_hwupload() {
+        let mut args = vec![
+            "-vf".to_string(),
+            "scale=1920:1080,format=nv12,hwupload".to_string(),
+        ];
+        FfmpegCommandBuilder::append_video_filter(
+            &mut args,
+            "scale=in_color_matrix=bt601:out_color_matrix=bt709",
+        );
+        let vf = &args[1];
+        let color_pos = vf.find("out_color_matrix=bt709").unwrap();
+        let hw_pos = vf.find("format=nv12,hwupload").unwrap();
+        assert!(color_pos < hw_pos, "color scale must precede hwupload: {vf}");
     }
 }
