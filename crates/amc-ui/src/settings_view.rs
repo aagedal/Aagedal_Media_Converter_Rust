@@ -1,4 +1,5 @@
 use crate::design;
+use crate::history_view::{HistorySubTab, HistoryView};
 use crate::icons::{AmcIcon, icon};
 use crate::mpv_preview::mpv_frame_to_render_image;
 use amc_core::{
@@ -45,50 +46,128 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    EncodingGroups,
+    History,
+    Statistics,
+    FileNames,
+    Metadata,
     Presets,
-    CustomSlots,
-    Shortcuts,
+    Screenshots,
+    ScreenCapture,
+    AudioWaveform,
     WatchFolder,
-    Integrations,
-    Agent,
-    Tools,
+    Downloads,
+    Upload,
+    Transcription,
+    Ocr,
+    Analytics,
+    Sync,
+    Updates,
+    Shortcuts,
+    AgentAccess,
+    ToolDiagnostics,
 }
 
 impl SettingsTab {
     pub const ALL: &'static [Self] = &[
         Self::General,
+        Self::EncodingGroups,
+        Self::History,
+        Self::Statistics,
+        Self::FileNames,
+        Self::Metadata,
         Self::Presets,
-        Self::CustomSlots,
-        Self::Shortcuts,
+        Self::Screenshots,
+        Self::ScreenCapture,
+        Self::AudioWaveform,
         Self::WatchFolder,
-        Self::Integrations,
-        Self::Agent,
-        Self::Tools,
+        Self::Downloads,
+        Self::Upload,
+        Self::Transcription,
+        Self::Ocr,
+        Self::Analytics,
+        Self::Sync,
+        Self::Updates,
+        Self::Shortcuts,
+        Self::AgentAccess,
+        Self::ToolDiagnostics,
     ];
+
+    pub fn icon(self) -> AmcIcon {
+        match self {
+            Self::General => AmcIcon::Settings,
+            Self::EncodingGroups => AmcIcon::EncodingGroups,
+            Self::History => AmcIcon::History,
+            Self::Statistics => AmcIcon::BarChartOutline,
+            Self::FileNames => AmcIcon::FileNames,
+            Self::Metadata => AmcIcon::Info,
+            Self::Presets => AmcIcon::Sliders,
+            Self::Screenshots => AmcIcon::CameraOnRectangle,
+            Self::ScreenCapture => AmcIcon::RecordCircle,
+            Self::AudioWaveform => AmcIcon::Waveform,
+            Self::WatchFolder => AmcIcon::EyeFill,
+            Self::Downloads => AmcIcon::DownloadCircle,
+            Self::Upload => AmcIcon::CloudUpload,
+            Self::Transcription => AmcIcon::CaptionsBubble,
+            Self::Ocr => AmcIcon::Ocr,
+            Self::Analytics => AmcIcon::BarChartFill,
+            Self::Sync => AmcIcon::CloudSync,
+            Self::Updates => AmcIcon::Updates,
+            Self::Shortcuts => AmcIcon::Keyboard,
+            Self::AgentAccess => AmcIcon::Globe,
+            Self::ToolDiagnostics => AmcIcon::Stethoscope,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::General => "General & Naming",
-            Self::Presets => "Presets & Hardware",
-            Self::CustomSlots => "Custom FFmpeg Slots",
-            Self::Shortcuts => "Shortcuts",
+            Self::General => "General",
+            Self::EncodingGroups => "Encoding Groups",
+            Self::History => "History",
+            Self::Statistics => "Statistics",
+            Self::FileNames => "File Names",
+            Self::Metadata => "Metadata",
+            Self::Presets => "Presets",
+            Self::Screenshots => "Screenshots",
+            Self::ScreenCapture => "Screen Capture",
+            Self::AudioWaveform => "Audio Waveform",
             Self::WatchFolder => "Watch Folder",
-            Self::Integrations => "Web, Cloud & Whisper",
-            Self::Agent => "Agent / MCP",
-            Self::Tools => "Tools & Diagnostics",
+            Self::Downloads => "Downloads",
+            Self::Upload => "Upload",
+            Self::Transcription => "Transcription",
+            Self::Ocr => "OCR",
+            Self::Analytics => "Analytics",
+            Self::Sync => "Sync",
+            Self::Updates => "Updates",
+            Self::Shortcuts => "Shortcuts",
+            Self::AgentAccess => "Agent Access",
+            Self::ToolDiagnostics => "Tool Diagnostics",
         }
     }
 
     pub fn label_for(self, lang: UiLanguage) -> &'static str {
         match self {
             Self::General => tr(lang, UiKey::SettingsTabGeneral),
+            Self::EncodingGroups => tr(lang, UiKey::SettingsTabEncodingGroups),
+            Self::History => tr(lang, UiKey::SettingsTabHistory),
+            Self::Statistics => tr(lang, UiKey::SettingsTabStatistics),
+            Self::FileNames => tr(lang, UiKey::SettingsTabFileNames),
+            Self::Metadata => tr(lang, UiKey::SettingsTabMetadata),
             Self::Presets => tr(lang, UiKey::SettingsTabPresets),
-            Self::CustomSlots => tr(lang, UiKey::SettingsTabCustomSlots),
-            Self::Shortcuts => tr(lang, UiKey::SettingsTabShortcuts),
+            Self::Screenshots => tr(lang, UiKey::SettingsTabScreenshots),
+            Self::ScreenCapture => tr(lang, UiKey::SettingsTabScreenCapture),
+            Self::AudioWaveform => tr(lang, UiKey::SettingsTabAudioWaveform),
             Self::WatchFolder => tr(lang, UiKey::SettingsTabWatchFolder),
-            Self::Integrations => tr(lang, UiKey::SettingsTabIntegrations),
-            Self::Agent => tr(lang, UiKey::SettingsTabAgent),
-            Self::Tools => tr(lang, UiKey::SettingsTabTools),
+            Self::Downloads => tr(lang, UiKey::SettingsTabDownloads),
+            Self::Upload => tr(lang, UiKey::SettingsTabUpload),
+            Self::Transcription => tr(lang, UiKey::SettingsTabTranscription),
+            Self::Ocr => tr(lang, UiKey::SettingsTabOcr),
+            Self::Analytics => tr(lang, UiKey::SettingsTabAnalytics),
+            Self::Sync => tr(lang, UiKey::SettingsTabSync),
+            Self::Updates => tr(lang, UiKey::SettingsTabUpdates),
+            Self::Shortcuts => tr(lang, UiKey::SettingsTabShortcuts),
+            Self::AgentAccess => tr(lang, UiKey::SettingsTabAgent),
+            Self::ToolDiagnostics => tr(lang, UiKey::SettingsTabTools),
         }
     }
 
@@ -110,39 +189,73 @@ impl SettingsTab {
                 "chinese",
                 "output folder",
                 "subfolder",
-                "filename template",
+                "next to original",
+                "compact list",
+                "reset clears edits",
+                "preview cache",
+                "overwrite",
+                "sleep",
+                "notification",
+                "sound",
+                "timecode display",
+                "auto-clear",
+                "quit while encoding",
+            ],
+            Self::EncodingGroups => &[
+                "encoding group",
+                "merge default",
+                "sequential naming",
+                "stitch",
+                "chapter markers",
+                "mxf merge",
+                "trim offset",
+                "group preset",
+            ],
+            Self::History => &[
+                "history",
+                "encode history",
+                "retention",
+                "last session",
+                "session restore",
+                "requeue",
+            ],
+            Self::Statistics => &[
+                "statistics",
+                "stats",
+                "charts",
+                "savings",
+                "compression ratio",
+                "total encoded",
+            ],
+            Self::FileNames => &[
+                "filename",
+                "file name",
+                "template",
                 "scandinavian",
                 "underscores",
                 "special chars",
                 "counter",
                 "preset suffix",
-                "compact list",
-                "reset clears edits",
+                "sanitization",
+                "date format",
+            ],
+            Self::Metadata => &[
+                "metadata",
+                "preserve",
+                "strip",
+                "sidecar",
                 "date tag",
                 "comment prefix",
                 "comment suffix",
-                "screenshot",
-                "preview cache",
-                "metadata sidecar",
-                "settings sync",
-                "overwrite",
-                "sleep",
-                "notification",
-                "sound",
+                "separator",
+                "start timecode",
+                "manual timecode",
                 "dcp issuer",
                 "imf issuer",
-                "keep subtitles",
-                "analytics",
-                "vmaf",
-                "psnr",
-                "ssim",
-                "ssimulacra2",
-                "screen capture",
-                "recording",
-                "history",
-                "session restore",
+                "package annotation",
             ],
             Self::Presets => &[
+                "preset",
                 "hardware accel",
                 "vaapi",
                 "nvenc",
@@ -159,29 +272,52 @@ impl SettingsTab {
                 "loudness",
                 "lufs",
                 "ebu r128",
-                "waveform",
                 "dcp",
                 "imf",
                 "image sequence",
-                "encoding group",
-                "merge default",
-                "sequential naming",
-            ],
-            Self::CustomSlots => &[
+                "keep subtitles",
                 "custom preset",
                 "ffmpeg args",
                 "custom slot",
-                "export slot",
-                "import slot",
             ],
-            Self::Shortcuts => &[
-                "keyboard",
-                "hotkey",
-                "keybinding",
-                "shortcut",
-                "azerty",
-                "player keys",
-                "queue keys",
+            Self::Screenshots => &[
+                "screenshot",
+                "still frame",
+                "png",
+                "jpeg",
+                "jxl",
+                "tiff",
+                "alpha channel",
+                "10-bit",
+                "12-bit",
+            ],
+            Self::ScreenCapture => &[
+                "screen capture",
+                "recording",
+                "microphone",
+                "system audio",
+                "hdr",
+                "cursor",
+                "auto-stop",
+            ],
+            Self::AudioWaveform => &[
+                "waveform",
+                "audio visualizer",
+                "visualizer",
+                "spectrum",
+                "capsules",
+                "bars",
+                "wire",
+                "halo",
+                "orb",
+                "ridgeline",
+                "led meter",
+                "transparent",
+                "prores 4444",
+                "bands",
+                "gradient",
+                "hex color",
+                "log scale",
             ],
             Self::WatchFolder => &[
                 "watch folder",
@@ -191,34 +327,95 @@ impl SettingsTab {
                 "delete source",
                 "cleanup old outputs",
             ],
-            Self::Integrations => &[
+            Self::Downloads => &[
                 "yt-dlp",
                 "yt-dlp-rs",
+                "download",
                 "cookies",
                 "private network",
                 "lan",
+                "deno",
+                "growing file",
+            ],
+            Self::Upload => &[
                 "rclone",
                 "cloud upload",
+                "ftp",
+                "sftp",
+                "smb",
+                "s3",
+                "webdav",
+                "filezilla",
                 "bandwidth",
+                "sidecar",
+            ],
+            Self::Transcription => &[
                 "whisper",
                 "transcription",
                 "subtitles",
                 "diarization",
                 "wav2vec2",
                 "silero vad",
+                "srt",
+                "vocabulary",
+                "embed srt",
+            ],
+            Self::Ocr => &[
                 "ocr",
                 "tesseract",
+                "bitmap subtitle",
+                "pgs",
+                "vobsub",
+                "tessdata",
             ],
-            Self::Agent => &[
+            Self::Analytics => &[
+                "analytics",
+                "vmaf",
+                "psnr",
+                "xpsnr",
+                "ssim",
+                "ssimulacra2",
+                "quality report",
+                "reference resolution",
+            ],
+            Self::Sync => &[
+                "sync",
+                "settings sync",
+                "shared folder",
+                "cloud folder",
+                "export settings",
+                "import settings",
+                "history sync",
+            ],
+            Self::Updates => &[
+                "updates",
+                "release",
+                "auto-update",
+                "github",
+                "version",
+            ],
+            Self::Shortcuts => &[
+                "keyboard",
+                "hotkey",
+                "keybinding",
+                "shortcut",
+                "azerty",
+                "player keys",
+                "queue keys",
+                "amckeys",
+            ],
+            Self::AgentAccess => &[
                 "mcp",
                 "claude",
                 "cursor",
                 "codex",
+                "opencode",
                 "agent",
                 "self test",
                 "json-rpc",
+                "approved folders",
             ],
-            Self::Tools => &[
+            Self::ToolDiagnostics => &[
                 "binaries",
                 "ffmpeg path",
                 "ffprobe",
@@ -230,9 +427,6 @@ impl SettingsTab {
                 "diagnostics",
                 "versions",
                 "models",
-                "updates",
-                "release",
-                "auto-update",
             ],
         }
     }
@@ -361,6 +555,7 @@ pub struct SettingsView {
     search_input: Entity<InputState>,
     settings: AppSettings,
     binaries: MediaBinaries,
+    history_view: Option<Entity<HistoryView>>,
     libmpv_ok: bool,
     versions: ToolVersions,
     tool_diagnostics: Vec<ToolDiagnostic>,
@@ -690,6 +885,10 @@ impl SettingsView {
                         .find(|t| t.matches_query_for_lang(&this.search_query, lang).is_some())
                 {
                     this.tab = first_match;
+                    this.sync_embedded_history_tab(cx);
+                    if first_match == SettingsTab::AudioWaveform {
+                        this.render_waveform_preview_frame();
+                    }
                 }
                 cx.notify();
             }
@@ -1077,6 +1276,7 @@ impl SettingsView {
             search_input,
             settings,
             binaries,
+            history_view: None,
             libmpv_ok,
             versions: ToolVersions::default(),
             tool_diagnostics: Vec::new(),
@@ -1214,6 +1414,26 @@ impl SettingsView {
         self.synced_history_devices.clear();
     }
 
+    pub fn set_history_view(&mut self, hv: Entity<HistoryView>) {
+        self.history_view = Some(hv);
+    }
+
+    fn sync_embedded_history_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(hv) = &self.history_view {
+            match self.tab {
+                SettingsTab::History => {
+                    hv.update(cx, |v, cx| v.set_embedded_tab(Some(HistorySubTab::History), cx));
+                }
+                SettingsTab::Statistics => {
+                    hv.update(cx, |v, cx| {
+                        v.set_embedded_tab(Some(HistorySubTab::Statistics), cx)
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn start_waveform_preview_loop(&mut self, cx: &mut Context<Self>) {
         self.render_waveform_preview_frame();
         self._waveform_timer_task = Some(cx.spawn(async move |this, cx| {
@@ -1223,9 +1443,9 @@ impl SettingsView {
                     .await;
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        let visible = view.tab == SettingsTab::Presets
-                            && view.selected_preset == ExportPreset::WaveformVideo
-                            && view.settings.preset_options.waveform_style.is_native()
+                        let visible = (view.tab == SettingsTab::AudioWaveform
+                            || (view.tab == SettingsTab::Presets
+                                && view.selected_preset == ExportPreset::WaveformVideo))
                             && !view.waveform_preview_paused;
                         if visible {
                             view.waveform_preview_time += 0.066;
@@ -1243,9 +1463,6 @@ impl SettingsView {
 
     fn render_waveform_preview_frame(&mut self) {
         let opts = &self.settings.preset_options;
-        if !opts.waveform_style.is_native() {
-            return;
-        }
         let (src_w, src_h) = opts.waveform_resolution.dimensions();
         // Scale preview nicely inside a compact 320x180 max viewport while preserving aspect ratio
         let (pw, ph) = if src_w > src_h {
@@ -1449,10 +1666,14 @@ impl SettingsView {
             });
         }
         self.tab = tab;
+        self.sync_embedded_history_tab(cx);
+        if tab == SettingsTab::AudioWaveform {
+            self.render_waveform_preview_frame();
+        }
         cx.notify();
     }
 
-    /// Jump directly to the Presets tab (or Custom FFmpeg Slots tab for custom slots)
+    /// Jump directly to the Presets tab (or Audio Waveform tab for WaveformVideo)
     /// with the requested preset focused.
     pub fn open_preset_settings(
         &mut self,
@@ -1467,8 +1688,12 @@ impl SettingsView {
                 inp.set_value(String::new(), window, cx);
             });
         }
-        if let Some(slot_idx) = preset.custom_slot_index() {
-            self.tab = SettingsTab::CustomSlots;
+        if preset == ExportPreset::WaveformVideo {
+            self.tab = SettingsTab::AudioWaveform;
+            self.render_waveform_preview_frame();
+        } else if let Some(slot_idx) = preset.custom_slot_index() {
+            self.tab = SettingsTab::Presets;
+            self.selected_preset = preset;
             self.active_slot = slot_idx;
             self.load_slot_into_inputs(slot_idx, window, cx);
         } else {
@@ -2025,132 +2250,112 @@ impl SettingsView {
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
 
-        let suffix = self
-            .settings
-            .default_preset
-            .file_suffix(&self.settings.preset_options);
-        let ext = self
-            .settings
-            .default_preset
-            .output_extension(&self.settings.preset_options, None);
-        let eff_proc = self.settings.effective_filename_processing();
-        let eff_tpl = self.settings.effective_filename_template();
-        let sample_stem = if eff_proc.enabled
-            && (eff_proc.replace_spaces_with_underscores
-                || eff_proc.convert_scandinavian_chars
-                || eff_proc.effective_special_char_mode() != SpecialCharRemovalMode::Off)
-        {
-            "Ålesund Båt (Øst)!"
-        } else {
-            "A001_C004"
+        let switch_row = |id: &'static str,
+                          title: &'static str,
+                          subtitle: Option<&'static str>,
+                          enabled: bool,
+                          on_toggle: Box<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>,
+                          cx: &mut Context<Self>| {
+            div()
+                .w_full()
+                .py(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(title),
+                        )
+                        .when_some(subtitle, |el, sub| {
+                            el.child(div().text_xs().text_color(muted).child(sub))
+                        }),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .w(px(40.0))
+                        .h(px(22.0))
+                        .flex_shrink_0()
+                        .px(px(2.0))
+                        .rounded(design::radius::PILL)
+                        .bg(if enabled {
+                            rgb(0x2563eb)
+                        } else {
+                            design::surface::PILL_NEUTRAL
+                        })
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::DEFAULT)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .when(enabled, |el| el.justify_end())
+                        .when(!enabled, |el| el.justify_start())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_toggle(this, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(17.0))
+                                .h(px(17.0))
+                                .rounded(design::radius::PILL)
+                                .bg(rgb(0xffffff)),
+                        ),
+                )
         };
-        let preview_name = format!(
-            "{}.{ext}",
-            render_filename_stem_full(
-                eff_tpl,
-                sample_stem,
-                &suffix,
-                suffix.trim_start_matches('_'),
-                Some("1080p"),
-                Some("25p"),
-                Some("Note"),
-                Some(eff_proc.next_counter),
-                &eff_proc,
-            )
-        );
 
-        let folders_card = self.section_box(
-            "Default Directories",
+        let dest = &self.settings.output_destination;
+        let save_next = dest.save_next_to_original;
+        let use_sub = dest.use_subfolder;
+        let sub_mode = dest.subfolder_mode;
+        let overwrite = self.settings.overwrite_existing;
+        let output_location_card = self.section_box(
+            "Output Location",
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(div().text_xs().text_color(muted).child("Output Folder"))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(mono.clone())
-                                        .text_color(fg)
-                                        .child(self.settings.output_dir.display().to_string()),
-                                ),
-                        )
-                        .child(
-                            Button::new("set-out-dir")
-                                .outline()
-                                .xsmall()
-                                .label("Choose…")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_folder(
-                                        "Select Default Output Folder",
-                                        FolderTarget::Output,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-                .child({
-                    let dest = &self.settings.output_destination;
-                    let save_next = dest.save_next_to_original;
-                    let use_sub = dest.use_subfolder;
-                    let sub_mode = dest.subfolder_mode;
-                    let save_next_btn = Button::new("set-save-next-orig").xsmall().label(if save_next {
-                        "Save Next to Original: ON"
+                .gap_2p5()
+                .child(switch_row(
+                    "set-save-next-orig",
+                    "Save encoded files next to original",
+                    Some(if save_next {
+                        "Encoded files will be saved in the same folder as the source file (P2 clips resolve to card root)."
                     } else {
-                        "Save Next to Original: OFF"
-                    });
-                    let save_next_btn = if save_next {
-                        save_next_btn.primary()
-                    } else {
-                        save_next_btn.outline()
-                    };
-                    let use_sub_btn = Button::new("set-save-next-sub").xsmall().label(if use_sub {
-                        "Put in Subfolder: ON"
-                    } else {
-                        "Put in Subfolder: OFF"
-                    });
-                    let use_sub_btn = if use_sub {
-                        use_sub_btn.primary()
-                    } else {
-                        use_sub_btn.outline()
-                    };
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .pt_2()
-                        .border_t(design::HAIRLINE)
-                        .border_color(design::ring::SUBTLE)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(save_next_btn.on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.output_destination.save_next_to_original =
-                                        !this.settings.output_destination.save_next_to_original;
-                                    this.commit(cx);
-                                })))
-                                .when(save_next, |el| {
-                                    el.child(use_sub_btn.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.output_destination.use_subfolder =
-                                            !this.settings.output_destination.use_subfolder;
-                                        this.commit(cx);
-                                    })))
-                                }),
-                        )
-                        .when(save_next && use_sub, |el| {
+                        "Encoded files will be saved in the default output folder below."
+                    }),
+                    save_next,
+                    Box::new(|this, cx| {
+                        this.settings.output_destination.save_next_to_original =
+                            !this.settings.output_destination.save_next_to_original;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .when(save_next, |el| {
+                    el.child(design::divider_h())
+                        .child(switch_row(
+                            "set-save-next-sub",
+                            "Place in subfolder",
+                            None,
+                            use_sub,
+                            Box::new(|this, cx| {
+                                this.settings.output_destination.use_subfolder =
+                                    !this.settings.output_destination.use_subfolder;
+                                this.commit(cx);
+                            }),
+                            cx,
+                        ))
+                        .when(use_sub, |el| {
                             el.child(
                                 div()
                                     .flex()
@@ -2179,23 +2384,19 @@ impl SettingsView {
                                     }),
                             )
                         })
-                        .when(save_next, |el| {
+                        .child({
                             let sample_dir = self.settings.resolved_output_dir_for(
                                 std::path::Path::new("/media/Project/A001_C004.MOV"),
                                 self.settings.default_preset,
                             );
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .font_family(mono.clone())
-                                    .child(format!(
-                                        "Example destination: {} (P2 clips resolve to card root)",
-                                        sample_dir.display()
-                                    )),
-                            )
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .font_family(mono.clone())
+                                .child(format!("Example: {}", sample_dir.display()))
                         })
                 })
+                .child(design::divider_h())
                 .child(
                     div()
                         .flex()
@@ -2207,31 +2408,421 @@ impl SettingsView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("Web Downloads Folder (yt-dlp)"),
-                                )
+                                .child(div().text_xs().text_color(muted).child("Default Output Folder"))
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_family(mono.clone())
                                         .text_color(fg)
-                                        .child(self.settings.download_dir.display().to_string()),
+                                        .child(self.settings.output_dir.display().to_string()),
                                 ),
                         )
                         .child(
-                            Button::new("set-dl-dir")
+                            Button::new("set-out-dir")
                                 .outline()
                                 .xsmall()
                                 .label("Choose…")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_folder(
-                                        "Select Web Download Folder",
-                                        FolderTarget::Download,
+                                        "Select Default Output Folder",
+                                        FolderTarget::Output,
                                         cx,
                                     );
+                                })),
+                        ),
+                )
+                .child(design::divider_h())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_xs().text_color(fg).child("Existing Files"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child({
+                                    let b = Button::new("s-ov-num")
+                                        .xsmall()
+                                        .label("Auto-Number (_1)");
+                                    let b = if !overwrite { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.overwrite_existing = false;
+                                        this.commit(cx);
+                                    }))
+                                })
+                                .child({
+                                    let b = Button::new("s-ov-yes").xsmall().label("Overwrite");
+                                    let b = if overwrite { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.overwrite_existing = true;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        ),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        let queue_display_card = self.section_box(
+            "Queue Display",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(switch_row(
+                    "s-compact-queue",
+                    "Use compact list view",
+                    Some("Compact mode hides comment fields, file sizes, and duration to show more items at once. Action buttons appear in a row under each filename."),
+                    self.settings.compact_queue_view,
+                    Box::new(|this, cx| {
+                        this.settings.compact_queue_view = !this.settings.compact_queue_view;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-show-comment-field",
+                    "Show inline comment field on queue items",
+                    Some("Display the quick metadata comment editor row beneath each queue card."),
+                    self.settings.show_comment_field,
+                    Box::new(|this, cx| {
+                        this.settings.show_comment_field = !this.settings.show_comment_field;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-show-dt-btn",
+                    "Show Date Tag toggle button",
+                    Some("Display the quick date-tag toggle button on queue cards and inspector."),
+                    self.settings.show_date_tag_button,
+                    Box::new(|this, cx| {
+                        this.settings.show_date_tag_button = !this.settings.show_date_tag_button;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let timecode_display_card = self.section_box(
+            "Timecode Display",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.pill_row(
+                    "Default timecode mode",
+                    PlayerTimecodeDisplayMode::ALL
+                        .iter()
+                        .copied()
+                        .map(|mode| {
+                            let active = self.settings.preferred_timecode_display_mode == mode;
+                            let b = Button::new(SharedString::from(format!("s-ptc-{mode:?}")))
+                                .xsmall()
+                                .label(mode.label());
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preferred_timecode_display_mode = mode;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Sets the initial timecode display mode when opening the trim view or fullscreen player. You can toggle modes during playback by pressing T."),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        let post = &self.settings.post_conversion;
+        let sounds_card = self.section_box(
+            "Sounds & Notifications",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(switch_row(
+                    "s-post-sound-ok",
+                    "Play sound when encoding completes",
+                    None,
+                    post.play_sound_on_success,
+                    Box::new(|this, cx| {
+                        this.settings.post_conversion.play_sound_on_success =
+                            !this.settings.post_conversion.play_sound_on_success;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-post-sound-err",
+                    "Play sound when an error occurs",
+                    None,
+                    post.play_sound_on_error,
+                    Box::new(|this, cx| {
+                        this.settings.post_conversion.play_sound_on_error =
+                            !this.settings.post_conversion.play_sound_on_error;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-post-notify",
+                    "Show desktop notification on completion",
+                    None,
+                    post.notify_on_complete,
+                    Box::new(|this, cx| {
+                        this.settings.post_conversion.notify_on_complete =
+                            !this.settings.post_conversion.notify_on_complete;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let reset_behavior_card = self.section_box(
+            "Reset Behavior",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(switch_row(
+                    "s-reset-edits",
+                    "Reset also clears trim, crop, and audio routing",
+                    Some("Alt+Click Reset in the toolbar to invert this setting for a single reset."),
+                    self.settings.reset_clears_edits,
+                    Box::new(|this, cx| {
+                        this.settings.reset_clears_edits = !this.settings.reset_clears_edits;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            Button::new("s-reset-all")
+                                .ghost()
+                                .xsmall()
+                                .label(if self.confirm_reset_all {
+                                    "Click Again to Confirm Reset All Settings"
+                                } else {
+                                    "Reset All Settings to Defaults"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.confirm_reset_all {
+                                        this.confirm_reset_all = true;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.confirm_reset_all = false;
+                                    this.settings = AppSettings::default();
+                                    this.watch_warning = None;
+                                    this.sync_inputs_from_settings(window, cx);
+                                    this.load_slot_into_inputs(0, window, cx);
+                                    this.settings_notice =
+                                        Some("All settings reset to defaults.".to_string());
+                                    this.commit_and_redetect(cx);
+                                })),
+                        )
+                        .when(self.confirm_reset_all, |el| {
+                            el.child(
+                                Button::new("s-reset-all-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_reset_all = false;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        let system_card = self.section_box(
+            "Conversion & System",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(switch_row(
+                    "s-post-sleep",
+                    "Prevent system sleep during conversion",
+                    None,
+                    post.prevent_sleep_during_conversion,
+                    Box::new(|this, cx| {
+                        this.settings.post_conversion.prevent_sleep_during_conversion =
+                            !this.settings.post_conversion.prevent_sleep_during_conversion;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-confirm-quit",
+                    "Confirm before quitting while encoding",
+                    None,
+                    self.settings.confirm_quit_while_encoding,
+                    Box::new(|this, cx| {
+                        this.settings.confirm_quit_while_encoding =
+                            !this.settings.confirm_quit_while_encoding;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-post-open",
+                    "Open output folder when batch completes",
+                    None,
+                    post.open_output_folder_on_complete,
+                    Box::new(|this, cx| {
+                        this.settings.post_conversion.open_output_folder_on_complete =
+                            !this.settings.post_conversion.open_output_folder_on_complete;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-post-autoclear",
+                    "Auto-clear completed items from queue",
+                    None,
+                    post.auto_clear_completed,
+                    Box::new(|this, cx| {
+                        this.settings.post_conversion.auto_clear_completed =
+                            !this.settings.post_conversion.auto_clear_completed;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .child(design::divider_h())
+                .child(switch_row(
+                    "s-post-sess",
+                    "Auto-save queue for Last Session restore",
+                    None,
+                    post.auto_save_session,
+                    Box::new(|this, cx| {
+                        this.settings.post_conversion.auto_save_session =
+                            !this.settings.post_conversion.auto_save_session;
+                        this.commit(cx);
+                    }),
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let cache_policy = self.settings.preview_cache_policy;
+        let cache_bytes = self.cached_preview_cache_bytes;
+        let preview_cache_card = self.section_box(
+            "Preview Cache",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(110.0))
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Cache Cleanup:"),
+                        )
+                        .children(
+                            amc_core::PreviewCacheCleanupPolicy::ALL
+                                .iter()
+                                .copied()
+                                .enumerate()
+                                .map(|(i, policy)| {
+                                    let b = Button::new(("s-cache-pol", i))
+                                        .xsmall()
+                                        .label(policy.label());
+                                    let b = if cache_policy == policy {
+                                        b.primary()
+                                    } else {
+                                        b.ghost()
+                                    };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.preview_cache_policy = policy;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!(
+                                    "{} · Current cache size: {}",
+                                    cache_policy.description(),
+                                    amc_core::format_bytes(cache_bytes)
+                                )),
+                        )
+                        .child(
+                            Button::new("s-clear-preview-cache")
+                                .ghost()
+                                .xsmall()
+                                .label("Clear Preview Cache Now")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.spawn(async move |this, cx| {
+                                        let (rep, remaining) = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let rep = amc_media::clear_preview_cache();
+                                                let rem = amc_media::measure_preview_cache_bytes();
+                                                (rep, rem)
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |view, cx| {
+                                            view.cached_preview_cache_bytes = remaining;
+                                            view.settings_notice = Some(format!(
+                                                "Cleared {} cached file(s) ({} reclaimed).",
+                                                rep.removed_files,
+                                                amc_core::format_bytes(rep.reclaimed_bytes)
+                                            ));
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
                                 })),
                         ),
                 )
@@ -2268,6 +2859,404 @@ impl SettingsView {
                 )
                 .into_any_element(),
             cx,
+        );
+
+        let current_lang = self.settings.app_language;
+        let resolved_lang = current_lang.resolve();
+        let language_card = self.section_box(
+            tr(current_lang, UiKey::SettingsLanguageTitle),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(if current_lang == UiLanguage::System {
+                            format!(
+                                "{} (Active OS locale: {} [{}])",
+                                tr(current_lang, UiKey::SettingsLanguageSubtitle),
+                                resolved_lang.native_name(),
+                                resolved_lang.bcp47()
+                            )
+                        } else {
+                            tr(current_lang, UiKey::SettingsLanguageSubtitle).to_string()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(UiLanguage::ALL.iter().copied().map(|lang| {
+                            let active = current_lang == lang;
+                            let label = if lang == UiLanguage::System {
+                                format!("{} ({})", lang.native_name(), resolved_lang.bcp47())
+                            } else {
+                                format!("{} [{}]", lang.native_name(), lang.bcp47())
+                            };
+                            let btn = Button::new(SharedString::from(format!("s-lang-{lang:?}")))
+                                .xsmall()
+                                .label(label);
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.app_language = lang;
+                                this.commit(cx);
+                            }))
+                        })),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.settings_notice.clone(), |el, note| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(0x16a34a22))
+                        .border_1()
+                        .border_color(rgba(0x22c55e55))
+                        .text_xs()
+                        .text_color(rgb(0x86efac))
+                        .child(note),
+                )
+            })
+            .child(output_location_card)
+            .child(queue_display_card)
+            .child(timecode_display_card)
+            .child(sounds_card)
+            .child(reset_behavior_card)
+            .child(system_card)
+            .child(preview_cache_card)
+            .child(default_preset_card)
+            .child(language_card)
+            .into_any_element()
+    }
+
+    fn render_encoding_groups_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let def_merge = self.settings.default_group_merge;
+        let def_seq = self.settings.default_group_sequential_naming;
+
+        let groups_card = self.section_box(
+            "Encoding Group Defaults",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let b = Button::new("eg-grp-merge").xsmall().label(if def_merge {
+                                "Merge New Groups by Default: On"
+                            } else {
+                                "Merge New Groups by Default: Off"
+                            });
+                            let b = if def_merge { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.default_group_merge =
+                                    !this.settings.default_group_merge;
+                                if this.settings.default_group_merge {
+                                    this.settings.default_group_sequential_naming = false;
+                                }
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("eg-grp-seq").xsmall().label(if def_seq {
+                                "Sequential Numbering (_001, _002): On"
+                            } else {
+                                "Sequential Numbering (_001, _002): Off"
+                            });
+                            let b = if def_seq { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.default_group_sequential_naming =
+                                    !this.settings.default_group_sequential_naming;
+                                if this.settings.default_group_sequential_naming {
+                                    this.settings.default_group_merge = false;
+                                }
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Merge into Single File and Sequential Numbering are mutually exclusive defaults applied when creating new encoding groups."),
+                )
+                .child(self.pill_row(
+                    "Default Group Preset",
+                    [
+                        None,
+                        Some(ExportPreset::H264),
+                        Some(ExportPreset::H265),
+                        Some(ExportPreset::Av1),
+                        Some(ExportPreset::ProRes),
+                        Some(ExportPreset::DnxHr),
+                        Some(ExportPreset::Proxy),
+                        Some(ExportPreset::StreamCopy),
+                    ]
+                    .into_iter()
+                    .map(|opt_p| {
+                        let active = self.settings.default_group_preset == opt_p;
+                        let lbl = opt_p
+                            .map(|p| p.display_name())
+                            .unwrap_or("Global Default");
+                        let b = Button::new(SharedString::from(format!("eg-defp-{opt_p:?}")))
+                            .xsmall()
+                            .label(lbl);
+                        let b = if active { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.default_group_preset = opt_p;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .collect(),
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let stitch_card = self.section_box(
+            "Timeline Stitch & MXF Merge",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let on = self.settings.export_stitch_markers;
+                            let b = Button::new("s-stitch-markers").xsmall().label(if on {
+                                "Export Stitch Chapter Markers: On"
+                            } else {
+                                "Export Stitch Chapter Markers: Off"
+                            });
+                            let b = if on { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.export_stitch_markers =
+                                    !this.settings.export_stitch_markers;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = self.settings.ignore_stitch_timecode_trim_offset;
+                            let b = Button::new("s-stitch-tc-ignore").xsmall().label(if on {
+                                "Ignore Stitch Trim TC Offset: On"
+                            } else {
+                                "Ignore Stitch Trim TC Offset: Off"
+                            });
+                            let b = if on { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.ignore_stitch_timecode_trim_offset =
+                                    !this.settings.ignore_stitch_timecode_trim_offset;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = self.settings.native_mxf_trimmed_merge;
+                            let b = Button::new("s-mxf-trim-merge").xsmall().label(if on {
+                                "Native MXF Trimmed Merge: On"
+                            } else {
+                                "Native MXF Trimmed Merge: Off"
+                            });
+                            let b = if on { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.native_mxf_trimmed_merge =
+                                    !this.settings.native_mxf_trimmed_merge;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .when_some(self.cached_temp_free_bytes, |el, free_bytes| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(format!(
+                                "Available temporary disk space: {}",
+                                format_bytes(free_bytes)
+                            )),
+                    )
+                })
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(groups_card)
+            .child(stitch_card)
+            .into_any_element()
+    }
+
+    fn render_history_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let post = &self.settings.post_conversion;
+        let hist_ret = self.settings.history_retention_days;
+
+        let history_prefs = self.section_box(
+            "History Preferences",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let on = post.record_encode_history;
+                            let b = Button::new("s-post-hist")
+                                .xsmall()
+                                .label(if on {
+                                    "Record Encode History: On"
+                                } else {
+                                    "Record Encode History: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.record_encode_history =
+                                    !this.settings.post_conversion.record_encode_history;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.auto_save_session;
+                            let b = Button::new("s-hist-autosave")
+                                .xsmall()
+                                .label(if on {
+                                    "Auto-Save Last Session: On"
+                                } else {
+                                    "Auto-Save Last Session: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.auto_save_session =
+                                    !this.settings.post_conversion.auto_save_session;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Encode History Retention:"),
+                        )
+                        .children(
+                            [
+                                (7u32, "7d"),
+                                (30, "30d"),
+                                (90, "90d"),
+                                (180, "180d"),
+                                (365, "1y"),
+                                (0, "Forever"),
+                            ]
+                            .into_iter()
+                            .map(|(days, lbl)| {
+                                let b = Button::new(SharedString::from(format!("s-hret-{days}")))
+                                    .xsmall()
+                                    .label(lbl);
+                                let b = if hist_ret == days {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                };
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings.history_retention_days = days;
+                                    this.commit(cx);
+                                }))
+                            }),
+                        ),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(history_prefs)
+            .when_some(self.history_view.clone(), |el, hv| el.child(hv))
+            .into_any_element()
+    }
+
+    fn render_statistics_tab(&self, _cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.history_view.clone(), |el, hv| el.child(hv))
+            .into_any_element()
+    }
+
+    fn render_file_names_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let suffix = self
+            .settings
+            .default_preset
+            .file_suffix(&self.settings.preset_options);
+        let ext = self
+            .settings
+            .default_preset
+            .output_extension(&self.settings.preset_options, None);
+        let eff_proc = self.settings.effective_filename_processing();
+        let eff_tpl = self.settings.effective_filename_template();
+        let sample_stem = if eff_proc.enabled
+            && (eff_proc.replace_spaces_with_underscores
+                || eff_proc.convert_scandinavian_chars
+                || eff_proc.effective_special_char_mode() != SpecialCharRemovalMode::Off)
+        {
+            "Ålesund Båt (Øst)!"
+        } else {
+            "A001_C004"
+        };
+        let preview_name = format!(
+            "{}.{ext}",
+            render_filename_stem_full(
+                eff_tpl,
+                sample_stem,
+                &suffix,
+                suffix.trim_start_matches('_'),
+                Some("1080p"),
+                Some("25p"),
+                Some("Note"),
+                Some(eff_proc.next_counter),
+                &eff_proc,
+            )
         );
 
         let proc_enabled = self.settings.filename_processing_enabled;
@@ -2504,27 +3493,35 @@ impl SettingsView {
             cx,
         );
 
+        div().flex().flex_col().gap_3().child(naming_card).into_any_element()
+    }
+
+    fn render_metadata_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let preserve = self.settings.preset_options.preserve_metadata;
-        let overwrite = self.settings.overwrite_existing;
-        let behavior_card = self.section_box(
-            "Output Behavior & Reset",
+        let keep_subs = self.settings.keep_subtitles;
+        let post = &self.settings.post_conversion;
+        let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
+
+        let metadata_policy_card = self.section_box(
+            "Metadata Preservation & Sidecars",
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap_4()
+                .flex_col()
+                .gap_3()
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap_6()
+                        .items_center()
+                        .gap_4()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().text_xs().text_color(muted).child("Metadata:"))
+                                .child(div().text_xs().text_color(muted).child("Source Metadata:"))
                                 .child({
                                     let b = Button::new("s-meta-keep").xsmall().label("Preserve");
                                     let b = if preserve { b.primary() } else { b.ghost() };
@@ -2543,32 +3540,6 @@ impl SettingsView {
                                 }),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_xs().text_color(muted).child("Existing Files:"))
-                                .child({
-                                    let b = Button::new("s-ov-num")
-                                        .xsmall()
-                                        .label("Auto-Number (_1)");
-                                    let b = if !overwrite { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.overwrite_existing = false;
-                                        this.commit(cx);
-                                    }))
-                                })
-                                .child({
-                                    let b = Button::new("s-ov-yes").xsmall().label("Overwrite");
-                                    let b = if overwrite { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.overwrite_existing = true;
-                                        this.commit(cx);
-                                    }))
-                                }),
-                        )
-                        .child({
-                            let keep_subs = self.settings.keep_subtitles;
                             div()
                                 .flex()
                                 .items_center()
@@ -2596,353 +3567,8 @@ impl SettingsView {
                                         this.settings.keep_subtitles = false;
                                         this.commit(cx);
                                     }))
-                                })
-                        })
-                        .child({
-                            let dcp_kind = self.settings.package_metadata.dcp_content_kind.clone();
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("DCP Kind:"),
-                                )
-                                .children(PackageMetadataSettings::CONTENT_KINDS.iter().map(|&kind| {
-                                    let active = dcp_kind == kind;
-                                    let b = Button::new(SharedString::from(format!("s-dcp-kind-{kind}")))
-                                        .xsmall()
-                                        .label(kind);
-                                    let b = if active { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.package_metadata.dcp_content_kind = kind.to_string();
-                                        this.commit(cx);
-                                    }))
-                                }))
-                        })
-                        .child({
-                            let imf_kind = self.settings.package_metadata.imf_content_kind.clone();
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("IMF Kind:"),
-                                )
-                                .children(PackageMetadataSettings::CONTENT_KINDS.iter().map(|&kind| {
-                                    let active = imf_kind == kind;
-                                    let b = Button::new(SharedString::from(format!("s-imf-kind-{kind}")))
-                                        .xsmall()
-                                        .label(kind);
-                                    let b = if active { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.package_metadata.imf_content_kind = kind.to_string();
-                                        this.commit(cx);
-                                    }))
-                                }))
-                        })
-                        .child({
-                            let compact = self.settings.compact_queue_view;
-                            let clear_edits = self.settings.reset_clears_edits;
-                            let show_dt = self.settings.show_date_tag_button;
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child({
-                                    let b = Button::new("s-compact-queue").xsmall().label(
-                                        if compact {
-                                            "Compact Queue List: On"
-                                        } else {
-                                            "Compact Queue List: Off"
-                                        },
-                                    );
-                                    let b = if compact { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.compact_queue_view =
-                                            !this.settings.compact_queue_view;
-                                        this.commit(cx);
-                                    }))
-                                })
-                                .child({
-                                    let b = Button::new("s-reset-edits").xsmall().label(
-                                        if clear_edits {
-                                            "Reset Clears Trim/Crop/Audio: On"
-                                        } else {
-                                            "Reset Clears Trim/Crop/Audio: Off"
-                                        },
-                                    );
-                                    let b = if clear_edits { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.reset_clears_edits =
-                                            !this.settings.reset_clears_edits;
-                                        this.commit(cx);
-                                    }))
-                                })
-                                .child({
-                                    let b = Button::new("s-show-dt-btn").xsmall().label(
-                                        if show_dt {
-                                            "Inspector Date Tag Button: On"
-                                        } else {
-                                            "Inspector Date Tag Button: Off"
-                                        },
-                                    );
-                                    let b = if show_dt { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.show_date_tag_button =
-                                            !this.settings.show_date_tag_button;
-                                        this.commit(cx);
-                                    }))
-                                })
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .w(px(190.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("DCP/IMF Issuer:"),
-                                        )
-                                        .child(Input::new(&self.pkg_issuer_input).small()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(220.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("Package Annotation:"),
-                                        )
-                                        .child(Input::new(&self.pkg_annotation_input).small()),
-                                ),
+                                }),
                         ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("s-reset-all")
-                                .ghost()
-                                .xsmall()
-                                .label(if self.confirm_reset_all {
-                                    "Click Again to Confirm Reset All Settings"
-                                } else {
-                                    "Reset All Settings to Defaults"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if !this.confirm_reset_all {
-                                        this.confirm_reset_all = true;
-                                        cx.notify();
-                                        return;
-                                    }
-                                    this.confirm_reset_all = false;
-                                    this.settings = AppSettings::default();
-                                    this.watch_warning = None;
-                                    this.sync_inputs_from_settings(window, cx);
-                                    this.load_slot_into_inputs(0, window, cx);
-                                    this.settings_notice =
-                                        Some("All settings reset to defaults.".to_string());
-                                    this.commit_and_redetect(cx);
-                                })),
-                        )
-                        .when(self.confirm_reset_all, |el| {
-                            el.child(
-                                Button::new("s-reset-all-cancel")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_reset_all = false;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
-                .into_any_element(),
-            cx,
-        );
-
-        let post = &self.settings.post_conversion;
-        let post_card = self.section_box(
-            "Post-Conversion & Session Automation",
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child({
-                            let on = post.open_output_folder_on_complete;
-                            let b = Button::new("s-post-open")
-                                .xsmall()
-                                .label(if on {
-                                    "Open Output Folder on Finish: On"
-                                } else {
-                                    "Open Output Folder on Finish: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.open_output_folder_on_complete =
-                                    !this.settings.post_conversion.open_output_folder_on_complete;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = post.record_encode_history;
-                            let b = Button::new("s-post-hist")
-                                .xsmall()
-                                .label(if on {
-                                    "Record Encode History: On"
-                                } else {
-                                    "Record Encode History: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.record_encode_history =
-                                    !this.settings.post_conversion.record_encode_history;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = post.auto_save_session;
-                            let b = Button::new("s-post-sess")
-                                .xsmall()
-                                .label(if on {
-                                    "Auto-Save Last Session: On"
-                                } else {
-                                    "Auto-Save Last Session: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.auto_save_session =
-                                    !this.settings.post_conversion.auto_save_session;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = self.settings.confirm_quit_while_encoding;
-                            let b = Button::new("s-confirm-quit")
-                                .xsmall()
-                                .label(if on {
-                                    "Confirm Quit While Encoding: On"
-                                } else {
-                                    "Confirm Quit While Encoding: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.confirm_quit_while_encoding =
-                                    !this.settings.confirm_quit_while_encoding;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = post.prevent_sleep_during_conversion;
-                            let b = Button::new("s-post-sleep")
-                                .xsmall()
-                                .label(if on {
-                                    "Prevent System Sleep: On"
-                                } else {
-                                    "Prevent System Sleep: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.prevent_sleep_during_conversion =
-                                    !this.settings.post_conversion.prevent_sleep_during_conversion;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = post.notify_on_complete;
-                            let b = Button::new("s-post-notify")
-                                .xsmall()
-                                .label(if on {
-                                    "Desktop Notification: On"
-                                } else {
-                                    "Desktop Notification: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.notify_on_complete =
-                                    !this.settings.post_conversion.notify_on_complete;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = post.play_sound_on_success;
-                            let b = Button::new("s-post-sound-ok")
-                                .xsmall()
-                                .label(if on {
-                                    "Success Sound: On"
-                                } else {
-                                    "Success Sound: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.play_sound_on_success =
-                                    !this.settings.post_conversion.play_sound_on_success;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = post.play_sound_on_error;
-                            let b = Button::new("s-post-sound-err")
-                                .xsmall()
-                                .label(if on {
-                                    "Error Sound: On"
-                                } else {
-                                    "Error Sound: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.play_sound_on_error =
-                                    !this.settings.post_conversion.play_sound_on_error;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = post.auto_clear_completed;
-                            let b = Button::new("s-post-autoclear")
-                                .xsmall()
-                                .label(if on {
-                                    "Auto-Clear Completed: On"
-                                } else {
-                                    "Auto-Clear Completed: Off"
-                                });
-                            let b = if on { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.post_conversion.auto_clear_completed =
-                                    !this.settings.post_conversion.auto_clear_completed;
-                                this.commit(cx);
-                            }))
-                        }),
                 )
                 .child(
                     div()
@@ -2987,79 +3613,235 @@ impl SettingsView {
                             )
                         }),
                 )
+                .into_any_element(),
+            cx,
+        );
+
+        let package_meta_card = self.section_box(
+            "Cinema Package Metadata (DCP / IMF)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child({
+                    let dcp_kind = self.settings.package_metadata.dcp_content_kind.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(div().text_xs().text_color(muted).child("DCP Kind:"))
+                        .children(PackageMetadataSettings::CONTENT_KINDS.iter().map(|&kind| {
+                            let active = dcp_kind == kind;
+                            let b = Button::new(SharedString::from(format!("s-dcp-kind-{kind}")))
+                                .xsmall()
+                                .label(kind);
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.package_metadata.dcp_content_kind = kind.to_string();
+                                this.commit(cx);
+                            }))
+                        }))
+                })
+                .child({
+                    let imf_kind = self.settings.package_metadata.imf_content_kind.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(div().text_xs().text_color(muted).child("IMF Kind:"))
+                        .children(PackageMetadataSettings::CONTENT_KINDS.iter().map(|&kind| {
+                            let active = imf_kind == kind;
+                            let b = Button::new(SharedString::from(format!("s-imf-kind-{kind}")))
+                                .xsmall()
+                                .label(kind);
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.package_metadata.imf_content_kind = kind.to_string();
+                                this.commit(cx);
+                            }))
+                        }))
+                })
                 .child(
                     div()
-                        .pt_2()
-                        .border_t(design::HAIRLINE)
-                        .border_color(design::ring::SUBTLE)
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             div()
+                                .w(px(190.0))
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child({
-                                    let on = post.auto_analytics_default;
-                                    let b = Button::new("s-post-auto-analytics")
-                                        .xsmall()
-                                        .label(if on {
-                                            "Auto Quality Analytics (Default): On"
-                                        } else {
-                                            "Auto Quality Analytics (Default): Off"
-                                        });
-                                    let b = if on { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.post_conversion.auto_analytics_default =
-                                            !this.settings.post_conversion.auto_analytics_default;
-                                        this.commit(cx);
-                                    }))
-                                })
-                                .child({
-                                    let on = post.auto_analytics_export_report;
-                                    let b = Button::new("s-post-analytics-export")
-                                        .xsmall()
-                                        .label(if on {
-                                            "Save Analytics Sidecar: On"
-                                        } else {
-                                            "Save Analytics Sidecar: Off"
-                                        });
-                                    let b = if on { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.post_conversion.auto_analytics_export_report =
-                                            !this.settings.post_conversion.auto_analytics_export_report;
-                                        this.commit(cx);
-                                    }))
-                                })
-                                .when(post.auto_analytics_export_report, |row| {
-                                    let cur_fmt = post.auto_analytics_export_format;
-                                    row.children(
-                                        amc_core::AnalyticsAutoExportFormat::ALL
-                                            .iter()
-                                            .copied()
-                                            .map(|fmt| {
-                                                let b = Button::new(SharedString::from(format!(
-                                                    "s-post-anfmt-{fmt:?}"
-                                                )))
-                                                .xsmall()
-                                                .label(fmt.label());
-                                                let b = if cur_fmt == fmt {
-                                                    b.primary()
-                                                } else {
-                                                    b.outline()
-                                                };
-                                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.settings
-                                                        .post_conversion
-                                                        .auto_analytics_export_format = fmt;
-                                                    this.commit(cx);
-                                                }))
-                                            }),
-                                    )
-                                }),
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("DCP/IMF Issuer:"))
+                                .child(Input::new(&self.pkg_issuer_input).small()),
                         )
+                        .child(
+                            div()
+                                .w(px(220.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Package Annotation:"))
+                                .child(Input::new(&self.pkg_annotation_input).small()),
+                        ),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        let comments_and_tc_card = self.section_box(
+            "Comment Date Tags & Default Start Timecode",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let b = Button::new("s-comment-datetag")
+                                .xsmall()
+                                .label(if default_date_tag {
+                                    "Date Tag on New Clips (Ctrl+D): On"
+                                } else {
+                                    "Date Tag on New Clips (Ctrl+D): Off"
+                                });
+                            let b = if default_date_tag {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.comment_settings.include_date_tag_by_default =
+                                    !this.settings.comment_settings.include_date_tag_by_default;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child(
+                            div()
+                                .w(px(165.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Date Prefix:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_date_prefix_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Sep:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_separator_input).small()),
+                                ),
+                        )
+                        .children(
+                            [(" | ", "|"), (" - ", "-"), (": ", ":"), (", ", ","), (" ", "␣")]
+                                .into_iter()
+                                .map(|(sep, lbl)| {
+                                    let active = self.settings.comment_settings.separator == sep;
+                                    let b = Button::new(SharedString::from(format!("s-csep-{lbl}")))
+                                        .xsmall()
+                                        .label(lbl);
+                                    let b = if active { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.settings.comment_settings.separator = sep.to_string();
+                                        this.syncing_inputs = true;
+                                        this.comment_separator_input.update(cx, |i, cx| {
+                                            i.set_value(sep.to_string(), window, cx);
+                                        });
+                                        this.syncing_inputs = false;
+                                        this.commit(cx);
+                                    }))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(210.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Comment Prefix:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_prefix_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(210.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child("Comment Suffix:"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.comment_suffix_input).small()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(rgb(0x93c5fd))
+                                .child(format!(
+                                    "Preview: {}",
+                                    self.settings
+                                        .comment_settings
+                                        .format_comment(Some("Take 2"), true, "2026-12-07")
+                                        .unwrap_or_else(|| "Take 2".into())
+                                )),
+                        ),
+                )
+                .child({
+                    let active_df = self.settings.comment_settings.date_format;
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(muted).child("Date Format:"))
+                        .children(CommentDateFormat::ALL.iter().copied().map(|df| {
+                            let b = Button::new(SharedString::from(format!("s-cdf-{df:?}")))
+                                .xsmall()
+                                .label(df.label());
+                            let b = if active_df == df { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.comment_settings.date_format = df;
+                                this.commit(cx);
+                            }))
+                        }))
+                })
+                .child(design::divider_h())
+                .child({
+                    let active_tc = self.settings.default_timecode_mode;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
                         .child(
                             div()
                                 .flex()
@@ -3070,217 +3852,856 @@ impl SettingsView {
                                     div()
                                         .text_xs()
                                         .text_color(muted)
-                                        .mr_1()
-                                        .child("Follow-up metrics:"),
+                                        .child("Default Start Timecode (New Files):"),
                                 )
-                                .children(
-                                    PostConversionSettings::ANALYTICS_METRIC_KEYS
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, &(key, label))| {
-                                            let active = post.metric_enabled(key);
-                                            let b = Button::new(("s-post-metric", i))
-                                                .xsmall()
-                                                .label(label);
-                                            let b = if active { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings
-                                                    .post_conversion
-                                                    .toggle_metric(key);
-                                                this.commit(cx);
-                                            }))
-                                        }),
-                                ),
+                                .children(TimecodeMode::ALL.iter().copied().map(|tm| {
+                                    let b = Button::new(SharedString::from(format!("s-dtc-{tm:?}")))
+                                        .xsmall()
+                                        .label(tm.label());
+                                    let b = if active_tc == tm { b.primary() } else { b.ghost() };
+                                    b.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.default_timecode_mode = tm;
+                                        this.commit(cx);
+                                    }))
+                                })),
                         )
-                        // Analytics comparison resolution, SSIMULACRA2 frames, VMAF model & History retention
-                        .child({
-                            let use_src = self.settings.analytics_comparison_use_source_res;
-                            let ssim2_max = self.settings.analytics_ssimulacra2_max_frames;
-                            let vmaf_m = self.settings.analytics_vmaf_model.clone();
-                            let hist_ret = self.settings.history_retention_days;
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("Analytics Ref Resolution:"),
-                                        )
-                                        .child({
-                                            let b = Button::new("s-ana-res-enc")
-                                                .xsmall()
-                                                .label("Encoded");
-                                            let b = if !use_src { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings.analytics_comparison_use_source_res = false;
-                                                this.commit(cx);
-                                            }))
-                                        })
-                                        .child({
-                                            let b = Button::new("s-ana-res-src")
-                                                .xsmall()
-                                                .label("Source");
-                                            let b = if use_src { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings.analytics_comparison_use_source_res = true;
-                                                this.commit(cx);
-                                            }))
-                                        })
-                                        .child(
-                                            div()
-                                                .ml_2()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("SSIMULACRA2 Frames:"),
-                                        )
-                                        .children([15usize, 30, 60, 120, 240].into_iter().map(|n| {
-                                            let b = Button::new(SharedString::from(format!(
-                                                "s-ssim2-{n}"
-                                            )))
+                        .when(active_tc == TimecodeMode::Manual, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Default Manual Timecode:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(Input::new(&self.default_tc_input).xsmall()),
+                                    )
+                                    .child(
+                                        Button::new("s-mtc-apply")
                                             .xsmall()
-                                            .label(format!("{n}"));
-                                            let b = if ssim2_max == n {
-                                                b.primary()
-                                            } else {
-                                                b.ghost()
-                                            };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.analytics_ssimulacra2_max_frames = n;
-                                                this.commit(cx);
-                                            }))
-                                        }))
-                                        .child(
-                                            div()
-                                                .ml_2()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("VMAF:"),
-                                        )
-                                        .children(
-                                            [("default", "HD"), ("4k", "4K"), ("phone", "Phone")]
-                                                .into_iter()
-                                                .map(|(k, lbl)| {
-                                                    let active = vmaf_m == k;
-                                                    let b = Button::new(SharedString::from(format!(
-                                                        "s-vmaf-{k}"
-                                                    )))
-                                                    .xsmall()
-                                                    .label(lbl);
-                                                    let b = if active { b.primary() } else { b.ghost() };
-                                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.settings.analytics_vmaf_model =
-                                                            k.to_string();
-                                                        this.commit(cx);
-                                                    }))
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("Encode History Retention:"),
-                                        )
-                                        .children(
-                                            [
-                                                (7u32, "7d"),
-                                                (30, "30d"),
-                                                (90, "90d"),
-                                                (180, "180d"),
-                                                (365, "1y"),
-                                                (0, "Forever"),
-                                            ]
+                                            .outline()
+                                            .label("Apply")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let val = this
+                                                    .default_tc_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if amc_core::validate_timecode(&val) {
+                                                    this.settings.default_manual_timecode = val;
+                                                    this.settings_notice = None;
+                                                    this.commit(cx);
+                                                } else {
+                                                    this.settings_notice = Some(
+                                                        "Invalid timecode format. Expected HH:MM:SS:FF or HH:MM:SS;FF."
+                                                            .into(),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .children(
+                                        [(-250i64, "-10s"), (-25, "-1s"), (-1, "-1f"), (1, "+1f"), (25, "+1s"), (250, "+10s")]
                                             .into_iter()
-                                            .map(|(days, lbl)| {
-                                                let b = Button::new(SharedString::from(format!(
-                                                    "s-hret-{days}"
+                                            .map(|(delta, lbl)| {
+                                                Button::new(SharedString::from(format!(
+                                                    "s-mtc-{lbl}"
                                                 )))
                                                 .xsmall()
-                                                .label(lbl);
-                                                let b = if hist_ret == days {
-                                                    b.primary()
-                                                } else {
-                                                    b.ghost()
-                                                };
-                                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.settings.history_retention_days = days;
-                                                    this.commit(cx);
+                                                .ghost()
+                                                .label(lbl)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if let Some(next) = step_timecode(
+                                                        &this.settings.default_manual_timecode,
+                                                        delta,
+                                                        25.0,
+                                                    ) {
+                                                        this.settings.default_manual_timecode =
+                                                            next.clone();
+                                                        this.default_tc_input.update(cx, |i, cx| {
+                                                            i.set_value(next, window, cx)
+                                                        });
+                                                        this.commit(cx);
+                                                    }
                                                 }))
                                             }),
-                                        ),
-                                )
+                                    )
+                                    .child(
+                                        Button::new("s-mtc-reset")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("01:00:00:00")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let tc = "01:00:00:00".to_string();
+                                                this.settings.default_manual_timecode = tc.clone();
+                                                this.default_tc_input.update(cx, |i, cx| {
+                                                    i.set_value(tc, window, cx)
+                                                });
+                                                this.commit(cx);
+                                            })),
+                                    ),
+                            )
                         })
+                })
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.settings_notice.clone(), |el, note| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(0x16a34a22))
+                        .border_1()
+                        .border_color(rgba(0x22c55e55))
+                        .text_xs()
+                        .text_color(rgb(0x86efac))
+                        .child(note),
+                )
+            })
+            .child(metadata_policy_card)
+            .child(comments_and_tc_card)
+            .child(package_meta_card)
+            .into_any_element()
+    }
+
+    fn render_analytics_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let post = &self.settings.post_conversion;
+        let use_src = self.settings.analytics_comparison_use_source_res;
+        let ssim2_max = self.settings.analytics_ssimulacra2_max_frames;
+        let vmaf_m = self.settings.analytics_vmaf_model.clone();
+
+        let analytics_card = self.section_box(
+            "Quality Analytics (PSNR / XPSNR / SSIM / VMAF / SSIMULACRA2)",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let on = post.auto_analytics_default;
+                            let b = Button::new("s-post-auto-analytics")
+                                .xsmall()
+                                .label(if on {
+                                    "Auto Quality Analytics (Default): On"
+                                } else {
+                                    "Auto Quality Analytics (Default): Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.auto_analytics_default =
+                                    !this.settings.post_conversion.auto_analytics_default;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.auto_analytics_export_report;
+                            let b = Button::new("s-post-analytics-export")
+                                .xsmall()
+                                .label(if on {
+                                    "Save Analytics Sidecar: On"
+                                } else {
+                                    "Save Analytics Sidecar: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.auto_analytics_export_report =
+                                    !this.settings.post_conversion.auto_analytics_export_report;
+                                this.commit(cx);
+                            }))
+                        })
+                        .when(post.auto_analytics_export_report, |row| {
+                            let cur_fmt = post.auto_analytics_export_format;
+                            row.children(
+                                amc_core::AnalyticsAutoExportFormat::ALL
+                                    .iter()
+                                    .copied()
+                                    .map(|fmt| {
+                                        let b = Button::new(SharedString::from(format!(
+                                            "s-post-anfmt-{fmt:?}"
+                                        )))
+                                        .xsmall()
+                                        .label(fmt.label());
+                                        let b = if cur_fmt == fmt {
+                                            b.primary()
+                                        } else {
+                                            b.outline()
+                                        };
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings
+                                                .post_conversion
+                                                .auto_analytics_export_format = fmt;
+                                            this.commit(cx);
+                                        }))
+                                    }),
+                            )
+                        }),
+                )
+                .child(self.pill_row(
+                    "Follow-Up Metrics",
+                    PostConversionSettings::ANALYTICS_METRIC_KEYS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(key, label))| {
+                            let active = post.metric_enabled(key);
+                            let b = Button::new(("s-post-metric", i))
+                                .xsmall()
+                                .label(label);
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.post_conversion.toggle_metric(key);
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Comparison Resolution",
+                    vec![
+                        {
+                            let b = Button::new("s-ana-res-enc").xsmall().label("Encoded");
+                            let b = if !use_src { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.analytics_comparison_use_source_res = false;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        {
+                            let b = Button::new("s-ana-res-src").xsmall().label("Source");
+                            let b = if use_src { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.analytics_comparison_use_source_res = true;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        },
+                    ],
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "SSIMULACRA2 Frames",
+                    [15usize, 30, 60, 120, 240]
+                        .into_iter()
+                        .map(|n| {
+                            let b = Button::new(SharedString::from(format!("s-ssim2-{n}")))
+                                .xsmall()
+                                .label(format!("{n}"));
+                            let b = if ssim2_max == n { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.analytics_ssimulacra2_max_frames = n;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "VMAF Model",
+                    [("default", "HD (1080p)"), ("4k", "4K UHD"), ("phone", "Phone")]
+                        .into_iter()
+                        .map(|(k, lbl)| {
+                            let active = vmaf_m == k;
+                            let b = Button::new(SharedString::from(format!("s-vmaf-{k}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if active { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.analytics_vmaf_model = k.to_string();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!(
+                            "FFmpeg libvmaf: {}  ·  ssimulacra2 CLI: {}",
+                            if self.versions.ffmpeg_vmaf_ok { "available" } else { "not found" },
+                            if self.binaries.ssimulacra2.is_some() { "available" } else { "not found" }
+                        )),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div().flex().flex_col().gap_3().child(analytics_card).into_any_element()
+    }
+
+    fn render_audio_waveform_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let opts = &self.settings.preset_options;
+        let (wf_w, wf_h) = opts.waveform_resolution.dimensions();
+        let (box_w, box_h) = if wf_w > wf_h {
+            (320.0f32, 180.0f32)
+        } else if wf_h > wf_w {
+            (108.0f32, 192.0f32)
+        } else {
+            (180.0f32, 180.0f32)
+        };
+        let is_native_wf = opts.waveform_style.is_native();
+
+        let preview_card = self.section_box(
+            "Live Audio Visualizer Preview",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child({
-                                    let on = post.auto_transcribe_default;
-                                    let b = Button::new("s-post-auto-transcribe")
-                                        .xsmall()
-                                        .label(if on {
-                                            "Auto Whisper Subtitles (Default): On"
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(design::radius::XS)
+                                        .bg(design::chip::BLUE.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::chip::BLUE.border)
+                                        .text_xs()
+                                        .text_color(design::chip::BLUE.fg)
+                                        .child(format!(
+                                            "{} · {wf_w}×{wf_h} · {} fps",
+                                            opts.waveform_style.label(),
+                                            opts.waveform_fps
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(design::radius::XS)
+                                        .bg(design::chip::NEUTRAL.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::chip::NEUTRAL.border)
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(if is_native_wf {
+                                            "Native Rust Renderer"
                                         } else {
-                                            "Auto Whisper Subtitles (Default): Off"
-                                        });
-                                    let b = if on { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.post_conversion.auto_transcribe_default =
-                                            !this.settings.post_conversion.auto_transcribe_default;
-                                        this.commit(cx);
-                                    }))
-                                })
-                                .child({
-                                    let on = post.embed_generated_subtitles;
-                                    let b = Button::new("s-post-embed-srt")
-                                        .xsmall()
-                                        .label(if on {
-                                            "Embed Generated SRT into Output: On"
-                                        } else {
-                                            "Embed Generated SRT into Output: Off"
-                                        });
-                                    let b = if on { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.post_conversion.embed_generated_subtitles =
-                                            !this.settings.post_conversion.embed_generated_subtitles;
-                                        this.commit(cx);
-                                    }))
-                                }),
+                                            "FFmpeg showwaves"
+                                        }),
+                                ),
                         )
-                        .when(post.embed_generated_subtitles, |el| {
-                            el.child(
-                                div()
-                                    .p_2()
-                                    .rounded(px(6.0))
-                                    .bg(rgba(0xf59e0b1a))
-                                    .border_1()
-                                    .border_color(rgba(0xf59e0b44))
-                                    .text_xs()
-                                    .text_color(rgb(0xfde68a))
-                                    .child("MP4/MOV outputs convert SRT to mov_text; MKV embeds native subrip. External .srt files are always preserved alongside the video."),
-                            )
+                        .child({
+                            let paused = self.waveform_preview_paused;
+                            Button::new("aw-wf-preview-toggle")
+                                .ghost()
+                                .xsmall()
+                                .label(if paused { "Resume" } else { "Pause" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.waveform_preview_paused = !this.waveform_preview_paused;
+                                    cx.notify();
+                                }))
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(box_w))
+                                .h(px(box_h))
+                                .rounded(design::radius::MD)
+                                .overflow_hidden()
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .bg(rgb(0x0b0f17))
+                                .when_some(self.waveform_preview_frame.clone(), |el, frame| {
+                                    el.child(
+                                        img(frame)
+                                            .w_full()
+                                            .h_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(if opts.waveform_transparent {
+                            "Animated with simulated audio over studio checkerboard. Exports with real audio and ProRes 4444 alpha transparency."
+                        } else {
+                            "Animated with simulated audio. Exported videos follow the real audio frequency spectrum."
                         }),
                 )
                 .into_any_element(),
             cx,
         );
 
+        let appearance_card = self.section_box(
+            "Visualizer Style & Appearance",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(self.pill_row(
+                    "Visualizer Style",
+                    WaveformStyle::ALL
+                        .iter()
+                        .copied()
+                        .map(|st| {
+                            let b = Button::new(SharedString::from(format!("aw-wfs-{st:?}")))
+                                .xsmall()
+                                .label(st.label());
+                            let b = if opts.waveform_style == st {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_style = st;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Foreground Color",
+                    WaveformColor::ALL
+                        .iter()
+                        .copied()
+                        .map(|c| {
+                            let b = Button::new(SharedString::from(format!("aw-wfc-{c:?}")))
+                                .xsmall()
+                                .label(c.label());
+                            let b = if opts.waveform_color == c {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_color = c;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Gradient Color",
+                    std::iter::once(None)
+                        .chain(WaveformColor::ALL.iter().copied().map(Some))
+                        .map(|gc| {
+                            let lbl = gc.map(|c| c.label()).unwrap_or("Solid");
+                            let b = Button::new(SharedString::from(format!("aw-wfg-{gc:?}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if opts.waveform_gradient_color == gc {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_gradient_color = gc;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Background Theme",
+                    [
+                        ("Obsidian", None, None),
+                        ("Midnight", Some("#0F172A"), Some("#1E293B")),
+                        ("Deep Teal", Some("#042F2E"), Some("#0F172A")),
+                        ("Studio Carbon", Some("#18181B"), Some("#27272A")),
+                        ("Pure Black", Some("#000000"), None),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (lbl, bg_hex, grad_hex))| {
+                        let active = opts.waveform_custom_bg_hex.as_deref() == bg_hex
+                            && opts.waveform_custom_bg_gradient_hex.as_deref() == grad_hex;
+                        let b = Button::new(("aw-wfbg-theme", i)).xsmall().label(lbl);
+                        let b = if active { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.preset_options.waveform_custom_bg_hex =
+                                bg_hex.map(str::to_string);
+                            this.settings.preset_options.waveform_custom_bg_gradient_hex =
+                                grad_hex.map(str::to_string);
+                            this.render_waveform_preview_frame();
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Custom Hex Colors",
+                    vec![
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(muted).child("FG"))
+                            .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
+                            .child(div().text_xs().text_color(muted).child("BG"))
+                            .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
+                            .child(div().text_xs().text_color(muted).child("Grad"))
+                            .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
+                            .child(
+                                Button::new("aw-wf-hex-apply")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Apply Hex")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let parse_opt = |s: &str| {
+                                            let t = s.trim();
+                                            if t.is_empty() {
+                                                None
+                                            } else if amc_core::parse_hex_rgb(t).is_some() {
+                                                Some(t.to_string())
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        let fg_raw =
+                                            this.wf_fg_hex_input.read(cx).value().to_string();
+                                        let bg_raw =
+                                            this.wf_bg_hex_input.read(cx).value().to_string();
+                                        let gr_raw =
+                                            this.wf_grad_hex_input.read(cx).value().to_string();
+                                        this.settings.preset_options.waveform_custom_fg_hex =
+                                            parse_opt(&fg_raw);
+                                        this.settings.preset_options.waveform_custom_bg_hex =
+                                            parse_opt(&bg_raw);
+                                        this.settings
+                                            .preset_options
+                                            .waveform_custom_bg_gradient_hex =
+                                            parse_opt(&gr_raw);
+                                        this.render_waveform_preview_frame();
+                                        this.commit(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("aw-wf-hex-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings.preset_options.waveform_custom_fg_hex = None;
+                                        this.settings.preset_options.waveform_custom_bg_hex = None;
+                                        this.settings
+                                            .preset_options
+                                            .waveform_custom_bg_gradient_hex = None;
+                                        this.wf_fg_hex_input.update(cx, |i, cx| {
+                                            i.set_value(String::new(), window, cx)
+                                        });
+                                        this.wf_bg_hex_input.update(cx, |i, cx| {
+                                            i.set_value(String::new(), window, cx)
+                                        });
+                                        this.wf_grad_hex_input.update(cx, |i, cx| {
+                                            i.set_value(String::new(), window, cx)
+                                        });
+                                        this.render_waveform_preview_frame();
+                                        this.commit(cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    ],
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Alpha Output",
+                    [(false, "Dark MP4"), (true, "Transparent ProRes 4444")]
+                        .into_iter()
+                        .map(|(alpha, lbl)| {
+                            let b = Button::new(SharedString::from(format!("aw-wfa-{alpha}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if opts.waveform_transparent == alpha {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_transparent = alpha;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .into_any_element(),
+            cx,
+        );
+
+        let output_card = self.section_box(
+            "Resolution, Motion & Behavior",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(self.pill_row(
+                    "Resolution",
+                    WaveformResolution::ALL
+                        .iter()
+                        .copied()
+                        .map(|r| {
+                            let b = Button::new(SharedString::from(format!("aw-wfr-{r:?}")))
+                                .xsmall()
+                                .label(r.label());
+                            let b = if opts.waveform_resolution == r {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_resolution = r;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Frame Rate",
+                    [15u32, 24, 30, 60]
+                        .into_iter()
+                        .map(|fps| {
+                            let b = Button::new(SharedString::from(format!("aw-wffps-{fps}")))
+                                .xsmall()
+                                .label(format!("{fps} fps"));
+                            let b = if opts.waveform_fps == fps {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_fps = fps;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Opacity",
+                    [0.25f32, 0.5, 0.75, 1.0]
+                        .into_iter()
+                        .map(|op| {
+                            let pct = (op * 100.0).round() as u32;
+                            let b = Button::new(SharedString::from(format!("aw-wfop-{pct}")))
+                                .xsmall()
+                                .label(format!("{pct}%"));
+                            let b = if (opts.waveform_opacity - op).abs() < 0.05 {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_opacity = op;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Frequency Bands",
+                    [16usize, 32, 64, 96, 128]
+                        .into_iter()
+                        .map(|bands| {
+                            let b = Button::new(SharedString::from(format!("aw-wfb-{bands}")))
+                                .xsmall()
+                                .label(format!("{bands} bands"));
+                            let b = if opts.waveform_bands == bands {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.preset_options.waveform_bands = bands;
+                                this.render_waveform_preview_frame();
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Trim Player Waveform",
+                    [(false, "Linear Amplitude"), (true, "Logarithmic (dB)")]
+                        .into_iter()
+                        .map(|(log_sc, lbl)| {
+                            let b = Button::new(SharedString::from(format!("aw-trim-log-{log_sc}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if self.settings.trim_waveform_log_scale == log_sc {
+                                b.primary()
+                            } else {
+                                b.outline()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.trim_waveform_log_scale = log_sc;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .pt_1()
+                        .child({
+                            let norm = opts.waveform_normalize;
+                            let b = Button::new("aw-wfnorm").xsmall().label(if norm {
+                                "Normalize Audio: On"
+                            } else {
+                                "Normalize Audio: Off"
+                            });
+                            let b = if norm { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.preset_options.waveform_normalize =
+                                    !this.settings.preset_options.waveform_normalize;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let def_on = self.settings.default_waveform_video_enabled;
+                            let b = Button::new("aw-wfdef").xsmall().label(if def_on {
+                                "Auto-Enable on Audio-Only: On"
+                            } else {
+                                "Auto-Enable on Audio-Only: Off"
+                            });
+                            let b = if def_on { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.default_waveform_video_enabled =
+                                    !this.settings.default_waveform_video_enabled;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child(
+                            Button::new("aw-wfreset")
+                                .ghost()
+                                .xsmall()
+                                .label("Reset Waveform Defaults")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let d = amc_core::PresetOptions::default();
+                                    this.settings.preset_options.waveform_style = d.waveform_style;
+                                    this.settings.preset_options.waveform_color = d.waveform_color;
+                                    this.settings.preset_options.waveform_gradient_color =
+                                        d.waveform_gradient_color;
+                                    this.settings.preset_options.waveform_custom_fg_hex = None;
+                                    this.settings.preset_options.waveform_custom_fg_gradient_hex =
+                                        None;
+                                    this.settings.preset_options.waveform_custom_bg_hex = None;
+                                    this.settings.preset_options.waveform_custom_bg_gradient_hex =
+                                        None;
+                                    this.settings.preset_options.waveform_resolution =
+                                        d.waveform_resolution;
+                                    this.settings.preset_options.waveform_transparent =
+                                        d.waveform_transparent;
+                                    this.settings.preset_options.waveform_opacity =
+                                        d.waveform_opacity;
+                                    this.settings.preset_options.waveform_fps = d.waveform_fps;
+                                    this.settings.preset_options.waveform_bands = d.waveform_bands;
+                                    this.settings.preset_options.waveform_normalize =
+                                        d.waveform_normalize;
+                                    this.wf_fg_hex_input.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx)
+                                    });
+                                    this.wf_bg_hex_input.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx)
+                                    });
+                                    this.wf_grad_hex_input.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx)
+                                    });
+                                    this.render_waveform_preview_frame();
+                                    this.commit(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(fg)
+                        .child("Tip: Drop any image onto an audio-only queue card to set a custom per-clip visualizer background."),
+                )
+                .into_any_element(),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(preview_card)
+            .child(appearance_card)
+            .child(output_card)
+            .into_any_element()
+    }
+
+    fn render_screenshots_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let shot = &self.settings.screenshot;
         let shot_8 = shot.eight_bit_format;
         let shot_10 = shot.ten_bit_format;
@@ -3430,364 +4851,13 @@ impl SettingsView {
             cx,
         );
 
-        let cache_policy = self.settings.preview_cache_policy;
-        let cache_bytes = self.cached_preview_cache_bytes;
-        let default_date_tag = self.settings.comment_settings.include_date_tag_by_default;
-        let cache_and_comments_card = self.section_box(
-            "Preview Cache & Comment Date Tags",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .w(px(110.0))
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Cache Cleanup:"),
-                        )
-                        .children(
-                            amc_core::PreviewCacheCleanupPolicy::ALL
-                                .iter()
-                                .copied()
-                                .enumerate()
-                                .map(|(i, policy)| {
-                                    let b = Button::new(("s-cache-pol", i))
-                                        .xsmall()
-                                        .label(policy.label());
-                                    let b = if cache_policy == policy {
-                                        b.primary()
-                                    } else {
-                                        b.ghost()
-                                    };
-                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.preview_cache_policy = policy;
-                                        this.commit(cx);
-                                    }))
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!(
-                                    "{} · Current cache size: {}",
-                                    cache_policy.description(),
-                                    amc_core::format_bytes(cache_bytes)
-                                )),
-                        )
-                        .child(
-                            Button::new("s-clear-preview-cache")
-                                .ghost()
-                                .xsmall()
-                                .label("Clear Preview Cache Now")
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.spawn(async move |this, cx| {
-                                        let (rep, remaining) = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let rep = amc_media::clear_preview_cache();
-                                                let rem = amc_media::measure_preview_cache_bytes();
-                                                (rep, rem)
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |view, cx| {
-                                            view.cached_preview_cache_bytes = remaining;
-                                            view.settings_notice = Some(format!(
-                                                "Cleared {} cached file(s) ({} reclaimed).",
-                                                rep.removed_files,
-                                                amc_core::format_bytes(rep.reclaimed_bytes)
-                                            ));
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child({
-                            let b = Button::new("s-comment-datetag")
-                                .xsmall()
-                                .label(if default_date_tag {
-                                    "Date Tag on New Clips (Ctrl+D): On"
-                                } else {
-                                    "Date Tag on New Clips (Ctrl+D): Off"
-                                });
-                            let b = if default_date_tag {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.comment_settings.include_date_tag_by_default =
-                                    !this.settings.comment_settings.include_date_tag_by_default;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child(
-                            div()
-                                .w(px(165.0))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child("Date Prefix:"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.comment_date_prefix_input).small()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(120.0))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child("Sep:"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.comment_separator_input).small()),
-                                ),
-                        )
-                        .children(
-                            [(" | ", "|"), (" - ", "-"), (": ", ":"), (", ", ","), (" ", "␣")]
-                                .into_iter()
-                                .map(|(sep, lbl)| {
-                                    let active = self.settings.comment_settings.separator == sep;
-                                    let b = Button::new(SharedString::from(format!("s-csep-{lbl}")))
-                                        .xsmall()
-                                        .label(lbl);
-                                    let b = if active { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(move |this, _, window, cx| {
-                                        this.settings.comment_settings.separator = sep.to_string();
-                                        this.syncing_inputs = true;
-                                        this.comment_separator_input.update(cx, |i, cx| {
-                                            i.set_value(sep.to_string(), window, cx);
-                                        });
-                                        this.syncing_inputs = false;
-                                        this.commit(cx);
-                                    }))
-                                }),
-                        )
-                        .child({
-                            let show_cf = self.settings.show_comment_field;
-                            let b = Button::new("s-show-comment-field").xsmall().label(if show_cf {
-                                "Inline Comment Row: Shown"
-                            } else {
-                                "Inline Comment Row: Hidden"
-                            });
-                            let b = if show_cf { b.primary() } else { b.outline() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.show_comment_field = !this.settings.show_comment_field;
-                                this.commit(cx);
-                            }))
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(210.0))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child("Comment Prefix:"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.comment_prefix_input).small()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(210.0))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child("Comment Suffix:"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.comment_suffix_input).small()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(mono.clone())
-                                .text_color(rgb(0x93c5fd))
-                                .child(format!(
-                                    "Preview: {}",
-                                    self.settings
-                                        .comment_settings
-                                        .format_comment(Some("Take 2"), true, "2026-12-07")
-                                        .unwrap_or_else(|| "Take 2".into())
-                                )),
-                        ),
-                )
-                .child({
-                    let active_df = self.settings.comment_settings.date_format;
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child("Date Format:"))
-                        .children(CommentDateFormat::ALL.iter().copied().map(|df| {
-                            let b = Button::new(SharedString::from(format!("s-cdf-{df:?}")))
-                                .xsmall()
-                                .label(df.label());
-                            let b = if active_df == df { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.comment_settings.date_format = df;
-                                this.commit(cx);
-                            }))
-                        }))
-                })
-                .child({
-                    let active_tc = self.settings.default_timecode_mode;
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("Default Start Timecode (New Files):"),
-                                )
-                                .children(TimecodeMode::ALL.iter().copied().map(|tm| {
-                                    let b = Button::new(SharedString::from(format!("s-dtc-{tm:?}")))
-                                        .xsmall()
-                                        .label(tm.label());
-                                    let b = if active_tc == tm { b.primary() } else { b.ghost() };
-                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.default_timecode_mode = tm;
-                                        this.commit(cx);
-                                    }))
-                                })),
-                        )
-                        .when(active_tc == TimecodeMode::Manual, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("Default Manual Timecode:"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(110.0))
-                                            .child(Input::new(&self.default_tc_input).xsmall()),
-                                    )
-                                    .child(
-                                        Button::new("s-mtc-apply")
-                                            .xsmall()
-                                            .outline()
-                                            .label("Apply")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let val = this
-                                                    .default_tc_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                if amc_core::validate_timecode(&val) {
-                                                    this.settings.default_manual_timecode = val;
-                                                    this.settings_notice = None;
-                                                    this.commit(cx);
-                                                } else {
-                                                    this.settings_notice = Some(
-                                                        "Invalid timecode format. Expected HH:MM:SS:FF or HH:MM:SS;FF."
-                                                            .into(),
-                                                    );
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .children(
-                                        [(-250i64, "-10s"), (-25, "-1s"), (-1, "-1f"), (1, "+1f"), (25, "+1s"), (250, "+10s")]
-                                            .into_iter()
-                                            .map(|(delta, lbl)| {
-                                                Button::new(SharedString::from(format!(
-                                                    "s-mtc-{lbl}"
-                                                )))
-                                                .xsmall()
-                                                .ghost()
-                                                .label(lbl)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if let Some(next) = step_timecode(
-                                                        &this.settings.default_manual_timecode,
-                                                        delta,
-                                                        25.0,
-                                                    ) {
-                                                        this.settings.default_manual_timecode =
-                                                            next.clone();
-                                                        this.default_tc_input.update(cx, |i, cx| {
-                                                            i.set_value(next, window, cx)
-                                                        });
-                                                        this.commit(cx);
-                                                    }
-                                                }))
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("s-mtc-reset")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("01:00:00:00")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let tc = "01:00:00:00".to_string();
-                                                this.settings.default_manual_timecode = tc.clone();
-                                                this.default_tc_input.update(cx, |i, cx| {
-                                                    i.set_value(tc, window, cx)
-                                                });
-                                                this.commit(cx);
-                                            })),
-                                    ),
-                            )
-                        })
-                })
-                .into_any_element(),
-            cx,
-        );
+        div().flex().flex_col().gap_3().child(screenshot_card).into_any_element()
+    }
 
+    fn render_sync_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let sync_enabled = self.settings.settings_sync_enabled;
         let hist_sync_enabled = self.settings.encode_history_sync_enabled;
         let has_sync_folder = self.settings.settings_sync_folder.is_some();
@@ -4090,6 +5160,29 @@ impl SettingsView {
             cx,
         );
 
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.settings_notice.clone(), |el, note| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(rgba(0x16a34a22))
+                        .border_1()
+                        .border_color(rgba(0x22c55e55))
+                        .text_xs()
+                        .text_color(rgb(0x86efac))
+                        .child(note),
+                )
+            })
+            .child(sync_card)
+            .into_any_element()
+    }
+
+    fn render_screen_capture_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         // Screen Capture Defaults Card (Swift ScreenCaptureSettingsView parity)
         let cap_preset = self.settings.capture.preset;
         let cap_fps = self.settings.capture.frame_rate;
@@ -4273,175 +5366,7 @@ impl SettingsView {
             cx,
         );
 
-        let player_and_merge_card = self.section_box(
-            "Player Timecode & Timeline Stitch Preferences",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(self.pill_row(
-                    "Preferred Player Timecode",
-                    PlayerTimecodeDisplayMode::ALL
-                        .iter()
-                        .copied()
-                        .map(|mode| {
-                            let active = self.settings.preferred_timecode_display_mode == mode;
-                            let b = Button::new(SharedString::from(format!("s-ptc-{mode:?}")))
-                                .xsmall()
-                                .label(mode.label());
-                            let b = if active { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preferred_timecode_display_mode = mode;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .child({
-                            let on = self.settings.export_stitch_markers;
-                            let b = Button::new("s-stitch-markers").xsmall().label(if on {
-                                "Export Stitch Chapter Markers: On"
-                            } else {
-                                "Export Stitch Chapter Markers: Off"
-                            });
-                            let b = if on { b.primary() } else { b.outline() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.export_stitch_markers =
-                                    !this.settings.export_stitch_markers;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = self.settings.ignore_stitch_timecode_trim_offset;
-                            let b = Button::new("s-stitch-tc-ignore").xsmall().label(if on {
-                                "Ignore Stitch Trim TC Offset: On"
-                            } else {
-                                "Ignore Stitch Trim TC Offset: Off"
-                            });
-                            let b = if on { b.primary() } else { b.outline() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.ignore_stitch_timecode_trim_offset =
-                                    !this.settings.ignore_stitch_timecode_trim_offset;
-                                this.commit(cx);
-                            }))
-                        })
-                        .child({
-                            let on = self.settings.native_mxf_trimmed_merge;
-                            let b = Button::new("s-mxf-trim-merge").xsmall().label(if on {
-                                "Native MXF Trimmed Merge: On"
-                            } else {
-                                "Native MXF Trimmed Merge: Off"
-                            });
-                            let b = if on { b.primary() } else { b.outline() };
-                            b.on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.native_mxf_trimmed_merge =
-                                    !this.settings.native_mxf_trimmed_merge;
-                                this.commit(cx);
-                            }))
-                        })
-                        .when_some(self.cached_temp_free_bytes, |el, free_bytes| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!(
-                                        "Free temp space: {}",
-                                        format_bytes(free_bytes)
-                                    )),
-                            )
-                        }),
-                )
-                .into_any_element(),
-            cx,
-        );
-
-        let current_lang = self.settings.app_language;
-        let resolved_lang = current_lang.resolve();
-        let language_card = self.section_box(
-            tr(current_lang, UiKey::SettingsLanguageTitle),
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(if current_lang == UiLanguage::System {
-                            format!(
-                                "{} (Active OS locale: {} [{}])",
-                                tr(current_lang, UiKey::SettingsLanguageSubtitle),
-                                resolved_lang.native_name(),
-                                resolved_lang.bcp47()
-                            )
-                        } else {
-                            tr(current_lang, UiKey::SettingsLanguageSubtitle).to_string()
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(UiLanguage::ALL.iter().copied().map(|lang| {
-                            let active = current_lang == lang;
-                            let label = if lang == UiLanguage::System {
-                                format!("{} ({})", lang.native_name(), resolved_lang.bcp47())
-                            } else {
-                                format!("{} [{}]", lang.native_name(), lang.bcp47())
-                            };
-                            let btn = Button::new(SharedString::from(format!("s-lang-{lang:?}")))
-                                .xsmall()
-                                .label(label);
-                            let btn = if active { btn.primary() } else { btn.ghost() };
-                            btn.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.app_language = lang;
-                                this.commit(cx);
-                            }))
-                        })),
-                )
-                .into_any_element(),
-            cx,
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .when_some(self.settings_notice.clone(), |el, note| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(6.0))
-                        .bg(rgba(0x16a34a22))
-                        .border_1()
-                        .border_color(rgba(0x22c55e55))
-                        .text_xs()
-                        .text_color(rgb(0x86efac))
-                        .child(note),
-                )
-            })
-            .child(language_card)
-            .child(folders_card)
-            .child(default_preset_card)
-            .child(naming_card)
-            .child(post_card)
-            .child(screenshot_card)
-            .child(capture_card)
-            .child(cache_and_comments_card)
-            .child(player_and_merge_card)
-            .child(sync_card)
-            .child(behavior_card)
-            .into_any_element()
+        div().flex().flex_col().gap_3().child(capture_card).into_any_element()
     }
 
     /// SwiftUI-faithful 2-column Master/Detail Presets tab (`SCR-20261210-qxsg`)
@@ -4458,6 +5383,11 @@ impl SettingsView {
             .iter()
             .copied()
             .filter(|p| p.custom_slot_index().is_none())
+            .collect();
+        let custom_presets: Vec<ExportPreset> = ExportPreset::ALL
+            .iter()
+            .copied()
+            .filter(|p| p.custom_slot_index().is_some())
             .collect();
 
         // Compact SwiftUI-style form row: label on left, segmented controls on right
@@ -6480,7 +7410,6 @@ impl SettingsView {
             ExportPreset::WaveformVideo => {
                 // Live animated WaveformStylePreview (Swift `WaveformSettingsView` parity)
                 let (wf_w, wf_h) = opts.waveform_resolution.dimensions();
-                let is_native_wf = opts.waveform_style.is_native();
                 let (box_w, box_h) = if wf_w > wf_h {
                     (288.0f32, 162.0f32)
                 } else if wf_h > wf_w {
@@ -6530,22 +7459,37 @@ impl SettingsView {
                                                 .child(format!("{wf_w}×{wf_h} · {} fps", opts.waveform_fps)),
                                         ),
                                 )
-                                .when(is_native_wf, |el| {
+                                .child({
                                     let paused = self.waveform_preview_paused;
-                                    el.child(
-                                        Button::new("pmd-wf-preview-toggle")
-                                            .ghost()
-                                            .xsmall()
-                                            .label(if paused { "Resume" } else { "Pause" })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.waveform_preview_paused =
-                                                    !this.waveform_preview_paused;
-                                                cx.notify();
-                                            })),
-                                    )
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("pmd-wf-open-tab")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Audio Waveform Tab →")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.tab = SettingsTab::AudioWaveform;
+                                                    this.render_waveform_preview_frame();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("pmd-wf-preview-toggle")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(if paused { "Resume" } else { "Pause" })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.waveform_preview_paused =
+                                                        !this.waveform_preview_paused;
+                                                    cx.notify();
+                                                })),
+                                        )
                                 }),
                         )
-                        .child(if is_native_wf {
+                        .child(
                             div()
                                 .w_full()
                                 .flex()
@@ -6572,28 +7516,18 @@ impl SettingsView {
                                                 )
                                             },
                                         ),
-                                )
-                                .into_any_element()
-                        } else {
+                                ),
+                        )
+                        .child(
                             div()
-                                .py_2()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("Live preview is available for native pure-Rust waveform styles (Capsules, Bars, Wire, Halo, Orb, Ridgeline, LED Meter). FFmpeg classic styles render via showwaves.")
-                                .into_any_element()
-                        })
-                        .when(is_native_wf, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(if opts.waveform_transparent {
-                                        "Animated with simulated audio over checkerboard. Exports with real audio and ProRes 4444 alpha transparency."
-                                    } else {
-                                        "Animated with simulated audio. Exported videos follow the real audio frequency spectrum."
-                                    }),
-                            )
-                        })
+                                .child(if opts.waveform_transparent {
+                                    "Animated with simulated audio over checkerboard. Exports with real audio and ProRes 4444 alpha transparency."
+                                } else {
+                                    "Animated with simulated audio. Exported videos follow the real audio frequency spectrum."
+                                }),
+                        )
                         .into_any_element(),
                 );
                 detail_rows.push(
@@ -7356,6 +8290,10 @@ impl SettingsView {
             .into_any_element(),
         );
 
+        if selected.custom_slot_index().is_some() {
+            detail_rows.push(self.render_custom_slots_tab(cx));
+        }
+
         let suffix = selected.file_suffix(opts);
         let ext = selected.output_extension(opts, None);
         let badge_text = if suffix.is_empty() {
@@ -7368,8 +8306,6 @@ impl SettingsView {
         let loud_target = opts.loudness.target;
         let loud_two_pass = opts.loudness.two_pass;
         let keep_subs = self.settings.keep_subtitles;
-        let def_merge = self.settings.default_group_merge;
-        let def_seq = self.settings.default_group_sequential_naming;
 
         div()
             .size_full()
@@ -7425,6 +8361,95 @@ impl SettingsView {
                             .gap_2()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_preset = preset;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                Hsla::from(rgb(0xffffff))
+                                            } else {
+                                                fg
+                                            })
+                                            .truncate()
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if active {
+                                                Hsla::from(rgb(0xdbeafe))
+                                            } else {
+                                                muted
+                                            })
+                                            .child(p_ext),
+                                    ),
+                            )
+                            .when(is_def, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .flex_shrink_0()
+                                        .rounded(design::radius::PILL)
+                                        .bg(rgb(0x22c55e))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(AmcIcon::Check, 10.0, rgb(0xffffff))),
+                                )
+                            })
+                    }))
+                    .child(div().my_1().child(design::divider_h()))
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child("Custom Presets"),
+                    )
+                    .children(custom_presets.into_iter().map(|preset| {
+                        let active = preset == selected;
+                        let is_def = preset == default_preset;
+                        let name = preset.resolved_display_name(opts);
+                        let p_ext = format!(".{}", preset.output_extension(opts, None));
+                        let slot_idx = preset.custom_slot_index().unwrap_or(0);
+                        div()
+                            .id(SharedString::from(format!("pm-crow-{preset:?}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(design::radius::MD)
+                            .bg(if active {
+                                rgb(0x2563eb)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .when(!active, |el| {
+                                el.hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected_preset = preset;
+                                this.load_slot_into_inputs(slot_idx, window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -7779,81 +8804,7 @@ impl SettingsView {
                                             )
                                         }),
                                 )
-                            })
-                            .child(div().my_1().child(design::divider_h()))
-                            .child(toggle_row(
-                                "pmd-grp-merge",
-                                "Merge New Encoding Groups by Default",
-                                "Concatenate clips in newly created encoding groups into a single output file",
-                                def_merge,
-                                Box::new(|this, cx| {
-                                    this.settings.default_group_merge =
-                                        !this.settings.default_group_merge;
-                                    if this.settings.default_group_merge {
-                                        this.settings.default_group_sequential_naming = false;
-                                    }
-                                    this.commit(cx);
-                                }),
-                                cx,
-                            ))
-                            .child(toggle_row(
-                                "pmd-grp-seq",
-                                "Sequential Numbering for New Groups",
-                                "Automatically append _001, _002, … to clips inside new encoding groups",
-                                def_seq,
-                                Box::new(|this, cx| {
-                                    this.settings.default_group_sequential_naming =
-                                        !this.settings.default_group_sequential_naming;
-                                    if this.settings.default_group_sequential_naming {
-                                        this.settings.default_group_merge = false;
-                                    }
-                                    this.commit(cx);
-                                }),
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("Default Group Preset:"),
-                                    )
-                                    .children(
-                                        [
-                                            None,
-                                            Some(ExportPreset::H264),
-                                            Some(ExportPreset::H265),
-                                            Some(ExportPreset::Av1),
-                                            Some(ExportPreset::ProRes),
-                                            Some(ExportPreset::DnxHr),
-                                            Some(ExportPreset::Proxy),
-                                            Some(ExportPreset::StreamCopy),
-                                        ]
-                                        .into_iter()
-                                        .map(|opt_p| {
-                                            let active = self.settings.default_group_preset == opt_p;
-                                            let lbl = opt_p
-                                                .map(|p| p.display_name())
-                                                .unwrap_or("Global Default");
-                                            let b = Button::new(SharedString::from(format!(
-                                                "pmd-grp-defp-{opt_p:?}"
-                                            )))
-                                            .xsmall()
-                                            .label(lbl);
-                                            let b = if active { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings.default_group_preset = opt_p;
-                                                this.commit(cx);
-                                            }))
-                                        }),
-                                    ),
-                            ),
+                            }),
                     ),
             )
             .into_any_element()
@@ -8156,7 +9107,12 @@ impl SettingsView {
                 && let Ok(digit) = event.keystroke.key.as_str().parse::<usize>()
                 && (1..=SettingsTab::ALL.len()).contains(&digit)
             {
-                self.tab = SettingsTab::ALL[digit - 1];
+                let next_tab = SettingsTab::ALL[digit - 1];
+                self.tab = next_tab;
+                self.sync_embedded_history_tab(cx);
+                if next_tab == SettingsTab::AudioWaveform {
+                    self.render_waveform_preview_frame();
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -9940,10 +10896,53 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_integrations_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_downloads_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
+
+        let dl_folder_card = self.section_box(
+            "Download Location",
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Web Downloads Folder (yt-dlp)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(fg)
+                                .child(self.settings.download_dir.display().to_string()),
+                        ),
+                )
+                .child(
+                    Button::new("set-dl-dir")
+                        .outline()
+                        .xsmall()
+                        .label("Choose…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_folder(
+                                "Select Web Download Folder",
+                                FolderTarget::Download,
+                                cx,
+                            );
+                        })),
+                )
+                .into_any_element(),
+            cx,
+        );
 
         let ytdlp_card = self.section_box(
             "Web Downloader (yt-dlp)",
@@ -10279,6 +11278,19 @@ impl SettingsView {
                 .into_any_element(),
             cx,
         );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(dl_folder_card)
+            .child(ytdlp_card)
+            .into_any_element()
+    }
+
+    fn render_upload_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
 
         let rclone_card = self.section_box(
             "Cloud Delivery & Upload Profiles (rclone / FTP / SFTP / SMB / S3)",
@@ -10801,6 +11813,77 @@ impl SettingsView {
                             .collect(),
                         cx,
                     ))
+                })
+                .into_any_element(),
+            cx,
+        );
+
+        div().flex().flex_col().gap_3().child(rclone_card).into_any_element()
+    }
+
+    fn render_transcription_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let post = &self.settings.post_conversion;
+
+        let auto_transcribe_card = self.section_box(
+            "Post-Conversion Transcription & Subtitle Embedding",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child({
+                            let on = post.auto_transcribe_default;
+                            let b = Button::new("s-post-auto-transcribe")
+                                .xsmall()
+                                .label(if on {
+                                    "Auto Whisper Subtitles (Default): On"
+                                } else {
+                                    "Auto Whisper Subtitles (Default): Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.auto_transcribe_default =
+                                    !this.settings.post_conversion.auto_transcribe_default;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let on = post.embed_generated_subtitles;
+                            let b = Button::new("s-post-embed-srt")
+                                .xsmall()
+                                .label(if on {
+                                    "Embed Generated SRT into Output: On"
+                                } else {
+                                    "Embed Generated SRT into Output: Off"
+                                });
+                            let b = if on { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.post_conversion.embed_generated_subtitles =
+                                    !this.settings.post_conversion.embed_generated_subtitles;
+                                this.commit(cx);
+                            }))
+                        }),
+                )
+                .when(post.embed_generated_subtitles, |el| {
+                    el.child(
+                        div()
+                            .p_2()
+                            .rounded(px(6.0))
+                            .bg(rgba(0xf59e0b1a))
+                            .border_1()
+                            .border_color(rgba(0xf59e0b44))
+                            .text_xs()
+                            .text_color(rgb(0xfde68a))
+                            .child("MP4/MOV outputs convert SRT to mov_text; MKV embeds native subrip. External .srt files are always preserved alongside the video."),
+                    )
                 })
                 .into_any_element(),
             cx,
@@ -11664,6 +12747,19 @@ impl SettingsView {
             cx,
         );
 
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(auto_transcribe_card)
+            .child(whisper_card)
+            .into_any_element()
+    }
+
+    fn render_ocr_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+
         let tess_status_label = match self.binaries.tesseract.as_deref() {
             Some(bin) => {
                 let ver = self
@@ -11755,15 +12851,7 @@ impl SettingsView {
             cx,
         );
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(ytdlp_card)
-            .child(rclone_card)
-            .child(whisper_card)
-            .child(ocr_card)
-            .into_any_element()
+        div().flex().flex_col().gap_3().child(ocr_card).into_any_element()
     }
 
     fn run_mcp_self_test(&mut self, cx: &mut Context<Self>) {
@@ -12456,193 +13544,6 @@ impl SettingsView {
             }
         );
 
-        let updates_card = self.section_box(
-            "Application Updates",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(format!(
-                                            "Current Version: v{}",
-                                            env!("CARGO_PKG_VERSION")
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("Checks GitHub Releases on demand (no background telemetry)."),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("t-check-updates")
-                                        .primary()
-                                        .xsmall()
-                                        .disabled(self.update_check_running)
-                                        .label(if self.update_check_running {
-                                            "Checking…"
-                                        } else {
-                                            "Check for Updates"
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.check_for_updates(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("t-open-releases")
-                                        .outline()
-                                        .xsmall()
-                                        .label("GitHub Releases")
-                                        .on_click(|_, _, cx| {
-                                            cx.open_url("https://github.com/aagedal/aagedal-media-converter-rs/releases");
-                                        }),
-                                ),
-                        ),
-                )
-                .child(self.pill_row(
-                    "Auto-Check",
-                    std::iter::once({
-                        let on = self.settings.auto_check_updates;
-                        let b = Button::new("t-auto-upd").xsmall().label(if on {
-                            "Check Automatically: On"
-                        } else {
-                            "Check Automatically: Off"
-                        });
-                        let b = if on { b.primary() } else { b.outline() };
-                        b.on_click(cx.listener(|this, _, _, cx| {
-                            this.settings.auto_check_updates = !this.settings.auto_check_updates;
-                            this.commit(cx);
-                        }))
-                        .into_any_element()
-                    })
-                    .chain(UpdateCheckFrequency::ALL.iter().copied().map(|freq| {
-                        let active = self.settings.update_check_frequency == freq;
-                        let b = Button::new(SharedString::from(format!("t-upd-f-{freq:?}")))
-                            .xsmall()
-                            .disabled(!self.settings.auto_check_updates)
-                            .label(freq.label());
-                        let b = if active { b.primary() } else { b.ghost() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.update_check_frequency = freq;
-                            this.commit(cx);
-                        }))
-                        .into_any_element()
-                    }))
-                    .collect(),
-                    cx,
-                ))
-                .when_some(self.settings.last_update_check_utc, |el, ts| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("Last checked: {} UTC", format_utc_timestamp(ts))),
-                    )
-                })
-                .when_some(self.update_check_result.clone(), |el, res| {
-                    match res {
-                        Ok(info) => {
-                            let tint = if info.update_available {
-                                design::chip::AMBER
-                            } else {
-                                design::chip::GREEN
-                            };
-                            let rel_url = info.release_url.clone();
-                            el.child(
-                                div()
-                                    .p_2()
-                                    .rounded(design::radius::SM)
-                                    .bg(tint.bg)
-                                    .border(design::HAIRLINE)
-                                    .border_color(tint.border)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(tint.fg)
-                                                    .child(if info.update_available {
-                                                        format!(
-                                                            "Update available: v{} (installed: v{})",
-                                                            info.latest_version, info.current_version
-                                                        )
-                                                    } else {
-                                                        format!(
-                                                            "Up to date (latest release: v{})",
-                                                            info.latest_version
-                                                        )
-                                                    }),
-                                            )
-                                            .when(info.update_available, |el| {
-                                                el.child(
-                                                    Button::new("t-open-new-rel")
-                                                        .primary()
-                                                        .xsmall()
-                                                        .label("Download Release")
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.open_url(&rel_url);
-                                                        }),
-                                                )
-                                            }),
-                                    )
-                                    .when_some(info.release_notes, |el, notes| {
-                                        let snippet: String = notes.chars().take(240).collect();
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(snippet),
-                                        )
-                                    }),
-                            )
-                        }
-                        Err(err) => el.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(design::radius::SM)
-                                .bg(design::chip::NEUTRAL.bg)
-                                .border(design::HAIRLINE)
-                                .border_color(design::chip::NEUTRAL.border)
-                                .text_xs()
-                                .text_color(muted)
-                                .child(err),
-                        ),
-                    }
-                })
-                .into_any_element(),
-            cx,
-        );
-
         let tools_box = self.section_box(
             "Bundled & System Media Tools",
             div()
@@ -12710,10 +13611,16 @@ impl SettingsView {
                                         )
                                         .when(!ok, |el| {
                                             let jump_tab = match row.id {
-                                                "ytdlp" | "ytdlp-rs" | "deno" | "whisper"
-                                                | "silero_vad" | "wav2vec2" | "rclone"
-                                                | "tesseract" => Some(SettingsTab::Integrations),
-                                                "amc-mcp" => Some(SettingsTab::Agent),
+                                                "ytdlp" | "ytdlp-rs" | "deno" => {
+                                                    Some(SettingsTab::Downloads)
+                                                }
+                                                "whisper" | "silero_vad" | "wav2vec2" => {
+                                                    Some(SettingsTab::Transcription)
+                                                }
+                                                "rclone" => Some(SettingsTab::Upload),
+                                                "tesseract" => Some(SettingsTab::Ocr),
+                                                "ssimulacra2" => Some(SettingsTab::Analytics),
+                                                "amc-mcp" => Some(SettingsTab::AgentAccess),
                                                 "bmxtranswrap" | "raw2bmx" | "mxf2raw"
                                                 | "avmenc" | "avmdec" => Some(SettingsTab::Presets),
                                                 _ => None,
@@ -13103,9 +14010,193 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(updates_card)
             .child(tools_box)
             .into_any_element()
+    }
+
+    fn render_updates_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let updates_card = self.section_box(
+            "Application Updates",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(format!(
+                                            "Current Version: v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Checks GitHub Releases on demand (no background telemetry)."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("t-check-updates")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(self.update_check_running)
+                                        .label(if self.update_check_running {
+                                            "Checking…"
+                                        } else {
+                                            "Check for Updates"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_for_updates(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("t-open-releases")
+                                        .outline()
+                                        .xsmall()
+                                        .label("GitHub Releases")
+                                        .on_click(|_, _, cx| {
+                                            cx.open_url("https://github.com/aagedal/aagedal-media-converter-rs/releases");
+                                        }),
+                                ),
+                        ),
+                )
+                .child(self.pill_row(
+                    "Auto-Check",
+                    std::iter::once({
+                        let on = self.settings.auto_check_updates;
+                        let b = Button::new("t-auto-upd").xsmall().label(if on {
+                            "Check Automatically: On"
+                        } else {
+                            "Check Automatically: Off"
+                        });
+                        let b = if on { b.primary() } else { b.outline() };
+                        b.on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.auto_check_updates = !this.settings.auto_check_updates;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .chain(UpdateCheckFrequency::ALL.iter().copied().map(|freq| {
+                        let active = self.settings.update_check_frequency == freq;
+                        let b = Button::new(SharedString::from(format!("t-upd-f-{freq:?}")))
+                            .xsmall()
+                            .disabled(!self.settings.auto_check_updates)
+                            .label(freq.label());
+                        let b = if active { b.primary() } else { b.ghost() };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.update_check_frequency = freq;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    }))
+                    .collect(),
+                    cx,
+                ))
+                .when_some(self.settings.last_update_check_utc, |el, ts| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("Last checked: {} UTC", format_utc_timestamp(ts))),
+                    )
+                })
+                .when_some(self.update_check_result.clone(), |el, res| match res {
+                    Ok(info) => {
+                        let tint = if info.update_available {
+                            design::chip::AMBER
+                        } else {
+                            design::chip::GREEN
+                        };
+                        let rel_url = info.release_url.clone();
+                        el.child(
+                            div()
+                                .p_2()
+                                .rounded(design::radius::SM)
+                                .bg(tint.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(tint.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tint.fg)
+                                                .child(if info.update_available {
+                                                    format!(
+                                                        "Update available: v{} (installed: v{})",
+                                                        info.latest_version, info.current_version
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Up to date (latest release: v{})",
+                                                        info.latest_version
+                                                    )
+                                                }),
+                                        )
+                                        .when(info.update_available, |el| {
+                                            el.child(
+                                                Button::new("t-open-new-rel")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Download Release")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&rel_url);
+                                                    }),
+                                            )
+                                        }),
+                                )
+                                .when_some(info.release_notes, |el, notes| {
+                                    let snippet: String = notes.chars().take(240).collect();
+                                    el.child(div().text_xs().text_color(muted).child(snippet))
+                                }),
+                        )
+                    }
+                    Err(err) => el.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(design::radius::SM)
+                            .bg(design::chip::NEUTRAL.bg)
+                            .border(design::HAIRLINE)
+                            .border_color(design::chip::NEUTRAL.border)
+                            .text_xs()
+                            .text_color(muted)
+                            .child(err),
+                    ),
+                })
+                .into_any_element(),
+            cx,
+        );
+        div().flex().flex_col().gap_3().child(updates_card).into_any_element()
     }
 }
 
@@ -13131,13 +14222,26 @@ impl Render for SettingsView {
         let is_presets_tab = self.tab == SettingsTab::Presets;
         let body = match self.tab {
             SettingsTab::General => self.render_general_tab(cx),
+            SettingsTab::EncodingGroups => self.render_encoding_groups_tab(cx),
+            SettingsTab::History => self.render_history_tab(cx),
+            SettingsTab::Statistics => self.render_statistics_tab(cx),
+            SettingsTab::FileNames => self.render_file_names_tab(cx),
+            SettingsTab::Metadata => self.render_metadata_tab(cx),
             SettingsTab::Presets => self.render_presets_master_detail(cx),
-            SettingsTab::CustomSlots => self.render_custom_slots_tab(cx),
-            SettingsTab::Shortcuts => self.render_shortcuts_tab(cx),
+            SettingsTab::Screenshots => self.render_screenshots_tab(cx),
+            SettingsTab::ScreenCapture => self.render_screen_capture_tab(cx),
+            SettingsTab::AudioWaveform => self.render_audio_waveform_tab(cx),
             SettingsTab::WatchFolder => self.render_watch_tab(cx),
-            SettingsTab::Integrations => self.render_integrations_tab(cx),
-            SettingsTab::Agent => self.render_agent_tab(cx),
-            SettingsTab::Tools => self.render_tools_tab(cx),
+            SettingsTab::Downloads => self.render_downloads_tab(cx),
+            SettingsTab::Upload => self.render_upload_tab(cx),
+            SettingsTab::Transcription => self.render_transcription_tab(cx),
+            SettingsTab::Ocr => self.render_ocr_tab(cx),
+            SettingsTab::Analytics => self.render_analytics_tab(cx),
+            SettingsTab::Sync => self.render_sync_tab(cx),
+            SettingsTab::Updates => self.render_updates_tab(cx),
+            SettingsTab::Shortcuts => self.render_shortcuts_tab(cx),
+            SettingsTab::AgentAccess => self.render_agent_tab(cx),
+            SettingsTab::ToolDiagnostics => self.render_tools_tab(cx),
         };
 
         div()
@@ -13204,23 +14308,23 @@ impl Render for SettingsView {
                                 .collect();
                         let has_query = !self.search_query.trim().is_empty();
                         div()
-                            .w(px(228.0))
+                            .w(px(224.0))
                             .flex_shrink_0()
                             .h_full()
-                            .p_3()
                             .bg(design::surface::PANEL)
                             .border_r(design::HAIRLINE)
                             .border_color(design::ring::DEFAULT)
                             .shadow(design::shadow::plane_right())
                             .flex()
                             .flex_col()
-                            .gap_1()
                             .child(
                                 div()
+                                    .px_2p5()
+                                    .pt_2p5()
+                                    .pb_2()
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .pb_2()
                                     .child(
                                         div()
                                             .flex_1()
@@ -13242,44 +14346,99 @@ impl Render for SettingsView {
                                         )
                                     }),
                             )
-                            .when(filtered_tabs.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py_2()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("No matching settings."),
-                                )
-                            })
-                            .children(filtered_tabs.into_iter().map(|(t, matched_term)| {
-                                let active = self.tab == t;
-                                let btn = Button::new(SharedString::from(format!("stab-{t:?}")))
-                                    .small()
-                                    .w_full()
-                                    .label(t.label_for(self.settings.app_language));
-                                let btn = if active { btn.primary() } else { btn.ghost() };
+                            .child(
                                 div()
+                                    .id("settings-sidebar-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px_2()
+                                    .pb_3()
+                                    .overflow_y_scroll()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .child(btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.tab != t {
-                                            this.recording_command = None;
-                                        }
-                                        this.tab = t;
-                                        cx.notify();
-                                    })))
-                                    .when_some(matched_term, |el, term| {
+                                    .when(filtered_tabs.is_empty(), |el| {
                                         el.child(
                                             div()
                                                 .px_2()
+                                                .py_2()
                                                 .text_xs()
-                                                .text_color(rgb(0x93c5fd))
-                                                .child(format!("↳ {term}")),
+                                                .text_color(muted)
+                                                .child("No matching settings."),
                                         )
                                     })
-                            }))
+                                    .children(filtered_tabs.into_iter().map(|(t, matched_term)| {
+                                        let active = self.tab == t;
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("stab-{t:?}")))
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py(px(6.0))
+                                                    .rounded(design::radius::MD)
+                                                    .bg(if active {
+                                                        design::surface::CAPSULE_HOVER
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .when(!active, |el| {
+                                                        el.hover(|s| {
+                                                            s.bg(design::surface::CARD_HOVER)
+                                                        })
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_start()
+                                                    .gap_2p5()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if this.tab != t {
+                                                            this.recording_command = None;
+                                                        }
+                                                        this.tab = t;
+                                                        this.sync_embedded_history_tab(cx);
+                                                        if t == SettingsTab::AudioWaveform {
+                                                            this.render_waveform_preview_frame();
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(t.icon(), 16.0, rgb(0x3b82f6)))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .font_weight(if active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(fg)
+                                                            .truncate()
+                                                            .child(
+                                                                t.label_for(
+                                                                    self.settings.app_language,
+                                                                ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when_some(matched_term, |el, term| {
+                                                el.child(
+                                                    div()
+                                                        .pl_7()
+                                                        .pr_2()
+                                                        .pb_1()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x93c5fd))
+                                                        .child(format!("↳ {term}")),
+                                                )
+                                            })
+                                    })),
+                            )
                     })
                     .child(if is_presets_tab {
                         div()
@@ -13289,14 +14448,43 @@ impl Render for SettingsView {
                             .child(body)
                             .into_any_element()
                     } else {
+                        let active_tab = self.tab;
+                        let active_title = active_tab.label_for(self.settings.app_language);
+                        let muted = cx.theme().muted_foreground;
                         div()
-                            .id("settings-scroll")
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .p_4()
-                            .overflow_y_scroll()
-                            .child(body)
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px_5()
+                                    .py_3()
+                                    .border_b(design::HAIRLINE)
+                                    .border_color(design::ring::SUBTLE)
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon(active_tab.icon(), 16.0, muted))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(active_title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p_4()
+                                    .overflow_y_scroll()
+                                    .child(body),
+                            )
                             .into_any_element()
                     }),
             )
@@ -13440,10 +14628,13 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn settings_tab_search_matches_relevant_tabs() {
-        assert!(SettingsTab::Agent.matches_query("mcp").is_some());
+        assert_eq!(SettingsTab::ALL.len(), 21);
+        assert!(SettingsTab::AgentAccess.matches_query("mcp").is_some());
         assert!(SettingsTab::Shortcuts.matches_query("azerty").is_some());
         assert!(SettingsTab::Presets.matches_query("av2").is_some());
-        assert!(SettingsTab::Tools.matches_query("xpsnr").is_some());
+        assert!(SettingsTab::AudioWaveform.matches_query("visualizer").is_some());
+        assert!(SettingsTab::Analytics.matches_query("vmaf").is_some());
+        assert!(SettingsTab::ToolDiagnostics.matches_query("xpsnr").is_some());
         assert!(
             SettingsTab::General
                 .matches_query("nonexistent_xyz_setting")

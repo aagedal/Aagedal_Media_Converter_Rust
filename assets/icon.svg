@@ -1,4 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0d9488"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">AM</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#02060e"/>
+      <stop offset="52%" stop-color="#041530"/>
+      <stop offset="100%" stop-color="#0a3266"/>
+    </linearGradient>
+    <linearGradient id="sprocketTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f0fcff"/>
+      <stop offset="100%" stop-color="#b8e9ff"/>
+    </linearGradient>
+    <linearGradient id="sprocketBot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#b8e9ff"/>
+      <stop offset="100%" stop-color="#68b8ff"/>
+    </linearGradient>
+    <linearGradient id="pink" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#ff2e93"/>
+      <stop offset="60%" stop-color="#e81e86"/>
+      <stop offset="100%" stop-color="#c41272"/>
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="512" height="512" rx="114"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect width="512" height="512" fill="url(#bg)"/>
+    <!-- Top filmstrip sprocket holes -->
+    <g fill="url(#sprocketTop)" stroke="#7cc7f0" stroke-width="2">
+      <rect x="46" y="10" width="44" height="42" rx="10"/>
+      <rect x="108" y="10" width="44" height="42" rx="10"/>
+      <rect x="170" y="10" width="44" height="42" rx="10"/>
+      <rect x="232" y="10" width="44" height="42" rx="10"/>
+      <rect x="294" y="10" width="44" height="42" rx="10"/>
+      <rect x="356" y="10" width="44" height="42" rx="10"/>
+      <rect x="418" y="10" width="44" height="42" rx="10"/>
+    </g>
+    <!-- Bottom filmstrip sprocket holes -->
+    <g fill="url(#sprocketBot)" stroke="#4c9ce8" stroke-width="2">
+      <rect x="46" y="460" width="44" height="42" rx="10"/>
+      <rect x="108" y="460" width="44" height="42" rx="10"/>
+      <rect x="170" y="460" width="44" height="42" rx="10"/>
+      <rect x="232" y="460" width="44" height="42" rx="10"/>
+      <rect x="294" y="460" width="44" height="42" rx="10"/>
+      <rect x="356" y="460" width="44" height="42" rx="10"/>
+      <rect x="418" y="460" width="44" height="42" rx="10"/>
+    </g>
+    <!-- Loop-arrow emblem matching SwiftUI Aagedal Media Converter logo -->
+    <path
+      d="M 234 366 V 218 A 60 60 0 1 0 174 278 H 374 M 314 196 L 392 278 L 314 360"
+      fill="none"
+      stroke="url(#pink)"
+      stroke-width="44"
+      stroke-linecap="butt"
+      stroke-linejoin="miter"
+    />
+  </g>
+  <rect x="2" y="2" width="508" height="508" rx="112" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="4"/>
 </svg>

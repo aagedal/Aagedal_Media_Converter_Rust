@@ -114,7 +114,6 @@ enum CropDragMode {
 pub(crate) enum TimecodeDisplayMode {
     Smpte,
     SourceTimecode,
-    Elapsed,
     Frames,
 }
 
@@ -123,7 +122,6 @@ impl TimecodeDisplayMode {
         match mode {
             amc_core::PlayerTimecodeDisplayMode::RelativeSmpte => Self::Smpte,
             amc_core::PlayerTimecodeDisplayMode::SourceTimecode => Self::SourceTimecode,
-            amc_core::PlayerTimecodeDisplayMode::ElapsedSeconds => Self::Elapsed,
             amc_core::PlayerTimecodeDisplayMode::Frames => Self::Frames,
         }
     }
@@ -131,8 +129,7 @@ impl TimecodeDisplayMode {
     pub(crate) fn next(self) -> Self {
         match self {
             Self::Smpte => Self::SourceTimecode,
-            Self::SourceTimecode => Self::Elapsed,
-            Self::Elapsed => Self::Frames,
+            Self::SourceTimecode => Self::Frames,
             Self::Frames => Self::Smpte,
         }
     }
@@ -157,19 +154,6 @@ impl TimecodeDisplayMode {
                     format!("SRC {shifted}")
                 } else {
                     format!("SRC {}", format_timecode(pos, fps))
-                }
-            }
-            Self::Elapsed => {
-                let total_ms = (pos * 1000.0).round() as u64;
-                let ms = total_ms % 1000;
-                let total_s = total_ms / 1000;
-                let s = total_s % 60;
-                let m = (total_s / 60) % 60;
-                let h = total_s / 3600;
-                if h > 0 {
-                    format!("{h:02}:{m:02}:{s:02}.{:02}", ms / 10)
-                } else {
-                    format!("{m:02}:{s:02}.{:02}", ms / 10)
                 }
             }
             Self::Frames => {
@@ -1092,11 +1076,12 @@ impl MpvPreviewView {
         {
             let target_path = self.playback_source_override.as_deref().unwrap_or(&clip);
             let mf_fps = self.is_image_sequence.then_some(self.image_sequence_fps);
-            if let Err(err) = guard.load_media_at(
+            if let Err(err) = guard.load_media_at_paused(
                 target_path,
                 self.trim.start,
                 mf_fps,
                 self.external_audio_path.as_deref(),
+                true,
             ) {
                 self.init_error = Some(err.to_string());
             } else {
@@ -1265,11 +1250,12 @@ impl MpvPreviewView {
         {
             let target_path = self.playback_source_override.as_deref().unwrap_or(path);
             let mf_fps = self.is_image_sequence.then_some(self.image_sequence_fps);
-            if let Err(err) = guard.load_media_at(
+            if let Err(err) = guard.load_media_at_paused(
                 target_path,
                 start_pos,
                 mf_fps,
                 self.external_audio_path.as_deref(),
+                true,
             ) {
                 tracing::warn!("libmpv load_media_at failed: {err}");
                 self.init_error = Some(err.to_string());
@@ -4976,8 +4962,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn timecode_display_mode_formats_and_cycles() {
         assert_eq!(TimecodeDisplayMode::Smpte.next(), TimecodeDisplayMode::SourceTimecode);
-        assert_eq!(TimecodeDisplayMode::SourceTimecode.next(), TimecodeDisplayMode::Elapsed);
-        assert_eq!(TimecodeDisplayMode::Elapsed.next(), TimecodeDisplayMode::Frames);
+        assert_eq!(TimecodeDisplayMode::SourceTimecode.next(), TimecodeDisplayMode::Frames);
         assert_eq!(TimecodeDisplayMode::Frames.next(), TimecodeDisplayMode::Smpte);
 
         assert_eq!(TimecodeDisplayMode::Smpte.format_position(65.5, 25.0), "00:01:05:12");
@@ -4989,7 +4974,6 @@ mod tests {
             ),
             "SRC 01:00:10:00"
         );
-        assert_eq!(TimecodeDisplayMode::Elapsed.format_position(65.5, 25.0), "01:05.50");
         assert_eq!(TimecodeDisplayMode::Frames.format_position(2.0, 25.0), "F 50");
     }
 

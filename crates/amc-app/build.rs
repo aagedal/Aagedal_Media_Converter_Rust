@@ -1,0 +1,124 @@
+//! Build script for `amc-app`.
+//!
+//! On Apple Silicon macOS, ensures a self-contained `libmpv.2.dylib` (from `MPVKit-GPL`) is built
+//! and cached automatically when running `cargo run` / `cargo build` if no `libmpv` is already
+//! installed in the repo, user Application Support directory, or Homebrew.
+//!
+//! Controls:
+//! - `AMC_SKIP_LIBMPV_BUILD=1`: skip automatic macOS `libmpv` bootstrap
+//! - `AMC_FORCE_BUILD_LIBMPV=1`: force rebuilding `libmpv.2.dylib` from MPVKit even if installed
+//! - `AMC_LIBMPV_PATH=/path/to/libmpv.2.dylib`: use a custom `libmpv` path (skips auto-build)
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_libmpv() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    println!("cargo:rerun-if-env-changed=AMC_LIBMPV_PATH");
+    println!("cargo:rerun-if-env-changed=AMC_SKIP_LIBMPV_BUILD");
+    println!("cargo:rerun-if-env-changed=AMC_FORCE_BUILD_LIBMPV");
+    println!("cargo:rerun-if-env-changed=CARGO_NET_OFFLINE");
+
+    let manifest_dir = match std::env::var_os("CARGO_MANIFEST_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => return,
+    };
+    let Some(repo_root) = manifest_dir.parent().and_then(Path::parent) else {
+        return;
+    };
+    let script_path = repo_root.join("packaging/macos/build-libmpv-from-mpvkit.sh");
+    let repo_dylib = repo_root.join("packaging/macos/dist/lib/libmpv.2.dylib");
+
+    println!("cargo:rerun-if-changed={}", script_path.display());
+    println!("cargo:rerun-if-changed={}", repo_dylib.display());
+
+    let skip = std::env::var("AMC_SKIP_LIBMPV_BUILD")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+    if skip {
+        return;
+    }
+
+    let force = std::env::var("AMC_FORCE_BUILD_LIBMPV")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let user_dylib = home.as_ref().map(|h| {
+        h.join("Library/Application Support/com.aagedal.AagedalMediaConverter/lib/libmpv.2.dylib")
+    });
+
+    if !force {
+        if let Ok(explicit) = std::env::var("AMC_LIBMPV_PATH") {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return;
+            }
+        }
+        if repo_dylib.is_file() {
+            return;
+        }
+        if user_dylib.as_ref().is_some_and(|p| p.is_file()) {
+            return;
+        }
+        if Path::new("/opt/homebrew/lib/libmpv.2.dylib").is_file()
+            || Path::new("/usr/local/lib/libmpv.2.dylib").is_file()
+        {
+            return;
+        }
+    }
+
+    // Respect Cargo's offline mode (e.g. `cargo check --offline` or sandboxed CI).
+    if std::env::var("CARGO_NET_OFFLINE")
+        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false)
+    {
+        println!(
+            "cargo:warning=libmpv.2.dylib not found (offline build); run packaging/macos/build-libmpv-from-mpvkit.sh --install-user for embedded preview playback."
+        );
+        return;
+    }
+
+    // MPVKit-GPL release artifacts target Apple Silicon (arm64).
+    if std::env::consts::ARCH != "aarch64" {
+        println!(
+            "cargo:warning=libmpv.2.dylib not found for macOS {}; install via `brew install mpv` or set AMC_LIBMPV_PATH for embedded preview playback.",
+            std::env::consts::ARCH
+        );
+        return;
+    }
+
+    if !script_path.is_file() {
+        return;
+    }
+
+    println!("cargo:warning=libmpv.2.dylib not found — building self-contained libmpv from MPVKit-GPL (one-time setup)...");
+
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script_path).arg("--install-user");
+    if let Some(h) = &home {
+        let shared_cache = h.join("Library/Caches/com.aagedal.AagedalMediaConverter/mpvkit-cache");
+        cmd.env("AMC_MPVKIT_CACHE_DIR", shared_cache);
+    }
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first_line = stderr.lines().last().unwrap_or("unknown error").trim();
+            println!(
+                "cargo:warning=Automatic libmpv.2.dylib build did not succeed ({first_line}). Run `packaging/macos/build-libmpv-from-mpvkit.sh --install-user` (or `brew install mpv`) for video preview playback."
+            );
+        }
+        Err(err) => {
+            println!(
+                "cargo:warning=Failed to launch packaging/macos/build-libmpv-from-mpvkit.sh ({err}). Run it manually (or `brew install mpv`) for video preview playback."
+            );
+        }
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    ensure_macos_libmpv();
+}

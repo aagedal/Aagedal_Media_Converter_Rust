@@ -1381,6 +1381,7 @@ impl ConverterAppView {
             hv.set_current_session_id(app_session_id);
             hv
         });
+        settings_view.update(cx, |sv, _| sv.set_history_view(history_view.clone()));
         let output_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (source + preset suffix)"));
         let group_name_input =
@@ -1966,15 +1967,7 @@ impl ConverterAppView {
                     cx.notify();
                 }
                 CameraCardEvent::OpenUploadSettings => {
-                    let s = this.settings.clone();
-                    let b = this.binaries.clone();
-                    let mpv = this.mpv_preview.read(cx).is_available();
-                    this.settings_view.update(cx, |sv, cx| {
-                        sv.sync_from_app(s, b, mpv, window, cx);
-                        sv.open_tab(crate::settings_view::SettingsTab::Integrations, window, cx);
-                    });
-                    this.active_page = ActivePage::Settings;
-                    cx.notify();
+                    this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
                 }
                 CameraCardEvent::ImportToQueue { paths } => {
                     this.enqueue_paths(paths.clone(), cx);
@@ -7675,6 +7668,7 @@ impl ConverterAppView {
     ) {
         self.show_preset_drawer = false;
         self.show_tools_menu = false;
+        self.sync_history_view(cx);
         let s = self.settings.clone();
         let b = self.binaries.clone();
         let mpv = self.mpv_preview.read(cx).is_available();
@@ -7694,6 +7688,7 @@ impl ConverterAppView {
     ) {
         self.show_preset_drawer = false;
         self.show_tools_menu = false;
+        self.sync_history_view(cx);
         let s = self.settings.clone();
         let b = self.binaries.clone();
         let mpv = self.mpv_preview.read(cx).is_available();
@@ -10879,6 +10874,7 @@ impl ConverterAppView {
                             .update(cx, |sv, cx| sv.cancel_shortcut_recording(cx));
                         self.active_page = ActivePage::Queue;
                     } else {
+                        self.sync_history_view(cx);
                         let s = self.settings.clone();
                         let b = self.binaries.clone();
                         let mpv = self.mpv_preview.read(cx).is_available();
@@ -15242,8 +15238,8 @@ impl ConverterAppView {
             .child(
                 div()
                     .absolute()
-                    .top(px(52.0))
-                    .right(px(140.0))
+                    .bottom(px(54.0))
+                    .left(px(12.0))
                     .w(px(264.0))
                     .p_1p5()
                     .rounded(design::radius::XL)
@@ -15537,20 +15533,37 @@ impl ConverterAppView {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_0p5()
+                                    .items_center()
+                                    .gap_3()
+                                    .when_some(crate::app_icon_render_image(), |el, logo| {
+                                        el.child(
+                                            img(logo)
+                                                .w(px(48.0))
+                                                .h(px(48.0))
+                                                .rounded(design::radius::MD)
+                                                .flex_shrink_0(),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(fg)
-                                            .child("Aagedal Media Converter"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("Version {version}  •  Rust + GPUI")),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(fg)
+                                                    .child("Aagedal Media Converter"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!(
+                                                        "Version {version}  •  Rust + GPUI"
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(
@@ -15725,7 +15738,7 @@ impl ConverterAppView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_about_modal = false;
                                         this.open_settings_tab(
-                                            crate::settings_view::SettingsTab::Tools,
+                                            crate::settings_view::SettingsTab::Updates,
                                             window,
                                             cx,
                                         );
@@ -20058,7 +20071,7 @@ impl Render for ConverterAppView {
                     on_open_ocr_picker: Box::new(move |id, mods, window, cx| {
                         e_ocr_pick.update(cx, |this, cx| {
                             if mods.shift && (mods.platform || mods.control) {
-                                this.open_settings_tab(crate::settings_view::SettingsTab::Integrations, window, cx);
+                                this.open_settings_tab(crate::settings_view::SettingsTab::Ocr, window, cx);
                             } else if mods.alt {
                                 if let Some(src) = this.find_item(id).map(|i| i.source_path.clone()) {
                                     if let Some(it) = this.find_item_mut(id) {
@@ -20119,7 +20132,7 @@ impl Render for ConverterAppView {
                     on_transcribe: Box::new(move |id, mods, window, cx| {
                         e_transcribe.update(cx, |this, cx| {
                             if mods.shift && (mods.platform || mods.control) {
-                                this.open_settings_tab(crate::settings_view::SettingsTab::Integrations, window, cx);
+                                this.open_settings_tab(crate::settings_view::SettingsTab::Transcription, window, cx);
                             } else if mods.alt {
                                 if let Some(src) = this.find_item(id).map(|i| i.source_path.clone()) {
                                     if let Some(it) = this.find_item_mut(id) {
@@ -20145,7 +20158,7 @@ impl Render for ConverterAppView {
                     on_analytics: Box::new(move |id, mods, window, cx| {
                         e_analytics.update(cx, |this, cx| {
                             if mods.shift && (mods.platform || mods.control) {
-                                this.open_settings_tab(crate::settings_view::SettingsTab::General, window, cx);
+                                this.open_settings_tab(crate::settings_view::SettingsTab::Analytics, window, cx);
                             } else {
                                 this.open_analytics_for_item(Some(id), cx);
                             }
@@ -20154,7 +20167,7 @@ impl Render for ConverterAppView {
                     on_upload: Box::new(move |id, mods, window, cx| {
                         e_upload.update(cx, |this, cx| {
                             if mods.shift && (mods.platform || mods.control) {
-                                this.open_settings_tab(crate::settings_view::SettingsTab::Integrations, window, cx);
+                                this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
                             } else if mods.alt {
                                 if let Some(it) = this.find_item_mut(id) {
                                     it.upload_source_file = !it.upload_source_file;
@@ -20759,7 +20772,7 @@ impl Render for ConverterAppView {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
-                            // Capsule 1: Convert / Stop + Output Folder
+                            // Capsule 1: Convert / Stop + Merge / Stitch Timeline (matching SwiftUI SCR-20261214-pamr)
                             .child(
                                 div()
                                     .px_1()
@@ -20804,15 +20817,34 @@ impl Render for ConverterAppView {
                                             ))
                                     })
                                     .child(
-                                        capsule_btn("output-dir", false)
-                                            .tooltip(design::tooltip("Choose output folder"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_output_folder_dialog(cx);
+                                        capsule_btn("merge-quick", active_page == ActivePage::Merge)
+                                            .tooltip(design::tooltip(
+                                                "Merge / Stitch queue clips in timeline",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.show_tools_menu = false;
+                                                if this.active_page == ActivePage::Merge {
+                                                    this.active_page = ActivePage::Queue;
+                                                    this.focus_handle.focus(window, cx);
+                                                } else {
+                                                    this.sync_merge_clips_from_queue(cx);
+                                                    this.active_page = ActivePage::Merge;
+                                                    this.merge_view.update(cx, |mv, cx| {
+                                                        mv.focus_view(window, cx);
+                                                    });
+                                                }
+                                                cx.notify();
                                             }))
                                             .child(icon(
-                                                AmcIcon::FolderOutput,
-                                                15.0,
-                                                design::c_rgb(0x9a9aa4),
+                                                AmcIcon::PlaySquareStack,
+                                                16.0,
+                                                if active_page == ActivePage::Merge {
+                                                    rgb(0x4ade80)
+                                                } else if self.items.len() >= 2 {
+                                                    rgb(0x86efac)
+                                                } else {
+                                                    design::c_rgb(0x63636c)
+                                                },
                                             )),
                                     ),
                             )
@@ -20840,7 +20872,7 @@ impl Render for ConverterAppView {
                                             this.show_watch_drawer = !this.show_watch_drawer;
                                             cx.notify();
                                         }))
-                                        .child(icon(AmcIcon::Eye, 16.0, rgb(0xfacc15))),
+                                        .child(icon(AmcIcon::EyeFill, 16.0, rgb(0xfacc15))),
                                     )
                                     .child(
                                         capsule_btn(
@@ -20903,7 +20935,7 @@ impl Render for ConverterAppView {
                                         )),
                                     ),
                             )
-                            // Capsule 3: Reset All + Layers / Tools Popover
+                            // Capsule 3: Reset All + Clear Queue (matching SwiftUI SCR-20261214-pamr)
                             .child(
                                 div()
                                     .px_1()
@@ -20933,40 +20965,9 @@ impl Render for ConverterAppView {
                                             }))
                                             .child(icon(
                                                 AmcIcon::ResetCircle,
-                                                15.0,
+                                                16.0,
                                                 if has_resettable {
                                                     rgb(0xe4e4e7)
-                                                } else {
-                                                    design::c_rgb(0x63636c)
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        capsule_btn("merge-quick", active_page == ActivePage::Merge)
-                                            .tooltip(design::tooltip(
-                                                "Merge / Stitch queue clips in timeline",
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.show_tools_menu = false;
-                                                if this.active_page == ActivePage::Merge {
-                                                    this.active_page = ActivePage::Queue;
-                                                    this.focus_handle.focus(window, cx);
-                                                } else {
-                                                    this.sync_merge_clips_from_queue(cx);
-                                                    this.active_page = ActivePage::Merge;
-                                                    this.merge_view.update(cx, |mv, cx| {
-                                                        mv.focus_view(window, cx);
-                                                    });
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(icon(
-                                                AmcIcon::FilmStack,
-                                                15.0,
-                                                if active_page == ActivePage::Merge {
-                                                    rgb(0x4ade80)
-                                                } else if self.items.len() >= 2 {
-                                                    rgb(0x86efac)
                                                 } else {
                                                     design::c_rgb(0x63636c)
                                                 },
@@ -20987,43 +20988,34 @@ impl Render for ConverterAppView {
                                                 }
                                             }))
                                             .child(icon(
-                                                AmcIcon::RemoveCircle,
-                                                15.0,
+                                                AmcIcon::LayersSlash,
+                                                16.0,
                                                 if !self.is_converting
                                                     && (!self.items.is_empty()
                                                         || !self.groups.is_empty())
                                                 {
-                                                    rgb(0xf87171)
+                                                    rgb(0xe4e4e7)
                                                 } else {
                                                     design::c_rgb(0x63636c)
                                                 },
                                             )),
-                                    )
-                                    .child(
-                                        capsule_btn("tools-menu-toggle", self.show_tools_menu)
-                                            .tooltip(design::tooltip("Groups, Timeline, Analytics & Pro Tools"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_tools_menu = !this.show_tools_menu;
-                                                cx.notify();
-                                            }))
-                                            .child(icon(
-                                                AmcIcon::Layers,
-                                                15.0,
-                                                if self.show_tools_menu {
-                                                    rgb(0x60a5fa)
-                                                } else {
-                                                    design::c_rgb(0xb4b4be)
-                                                },
-                                            )),
                                     ),
                             )
-                            // Capsule 4: Preset Picker Dropdown Pill (`VideoLoop ⇕ | 🎚`)
+                            // Capsule 4: Preset Picker Dropdown Pill (`VideoLoop ⇕`)
                             .child(
                                 div()
+                                    .id("preset-toggle")
                                     .h(px(32.0))
-                                    .p(px(2.0))
+                                    .min_w(px(152.0))
+                                    .max_w(px(210.0))
+                                    .pl_3()
+                                    .pr_2p5()
                                     .rounded(design::radius::PILL)
-                                    .bg(design::surface::CAPSULE)
+                                    .bg(if self.show_preset_drawer {
+                                        design::surface::CAPSULE_HOVER
+                                    } else {
+                                        design::surface::CAPSULE
+                                    })
                                     .border(design::HAIRLINE)
                                     .border_color(if self.show_preset_drawer {
                                         design::ring::SELECTED
@@ -21031,72 +21023,31 @@ impl Render for ConverterAppView {
                                         design::ring::DEFAULT
                                     })
                                     .shadow(design::shadow::card())
+                                    .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap(px(2.0))
+                                    .justify_between()
+                                    .gap_2()
+                                    .tooltip(design::tooltip("Select export preset (Ctrl/Cmd+P)"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_tools_menu = false;
+                                        this.show_preset_drawer = !this.show_preset_drawer;
+                                        cx.notify();
+                                    }))
                                     .child(
                                         div()
-                                            .id("preset-toggle")
-                                            .h(px(28.0))
-                                            .min_w(px(136.0))
-                                            .max_w(px(192.0))
-                                            .pl_2p5()
-                                            .pr_2()
-                                            .rounded(design::radius::PILL)
-                                            .bg(if self.show_preset_drawer {
-                                                design::surface::CAPSULE_HOVER
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_tools_menu = false;
-                                                this.show_preset_drawer = !this.show_preset_drawer;
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme_fg)
-                                                    .truncate()
-                                                    .child(preset_label.clone()),
-                                            )
-                                            .child(icon(
-                                                AmcIcon::ChevronsUpDown,
-                                                13.0,
-                                                theme_muted,
-                                            )),
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme_fg)
+                                            .truncate()
+                                            .child(preset_label.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .w(design::HAIRLINE)
-                                            .h(px(14.0))
-                                            .bg(design::ring::DEFAULT),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("preset-open-settings")
-                                            .w(px(28.0))
-                                            .h(px(28.0))
-                                            .rounded(design::radius::PILL)
-                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .tooltip(design::tooltip("Configure active preset options"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let active = this.selected_preset;
-                                                this.open_settings_for_preset(active, window, cx);
-                                            }))
-                                            .child(icon(AmcIcon::Sliders, 13.0, theme_muted)),
-                                    ),
+                                    .child(icon(
+                                        AmcIcon::ChevronsUpDown,
+                                        13.0,
+                                        theme_muted,
+                                    )),
                             )
                             // Circle Button: Settings (`⚙`, blue)
                             .child(
@@ -21131,6 +21082,7 @@ impl Render for ConverterAppView {
                                             });
                                             this.active_page = ActivePage::Queue;
                                         } else {
+                                            this.sync_history_view(cx);
                                             let s = this.settings.clone();
                                             let b = this.binaries.clone();
                                             let mpv = this.mpv_preview.read(cx).is_available();
@@ -21782,10 +21734,51 @@ impl Render for ConverterAppView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_tools_menu = false;
                                     this.sync_history_view(cx);
+                                    this.history_view.update(cx, |hv, cx| {
+                                        hv.set_embedded_tab(None, cx);
+                                    });
                                     this.active_page = ActivePage::History;
                                     cx.notify();
                                 }))
                                 .child(icon(AmcIcon::History, 16.0, design::c_rgb(0xb4b4be))),
+                        )
+                        .child(
+                            div()
+                                .id("floating-tools-btn")
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded(design::radius::LG)
+                                .bg(if self.show_tools_menu {
+                                    design::surface::CAPSULE_HOVER
+                                } else {
+                                    design::surface::POPOVER
+                                })
+                                .border(design::HAIRLINE)
+                                .border_color(if self.show_tools_menu {
+                                    design::ring::SELECTED
+                                } else {
+                                    design::ring::STRONG
+                                })
+                                .shadow(design::shadow::popover())
+                                .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(design::tooltip("Groups, Timeline, Analytics & Pro Tools"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_tools_menu = !this.show_tools_menu;
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    AmcIcon::Layers,
+                                    16.0,
+                                    if self.show_tools_menu {
+                                        rgb(0x60a5fa)
+                                    } else {
+                                        design::c_rgb(0xb4b4be)
+                                    },
+                                )),
                         )
                         .when_some(last_sess_count, |el, cnt| {
                             el.child(

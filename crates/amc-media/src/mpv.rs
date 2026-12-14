@@ -1193,13 +1193,27 @@ impl MpvPlayer {
     }
 
     /// Loads `path` (or an `mf://` image sequence URL) into libmpv, optionally configuring
-    /// image-sequence frame rate (`mf-fps`) and an external linked audio file (`audio-file`).
+    /// image-sequence frame rate (`mf-fps`) and an external linked audio file (`audio-file`),
+    /// and starts playback immediately.
     pub fn load_media_at(
         &mut self,
         path: &Path,
         start_secs: Option<f64>,
         mf_fps: Option<f64>,
         external_audio: Option<&Path>,
+    ) -> Result<(), MpvError> {
+        self.load_media_at_paused(path, start_secs, mf_fps, external_audio, false)
+    }
+
+    /// Loads `path` (or an `mf://` image sequence URL) into libmpv, optionally starting paused
+    /// on the initial frame (`start_paused = true`) without playing audio/video first.
+    pub fn load_media_at_paused(
+        &mut self,
+        path: &Path,
+        start_secs: Option<f64>,
+        mf_fps: Option<f64>,
+        external_audio: Option<&Path>,
+        start_paused: bool,
     ) -> Result<(), MpvError> {
         let s = path.to_string_lossy().into_owned();
         let _ = self.set_ab_loop(None, None);
@@ -1244,9 +1258,10 @@ impl MpvPlayer {
             .store(false, std::sync::atomic::Ordering::Release);
         self.seeking
             .store(false, std::sync::atomic::Ordering::Release);
+        // Set pause state before `loadfile` so `start_paused = true` never plays a brief burst.
+        self.set_paused(start_paused)?;
         self.command(&["loadfile", &s, "replace"])?;
         self.loaded_path = Some(s);
-        self.set_paused(false)?;
         self.drain_events();
         Ok(())
     }

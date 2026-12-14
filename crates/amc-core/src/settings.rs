@@ -860,9 +860,9 @@ fn sanitize_subfolder_name(raw: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlayerTimecodeDisplayMode {
     #[default]
+    #[serde(alias = "ElapsedSeconds")]
     RelativeSmpte,
     SourceTimecode,
-    ElapsedSeconds,
     Frames,
 }
 
@@ -870,15 +870,13 @@ impl PlayerTimecodeDisplayMode {
     pub const ALL: &'static [Self] = &[
         Self::RelativeSmpte,
         Self::SourceTimecode,
-        Self::ElapsedSeconds,
         Self::Frames,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::RelativeSmpte => "SMPTE TC (Relative)",
-            Self::SourceTimecode => "Source Timecode",
-            Self::ElapsedSeconds => "Elapsed Seconds",
+            Self::RelativeSmpte => "Relative Timecode (REL TC)",
+            Self::SourceTimecode => "Source Timecode (SRC TC)",
             Self::Frames => "Frame Numbers",
         }
     }

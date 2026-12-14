@@ -52,6 +52,126 @@ unsafe extern "C" {
     fn objc_msgSend_stret();
 }
 
+/// Sets the macOS Dock & Cmd+Tab application icon (`NSApplication.sharedApplication.applicationIconImage`)
+/// from embedded full-bleed PNG bytes, applying Apple's macOS HIG icon grid padding (`824 / 1024`)
+/// so `cargo run` matches the scale of native macOS apps in the Dock.
+pub(crate) fn set_macos_application_icon(png_bytes: &[u8]) {
+    if png_bytes.is_empty() {
+        return;
+    }
+    unsafe {
+        let ns_data_cls = cls(c"NSData");
+        let ns_image_cls = cls(c"NSImage");
+        let ns_app_cls = cls(c"NSApplication");
+        if ns_data_cls.is_null() || ns_image_cls.is_null() || ns_app_cls.is_null() {
+            return;
+        }
+        let data_with_bytes: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            usize,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+        let data = data_with_bytes(
+            ns_data_cls,
+            sel(c"dataWithBytes:length:"),
+            png_bytes.as_ptr() as *const c_void,
+            png_bytes.len(),
+        );
+        if data.is_null() {
+            return;
+        }
+        let msg_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let msg_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let init_with_data: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+        let init_with_size: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            CGSize,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+        let draw_in_rect: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            CGRect,
+            CGRect,
+            usize,
+            f64,
+        ) = std::mem::transmute(objc_msgSend as *const c_void);
+
+        let src_alloc = msg_ptr(ns_image_cls, sel(c"alloc"));
+        if src_alloc.is_null() {
+            return;
+        }
+        let src_img = init_with_data(src_alloc, sel(c"initWithData:"), data);
+        if src_img.is_null() {
+            return;
+        }
+
+        // Apple macOS HIG grid: 824x824 artwork centered on a 1024x1024 canvas (100px padding/side).
+        let canvas_size = 512.0;
+        let inset = canvas_size * (100.0 / 1024.0);
+        let art_size = canvas_size - inset * 2.0;
+
+        let padded_alloc = msg_ptr(ns_image_cls, sel(c"alloc"));
+        let final_img = if !padded_alloc.is_null() {
+            let padded = init_with_size(
+                padded_alloc,
+                sel(c"initWithSize:"),
+                CGSize {
+                    width: canvas_size,
+                    height: canvas_size,
+                },
+            );
+            if !padded.is_null() {
+                msg_void(padded, sel(c"lockFocus"));
+                draw_in_rect(
+                    src_img,
+                    sel(c"drawInRect:fromRect:operation:fraction:"),
+                    CGRect {
+                        origin: CGPoint { x: inset, y: inset },
+                        size: CGSize {
+                            width: art_size,
+                            height: art_size,
+                        },
+                    },
+                    CGRect::default(),
+                    2, // NSCompositingOperationSourceOver
+                    1.0,
+                );
+                msg_void(padded, sel(c"unlockFocus"));
+                padded
+            } else {
+                ptr::null_mut()
+            }
+        } else {
+            ptr::null_mut()
+        };
+
+        let shared_app = msg_ptr(ns_app_cls, sel(c"sharedApplication"));
+        if !shared_app.is_null() {
+            let set_icon: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let target = if !final_img.is_null() {
+                final_img
+            } else {
+                src_img
+            };
+            set_icon(shared_app, sel(c"setApplicationIconImage:"), target);
+        }
+
+        if !final_img.is_null() {
+            objc_release(final_img);
+        }
+        objc_release(src_img);
+    }
+}
+
 unsafe extern "C" fn passthrough_hit_test(
     _this: *mut c_void,
     _cmd: *mut c_void,

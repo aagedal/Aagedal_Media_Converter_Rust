@@ -79,6 +79,8 @@ mkdir -p \
 cp "${ROOT_DIR}/packaging/macos/Info.plist" "${OUT_DIR}/Contents/Info.plist"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter"
 cp "${ROOT_DIR}/target/release/aagedal-media-converter-mcp" "${OUT_DIR}/Contents/MacOS/aagedal-media-converter-mcp"
+cp "${ROOT_DIR}/assets/AppIcon.icns" "${OUT_DIR}/Contents/Resources/AppIcon.icns"
+cp "${ROOT_DIR}/assets/icon.png" "${OUT_DIR}/Contents/Resources/icon.png"
 cp "${ROOT_DIR}/assets/icon.svg" "${OUT_DIR}/Contents/Resources/icon.svg"
 cp "${ROOT_DIR}/LICENSE" "${OUT_DIR}/Contents/Resources/licenses/LICENSE"
 cp "${ROOT_DIR}/THIRD_PARTY_LICENSES.md" "${OUT_DIR}/Contents/Resources/licenses/THIRD_PARTY_LICENSES.md"
