@@ -1492,13 +1492,18 @@ impl CustomPresetSlot {
 pub fn parse_shell_args(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
+    let mut has_token = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut escape = false;
 
     for ch in raw.chars() {
         if escape {
+            if in_double && !matches!(ch, '"' | '\\' | '$' | '`') {
+                cur.push('\\');
+            }
             cur.push(ch);
+            has_token = true;
             escape = false;
             continue;
         }
@@ -1508,21 +1513,29 @@ pub fn parse_shell_args(raw: &str) -> Vec<String> {
         }
         if ch == '\'' && !in_double {
             in_single = !in_single;
+            has_token = true;
             continue;
         }
         if ch == '"' && !in_single {
             in_double = !in_double;
+            has_token = true;
             continue;
         }
         if ch.is_whitespace() && !in_single && !in_double {
-            if !cur.is_empty() {
+            if has_token {
                 args.push(std::mem::take(&mut cur));
+                has_token = false;
             }
         } else {
             cur.push(ch);
+            has_token = true;
         }
     }
-    if !cur.is_empty() {
+    if escape {
+        cur.push('\\');
+        has_token = true;
+    }
+    if has_token {
         args.push(cur);
     }
     args

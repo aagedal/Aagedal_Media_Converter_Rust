@@ -740,12 +740,20 @@ fn parse_mdhd(data: &[u8]) -> Option<(u32, u64, Option<String>)> {
     let mut r = BinaryReader::new(data);
     let version = r.read_u8().ok()?;
     r.skip(3).ok()?;
-    let (ts, dur) = if version == 1 {
+    let (ts, raw_dur) = if version == 1 {
         r.skip(16).ok()?;
         (r.read_u32_be().ok()?, r.read_u64_be().ok()?)
     } else {
         r.skip(8).ok()?;
         (r.read_u32_be().ok()?, r.read_u32_be().ok()? as u64)
+    };
+    // ISO 14496-12 §8.4.2: all-1s duration means "undetermined / unknown".
+    let dur = if (version == 0 && raw_dur == u32::MAX as u64)
+        || (version == 1 && raw_dur == u64::MAX)
+    {
+        0
+    } else {
+        raw_dur
     };
     let lang_bits = r.read_u16_be().ok().unwrap_or(0);
     let lang = decode_iso639_packed(lang_bits);
@@ -1212,14 +1220,13 @@ fn decode_coreaudio_channel_layout(tag: u32, bitmap: u32) -> Option<&'static str
         0x0065_0002 | 0x0066_0002 | 0x0067_0002 | 0x0068_0002 => Some("stereo"),
         0x006A_0002 => Some("stereo"), // Binaural
         0x006C_0004 => Some("quad"),
-        0x006E_0005 => Some("5.0"),
-        0x0071_0003 | 0x0072_0003 | 0x0073_0003 => Some("3.0"),
-        0x0075_0004 | 0x0076_0004 => Some("4.0"),
-        0x0077_0005 | 0x0078_0005 | 0x0079_0005 | 0x007A_0005 => Some("5.0"),
-        0x007B_0006 | 0x007C_0006 | 0x007D_0006 | 0x007E_0006 => Some("5.1"),
-        0x007F_0007 | 0x0080_0007 => Some("6.1"),
-        0x0081_0008 | 0x0082_0008 | 0x0083_0008 | 0x0084_0008 | 0x0085_0008 => Some("7.1"),
-        0x0086_0008 | 0x0087_0008 => Some("7.1"),
+        0x006D_0005 => Some("5.0"), // Pentagonal
+        0x0071_0003 | 0x0072_0003 => Some("3.0"), // MPEG_3_0_A..B
+        0x0073_0004 | 0x0074_0004 => Some("4.0"), // MPEG_4_0_A..B
+        0x0075_0005 | 0x0076_0005 | 0x0077_0005 | 0x0078_0005 => Some("5.0"), // MPEG_5_0_A..D
+        0x0079_0006 | 0x007A_0006 | 0x007B_0006 | 0x007C_0006 => Some("5.1"), // MPEG_5_1_A..D
+        0x007D_0007 => Some("6.1"), // MPEG_6_1_A
+        0x007E_0008 | 0x007F_0008 | 0x0080_0008 | 0x0081_0008 => Some("7.1"), // MPEG_7_1_A..C, EmagicDefault_7_1
         _ => None,
     }
 }
@@ -1615,7 +1622,8 @@ fn cicp_transfer_name(code: u16) -> Option<&'static str> {
     match code {
         1 | 6 => Some("bt709"),
         13 => Some("iec61966-2-1"),
-        14 | 15 => Some("bt2020-10"),
+        14 => Some("bt2020-10"),
+        15 => Some("bt2020-12"),
         16 => Some("smpte2084"),
         18 => Some("arib-std-b67"),
         _ => None,
@@ -1882,5 +1890,19 @@ mod tests {
         assert_eq!(format_frame_count_timecode(86_400, 24, false), "01:00:00:00");
         assert_eq!(format_frame_count_timecode(1800, 30, true), "00:01:00;02");
         assert_eq!(format_frame_count_timecode(107_892, 30, true), "01:00:00;00");
+
+        // Verify CoreAudio AudioChannelLayoutTag constants (MPEG 5.1 A & MPEG 7.1 A) and CICP 15
+        assert_eq!(decode_coreaudio_channel_layout(0x006D_0005, 0), Some("5.0"));
+        assert_eq!(decode_coreaudio_channel_layout(0x0079_0006, 0), Some("5.1"));
+        assert_eq!(decode_coreaudio_channel_layout(0x007D_0007, 0), Some("6.1"));
+        assert_eq!(decode_coreaudio_channel_layout(0x007E_0008, 0), Some("7.1"));
+        assert_eq!(cicp_transfer_name(14), Some("bt2020-10"));
+        assert_eq!(cicp_transfer_name(15), Some("bt2020-12"));
+
+        // Verify mdhd all-1s unknown duration sentinel normalizes to 0
+        let mut mdhd_v0 = vec![0u8; 24];
+        mdhd_v0[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        mdhd_v0[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(parse_mdhd(&mdhd_v0).map(|(_, d, _)| d), Some(0));
     }
 }

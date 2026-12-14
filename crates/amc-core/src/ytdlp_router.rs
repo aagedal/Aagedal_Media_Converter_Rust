@@ -170,7 +170,7 @@ fn extract_http_host_and_path(raw: &str) -> Option<(String, String)> {
             return None;
         }
     };
-    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+    let (authority, path_and_query) = match rest.find(['/', '\\', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
@@ -1016,6 +1016,7 @@ mod tests {
         assert!(is_private_or_local_url("http://[::ffff:127.0.0.1]/stream"));
         assert!(is_private_or_local_url("http://[::127.0.0.1]/stream"));
         assert!(is_private_or_local_url("http://[64:ff9b::10.0.0.1]/stream"));
+        assert!(is_private_or_local_url("http://127.0.0.1\\@youtube.com/watch?v=1"));
         assert!(!is_private_or_local_url("http://8.8.8.8/public"));
     }
 }

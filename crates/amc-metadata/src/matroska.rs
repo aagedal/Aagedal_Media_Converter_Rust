@@ -112,7 +112,15 @@ pub fn read_matroska_metadata(path: &Path) -> Result<MatroskaMetadata> {
     if id != ID_EBML {
         return Err(MetadataError::InvalidContainer("Missing EBML header".into()));
     }
-    let ebml_end = pos.saturating_add(hdr_len + size).min(file_len);
+    if size == u64::MAX {
+        return Err(MetadataError::InvalidContainer(
+            "EBML header cannot have unknown size".into(),
+        ));
+    }
+    let ebml_end = pos
+        .saturating_add(hdr_len)
+        .saturating_add(size)
+        .min(file_len);
     if size <= 4096 {
         let payload = read_slice(&mut file, pos + hdr_len, size as usize)?;
         parse_ebml_header(&payload, &mut meta);

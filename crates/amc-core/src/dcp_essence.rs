@@ -142,9 +142,10 @@ impl J2kCodestreamInfo {
                     info.progression_order = bytes[seg + 1] as i16;
                     info.layers = u16_at(seg + 2);
                     info.decomposition_levels = bytes[seg + 5];
-                    info.code_block_width = 1u32.checked_shl(bytes[seg + 6] as u32 + 2).unwrap_or(0);
+                    info.code_block_width =
+                        1u32.checked_shl((bytes[seg + 6] & 0x0F) as u32 + 2).unwrap_or(0);
                     info.code_block_height =
-                        1u32.checked_shl(bytes[seg + 7] as u32 + 2).unwrap_or(0);
+                        1u32.checked_shl((bytes[seg + 7] & 0x0F) as u32 + 2).unwrap_or(0);
                 }
                 0xFF5C if length >= 3 => {
                     info.guard_bits = bytes[seg] >> 5;
@@ -343,8 +344,10 @@ fn parse_local_set(key: &[u8], value: &[u8], info: &mut MxfEssenceInfo) {
         idx = start + len;
     }
 
-    // Source Package (0x37): PackageUID UMID (last 16 bytes = AssetUUID)
+    // Source Package (0x37): Top-Level File Package PackageUID UMID (last 16 bytes = AssetUUID).
+    // Preserve the first Source Package UUID so lower-level tape/physical packages don't overwrite it.
     if set_type == 0x37
+        && info.asset_uuid.is_none()
         && let Some(umid) = tags.get(&0x4401)
         && umid.len() == 32
     {

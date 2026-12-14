@@ -675,7 +675,11 @@ where
         file.read_exact(&mut hdr).ok()?;
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let chunk_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        if &chunk_type == target_type && len <= 64 * 1024 * 1024 {
+        let payload_end = pos.checked_add(8).and_then(|s| s.checked_add(len));
+        if &chunk_type == target_type
+            && len <= 64 * 1024 * 1024
+            && payload_end.is_some_and(|end| end <= file_len)
+        {
             let mut buf = vec![0u8; len as usize];
             file.read_exact(&mut buf).ok()?;
             if predicate(&buf) {
@@ -702,7 +706,11 @@ pub(crate) fn extract_riff_chunk(
         file.read_exact(&mut hdr).ok()?;
         let fourcc = [hdr[0], hdr[1], hdr[2], hdr[3]];
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-        if targets.iter().any(|t| **t == fourcc) && len <= 64 * 1024 * 1024 {
+        let payload_end = pos.checked_add(8).and_then(|s| s.checked_add(len));
+        if targets.iter().any(|t| **t == fourcc)
+            && len <= 64 * 1024 * 1024
+            && payload_end.is_some_and(|end| end <= file_len)
+        {
             let mut buf = vec![0u8; len as usize];
             file.read_exact(&mut buf).ok()?;
             return Some(buf);

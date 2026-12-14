@@ -459,7 +459,7 @@ impl FfmpegCommandBuilder {
             args.push(input.to_string_lossy().into_owned());
         }
 
-        // Optional external subtitle input for SoftMux
+        // Optional external associated audio for Image Sequence (seeked/trimmed to match video)
         let mut next_input_idx: usize = 1;
         if let Some(seq) = extras.image_sequence
             && let Some(audio_path) = seq
@@ -475,6 +475,17 @@ impl FfmpegCommandBuilder {
                     | ExportPreset::WaveformVideo
             )
         {
+            if let Some(start) = trim.start
+                && start > 0.0005
+            {
+                args.push("-ss".into());
+                args.push(format!("{start:.3}"));
+            }
+            if has_speed_change && let Some(end) = trim.end {
+                let dur = end - trim.start.unwrap_or(0.0);
+                args.push("-t".into());
+                args.push(format!("{dur:.3}"));
+            }
             args.push("-i".into());
             args.push(audio_path.to_string_lossy().into_owned());
             seq_audio_input_idx = Some(next_input_idx);
@@ -508,7 +519,7 @@ impl FfmpegCommandBuilder {
             }
         }
 
-        // Optional external replacement audio input (seeked by trim.start to stay aligned)
+        // Optional external replacement audio input (seeked/trimmed to stay aligned)
         let mut replacement_audio_input: Option<(usize, ReplacementAudioMode)> = None;
         if let Some((rep_path, rep_mode)) = replacement_audio {
             if let Some(start) = trim.start
@@ -516,6 +527,11 @@ impl FfmpegCommandBuilder {
             {
                 args.push("-ss".into());
                 args.push(format!("{start:.3}"));
+            }
+            if has_speed_change && let Some(end) = trim.end {
+                let dur = end - trim.start.unwrap_or(0.0);
+                args.push("-t".into());
+                args.push(format!("{dur:.3}"));
             }
             args.push("-i".into());
             args.push(rep_path.to_string_lossy().into_owned());
@@ -1477,14 +1493,33 @@ impl FfmpegCommandBuilder {
             }
         }
         if needs_audio_reencode && !passthrough_default {
-            Self::promote_audio_copy_to_aac(args, options);
+            // Only promote global `-c:a copy` / `-c copy` so explicit per-track `-c:a:<n> copy`
+            // on non-downmixed tracks is preserved.
+            Self::promote_audio_copy_to_aac_inner(args, options, false);
         }
     }
 
     fn promote_audio_copy_to_aac(args: &mut Vec<String>, options: &PresetOptions) {
+        Self::promote_audio_copy_to_aac_inner(args, options, true);
+    }
+
+    fn promote_audio_copy_to_aac_inner(
+        args: &mut Vec<String>,
+        options: &PresetOptions,
+        promote_per_stream: bool,
+    ) {
         let bitrate = options.audio_bitrate.ffmpeg_value();
         let mut i = 0;
         while i + 1 < args.len() {
+            if args[i] == "-c" && args[i + 1] == "copy" {
+                args[i] = "-c:v".into();
+                args.insert(i + 2, "-c:a".into());
+                args.insert(i + 3, "aac".into());
+                args.insert(i + 4, "-b:a".into());
+                args.insert(i + 5, bitrate.into());
+                i += 6;
+                continue;
+            }
             if args[i] == "-c:a" && args[i + 1] == "copy" {
                 args[i + 1] = "aac".into();
                 args.insert(i + 2, "-b:a".into());
@@ -1492,7 +1527,8 @@ impl FfmpegCommandBuilder {
                 i += 4;
                 continue;
             }
-            if let Some(stream_suffix) = args[i].strip_prefix("-c:a:")
+            if promote_per_stream
+                && let Some(stream_suffix) = args[i].strip_prefix("-c:a:")
                 && !stream_suffix.is_empty()
                 && args[i + 1] == "copy"
             {
@@ -1537,21 +1573,22 @@ impl FfmpegCommandBuilder {
                 return;
             }
             if graph.contains("[mono0]") {
-                // Broadcast mono PCM split: splice filter into each non-silent mono pad before its
-                // final `aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono` so 48 kHz
-                // mono PCM broadcast constraints remain intact.
+                // Broadcast mono PCM split: apply audio filters upstream on each `[0:a:<n>]`
+                // source pad before `asplit`/`pan=mono`/`aformat` so stereo/multichannel streams
+                // share linked loudness/gain/fades while keeping 48 kHz s32 mono PCM output.
                 let mut parts: Vec<String> = graph.split(';').map(str::to_string).collect();
                 let mut spliced = false;
                 for part in &mut parts {
-                    if let Some(aformat_pos) = part
-                        .find("aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono")
+                    if part.starts_with("[0:a:")
+                        && let Some(close_bracket) = part.find(']')
                         && !part.contains("volume=0")
                     {
+                        let insert_at = close_bracket + 1;
                         let mut next = String::with_capacity(part.len() + audio_filter.len() + 1);
-                        next.push_str(&part[..aformat_pos]);
+                        next.push_str(&part[..insert_at]);
                         next.push_str(audio_filter);
                         next.push(',');
-                        next.push_str(&part[aformat_pos..]);
+                        next.push_str(&part[insert_at..]);
                         *part = next;
                         spliced = true;
                     }
@@ -2666,15 +2703,21 @@ impl FfmpegCommandBuilder {
                 // AVC-Intra Class 50 requires 4:2:0 10-bit (`high10`) at anamorphic 1440x1080 / 960x720 (SAR 4:3).
                 let cls = options.avc_intra_class;
                 let is_class_50 = cls == crate::preset::AvcIntraClass::Class50;
-                let (w, h) = match (options.tv_resolution.dimensions(), is_class_50) {
-                    (Some((1280, 720)), true) => (960, 720),
-                    (Some((1280, 720)), false) => (1280, 720),
+                let (sq_w, sq_h) = if matches!(options.tv_resolution.dimensions(), Some((1280, 720))) {
+                    (1280, 720)
+                } else {
+                    (1920, 1080)
+                };
+                let (w, h) = match (sq_h, is_class_50) {
+                    (720, true) => (960, 720),
+                    (720, false) => (1280, 720),
                     (_, true) => (1440, 1080),
                     (_, false) => (1920, 1080),
                 };
-                let mut vf = Self::desqueeze_forced_16x9(w, h);
+                // Fit/pad in square-pixel 16:9 first, then horizontally squeeze to anamorphic Class 50.
+                let mut vf = Self::desqueeze_forced_16x9(sq_w, sq_h);
                 if is_class_50 {
-                    vf.push_str(",setsar=4/3");
+                    vf.push_str(&format!(",scale={w}:{h},setsar=4/3"));
                 }
                 let pix_fmt = if is_class_50 {
                     "yuv420p10le"

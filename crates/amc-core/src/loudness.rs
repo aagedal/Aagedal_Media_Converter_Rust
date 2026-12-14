@@ -220,6 +220,11 @@ impl LoudnessMeasurement {
             && self.input_thresh.is_finite()
             && self.target_offset.is_finite()
             && self.input_i > -99.0
+            && self.input_i <= 0.0
+            && (-99.0..=0.0).contains(&self.input_thresh)
+            && (0.0..=99.0).contains(&self.input_lra)
+            && (-99.0..=99.0).contains(&self.input_tp)
+            && (-99.0..=99.0).contains(&self.target_offset)
     }
 
     /// Returns `true` if integrated loudness is within `±tolerance_lu` of target and true peak does not exceed `target_tp`.

@@ -349,26 +349,23 @@ pub fn parse_xmp_gps(raw: &str) -> Option<f64> {
     if trimmed.is_empty() {
         return None;
     }
-    let (body, sign) = match trimmed.chars().last()? {
-        'N' | 'n' | 'E' | 'e' => (&trimmed[..trimmed.len() - 1], 1.0),
-        'S' | 's' | 'W' | 'w' => (&trimmed[..trimmed.len() - 1], -1.0),
-        _ => (trimmed, 1.0),
+    let (body, hem_sign) = match trimmed.chars().last()? {
+        'N' | 'n' | 'E' | 'e' => (&trimmed[..trimmed.len() - 1], Some(1.0)),
+        'S' | 's' | 'W' | 'w' => (&trimmed[..trimmed.len() - 1], Some(-1.0)),
+        _ => (trimmed, None),
     };
     let parts: Vec<f64> = body
         .split(',')
         .filter_map(|p| p.trim().parse::<f64>().ok())
         .collect();
     let deg = match parts.as_slice() {
-        [d] => *d,
+        [d] => d.abs(),
         [d, m] => d.abs() + m / 60.0,
         [d, m, s] => d.abs() + m / 60.0 + s / 3600.0,
         _ => return None,
     };
-    let signed = if parts.len() == 1 && parts[0] < 0.0 {
-        parts[0]
-    } else {
-        deg * sign
-    };
+    let sign = hem_sign.unwrap_or_else(|| if parts[0].is_sign_negative() { -1.0 } else { 1.0 });
+    let signed = deg * sign;
     signed.is_finite().then_some(signed)
 }
 
@@ -465,6 +462,10 @@ fn all_rdf_li(block: &str) -> Vec<String> {
     while let Some(pos) = rest.find("<rdf:li") {
         let after = &rest[pos + "<rdf:li".len()..];
         let Some(gt) = after.find('>') else { break };
+        if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
+            rest = &after[gt + 1..];
+            continue;
+        }
         let body = &after[gt + 1..];
         let Some(end) = body.find("</rdf:li>") else {
             break;
@@ -617,5 +618,13 @@ mod tests {
         </x:xmpmeta>"#;
         let parsed = parse_xmp(raw).unwrap();
         assert_eq!(parsed.rating, Some(3));
+
+        // Self-closing <rdf:li/> must not swallow the following <rdf:li> element
+        let bag = "<rdf:Bag><rdf:li/><rdf:li>alpha</rdf:li><rdf:li>beta</rdf:li></rdf:Bag>";
+        assert_eq!(all_rdf_li(bag), vec!["alpha".to_string(), "beta".to_string()]);
+
+        // Signed negative DMS without hemisphere letter preserves minus sign
+        let lat = parse_xmp_gps("-59,54.83").unwrap();
+        assert!((lat - -59.9138333).abs() < 1e-4, "expected negative lat, got {lat}");
     }
 }
