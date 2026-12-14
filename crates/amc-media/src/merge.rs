@@ -501,11 +501,11 @@ where
     // and pre-rewrap every clip into a normalized OP1a temp segment so bmx's sequence reader sees
     // consistent descriptors without Long-GOP B-frame corruption (Swift NativeMXFMerge).
     if plan.has_any_trims() {
-        let mxf2raw = bmxtranswrap_path
-            .parent()
-            .map(|p| p.join("mxf2raw"))
-            .filter(|p| p.is_file())
-            .or_else(|| which::which("mxf2raw").ok());
+        let mxf2raw = crate::binaries::resolve_tool_alongside(
+            bmxtranswrap_path.parent(),
+            "mxf2raw",
+            "AMC_MXF2RAW_PATH",
+        );
         for clip in &plan.clips {
             if !is_mxf_intra_coded_for_trim(mxf2raw.as_deref(), &clip.path) {
                 return Ok(false);

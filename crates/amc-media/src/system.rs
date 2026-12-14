@@ -838,6 +838,7 @@ mod tests {
             whisper: None,
             rclone: None,
             tesseract: None,
+            mkvextract: None,
             avmenc: None,
             avmdec: None,
             ssimulacra2: None,

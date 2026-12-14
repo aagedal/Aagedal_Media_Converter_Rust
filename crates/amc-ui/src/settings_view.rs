@@ -23,14 +23,14 @@ use amc_core::{
     tesseract_language_display_name, tr,
 };
 use amc_media::{
-    CancelFlag, CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries,
-    ModelDiagnostic, ReleaseUpdateCheck, ToolDiagnostic, WhisperModelStatus, available_disk_bytes,
-    check_latest_github_release, delete_all_whisper_models, delete_whisper_model,
-    download_whisper_model, ffmpeg_supports_filter, ffmpeg_supports_whisper,
-    find_local_wav2vec2_model, find_tesseract_tessdata_dir, format_diagnostics_report,
-    list_installed_whisper_models, list_tesseract_languages, probe_ffmpeg_capabilities,
-    probe_mcp_server, probe_tool_version, run_model_diagnostics, run_tool_diagnostics,
-    test_rclone_connection, user_tesseract_tessdata_dir, whisper_models_dir,
+    CancelFlag, CaptureCapabilities, FfmpegCapabilities, ManagedTool, McpSelfTestReport,
+    MediaBinaries, ModelDiagnostic, ReleaseUpdateCheck, ToolDiagnostic, WhisperModelStatus,
+    available_disk_bytes, check_latest_github_release, delete_all_whisper_models,
+    delete_whisper_model, download_managed_tool, download_whisper_model, ffmpeg_supports_filter,
+    ffmpeg_supports_whisper, find_local_wav2vec2_model, find_tesseract_tessdata_dir,
+    format_diagnostics_report, list_installed_whisper_models, list_tesseract_languages,
+    probe_ffmpeg_capabilities, probe_mcp_server, probe_tool_version, run_model_diagnostics,
+    run_tool_diagnostics, test_rclone_connection, user_tesseract_tessdata_dir, whisper_models_dir,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -361,6 +361,11 @@ pub struct SettingsView {
     whisper_dl_cancel: Option<CancelFlag>,
     whisper_dl_error: Option<String>,
     confirm_delete_all_whisper: bool,
+    // Managed tool auto-download state (`yt-dlp` / `deno`)
+    tool_dl_active: Option<ManagedTool>,
+    tool_dl_status: Option<String>,
+    tool_dl_cancel: Option<CancelFlag>,
+    tool_dl_error: Option<String>,
     // Live animated waveform preview state (Swift `WaveformSettingsView` parity)
     waveform_preview_frame: Option<Arc<RenderImage>>,
     waveform_preview_state: WaveformAnimationState,
@@ -434,6 +439,9 @@ pub struct SettingsView {
 impl Drop for SettingsView {
     fn drop(&mut self) {
         if let Some(flag) = &self.whisper_dl_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = &self.tool_dl_cancel {
             flag.store(true, Ordering::Relaxed);
         }
     }
@@ -1064,6 +1072,10 @@ impl SettingsView {
             whisper_dl_cancel: None,
             whisper_dl_error: None,
             confirm_delete_all_whisper: false,
+            tool_dl_active: None,
+            tool_dl_status: None,
+            tool_dl_cancel: None,
+            tool_dl_error: None,
             waveform_preview_frame: None,
             waveform_preview_state: WaveformAnimationState::new(32),
             waveform_preview_time: 0.0,
@@ -1732,6 +1744,88 @@ impl SettingsView {
                 view.whisper_models = whisper_models;
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn start_managed_tool_download(&mut self, tool: ManagedTool, cx: &mut Context<Self>) {
+        if self.tool_dl_active.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tool_dl_active = Some(tool);
+        self.tool_dl_status = Some(format!("Downloading {}…", tool.display_name()));
+        self.tool_dl_cancel = Some(Arc::clone(&cancel));
+        self.tool_dl_error = None;
+        cx.notify();
+
+        enum ManagedToolMsg {
+            Stage(String),
+            Done(Result<amc_media::ManagedToolInstallResult, String>),
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<ManagedToolMsg>();
+        let tx_bg = tx.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let res = download_managed_tool(tool, cancel, |prog| {
+                    let pct = (prog.fraction * 100.0).round() as u32;
+                    let _ = tx_bg.send(ManagedToolMsg::Stage(format!("{} ({pct}%)", prog.stage)));
+                })
+                .map_err(|e| e.to_string());
+                let _ = tx_bg.send(ManagedToolMsg::Done(res));
+            })
+            .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut finished = false;
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        ManagedToolMsg::Stage(stage) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.tool_dl_status = Some(stage);
+                                cx.notify();
+                            });
+                        }
+                        ManagedToolMsg::Done(res) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.tool_dl_active = None;
+                                view.tool_dl_cancel = None;
+                                match res {
+                                    Ok(installed) => {
+                                        let ver_suffix = installed
+                                            .version
+                                            .as_deref()
+                                            .map(|v| format!(" ({v})"))
+                                            .unwrap_or_default();
+                                        view.tool_dl_status = Some(format!(
+                                            "Installed {}{ver_suffix} to {}",
+                                            installed.tool.display_name(),
+                                            installed.path.display()
+                                        ));
+                                        view.tool_dl_error = None;
+                                        view.binaries =
+                                            MediaBinaries::discover_from_settings(&view.settings);
+                                        cx.emit(SettingsEvent::RedetectBinaries);
+                                        view.refresh_versions(cx);
+                                    }
+                                    Err(err) => {
+                                        view.tool_dl_status = None;
+                                        view.tool_dl_error = Some(err);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            finished = true;
+                        }
+                    }
+                }
+                if finished {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+            }
         })
         .detach();
     }
@@ -10025,6 +10119,70 @@ impl SettingsView {
                     ],
                     cx,
                 ))
+                // yt-dlp binary auto-download / update row
+                .child(self.pill_row(
+                    "yt-dlp Binary",
+                    vec![
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(design::radius::SM)
+                            .bg(if self.binaries.yt_dlp.is_some() {
+                                design::chip::GREEN.bg
+                            } else {
+                                design::chip::NEUTRAL.bg
+                            })
+                            .text_xs()
+                            .text_color(if self.binaries.yt_dlp.is_some() {
+                                Hsla::from(design::chip::GREEN.fg)
+                            } else {
+                                muted
+                            })
+                            .child(
+                                self.binaries
+                                    .yt_dlp
+                                    .as_ref()
+                                    .map(|p| format!("Detected: {}", p.display()))
+                                    .unwrap_or_else(|| {
+                                        "Not installed (auto-downloads on first use)".into()
+                                    }),
+                            )
+                            .into_any_element(),
+                        Button::new("si-ytdlp-dl")
+                            .primary()
+                            .xsmall()
+                            .disabled(self.tool_dl_active.is_some())
+                            .label(if self.tool_dl_active == Some(ManagedTool::YtDlp) {
+                                "Downloading…"
+                            } else if self.binaries.yt_dlp.is_some() {
+                                "Update yt-dlp"
+                            } else {
+                                "Download yt-dlp"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_managed_tool_download(ManagedTool::YtDlp, cx);
+                            }))
+                            .into_any_element(),
+                        Button::new("si-ytdlp-pick")
+                            .outline()
+                            .xsmall()
+                            .label("Override…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_binary_override("yt-dlp", BinaryOverrideTarget::YtDlp, cx);
+                            }))
+                            .into_any_element(),
+                        Button::new("si-ytdlp-reset")
+                            .ghost()
+                            .xsmall()
+                            .disabled(self.settings.ytdlp_path_override.is_none())
+                            .label("Reset")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_binary_override(BinaryOverrideTarget::YtDlp, None, cx);
+                            }))
+                            .into_any_element(),
+                    ],
+                    cx,
+                ))
                 // Deno JS Runtime management row (Swift YTDLPSettingsView parity)
                 .child(self.pill_row(
                     "Deno JS Runtime",
@@ -10049,8 +10207,26 @@ impl SettingsView {
                                     .deno
                                     .as_ref()
                                     .map(|p| format!("Detected: {}", p.display()))
-                                    .unwrap_or_else(|| "Not detected (optional for YouTube JS challenges)".into()),
+                                    .unwrap_or_else(|| {
+                                        "Not installed (auto-downloads for YouTube JS challenges)"
+                                            .into()
+                                    }),
                             )
+                            .into_any_element(),
+                        Button::new("si-deno-dl")
+                            .primary()
+                            .xsmall()
+                            .disabled(self.tool_dl_active.is_some())
+                            .label(if self.tool_dl_active == Some(ManagedTool::Deno) {
+                                "Downloading…"
+                            } else if self.binaries.deno.is_some() {
+                                "Update Deno"
+                            } else {
+                                "Download Deno"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_managed_tool_download(ManagedTool::Deno, cx);
+                            }))
                             .into_any_element(),
                         Button::new("si-deno-pick")
                             .outline()
@@ -10072,6 +10248,12 @@ impl SettingsView {
                     ],
                     cx,
                 ))
+                .when_some(self.tool_dl_status.clone(), |el, msg| {
+                    el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
+                })
+                .when_some(self.tool_dl_error.clone(), |el, err| {
+                    el.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err))
+                })
                 .into_any_element(),
             cx,
         );
@@ -12149,6 +12331,22 @@ impl SettingsView {
                 version: self.versions.tesseract.clone(),
                 override_target: Some(BinaryOverrideTarget::Tesseract),
                 is_overridden: self.settings.tesseract_path_override.is_some(),
+            },
+            ToolRow {
+                id: "mkvextract",
+                name: "mkvextract (embedded DVD VOBSUB extraction)",
+                path: self
+                    .binaries
+                    .mkvextract
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: self
+                    .tool_diagnostics
+                    .iter()
+                    .find(|d| d.id == "mkvextract")
+                    .and_then(|d| d.version.clone()),
+                override_target: None,
+                is_overridden: false,
             },
             ToolRow {
                 id: "avmenc",

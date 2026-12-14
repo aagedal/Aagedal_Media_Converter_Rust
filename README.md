@@ -34,10 +34,16 @@ cargo run -p amc-app -- --preset h265 --output-dir ./exports /path/to/clip.mp4
 # Run the local MCP stdio server for AI agent automation
 cargo run -p amc-mcp
 
-# Build bundled Linux FFmpeg 9.1 (with Aagedal patches), self-contained libmpv.so.2, and BBC bmxtools 1.6
+# Build bundled Linux FFmpeg 9.1 (with Aagedal patches), self-contained libmpv.so.2,
+# BBC bmxtools 1.6, Silero VAD, rclone, AOM AVM (avmenc/avmdec), ssimulacra2_rs, and Tesseract OCR
 ./packaging/linux/media-build/build.sh
 ./packaging/linux/media-build/tools/verify.sh
 
-# Assemble self-contained Linux app bundle under dist/
+# Assemble self-contained Linux bundle under dist/ (yt-dlp & deno auto-download at runtime)
 ./packaging/linux/bundle-linux.sh
+
+# Assemble a runnable Linux AppImage (requires appimagetool; pass --appdir-only for AppDir)
+./packaging/linux/build-appimage.sh
+
+# Or build a Flatpak using packaging/linux/flatpak/com.aagedal.MediaConverter.yml
 ```

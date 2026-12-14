@@ -2492,6 +2492,11 @@ impl ConverterAppView {
                     this.save_settings_safely();
                     cx.notify();
                 }
+                DownloadEvent::BinariesUpdated => {
+                    this.binaries = MediaBinaries::discover_from_settings(&this.settings);
+                    this.sync_all_child_views(cx);
+                    cx.notify();
+                }
                 DownloadEvent::Close => {
                     this.active_page = ActivePage::Queue;
                     cx.notify();

@@ -240,8 +240,11 @@ where
                 )
             }
             BitmapSubtitleFormat::VobSub => {
-                // Use mkvextract if available and source is Matroska, otherwise report clear guidance.
-                let mkvextract = which::which("mkvextract").ok();
+                // Use bundled or system mkvextract if available, otherwise report clear guidance.
+                let mkvextract = crate::binaries::resolve_bundled_or_system_binary(
+                    "mkvextract",
+                    "AMC_MKVEXTRACT_PATH",
+                );
                 if let Some(mkv_bin) = mkvextract {
                     let base = tmp_dir.path().join("track");
                     let mut cmd = Command::new(mkv_bin);
@@ -581,35 +584,75 @@ fn run_cancellable_command_with_timeout(
     })
 }
 
-/// Locates Tesseract's `tessdata` directory from `tesseract --list-langs`, `TESSDATA_PREFIX`,
-/// or common Linux/macOS system locations.
+/// Locates Tesseract's `tessdata` directory from bundled app directories, `TESSDATA_PREFIX`,
+/// `tesseract --list-langs`, or common Linux/macOS system locations.
 pub fn find_tesseract_tessdata_dir(tesseract_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(bin) = tesseract_path
-        && let Ok(out) = Command::new(bin)
-            .arg("--list-langs")
-            .stdin(Stdio::null())
-            .output()
-    {
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        for line in text.lines() {
-            if let Some(start) = line.find('"')
-                && let Some(end) = line[start + 1..].find('"')
-            {
-                let candidate = PathBuf::from(&line[start + 1..start + 1 + end]);
+    if let Ok(env_dir) = std::env::var("TESSDATA_PREFIX") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(exe) = crate::binaries::current_exe_resolved() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("tessdata"),
+                dir.join("..").join("tessdata"),
+                dir.join("..")
+                    .join("share")
+                    .join("aagedal-media-converter")
+                    .join("tessdata"),
+                dir.join("..").join("share").join("tessdata"),
+                dir.join("..").join("Resources").join("tessdata"),
+            ] {
                 if candidate.is_dir() {
                     return Some(candidate);
                 }
             }
         }
+        if let Some(dist) = crate::binaries::dev_media_build_dist_dir(&exe) {
+            let cand = dist.join("tessdata");
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
     }
-    if let Ok(env_dir) = std::env::var("TESSDATA_PREFIX") {
-        let p = PathBuf::from(env_dir);
-        if p.is_dir() {
-            return Some(p);
+    if let Some(bin) = tesseract_path {
+        if let Some(dir) = bin.parent() {
+            for candidate in [
+                dir.join("tessdata"),
+                dir.join("..").join("tessdata"),
+                dir.join("..").join("share").join("tessdata"),
+                dir.join("..")
+                    .join("share")
+                    .join("aagedal-media-converter")
+                    .join("tessdata"),
+            ] {
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Ok(out) = Command::new(bin)
+            .arg("--list-langs")
+            .stdin(Stdio::null())
+            .output()
+        {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for line in text.lines() {
+                if let Some(start) = line.find('"')
+                    && let Some(end) = line[start + 1..].find('"')
+                {
+                    let candidate = PathBuf::from(&line[start + 1..start + 1 + end]);
+                    if candidate.is_dir() {
+                        return Some(candidate);
+                    }
+                }
+            }
         }
     }
     for candidate in [
@@ -653,14 +696,16 @@ pub fn tesseract_version_string(tesseract_path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Lists installed Tesseract language packs (`tesseract --list-langs` + user `tessdata` dir).
+/// Lists installed Tesseract language packs (`tesseract --list-langs` + bundled & user `tessdata` dirs).
 pub fn list_tesseract_languages(tesseract_path: &Path) -> Vec<String> {
     let mut langs = std::collections::BTreeSet::new();
-    if let Ok(out) = Command::new(tesseract_path)
-        .arg("--list-langs")
-        .stdin(Stdio::null())
-        .output()
-    {
+    let bundled_tessdata = find_tesseract_tessdata_dir(Some(tesseract_path));
+    let mut cmd = Command::new(tesseract_path);
+    cmd.arg("--list-langs").stdin(Stdio::null());
+    if let Some(dir) = bundled_tessdata.as_deref() {
+        cmd.env("TESSDATA_PREFIX", dir);
+    }
+    if let Ok(out) = cmd.output() {
         let text = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stdout),
@@ -676,16 +721,18 @@ pub fn list_tesseract_languages(tesseract_path: &Path) -> Vec<String> {
             }
         }
     }
-    if let Some(user_dir) = user_tesseract_tessdata_dir()
-        && let Ok(entries) = fs::read_dir(user_dir)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("traineddata")
-                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                && stem != "osd"
-            {
-                langs.insert(stem.to_string());
+    for dir_opt in [bundled_tessdata, user_tesseract_tessdata_dir()] {
+        if let Some(dir) = dir_opt
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("traineddata")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && stem != "osd"
+                {
+                    langs.insert(stem.to_string());
+                }
             }
         }
     }

@@ -36,14 +36,39 @@ pub struct CaptureCapabilities {
     pub pactl: Option<PathBuf>,
     pub xrandr: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
+    pub ffmpeg_x11grab: bool,
     pub is_wayland: bool,
     pub x11_display: Option<String>,
+}
+
+fn probe_ffmpeg_x11grab(ffmpeg_path: Option<&Path>) -> bool {
+    let Some(ffmpeg) = ffmpeg_path else {
+        return false;
+    };
+    let Ok(out) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-devices"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let flags = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        flags.contains('D') && name == "x11grab"
+    })
 }
 
 impl CaptureCapabilities {
     pub fn discover(binaries: &MediaBinaries) -> Self {
         let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
         let x11_display = std::env::var("DISPLAY").ok().filter(|d| !d.trim().is_empty());
+        let ffmpeg_x11grab = x11_display.is_some() && probe_ffmpeg_x11grab(binaries.ffmpeg.as_deref());
 
         Self {
             gpu_screen_recorder: which::which("gpu-screen-recorder").ok(),
@@ -55,6 +80,7 @@ impl CaptureCapabilities {
             pactl: which::which("pactl").ok(),
             xrandr: which::which("xrandr").ok(),
             ffmpeg: binaries.ffmpeg.clone(),
+            ffmpeg_x11grab,
             is_wayland,
             x11_display,
         }
@@ -79,7 +105,7 @@ impl CaptureCapabilities {
             if self.wf_recorder.is_some() {
                 out.push(CaptureBackend::WfRecorder);
             }
-            if self.ffmpeg.is_some() && self.x11_display.is_some() {
+            if self.ffmpeg.is_some() && self.x11_display.is_some() && self.ffmpeg_x11grab {
                 out.push(CaptureBackend::FfmpegX11Grab);
             }
         }
@@ -95,7 +121,9 @@ impl CaptureCapabilities {
     }
 
     pub fn can_preview(&self) -> bool {
-        self.grim.is_some() || (self.ffmpeg.is_some() && (self.x11_display.is_some() || cfg!(target_os = "macos")))
+        self.grim.is_some()
+            || (self.ffmpeg.is_some()
+                && ((self.x11_display.is_some() && self.ffmpeg_x11grab) || cfg!(target_os = "macos")))
     }
 }
 

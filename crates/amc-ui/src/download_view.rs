@@ -7,7 +7,7 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
-    inspect_ytdlp_url_routed_with_policy, run_download_routed_with_policy,
+    ensure_ytdlp_and_deno, inspect_ytdlp_url_routed_with_policy, run_download_routed_with_policy,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -119,6 +119,7 @@ pub enum DownloadEvent {
         prefer_ytdlp_rs: bool,
         download_dir: PathBuf,
     },
+    BinariesUpdated,
     Close,
 }
 
@@ -151,6 +152,8 @@ pub struct DownloadView {
     inspect_result: Option<YtDlpInspectResult>,
     last_engine: Option<YtDlpEngine>,
     is_inspecting: bool,
+    is_installing_tools: bool,
+    tool_install_cancel: Option<CancelFlag>,
     _schedule_guard: Option<PowerAssertionGuard>,
     _schedule_task: Option<Task<()>>,
     notice: Option<String>,
@@ -159,6 +162,9 @@ pub struct DownloadView {
 
 impl Drop for DownloadView {
     fn drop(&mut self) {
+        if let Some(flag) = &self.tool_install_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
         for job in &self.jobs {
             if job.status == DownloadStatus::Running {
                 job.cancel_flag.store(true, Ordering::Relaxed);
@@ -233,6 +239,8 @@ impl DownloadView {
             inspect_result: None,
             last_engine: None,
             is_inspecting: false,
+            is_installing_tools: false,
+            tool_install_cancel: None,
             _schedule_guard: None,
             _schedule_task: None,
             notice: None,
@@ -527,14 +535,123 @@ impl DownloadView {
         .detach();
     }
 
+    fn install_or_update_web_tools(&mut self, force_update: bool, cx: &mut Context<Self>) {
+        if self.is_installing_tools {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.is_installing_tools = true;
+        self.tool_install_cancel = Some(Arc::clone(&cancel));
+        self.notice = Some(if force_update {
+            "Updating yt-dlp & Deno…".into()
+        } else {
+            "Downloading yt-dlp & Deno…".into()
+        });
+        cx.notify();
+
+        enum ToolInstallMsg {
+            Stage(String),
+            Done(Result<(PathBuf, Option<PathBuf>), String>),
+        }
+
+        let bins = self.binaries.clone();
+        let (tx, rx) = mpsc::channel::<ToolInstallMsg>();
+        let tx_bg = tx.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let res = ensure_ytdlp_and_deno(&bins, force_update, cancel, |prog| {
+                    let pct = (prog.fraction * 100.0).round() as u32;
+                    let _ = tx_bg.send(ToolInstallMsg::Stage(format!("{} ({pct}%)", prog.stage)));
+                })
+                .map_err(|e| e.to_string());
+                let _ = tx_bg.send(ToolInstallMsg::Done(res));
+            })
+            .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut finished = false;
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        ToolInstallMsg::Stage(stage) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.notice = Some(stage);
+                                cx.notify();
+                            });
+                        }
+                        ToolInstallMsg::Done(res) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.is_installing_tools = false;
+                                view.tool_install_cancel = None;
+                                match res {
+                                    Ok((ytdlp_path, deno_path)) => {
+                                        view.binaries.yt_dlp = Some(ytdlp_path);
+                                        if deno_path.is_some() {
+                                            view.binaries.deno = deno_path;
+                                        }
+                                        view.notice =
+                                            Some("yt-dlp & Deno are installed and ready.".into());
+                                        cx.emit(DownloadEvent::BinariesUpdated);
+                                    }
+                                    Err(err) => {
+                                        view.notice = Some(format!("Tool install failed: {err}"));
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            finished = true;
+                        }
+                    }
+                }
+                if finished {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+            }
+        })
+        .detach();
+    }
+
     fn inspect_url_from_input(&mut self, cx: &mut Context<Self>) {
         let url = self.url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
             return;
         }
         if self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none() {
-            self.notice = Some("yt-dlp / yt-dlp-rs binary not found.".into());
+            if self.is_installing_tools {
+                return;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.is_installing_tools = true;
+            self.tool_install_cancel = Some(Arc::clone(&cancel));
+            self.notice = Some("yt-dlp not installed — auto-downloading yt-dlp & Deno…".into());
             cx.notify();
+            let bins = self.binaries.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { ensure_ytdlp_and_deno(&bins, false, cancel, |_| {}) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.is_installing_tools = false;
+                    view.tool_install_cancel = None;
+                    match res {
+                        Ok((ytdlp_path, deno_path)) => {
+                            view.binaries.yt_dlp = Some(ytdlp_path);
+                            if deno_path.is_some() {
+                                view.binaries.deno = deno_path;
+                            }
+                            cx.emit(DownloadEvent::BinariesUpdated);
+                            view.inspect_url_from_input(cx);
+                        }
+                        Err(err) => {
+                            view.notice = Some(format!("Auto-download of yt-dlp/Deno failed: {err}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
             return;
         }
         let ytdlp = self.binaries.yt_dlp.clone();
@@ -823,10 +940,56 @@ impl DownloadView {
             return false;
         }
         if self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none() {
-            self.notice =
-                Some("yt-dlp / yt-dlp-rs not found on PATH (configure in Settings → Tools).".to_string());
+            if self.is_installing_tools {
+                self.notice = Some("Downloading yt-dlp & Deno… please wait.".into());
+                cx.notify();
+                return false;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.is_installing_tools = true;
+            self.tool_install_cancel = Some(Arc::clone(&cancel));
+            self.notice = Some("yt-dlp not installed — auto-downloading yt-dlp & Deno…".into());
             cx.notify();
-            return false;
+            let bins = self.binaries.clone();
+            let url_retry = url.clone();
+            let mut opts_retry = options.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { ensure_ytdlp_and_deno(&bins, false, cancel, |_| {}) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.is_installing_tools = false;
+                    view.tool_install_cancel = None;
+                    match res {
+                        Ok((ytdlp_path, deno_path)) => {
+                            view.binaries.yt_dlp = Some(ytdlp_path);
+                            if deno_path.is_some() {
+                                view.binaries.deno = deno_path.clone();
+                            }
+                            opts_retry.deno_path = view.binaries.deno.clone();
+                            cx.emit(DownloadEvent::BinariesUpdated);
+                            view.start_download_url_with_context(
+                                url_retry,
+                                quality,
+                                opts_retry,
+                                scheduled_id,
+                                hint_title,
+                                hint_thumbnail_url,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            view.notice = Some(format!(
+                                "Auto-download of yt-dlp/Deno failed: {err}"
+                            ));
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return true;
         }
         let ytdlp_path = self.binaries.yt_dlp.clone();
         let ytdlp_rs_path = self.binaries.yt_dlp_rs.clone();
@@ -1268,13 +1431,35 @@ impl Render for DownloadView {
                                     .text_color(if ytdlp_ok {
                                         rgb(0x86efac)
                                     } else {
-                                        rgb(0xfca5a5)
+                                        rgb(0xfde047)
                                     })
-                                    .child(if ytdlp_ok {
-                                        "yt-dlp ready"
+                                    .child(if self.is_installing_tools {
+                                        "Installing yt-dlp & Deno…"
+                                    } else if ytdlp_ok && self.binaries.deno.is_some() {
+                                        "yt-dlp + Deno ready"
+                                    } else if ytdlp_ok {
+                                        "yt-dlp ready (Deno missing)"
                                     } else {
-                                        "yt-dlp missing"
+                                        "yt-dlp will auto-download on first use"
                                     }),
+                            )
+                            .child(
+                                Button::new("dl-install-tools")
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(self.is_installing_tools)
+                                    .label(if self.is_installing_tools {
+                                        "Downloading…"
+                                    } else if ytdlp_ok && self.binaries.deno.is_some() {
+                                        "Update yt-dlp & Deno"
+                                    } else {
+                                        "Install yt-dlp & Deno"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let force = this.binaries.yt_dlp.is_some()
+                                            && this.binaries.deno.is_some();
+                                        this.install_or_update_web_tools(force, cx);
+                                    })),
                             ),
                     )
                     .child(
@@ -1317,7 +1502,7 @@ impl Render for DownloadView {
                                 Button::new("dl-inspect")
                                     .outline()
                                     .small()
-                                    .disabled(!ytdlp_ok || self.is_inspecting)
+                                    .disabled(self.is_inspecting || self.is_installing_tools)
                                     .label(if self.is_inspecting {
                                         "Inspecting…"
                                     } else {
@@ -1331,7 +1516,7 @@ impl Render for DownloadView {
                                 Button::new("dl-start")
                                     .primary()
                                     .small()
-                                    .disabled(!ytdlp_ok)
+                                    .disabled(self.is_installing_tools)
                                     .label("Download")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_download_from_input(window, cx);

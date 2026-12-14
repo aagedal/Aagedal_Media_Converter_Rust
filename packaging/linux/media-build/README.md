@@ -1,23 +1,33 @@
-# Linux FFmpeg + libmpv + bmxtools Build System
+# Linux Self-Contained Media & Tooling Build System
 
-Modular static-codec build system for bundling **FFmpeg 9.1** (`ffmpeg`, `ffprobe`), self-contained **libmpv 0.42.0** (`libmpv.so.2`), and **BBC bmxtools 1.6** (`raw2bmx`, `bmxtranswrap`, `mxf2raw`) with Aagedal Media Converter on Linux (`x86_64` and `aarch64`).
+Modular static build system for bundling every binary required for full out-of-the-box functionality of Aagedal Media Converter on Linux (`x86_64` and `aarch64`) — suitable for portable tarballs, **AppImage**, and **Flatpak**.
 
-Adapted directly from [aagedal/ffmpeg-apple-silicon](https://github.com/aagedal/ffmpeg-apple-silicon), keeping identical pinned codec versions and Aagedal FFmpeg patches (`movenc-h264-fiel`, `libopenjpegenc-max-size`, `libopenjpegenc-imf`, `af_whisper-canonical-json`, `af_whisper-word-details`), while extending it for Linux hardware acceleration (NVENC/NVDEC via `ffnvcodec` + VA-API) and building `libmpv.so.2` statically linked against the same FFmpeg 9.1, `libplacebo`, and `libass`.
+Matches the SwiftUI macOS version's bundled toolset:
+- **FFmpeg 9.1** (`ffmpeg`, `ffprobe`) — static codec stack + Aagedal patches (`movenc-h264-fiel`, `libopenjpegenc-max-size`, `libopenjpegenc-imf`, `af_whisper-canonical-json`, `af_whisper-word-details`) + NVENC/NVDEC & VA-API
+- **libmpv 0.42.0** (`libmpv.so.2`) — statically linked against the same FFmpeg 9.1, `libplacebo`, and `libass`
+- **BBC bmxtools 1.6** (`raw2bmx`, `bmxtranswrap`, `mxf2raw`) — broadcast MXF / RDD 9 / AS-11 / OP-Atom / DCP & IMF audio
+- **Silero VAD** (`models/ggml-silero-v6.2.0.bin`) — speech gating for FFmpeg `af_whisper`
+- **rclone** — static binary for SFTP/FTP/FTPS/SMB/S3/WebDAV delivery
+- **AOM AVM** (`avmenc`, `avmdec`) — experimental AV2 reference encoder/decoder
+- **ssimulacra2_rs** — perceptual video quality analytics metric
+- **Tesseract OCR + Leptonica** (`tesseract` + `tessdata/eng.traineddata`) — PGS/VOBSUB bitmap subtitle OCR
+
+> **Auto-downloaded at runtime:** `yt-dlp` and `deno` are automatically downloaded (and updatable in-app) into the user-writable data directory (`~/.local/share/AagedalMediaConverter/bin`), so they work seamlessly even inside read-only AppImage or Flatpak packages.
 
 ## Quick Start
 
 ```bash
 cd packaging/linux/media-build
-./build.sh           # Build (or resume) FFmpeg + ffprobe + libmpv.so.2
-./tools/verify.sh    # Verify codecs, filters, symbols, and ldd dependencies
+./build.sh           # Build (or resume) the full self-contained media & helper bundle
+./tools/verify.sh    # Verify codecs, filters, symbols, tessdata, and ELF portability
 ```
 
 Options:
 - `./build.sh --clean` — clean rebuild from scratch
 - `./build.sh --resume` — continue from the last completed component (default)
-- `./build.sh --ffmpeg-only` — build only the codec stack + `ffmpeg` / `ffprobe`
-- `./build.sh --mpv-only` — build only `libplacebo` + `libmpv.so.2` (after FFmpeg)
-- `./build.sh --bmx-only` — build only BBC `bmxtools` (`raw2bmx`, `bmxtranswrap`, `mxf2raw`)
+- `./build.sh --core-only` — build only FFmpeg/ffprobe, libmpv, bmxtools, and Silero VAD
+- `./build.sh --ffmpeg-only` / `--mpv-only` / `--bmx-only` / `--vad-only`
+- `./build.sh --rclone-only` / `--avm-only` / `--ssimulacra2-only` / `--tesseract-only`
 
 ## Output Layout
 
@@ -30,16 +40,27 @@ dist/x86_64/
 │   ├── ffprobe
 │   ├── raw2bmx
 │   ├── bmxtranswrap
-│   └── mxf2raw
+│   ├── mxf2raw
+│   ├── rclone
+│   ├── avmenc
+│   ├── avmdec
+│   ├── ssimulacra2_rs
+│   └── tesseract
 ├── lib/
 │   ├── libmpv.so -> libmpv.so.2
 │   └── libmpv.so.2
+├── models/
+│   └── ggml-silero-v6.2.0.bin
+├── tessdata/
+│   └── eng.traineddata
 └── README.md
 ```
 
-## Bundling with the App
+## Packaging
 
-Run `packaging/linux/bundle-linux.sh` from the repository root to build the Rust workspace in release mode and package the app together with `bin/ffmpeg`, `bin/ffprobe`, `bin/raw2bmx`, `bin/bmxtranswrap`, `bin/mxf2raw`, and `lib/libmpv.so.2`.
+- **Portable Linux directory:** `./packaging/linux/bundle-linux.sh`
+- **AppImage:** `./packaging/linux/build-appimage.sh`
+- **Flatpak:** see `packaging/linux/flatpak/com.aagedal.MediaConverter.yml`
 
 ## License
 

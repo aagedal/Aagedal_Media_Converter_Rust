@@ -1,0 +1,60 @@
+id: com.aagedal.MediaConverter
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: aagedal-media-converter
+
+finish-args:
+  # Wayland + X11 fallback + Vulkan/VA-API/NVENC GPU access
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Audio preview playback (PipeWire / PulseAudio)
+  - --socket=pulseaudio
+  # Network access for auto-downloading yt-dlp/deno, Whisper models, web downloads, and rclone uploads
+  - --share=network
+  # Host media folders (user can also grant arbitrary paths via XDG portals)
+  - --filesystem=xdg-videos
+  - --filesystem=xdg-music
+  - --filesystem=xdg-download
+  - --filesystem=xdg-pictures
+  - --filesystem=home
+  # Desktop notifications & sleep inhibition
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=org.freedesktop.portal.Inhibit
+  # Bundled Tesseract language data (user overrides in $XDG_DATA_HOME still take precedence)
+  - --env=TESSDATA_PREFIX=/app/share/aagedal-media-converter/tessdata
+
+modules:
+  - name: aagedal-media-converter
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 aagedal-media-converter /app/bin/aagedal-media-converter
+      - install -Dm755 aagedal-media-converter-mcp /app/bin/aagedal-media-converter-mcp
+      - |
+        for tool in bin/*; do
+          [ -x "${tool}" ] || continue
+          install -Dm755 "${tool}" "/app/bin/$(basename "${tool}")"
+        done
+      - install -Dm755 lib/libmpv.so.2 /app/lib/libmpv.so.2
+      - ln -sf libmpv.so.2 /app/lib/libmpv.so
+      - |
+        mkdir -p /app/share/aagedal-media-converter/models /app/share/aagedal-media-converter/tessdata
+        for model in models/*; do
+          [ -f "${model}" ] || continue
+          install -Dm644 "${model}" "/app/share/aagedal-media-converter/models/$(basename "${model}")"
+        done
+        for td in tessdata/*.traineddata; do
+          [ -f "${td}" ] || continue
+          install -Dm644 "${td}" "/app/share/aagedal-media-converter/tessdata/$(basename "${td}")"
+        done
+      - install -Dm644 share/applications/aagedal-media-converter.desktop /app/share/applications/com.aagedal.MediaConverter.desktop
+      - sed -i 's/^Icon=.*/Icon=com.aagedal.MediaConverter/' /app/share/applications/com.aagedal.MediaConverter.desktop
+      - install -Dm644 share/metainfo/com.aagedal.MediaConverter.metainfo.xml /app/share/metainfo/com.aagedal.MediaConverter.metainfo.xml
+      - install -Dm644 share/icons/hicolor/scalable/apps/aagedal-media-converter.svg /app/share/icons/hicolor/scalable/apps/com.aagedal.MediaConverter.svg
+    sources:
+      # Built via `./packaging/linux/media-build/build.sh` + `./packaging/linux/bundle-linux.sh`
+      - type: dir
+        path: ../../../dist/aagedal-media-converter-linux-x86_64
