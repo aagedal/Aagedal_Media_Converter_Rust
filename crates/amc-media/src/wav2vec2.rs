@@ -598,12 +598,17 @@ pub fn find_local_wav2vec2_model(explicit_dir: Option<&Path>) -> Option<PathBuf>
             return Some(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = crate::binaries::current_exe_resolved()
         && let Some(dir) = exe.parent()
     {
         for candidate in [
             dir.join("models").join("wav2vec2"),
             dir.join("..").join("models").join("wav2vec2"),
+            dir.join("..")
+                .join("share")
+                .join("aagedal-media-converter")
+                .join("models")
+                .join("wav2vec2"),
             dir.join("..").join("Resources").join("models").join("wav2vec2"),
         ] {
             if is_valid_wav2vec2_model_dir(&candidate) {

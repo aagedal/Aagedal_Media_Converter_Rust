@@ -9,9 +9,14 @@ license=('GPL-3.0-or-later')
 depends=('ffmpeg' 'mpv' 'vulkan-icd-loader' 'wayland' 'libxkbcommon' 'fontconfig' 'openssl')
 optdepends=(
   'bmx: BBC bmxtools (raw2bmx, bmxtranswrap, mxf2raw) for broadcast MXF / RDD 9 / AS-11 / OP-Atom wrapping'
-  'yt-dlp: download web videos directly into the queue'
-  'rclone: automated remote and cloud delivery uploads'
-  'whisper.cpp: private local speech-to-text transcription'
+  'yt-dlp: download web videos directly into the queue (also auto-downloadable in-app)'
+  'deno: JavaScript runtime for yt-dlp YouTube extraction (also auto-downloadable in-app)'
+  'rclone: automated remote and cloud delivery uploads (SFTP, FTP, SMB, S3, WebDAV)'
+  'whisper.cpp: private local speech-to-text transcription fallback'
+  'tesseract: PGS / VOBSUB bitmap subtitle OCR'
+  'tesseract-data-eng: English OCR language pack for Tesseract'
+  'mkvtoolnix-cli: mkvextract for extracting embedded DVD VOBSUB tracks from Matroska files'
+  'gpu-screen-recorder: hardware-accelerated Wayland/X11 screen recording'
 )
 makedepends=('cargo' 'rust')
 
@@ -30,4 +35,9 @@ package() {
     "$pkgdir/usr/share/metainfo/com.aagedal.MediaConverter.metainfo.xml"
   install -Dm644 "assets/icon.svg" \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/aagedal-media-converter.svg"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "THIRD_PARTY_LICENSES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES.md"
+  for lic in LICENSES/*.txt; do
+    install -Dm644 "$lic" "$pkgdir/usr/share/licenses/$pkgname/$(basename "$lic")"
+  done
 }

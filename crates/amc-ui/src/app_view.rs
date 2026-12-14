@@ -2492,6 +2492,11 @@ impl ConverterAppView {
                     this.save_settings_safely();
                     cx.notify();
                 }
+                DownloadEvent::BinariesUpdated => {
+                    this.binaries = MediaBinaries::discover_from_settings(&this.settings);
+                    this.sync_all_child_views(cx);
+                    cx.notify();
+                }
                 DownloadEvent::Close => {
                     this.active_page = ActivePage::Queue;
                     cx.notify();
@@ -17003,7 +17008,7 @@ impl ConverterAppView {
                             .text_xs()
                             .text_color(muted)
                             .child("Licensed under GPL-3.0-or-later.")
-                            .child("Uses FFmpeg, libmpv, BBC bmxtools, AVM, SSIMULACRA2, yt-dlp / yt-dlp-rs, Whisper, Silero VAD, wav2vec2, Tesseract OCR, rclone, and GPUI. Each component is distributed under its respective license."),
+                            .child("Bundles FFmpeg, libmpv, BBC bmxtools, rclone, AOM AVM, ssimulacra2_rs, Tesseract OCR + Leptonica, whisper.cpp, Silero VAD, and GPUI. Auto-downloads yt-dlp & Deno at runtime. See LICENSE and THIRD_PARTY_LICENSES.md."),
                     )
                     // Collapsible Bundled Licenses viewer (Swift AboutView / BundledLicensesView parity)
                     .when(self.show_about_licenses, |el| {
@@ -17011,52 +17016,57 @@ impl ConverterAppView {
                             (
                                 "Aagedal Media Converter",
                                 "GPL-3.0-or-later",
-                                "Copyright © Truls Aagedal and contributors. Distributed under the GNU General Public License v3.0 or later. Full source code and LICENSE text are included with the repository.",
+                                "Copyright © Truls Aagedal and contributors. Distributed under the GNU General Public License v3.0 or later. Full source code, LICENSE, and THIRD_PARTY_LICENSES.md are included with the repository and release bundles.",
                             ),
                             (
-                                "FFmpeg",
+                                "FFmpeg & Codecs",
                                 "GPL-3.0-or-later / LGPL-2.1+",
-                                "FFmpeg is a trademark of Fabrice Bellard. Bundled and system FFmpeg binaries provide decoding, filtering, loudness analysis, and encoding under the GNU General Public License v3 (or later).",
+                                "FFmpeg is a trademark of Fabrice Bellard. Bundled FFmpeg 9.1 is built with --enable-gpl --enable-version3 (zero nonfree components), Aagedal LGPL-2.1+ patches, and static x264, x265, SVT-AV1, libaom, libvpx, VVenC, libjxl, libwebp, OpenJPEG, Opus, Vorbis, LAME, FLAC, Theora, libass, FreeType, HarfBuzz, FriBidi, libvmaf, and whisper.cpp.",
                             ),
                             (
-                                "libmpv",
+                                "libmpv & libplacebo",
                                 "GPL-2.0-or-later / LGPL-2.1+",
-                                "mpv media player library (https://mpv.io) powers hardware/software frame rendering, JKL shuttle playback, and track selection via dynamic libmpv FFI.",
+                                "mpv media player library (https://mpv.io, effective GPL-3.0-or-later when linked with GPLv3 FFmpeg) and libplacebo (LGPL-2.1-or-later) power frame rendering, JKL shuttle playback, and track selection via runtime libmpv FFI.",
                             ),
                             (
                                 "GPUI / gpui-kit",
-                                "Apache-2.0",
+                                "Apache-2.0 / MIT",
                                 "GPUI GPU-accelerated desktop UI framework (Zed Industries) and gpui-kit components render the cross-platform Linux (Wayland/Vulkan) and macOS (Metal) interface.",
                             ),
                             (
                                 "BBC bmxtools",
                                 "BSD-3-Clause",
-                                "BBC Research & Development bmx (bmxtranswrap, raw2bmx, mxf2raw) provides broadcast SMPTE OP1a, RDD9, AS-11, and Avid OP-Atom MXF rewrapping and inspection.",
+                                "BBC Research & Development bmx (bmxtranswrap, raw2bmx, mxf2raw) with static libMXF, libMXF++, uriparser (BSD-3-Clause), and expat (MIT) provides SMPTE OP1a, RDD9, AS-11, OP-Atom, and DCP/IMF MXF wrapping & inspection.",
+                            ),
+                            (
+                                "rclone",
+                                "MIT",
+                                "Bundled static rclone binary (https://rclone.org) provides encrypted and checksum-verified SFTP, FTP/FTPS, SMB, S3, WebDAV, and rclone remote delivery.",
                             ),
                             (
                                 "AVM (AV2)",
                                 "BSD-3-Clause-Clear",
-                                "Alliance for Open Media AVM reference encoder/decoder (`avmenc` / `avmdec`) powers experimental AV2 video encoding with pure-Rust IVF & Matroska muxing.",
+                                "Alliance for Open Media AVM reference encoder/decoder (avmenc / avmdec) powers experimental AV2 video encoding with pure-Rust IVF & Matroska muxing.",
                             ),
                             (
-                                "Tesseract OCR",
-                                "Apache-2.0",
-                                "Tesseract OCR engine converts Blu-ray PGS (.sup) and DVD VOBSUB (.idx/.sub) bitmap subtitle streams into UTF-8 SRT files.",
+                                "Tesseract & Leptonica",
+                                "Apache-2.0 / BSD-2-Clause",
+                                "Bundled Tesseract OCR (Apache-2.0), tessdata_fast eng.traineddata (Apache-2.0), and statically linked Leptonica (BSD-2-Clause) convert Blu-ray PGS (.sup) and DVD VOBSUB (.idx/.sub) bitmap subtitles into UTF-8 SRT files.",
                             ),
                             (
                                 "SSIMULACRA2",
-                                "BSD-3-Clause",
-                                "Perceptual image quality metric (`ssimulacra2_rs` / libjxl SSIMULACRA2) used for sampled perceptual frame quality analytics.",
+                                "BSD-2-Clause",
+                                "Bundled ssimulacra2_rs (https://github.com/rust-av/ssimulacra2) provides sampled perceptual frame quality analytics alongside VMAF, XPSNR, SSIM, and PSNR.",
                             ),
                             (
-                                "whisper.cpp & Silero VAD",
+                                "Whisper, Silero VAD & Candle",
                                 "MIT / Apache-2.0",
-                                "Local speech-to-text transcription and GGML Whisper model inference (Georgi Gerganov / contributors), Silero VAD (MIT), and Candle wav2vec2 CTC forced alignment (Apache-2.0).",
+                                "whisper.cpp (MIT, statically linked into FFmpeg af_whisper), bundled Silero VAD GGML model (MIT), and pure-Rust Candle wav2vec2 CTC forced alignment (MIT / Apache-2.0).",
                             ),
                             (
-                                "yt-dlp / yt-dlp-rs / rclone",
+                                "yt-dlp & Deno (Auto-downloaded)",
                                 "Unlicense / MIT",
-                                "yt-dlp (Unlicense), yt-dlp-rs, and Deno (MIT) handle web media inspection & downloading; rclone (MIT) handles multi-protocol cloud uploads (S3, SFTP, FTP/FTPS, SMB, rclone remotes).",
+                                "yt-dlp (Unlicense) and Deno JS Runtime (MIT) are automatically downloaded on demand into the user's local app data directory so web downloads stay up to date even in read-only AppImage/Flatpak packages.",
                             ),
                         ];
                         let sel = self.about_license_idx.min(LICENSES.len() - 1);

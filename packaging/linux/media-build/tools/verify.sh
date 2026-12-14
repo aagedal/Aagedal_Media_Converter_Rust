@@ -13,6 +13,12 @@ BMXTRANSWRAP="${ARCH_DIST_DIR}/bin/bmxtranswrap"
 MXF2RAW="${ARCH_DIST_DIR}/bin/mxf2raw"
 LIBMPV="${ARCH_DIST_DIR}/lib/libmpv.so.2"
 SILERO_VAD="${ARCH_DIST_DIR}/models/ggml-silero-v${SILERO_VAD_VERSION}.bin"
+RCLONE="${ARCH_DIST_DIR}/bin/rclone"
+AVMENC="${ARCH_DIST_DIR}/bin/avmenc"
+AVMDEC="${ARCH_DIST_DIR}/bin/avmdec"
+SSIMULACRA2="${ARCH_DIST_DIR}/bin/ssimulacra2_rs"
+TESSERACT="${ARCH_DIST_DIR}/bin/tesseract"
+TESSDATA_ENG="${ARCH_DIST_DIR}/tessdata/eng.traineddata"
 
 echo "=== Verifying Linux (${ARCH}) Media Bundle ==="
 
@@ -30,7 +36,11 @@ done
 ENCODERS="$("${FFMPEG}" -hide_banner -encoders)"
 FILTERS="$("${FFMPEG}" -hide_banner -filters)"
 
-for enc in libx264 libx265 libvpx-vp9 libaom-av1 libsvtav1 libvvenc libjxl libwebp libopus libvorbis libmp3lame flac libtheora libopenjpeg; do
+for enc in \
+    libx264 libx265 libvpx-vp9 libaom-av1 libsvtav1 libvvenc \
+    prores_ks dnxhd cfhd ffv1 mpeg2video \
+    libjxl libwebp libwebp_anim libopenjpeg \
+    aac libopus libvorbis libmp3lame flac libtheora; do
     if ! echo "${ENCODERS}" | grep -qE "[[:space:]]${enc}[[:space:]]"; then
         echo "FAIL: Missing expected FFmpeg encoder: ${enc}" >&2
         exit 1
@@ -58,13 +68,13 @@ if [ "${ENABLE_VAAPI}" = "1" ] && pkg-config --exists libva libva-drm libdrm; th
     echo "VA-API encoders present (h264_vaapi, hevc_vaapi)."
 fi
 
-for flt in libvmaf whisper ass loudnorm ssim psnr; do
+for flt in libvmaf whisper ass loudnorm ebur128 ssim psnr xpsnr lut3d showwavespic silencedetect blackdetect scdet; do
     if ! echo "${FILTERS}" | grep -qE "[[:space:]]${flt}[[:space:]]"; then
         echo "FAIL: Missing expected FFmpeg filter: ${flt}" >&2
         exit 1
     fi
 done
-echo "All required FFmpeg filters present (libvmaf, whisper, ass, loudnorm, ssim, psnr)."
+echo "All required FFmpeg filters present (libvmaf, whisper, ass, loudnorm, ebur128, ssim, psnr, xpsnr, lut3d, showwavespic, silencedetect, blackdetect, scdet)."
 
 if [ ! -f "${LIBMPV}" ]; then
     echo "FAIL: Missing ${LIBMPV}" >&2
@@ -98,6 +108,26 @@ if [ ! -s "${SILERO_VAD}" ]; then
     exit 1
 fi
 echo "Silero VAD model present: ${SILERO_VAD} ($(stat -c%s "${SILERO_VAD}") bytes)"
+
+for extra_bin in "${RCLONE}" "${AVMENC}" "${AVMDEC}" "${SSIMULACRA2}" "${TESSERACT}"; do
+    if [ ! -x "${extra_bin}" ]; then
+        echo "FAIL: Missing bundled tool executable ${extra_bin}" >&2
+        exit 1
+    fi
+    echo "Checking $(basename "${extra_bin}"):"
+    verify_linux_elf_deps "${extra_bin}"
+    echo "  ELF portability OK"
+done
+
+if [ ! -s "${TESSDATA_ENG}" ]; then
+    echo "FAIL: Missing bundled Tesseract language data ${TESSDATA_ENG}" >&2
+    exit 1
+fi
+TESSDATA_PREFIX="${ARCH_DIST_DIR}/tessdata" "${TESSERACT}" --list-langs | grep -Fxq "eng" || {
+    echo "FAIL: Bundled tesseract did not detect bundled eng.traineddata" >&2
+    exit 1
+}
+echo "All Swift-parity helper binaries verified (rclone, avmenc, avmdec, ssimulacra2_rs, tesseract + eng.traineddata)."
 
 echo ""
 echo "=== Dynamic Dependencies ==="

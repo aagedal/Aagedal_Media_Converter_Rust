@@ -283,7 +283,6 @@ pub fn run_tool_diagnostics(binaries: &MediaBinaries) -> Vec<ToolDiagnostic> {
     let checks: &[(&str, &str, Option<&Path>, Option<&str>)] = &[
         ("ffmpeg", "FFmpeg", binaries.ffmpeg.as_deref(), Some("-version")),
         ("ffprobe", "FFprobe", binaries.ffprobe.as_deref(), Some("-version")),
-        ("mpv", "mpv", binaries.mpv.as_deref(), Some("--version")),
         ("bmxtranswrap", "BMX transwrap", binaries.bmxtranswrap.as_deref(), Some("--version")),
         ("mxf2raw", "BMX mxf2raw", binaries.mxf2raw.as_deref(), Some("--version")),
         ("raw2bmx", "BMX raw2bmx", binaries.raw2bmx.as_deref(), Some("--version")),
@@ -293,6 +292,7 @@ pub fn run_tool_diagnostics(binaries: &MediaBinaries) -> Vec<ToolDiagnostic> {
         ("whisper", "Whisper CLI", binaries.whisper.as_deref(), Some("--help")),
         ("rclone", "rclone", binaries.rclone.as_deref(), Some("--version")),
         ("tesseract", "Tesseract OCR", binaries.tesseract.as_deref(), Some("--version")),
+        ("mkvextract", "mkvextract (VOBSUB)", binaries.mkvextract.as_deref(), Some("--version")),
         // AVM helpers do not have a verified read-only version flag; inspect header only.
         ("avmenc", "AV2 encoder (avmenc)", binaries.avmenc.as_deref(), None),
         ("avmdec", "AV2 decoder (avmdec)", binaries.avmdec.as_deref(), None),
@@ -300,10 +300,52 @@ pub fn run_tool_diagnostics(binaries: &MediaBinaries) -> Vec<ToolDiagnostic> {
         ("amc-mcp", "MCP Agent Server", binaries.mcp_server.as_deref(), None),
     ];
 
-    checks
-        .iter()
-        .map(|&(id, name, path, flag)| diagnose_tool(id, name, path, flag))
-        .collect()
+    let mut out: Vec<ToolDiagnostic> = Vec::with_capacity(checks.len() + 1);
+    out.push(diagnose_libmpv());
+    out.extend(
+        checks
+            .iter()
+            .map(|&(id, name, path, flag)| diagnose_tool(id, name, path, flag)),
+    );
+    out
+}
+
+/// Checks whether the runtime `libmpv` shared library used for embedded preview can be loaded.
+pub fn diagnose_libmpv() -> ToolDiagnostic {
+    match crate::mpv::probe_libmpv_library_path() {
+        Ok(lib_path) => {
+            let p = PathBuf::from(&lib_path);
+            let arch = if p.is_file() {
+                read_binary_header(&p)
+                    .map(|h| inspect_binary_architecture(&h).0)
+                    .unwrap_or_else(|| std::env::consts::ARCH.to_string())
+            } else {
+                std::env::consts::ARCH.to_string()
+            };
+            ToolDiagnostic {
+                id: "libmpv".to_string(),
+                name: "libmpv (Preview)".to_string(),
+                path: Some(p),
+                architecture: arch,
+                executable: true,
+                compatible: true,
+                version: Some("Loaded via runtime FFI".to_string()),
+                failure: None,
+                note: None,
+            }
+        }
+        Err(err) => ToolDiagnostic {
+            id: "libmpv".to_string(),
+            name: "libmpv (Preview)".to_string(),
+            path: None,
+            architecture: "—".to_string(),
+            executable: false,
+            compatible: false,
+            version: None,
+            failure: Some(err),
+            note: None,
+        },
+    }
 }
 
 /// Checks whether a local model file is a non-empty readable regular file (without loading weights).
@@ -779,7 +821,9 @@ mod tests {
     fn diagnoses_live_binaries_and_formats_report() {
         let bins = MediaBinaries::discover();
         let tools = run_tool_diagnostics(&bins);
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
+        assert!(tools.iter().any(|t| t.id == "libmpv"));
+        assert!(tools.iter().any(|t| t.id == "mkvextract"));
         let models = run_model_diagnostics(&AppSettings::default(), &bins);
         assert_eq!(models.len(), 3);
         let report = format_diagnostics_report(&tools, &models);

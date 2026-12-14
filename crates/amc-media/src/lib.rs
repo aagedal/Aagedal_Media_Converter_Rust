@@ -17,6 +17,7 @@ pub mod screenshot;
 pub mod subtitle_ocr;
 pub mod system;
 pub mod thumbnail;
+pub mod tool_download;
 pub mod transcription;
 pub mod upload;
 pub mod watch_folder;
@@ -35,8 +36,9 @@ pub use av2::{
     run_av2_conversion,
 };
 pub use binaries::{
-    FfmpegCapabilities, MediaBinaries, probe_ffmpeg_capabilities, probe_tool_version,
-    resolve_mcp_server_binary, resolve_silero_vad_model,
+    FfmpegCapabilities, MediaBinaries, managed_tools_dir, probe_ffmpeg_capabilities,
+    probe_tool_version, resolve_bundled_or_system_binary, resolve_mcp_server_binary,
+    resolve_silero_vad_model, resolve_tool_alongside,
 };
 pub use bmx::{
     BmxError, MxfInspectSummary, inspect_mxf, parse_bmx_progress_line, parse_mxf2raw_info,
@@ -61,7 +63,7 @@ pub use converter::{
 };
 pub use diagnostics::{
     McpSelfTestReport, ModelDiagnostic, ReleaseUpdateCheck, ToolDiagnostic, available_disk_bytes,
-    check_latest_github_release, diagnose_tool, format_diagnostics_report,
+    check_latest_github_release, diagnose_libmpv, diagnose_tool, format_diagnostics_report,
     inspect_binary_architecture, inspect_binary_architecture_for_host, is_newer_release_version,
     model_file_is_available, probe_mcp_server, run_model_diagnostics, run_tool_diagnostics,
 };
@@ -71,7 +73,7 @@ pub use merge::{
     MergeError, MergeRunOptions, run_conformance_merge, run_conformance_merge_with_options,
     run_merge, run_merge_with_bmx, run_merge_with_options,
 };
-pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState};
+pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState, probe_libmpv_library_path};
 pub use pipeline::{
     MxfPostProcessResult, apply_post_encode_mxf_processing,
     apply_post_encode_mxf_processing_with_mca_defaults, build_mxf_mca_labels_for_output,
@@ -103,6 +105,10 @@ pub use system::{
     send_desktop_notification,
 };
 pub use thumbnail::{ThumbnailError, extract_frame_png_at, extract_thumbnail_png};
+pub use tool_download::{
+    ManagedTool, ManagedToolInstallResult, ToolDownloadError, ToolDownloadProgress,
+    download_managed_tool, download_url_for, ensure_ytdlp_and_deno, remove_managed_tool,
+};
 pub use transcription::{
     SubtitleEmbedTrack, TranscriptionError, TranscriptionResult, WhisperModelStatus,
     WhisperProgress, delete_all_whisper_models, delete_whisper_model, download_whisper_model,

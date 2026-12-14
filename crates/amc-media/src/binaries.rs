@@ -2,12 +2,15 @@ use amc_core::AppSettings;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Resolves external media tool binaries (ffmpeg, ffprobe, mpv, bmxtools, yt-dlp, whisper, rclone) using:
+/// Resolves external media tool binaries (ffmpeg, ffprobe, mpv, bmxtools, yt-dlp, deno, whisper,
+/// rclone, tesseract, mkvextract, avmenc/avmdec, ssimulacra2) using:
 /// 1. Explicit user setting override
 /// 2. Explicit environment override (`AMC_FFMPEG_PATH`, `AMC_BMXTRANSWRAP_PATH`, etc.)
-/// 3. Sibling `bin/` directory next to the running executable (bundled releases)
-/// 4. Local repo media-build dist dir when running from `target/{debug,release}`
-/// 5. System `PATH`
+/// 3. User-writable managed tools directory (`<data_local_dir>/bin`, for auto-downloaded `yt-dlp`/`deno`)
+/// 4. Bundled directory next to the running executable (`bin/`, sibling, `../bin/`, `../Resources/bin/` —
+///    covers Linux tarball, AppImage `usr/bin/`, Flatpak `/app/bin/`, and macOS `.app`)
+/// 5. Local repo media-build dist dir when running from `target/{debug,release}`
+/// 6. System `PATH`
 #[derive(Debug, Clone, Default)]
 pub struct MediaBinaries {
     pub ffmpeg: Option<PathBuf>,
@@ -22,11 +25,27 @@ pub struct MediaBinaries {
     pub whisper: Option<PathBuf>,
     pub rclone: Option<PathBuf>,
     pub tesseract: Option<PathBuf>,
+    pub mkvextract: Option<PathBuf>,
     pub avmenc: Option<PathBuf>,
     pub avmdec: Option<PathBuf>,
     pub ssimulacra2: Option<PathBuf>,
     pub silero_vad: Option<PathBuf>,
     pub mcp_server: Option<PathBuf>,
+}
+
+/// Returns the user-writable directory where auto-downloaded tools (`yt-dlp`, `deno`) are stored.
+/// Works seamlessly even when the app itself runs from a read-only AppImage, Flatpak (`/app`),
+/// or signed macOS `.app` bundle.
+pub fn managed_tools_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("AMC_MANAGED_TOOLS_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        .map(|d| d.data_local_dir().join("bin"))
+        .unwrap_or_else(|| std::env::temp_dir().join("amc-managed-bin"))
 }
 
 impl MediaBinaries {
@@ -96,6 +115,7 @@ impl MediaBinaries {
                 "AMC_TESSERACT_PATH",
                 settings.tesseract_path_override.as_deref(),
             ),
+            mkvextract: resolve_binary("mkvextract", "AMC_MKVEXTRACT_PATH", None),
             avmenc: resolve_binary(
                 "avmenc",
                 "AMC_AVMENC_PATH",
@@ -138,6 +158,7 @@ impl MediaBinaries {
             ),
             rclone: resolve_binary("rclone", "AMC_RCLONE_PATH", None),
             tesseract: resolve_binary("tesseract", "AMC_TESSERACT_PATH", None),
+            mkvextract: resolve_binary("mkvextract", "AMC_MKVEXTRACT_PATH", None),
             avmenc: resolve_binary("avmenc", "AMC_AVMENC_PATH", None),
             avmdec: resolve_binary("avmdec", "AMC_AVMDEC_PATH", None),
             ssimulacra2: resolve_first_binary(
@@ -191,7 +212,12 @@ fn resolve_first_binary(
     None
 }
 
-fn dev_media_build_dist_dir(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn current_exe_resolved() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+pub(crate) fn dev_media_build_dist_dir(exe: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let arch = std::env::consts::ARCH;
@@ -208,10 +234,57 @@ fn dev_media_build_dist_dir(exe: &Path) -> Option<PathBuf> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        for ancestor in exe.ancestors() {
+            let candidate = ancestor.join("packaging").join("macos").join("dist");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = exe;
         None
+    }
+}
+
+/// Resolves a binary by checking `AMC_*` env override, managed dir, bundled dirs (including
+/// AppImage/Flatpak/macOS `.app`), dev dist dir, and `PATH`.
+pub fn resolve_bundled_or_system_binary(name: &str, env_var: &str) -> Option<PathBuf> {
+    resolve_binary(name, env_var, None)
+}
+
+/// Resolves a companion binary (such as `raw2bmx` alongside `ffmpeg` or `mxf2raw` alongside
+/// `bmxtranswrap`), honoring `env_var` first, then `preferred_dir`, then bundled/managed/`PATH`.
+pub fn resolve_tool_alongside(
+    preferred_dir: Option<&Path>,
+    name: &str,
+    env_var: &str,
+) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var(env_var) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let bin_file = binary_filename(name);
+    if let Some(dir) = preferred_dir {
+        let sibling = dir.join(&bin_file);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    resolve_binary(name, env_var, None)
+}
+
+fn binary_filename(name: &str) -> String {
+    if !std::env::consts::EXE_SUFFIX.is_empty() && !name.ends_with(std::env::consts::EXE_SUFFIX) {
+        format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    } else {
+        name.to_string()
     }
 }
 
@@ -236,11 +309,15 @@ pub fn resolve_silero_vad_model(user_override: Option<&Path>) -> Option<PathBuf>
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe_resolved() {
         if let Some(dir) = exe.parent() {
             for base in [
                 dir.join("models"),
                 dir.join("..").join("models"),
+                dir.join("..")
+                    .join("share")
+                    .join("aagedal-media-converter")
+                    .join("models"),
                 dir.join("..").join("Resources").join("models"),
             ] {
                 for name in NAMES {
@@ -321,15 +398,16 @@ fn resolve_binary(name: &str, env_var: &str, user_override: Option<&Path>) -> Op
         }
     }
 
-    let bin_file = if !std::env::consts::EXE_SUFFIX.is_empty()
-        && !name.ends_with(std::env::consts::EXE_SUFFIX)
-    {
-        format!("{name}{}", std::env::consts::EXE_SUFFIX)
-    } else {
-        name.to_string()
-    };
+    let bin_file = binary_filename(name);
 
-    if let Ok(exe) = std::env::current_exe() {
+    // Check user-writable managed tools directory (auto-downloaded `yt-dlp`, `deno`, etc.)
+    // before bundled or system PATH so in-app updates always take effect in AppImage/Flatpak.
+    let managed = managed_tools_dir().join(&bin_file);
+    if managed.is_file() {
+        return Some(managed);
+    }
+
+    if let Some(exe) = current_exe_resolved() {
         if let Some(dir) = exe.parent() {
             for candidate in [
                 dir.join("bin").join(&bin_file),
@@ -425,4 +503,26 @@ pub fn probe_ffmpeg_capabilities(ffmpeg_path: &Path) -> FfmpegCapabilities {
     }
 
     caps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_companion_tool_from_preferred_sibling_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_raw2bmx = dir.path().join(binary_filename("raw2bmx"));
+        std::fs::write(&fake_raw2bmx, b"#!/bin/sh\n").unwrap();
+
+        let resolved =
+            resolve_tool_alongside(Some(dir.path()), "raw2bmx", "AMC_TEST_UNSET_RAW2BMX_PATH");
+        assert_eq!(resolved, Some(fake_raw2bmx));
+    }
+
+    #[test]
+    fn managed_tools_dir_returns_bin_subdir() {
+        let dir = managed_tools_dir();
+        assert!(!dir.as_os_str().is_empty());
+    }
 }

@@ -203,11 +203,9 @@ pub fn libmpv_candidate_paths(exe_dir: Option<&Path>, env_override: Option<&str>
             if cfg!(target_os = "macos") {
                 bundled.push(ancestor.join("packaging/macos/dist/lib/libmpv.2.dylib"));
             } else {
+                let arch = std::env::consts::ARCH;
                 bundled.push(
-                    ancestor.join("packaging/linux/media-build/dist/x86_64/lib/libmpv.so.2"),
-                );
-                bundled.push(
-                    ancestor.join("packaging/linux/media-build/dist/aarch64/lib/libmpv.so.2"),
+                    ancestor.join(format!("packaging/linux/media-build/dist/{arch}/lib/libmpv.so.2")),
                 );
             }
         }
@@ -249,6 +247,14 @@ pub fn libmpv_candidate_paths(exe_dir: Option<&Path>, env_override: Option<&str>
         push_unique((*s).to_string());
     }
     candidates
+}
+
+/// Probes whether `libmpv` can be dynamically loaded at runtime and returns the resolved library
+/// path/SONAME if successful.
+pub fn probe_libmpv_library_path() -> Result<String, String> {
+    MpvVtable::load()
+        .map(|vt| vt.library_path)
+        .map_err(|e| e.to_string())
 }
 
 impl MpvVtable {

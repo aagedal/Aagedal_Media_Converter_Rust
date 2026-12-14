@@ -349,7 +349,11 @@ fn encode_cinema_audio_mxf<F>(
 where
     F: FnMut(FfmpegProgress),
 {
-    if let Ok(raw2bmx) = which::which("raw2bmx") {
+    if let Some(raw2bmx) = crate::binaries::resolve_tool_alongside(
+        ffmpeg_path.parent(),
+        "raw2bmx",
+        "AMC_RAW2BMX_PATH",
+    ) {
         let scratch = tempfile::tempdir()?;
         let wav_path = if keep_intermediate_files
             && let Some(pkg_dir) = a_mxf.parent()

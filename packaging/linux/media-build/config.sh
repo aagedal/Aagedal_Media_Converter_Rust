@@ -194,6 +194,11 @@ export LIBPLACEBO_VERSION="7.387.0"
 export MPV_VERSION="0.42.0"
 export BMX_VERSION="1.6"
 export SILERO_VAD_VERSION="6.2.0"
+export RCLONE_VERSION="1.76.1"
+export AVM_VERSION="research-v15.0.0"
+export SSIMULACRA2_VERSION="latest"
+export LEPTONICA_VERSION="1.87.0"
+export TESSERACT_VERSION="5.5.5"
 
 # Progress tracking
 export PROGRESS_FILE="${PROGRESS_FILE:-${WORKSPACE}/.build-progress}"
@@ -256,21 +261,25 @@ verify_linux_elf_deps() {
     local line lib
 
     # 1. Check direct DT_NEEDED entries against the strict allowlist
+    local has_dynamic=0
     while IFS= read -r lib; do
         [ -n "${lib}" ] || continue
+        has_dynamic=1
         if ! [[ "${lib}" =~ ${allowed_regex} ]]; then
             bad+=("unexpected DT_NEEDED: ${lib}")
         fi
-    done < <(readelf -d "${target}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')
+    done < <(readelf -d "${target}" 2>/dev/null | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')
 
-    # 2. Check resolved ldd output for missing libraries or build-prefix leaks
-    while IFS= read -r line; do
-        if [[ "${line}" == *"not found"* ]]; then
-            bad+=("unresolved: ${line}")
-        elif [[ "${line}" == *"${INSTALL_DIR}"* ]]; then
-            bad+=("build-prefix leak: ${line}")
-        fi
-    done < <(ldd "${target}")
+    # 2. Check resolved ldd output for missing libraries or build-prefix leaks (skip for static ELF)
+    if [ "${has_dynamic}" -eq 1 ]; then
+        while IFS= read -r line; do
+            if [[ "${line}" == *"not found"* ]]; then
+                bad+=("unresolved: ${line}")
+            elif [[ "${line}" == *"${INSTALL_DIR}"* ]]; then
+                bad+=("build-prefix leak: ${line}")
+            fi
+        done < <(ldd "${target}" 2>&1 || true)
+    fi
 
     if [ "${#bad[@]}" -gt 0 ]; then
         echo "ERROR: ${target} failed ELF portability check:" >&2
@@ -319,6 +328,11 @@ write_dist_readme() {
         echo "- libmpv: ${MPV_VERSION} (linked statically against FFmpeg ${FFMPEG_VERSION}, libplacebo ${LIBPLACEBO_VERSION}, libass ${LIBASS_VERSION})"
         echo "- bmxtools: ${BMX_VERSION} (\`raw2bmx\`, \`bmxtranswrap\`, \`mxf2raw\` — static libMXF / libMXF++ / uriparser / expat)"
         echo "- Silero VAD: v${SILERO_VAD_VERSION} (\`models/ggml-silero-v${SILERO_VAD_VERSION}.bin\`)"
+        echo "- rclone: v${RCLONE_VERSION} (static Go binary for SFTP/FTP/SMB/S3/WebDAV delivery)"
+        echo "- AOM AVM: ${AVM_VERSION} (\`avmenc\`, \`avmdec\` for experimental AV2 encoding)"
+        echo "- ssimulacra2_rs: ${SSIMULACRA2_VERSION} (perceptual quality analytics)"
+        echo "- Tesseract OCR: ${TESSERACT_VERSION} + Leptonica ${LEPTONICA_VERSION} + \`tessdata/eng.traineddata\`"
+        echo "- Auto-downloaded at runtime: \`yt-dlp\` & \`deno\` (stored in user data dir so updates work in AppImage/Flatpak)"
         echo "- License: GPL version 3 or later (no nonfree components)"
         echo ""
         echo "## Artifacts"
@@ -330,11 +344,19 @@ write_dist_readme() {
             echo "- \`bin/bmxtranswrap\`"
             echo "- \`bin/mxf2raw\`"
         fi
+        for extra_tool in rclone avmenc avmdec ssimulacra2_rs tesseract; do
+            if [ -x "${out_dir}/bin/${extra_tool}" ]; then
+                echo "- \`bin/${extra_tool}\`"
+            fi
+        done
         if [ -f "${mpv_lib}" ]; then
             echo "- \`lib/libmpv.so.2\`"
         fi
         if [ -f "${silero_vad}" ]; then
             echo "- \`models/ggml-silero-v${SILERO_VAD_VERSION}.bin\`"
+        fi
+        if [ -f "${out_dir}/tessdata/eng.traineddata" ]; then
+            echo "- \`tessdata/eng.traineddata\`"
         fi
         echo ""
         echo "## External libraries"
