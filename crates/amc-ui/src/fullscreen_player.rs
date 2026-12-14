@@ -157,10 +157,12 @@ impl FullscreenPlayerView {
             {
                 let host = Rc::new(host);
                 let keepalive = host.create_keepalive();
-                match MpvPlayer::new_with_metal_layer(
-                    host.metal_layer_ptr(),
-                    Some(Box::new(keepalive)),
-                ) {
+                match unsafe {
+                    MpvPlayer::new_with_metal_layer(
+                        host.metal_layer_ptr(),
+                        Some(Box::new(keepalive)),
+                    )
+                } {
                     Ok(p) => (Some(host), Ok(p)),
                     Err(_) => {
                         drop(host);
@@ -306,10 +308,12 @@ impl FullscreenPlayerView {
             let created = {
                 #[cfg(target_os = "macos")]
                 if let Some(host) = &self.metal_host {
-                    MpvPlayer::new_with_metal_layer(
-                        host.metal_layer_ptr(),
-                        Some(Box::new(host.create_keepalive())),
-                    )
+                    unsafe {
+                        MpvPlayer::new_with_metal_layer(
+                            host.metal_layer_ptr(),
+                            Some(Box::new(host.create_keepalive())),
+                        )
+                    }
                     .or_else(|_| MpvPlayer::new())
                 } else {
                     MpvPlayer::new()
@@ -873,20 +877,8 @@ impl FullscreenPlayerView {
     }
 
     fn apply_trim(&mut self, next: TrimPlan, cx: &mut Context<Self>) {
-        self.trim = next.clone();
-        if let Some(player) = &self.player
-            && let Ok(guard) = player.lock()
-        {
-            if self.loop_enabled {
-                let _ = guard.set_ab_loop(next.start, next.end);
-            } else {
-                let _ = guard.set_ab_loop(None, None);
-            }
-        }
-        if let Some(cb) = &self.on_trim_changed {
-            cb(self.item_id, next);
-        }
-        cx.notify();
+        self.trim = next;
+        self.sync_trim(cx);
     }
 
     fn toggle_loop(&mut self, cx: &mut Context<Self>) {
@@ -894,7 +886,7 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(guard) = player.lock()
         {
-            if self.loop_enabled {
+            if self.loop_enabled && !self.auto_next {
                 let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
             } else {
                 let _ = guard.set_ab_loop(None, None);
@@ -1435,13 +1427,15 @@ impl FullscreenPlayerView {
             && let Ok(mut guard) = player.lock()
         {
             let _ = guard.load_file_at(&self.path, self.trim.start);
+            let _ = guard.set_audio_track(None);
+            let _ = guard.set_subtitle_track(None);
+            let enable_ab = self.loop_enabled && !self.auto_next;
             let _ = guard.set_ab_loop(
-                if self.auto_next { None } else { self.trim.start },
-                if self.auto_next { None } else { self.trim.end },
+                if enable_ab { self.trim.start } else { None },
+                if enable_ab { self.trim.end } else { None },
             );
-            if let Some(adj) = &self.adjustments {
-                guard.apply_media_adjustments(adj);
-            }
+            let eff_adj = self.adjustments.clone().unwrap_or_default();
+            guard.apply_media_adjustments(&eff_adj);
         }
         // Re-extract filmstrip, waveform, audio meter, and session LUFS for the newly loaded clip!
         self.spawn_clip_assets(cx);
@@ -1912,10 +1906,14 @@ impl Render for FullscreenPlayerView {
                     })
                     // Active crop bounding-box preview overlay aligned to exact video picture rect
                     .when_some(self.crop.clone().filter(|c| !c.is_full_frame()), |el, c| {
-                        let x = c.x.clamp(0.0, 0.99) as f32;
-                        let y = c.y.clamp(0.0, 0.99) as f32;
-                        let w = c.width.clamp(0.01, 1.0 - x as f64) as f32;
-                        let h = c.height.clamp(0.01, 1.0 - y as f64) as f32;
+                        let x64 = c.x.clamp(0.0, 0.99);
+                        let y64 = c.y.clamp(0.0, 0.99);
+                        let max_w = (1.0 - x64).max(0.0);
+                        let max_h = (1.0 - y64).max(0.0);
+                        let x = x64 as f32;
+                        let y = y64 as f32;
+                        let w = c.width.clamp(0.01_f64.min(max_w), max_w) as f32;
+                        let h = c.height.clamp(0.01_f64.min(max_h), max_h) as f32;
                         if let Some((pl, pt, pw, ph)) = self.picture_rect_in_canvas() {
                             el.child(
                                 div()

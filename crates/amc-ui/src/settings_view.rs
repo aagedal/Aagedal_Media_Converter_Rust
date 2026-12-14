@@ -2045,15 +2045,21 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             loop {
                 let mut finished = false;
-                while let Ok(msg) = rx.try_recv() {
-                    match msg {
-                        ManagedToolMsg::Stage(stage) => {
-                            let _ = this.update(cx, |view, cx| {
-                                view.tool_dl_status = Some(stage);
-                                cx.notify();
-                            });
+                loop {
+                    match rx.try_recv() {
+                        Ok(ManagedToolMsg::Stage(stage)) => {
+                            if this
+                                .update(cx, |view, cx| {
+                                    view.tool_dl_status = Some(stage);
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                finished = true;
+                                break;
+                            }
                         }
-                        ManagedToolMsg::Done(res) => {
+                        Ok(ManagedToolMsg::Done(res)) => {
                             let _ = this.update(cx, |view, cx| {
                                 view.tool_dl_active = None;
                                 view.tool_dl_cancel = None;
@@ -2083,10 +2089,23 @@ impl SettingsView {
                                 cx.notify();
                             });
                             finished = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.tool_dl_active = None;
+                                view.tool_dl_cancel = None;
+                                view.tool_dl_status = None;
+                                view.tool_dl_error = Some("Tool download stopped unexpectedly.".into());
+                                cx.notify();
+                            });
+                            finished = true;
+                            break;
                         }
                     }
                 }
-                if finished {
+                if finished || this.upgrade().is_none() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(120)).await;
@@ -9182,7 +9201,9 @@ impl SettingsView {
                 cmd.scope().label()
             ));
             self.shortcut_conflict = Some((cmd, slot, conflict, binding));
-            self.recording_command = None;
+            // Keep recording active on conflict so the user can immediately press another key
+            // as instructed by the banner (or click Reassign / press Escape).
+            self.recording_command = Some(cmd);
             cx.notify();
             return;
         }
@@ -10633,10 +10654,16 @@ impl SettingsView {
                 .child(self.pill_row(
                     "Ignore Files Older Than",
                     {
-                        let ign_unit = self.settings.watch_folder_ignore_older_unit;
+                        let legacy_ign = self.settings.watch_folder_ignore_older_value == 0
+                            && self.settings.watch_folder_ignore_older_days > 0;
+                        let ign_unit = if legacy_ign {
+                            amc_core::WatchFolderDurationUnit::Days
+                        } else {
+                            self.settings.watch_folder_ignore_older_unit
+                        };
                         let ign_val = if self.settings.watch_folder_ignore_older_value > 0 {
                             self.settings.watch_folder_ignore_older_value
-                        } else if ign_unit == amc_core::WatchFolderDurationUnit::Days {
+                        } else if legacy_ign {
                             self.settings.watch_folder_ignore_older_days
                         } else {
                             0
@@ -10705,10 +10732,16 @@ impl SettingsView {
                 .child(self.pill_row(
                     "Auto-Delete Source After",
                     {
-                        let del_unit = self.settings.watch_folder_delete_source_unit;
+                        let legacy_del = self.settings.watch_folder_delete_source_value == 0
+                            && self.settings.watch_folder_delete_source_days > 0;
+                        let del_unit = if legacy_del {
+                            amc_core::WatchFolderDurationUnit::Days
+                        } else {
+                            self.settings.watch_folder_delete_source_unit
+                        };
                         let del_val = if self.settings.watch_folder_delete_source_value > 0 {
                             self.settings.watch_folder_delete_source_value
-                        } else if del_unit == amc_core::WatchFolderDurationUnit::Days {
+                        } else if legacy_del {
                             self.settings.watch_folder_delete_source_days
                         } else {
                             0

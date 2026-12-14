@@ -2216,6 +2216,15 @@ impl Render for TranscriptionView {
                                                 };
                                                 btn.on_click(cx.listener(move |this, _, _, cx| {
                                                     this.config.language = code.to_string();
+                                                    let iso = whisper_to_iso639_2(code).to_string();
+                                                    for target in &mut this.audio_track_targets {
+                                                        target.whisper_language = code.to_string();
+                                                        if target.translate_to_english {
+                                                            target.iso_language = "eng".to_string();
+                                                        } else {
+                                                            target.iso_language = iso.clone();
+                                                        }
+                                                    }
                                                     cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                         this.config.clone(),
                                                     )));
@@ -2246,6 +2255,18 @@ impl Render for TranscriptionView {
                                         btn.on_click(cx.listener(|this, _, _, cx| {
                                             this.config.translate_to_english =
                                                 !this.config.translate_to_english;
+                                            let tr_now = this.config.translate_to_english;
+                                            for target in &mut this.audio_track_targets {
+                                                target.translate_to_english = tr_now;
+                                                if tr_now {
+                                                    target.iso_language = "eng".to_string();
+                                                } else {
+                                                    target.iso_language = whisper_to_iso639_2(
+                                                        &target.whisper_language,
+                                                    )
+                                                    .to_string();
+                                                }
+                                            }
                                             cx.emit(TranscriptionEvent::ConfigChanged(Box::new(
                                                 this.config.clone(),
                                             )));
