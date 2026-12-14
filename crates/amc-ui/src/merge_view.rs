@@ -4122,6 +4122,7 @@ impl Render for MergeView {
                         .id("conformance-dialog-scrim")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(design::surface::SCRIM)
                         .flex()
                         .items_center()

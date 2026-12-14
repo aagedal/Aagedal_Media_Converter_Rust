@@ -7825,6 +7825,7 @@ impl ConverterAppView {
             .id("preset-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -12099,6 +12100,7 @@ impl ConverterAppView {
             .id("preview-sheet-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .p_5()
             .flex()
@@ -12273,6 +12275,7 @@ impl ConverterAppView {
             .id("audio-routing-sheet-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .p_6()
             .flex()
@@ -13576,6 +13579,7 @@ impl ConverterAppView {
             .id("subtitle-routing-sheet-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .p_6()
             .flex()
@@ -15107,6 +15111,7 @@ impl ConverterAppView {
             .id("inspector-sheet-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .p_6()
             .flex()
@@ -15226,6 +15231,7 @@ impl ConverterAppView {
             .id("tools-popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -15493,8 +15499,10 @@ impl ConverterAppView {
         ];
 
         div()
+            .id("about-modal-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -15767,8 +15775,10 @@ impl ConverterAppView {
         let opts = &self.settings.preset_options;
 
         div()
+            .id("preset-quick-select-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -15902,8 +15912,10 @@ impl ConverterAppView {
         };
 
         div()
+            .id("preset-override-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -16125,6 +16137,7 @@ impl ConverterAppView {
             .id("tc-sheet-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -16503,6 +16516,7 @@ impl ConverterAppView {
             .id("meta-popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -16807,6 +16821,7 @@ impl ConverterAppView {
             .id("track-picker-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -16978,6 +16993,7 @@ impl ConverterAppView {
             .id("err-details-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -17153,6 +17169,7 @@ impl ConverterAppView {
             .id("confirm-modal-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -17872,6 +17889,7 @@ impl ConverterAppView {
             .id("queue-ctx-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -17923,8 +17941,10 @@ impl ConverterAppView {
             .unwrap_or_else(|| "Clip".to_string());
 
         div()
+            .id("dcp-metadata-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -18111,8 +18131,10 @@ impl ConverterAppView {
             .unwrap_or_else(|| "Clip".to_string());
 
         div()
+            .id("imf-metadata-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -18300,8 +18322,10 @@ impl ConverterAppView {
         let has_tool = self.binaries.yt_dlp.is_some() || self.binaries.yt_dlp_rs.is_some();
 
         div()
+            .id("url-input-overlay-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(design::surface::SCRIM)
             .flex()
             .items_center()
@@ -19207,8 +19231,10 @@ impl ConverterAppView {
         let now = now_utc_secs();
 
         div()
+            .id("watch-pending-popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {

@@ -2911,9 +2911,11 @@ impl Render for FullscreenPlayerView {
                 };
                 root.child(
                     div()
+                        .id("fs-track-popover")
                         .absolute()
                         .bottom(px(136.0))
                         .left(px(280.0))
+                        .occlude()
                         .min_w(px(230.0))
                         .max_w(px(360.0))
                         .p_2()

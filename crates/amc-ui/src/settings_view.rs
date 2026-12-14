@@ -13325,6 +13325,7 @@ impl Render for SettingsView {
                         .id("settings-builtin-sc-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(rgba(0x00000099))
                         .flex()
                         .items_center()
