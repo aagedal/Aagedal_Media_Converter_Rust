@@ -60,73 +60,118 @@ impl Drop for PowerAssertionGuard {
         if guard.holders == 0
             && let Some(mut child) = guard.child.take()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_inhibitor_child(&mut child);
         }
     }
+}
+
+fn terminate_inhibitor_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // Inhibitor children on Unix are spawned into their own process group (pgid == pid),
+        // so signaling `-pid` terminates both the wrapper (e.g. `systemd-inhibit`) and its
+        // `sleep infinity` child instead of orphaning `sleep` to PID 1.
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                let _ = kill(-pid, SIGTERM);
+            }
+            for _ in 0..10 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            unsafe {
+                let _ = kill(-pid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn spawn_inhibitor(reason: &str) -> Option<Child> {
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::process::CommandExt;
+
+        let spawn_pgroup = |mut cmd: Command| -> Option<Child> {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(|| {
+                    unsafe extern "C" {
+                        fn setpgid(pid: i32, pgid: i32) -> i32;
+                    }
+                    let _ = setpgid(0, 0);
+                    Ok(())
+                });
+            }
+            cmd.spawn().ok()
+        };
+
         let in_flatpak = Path::new("/.flatpak-info").exists();
         if !in_flatpak && let Ok(inhibit) = which::which("systemd-inhibit") {
-            return Command::new(inhibit)
-                .args([
-                    "--what=idle:sleep",
-                    "--who=Aagedal Media Converter",
-                    &format!("--why={reason}"),
-                    "--mode=block",
-                    "sleep",
-                    "infinity",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok();
+            let mut cmd = Command::new(inhibit);
+            cmd.args([
+                "--what=idle:sleep",
+                "--who=Aagedal Media Converter",
+                &format!("--why={reason}"),
+                "--mode=block",
+                "sleep",
+                "infinity",
+            ]);
+            if let Some(child) = spawn_pgroup(cmd) {
+                return Some(child);
+            }
         }
-        // Flatpak / non-systemd fallback: hold an org.freedesktop.portal.Inhibit request
-        // (flags: 4 = suspend, 8 = idle => 12) while keeping a D-Bus connection alive via gdbus.
-        if let Ok(gdbus) = which::which("gdbus") {
-            let sanitized_reason: String = reason
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | ':'))
-                .collect();
-            let options = format!("{{'reason': <'{sanitized_reason}'>}}");
-            return Command::new(gdbus)
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.portal.Desktop",
-                    "--object-path",
-                    "/org/freedesktop/portal/desktop",
-                    "--method",
-                    "org.freedesktop.portal.Inhibit.Inhibit",
-                    "",
-                    "12",
-                    &options,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok();
+        // Fallback to `gnome-session-inhibit` (which stays alive and holds the session lock
+        // until terminated, unlike one-shot `gdbus call` which immediately releases the lock).
+        if let Ok(gnome_inhibit) = which::which("gnome-session-inhibit") {
+            let mut cmd = Command::new(gnome_inhibit);
+            cmd.args([
+                "--inhibit",
+                "suspend:idle",
+                "--app-id",
+                "com.aagedal.MediaConverter",
+                "--reason",
+                reason,
+                "sleep",
+                "infinity",
+            ]);
+            if let Some(child) = spawn_pgroup(cmd) {
+                return Some(child);
+            }
         }
         None
     }
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::process::CommandExt;
         let _ = reason;
         let pid = std::process::id().to_string();
-        Command::new("caffeinate")
-            .args(["-i", "-s", "-w", &pid])
+        let mut cmd = Command::new("caffeinate");
+        cmd.args(["-i", "-s", "-w", &pid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                unsafe extern "C" {
+                    fn setpgid(pid: i32, pgid: i32) -> i32;
+                }
+                let _ = setpgid(0, 0);
+                Ok(())
+            });
+        }
+        cmd.spawn().ok()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -326,7 +371,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
     {
         // Try `gio trash` first (standard Freedesktop Trash implementation that writes `.trashinfo` properly).
         if let Ok(status) = Command::new("gio")
-            .arg("trash")
+            .args(["trash", "--"])
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -463,7 +508,7 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     {
         if let Ok(notify) = which::which("notify-send") {
             let mut cmd = Command::new(notify);
-            cmd.args(["-a", "Aagedal Media Converter", title, body]);
+            cmd.args(["-a", "Aagedal Media Converter", "--", title, body]);
             spawn_and_reap(cmd);
         }
     }
@@ -661,8 +706,8 @@ pub fn write_preview_cache_bytes(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -793,6 +838,22 @@ pub struct CompletedOutputLedger {
 }
 
 impl CompletedOutputLedger {
+    fn process_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Runs a synchronized read-modify-write update on the default `CompletedOutputLedger`
+    /// file so concurrent completion markers and cleanup passes cannot clobber each other.
+    pub fn update_default<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let _guard = Self::process_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let path = Self::default_path();
+        let mut ledger = Self::load_from(&path);
+        let res = f(&mut ledger);
+        let _ = ledger.save_to(&path);
+        res
+    }
+
     pub fn default_path() -> std::path::PathBuf {
         if let Some(proj) = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
         {
@@ -878,6 +939,22 @@ pub struct GrowingRecordingRegistry {
 }
 
 impl GrowingRecordingRegistry {
+    fn process_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Runs a synchronized read-modify-write update on the default `GrowingRecordingRegistry`
+    /// file so overlapping capture start/stop calls cannot lose updates.
+    pub fn update_default<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let _guard = Self::process_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let path = Self::default_path();
+        let mut reg = Self::load_from(&path);
+        let res = f(&mut reg);
+        let _ = reg.save_to(&path);
+        res
+    }
+
     pub fn default_path() -> std::path::PathBuf {
         if let Some(proj) = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
         {

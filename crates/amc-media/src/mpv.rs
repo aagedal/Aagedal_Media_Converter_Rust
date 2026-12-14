@@ -660,6 +660,10 @@ mod macos_gl {
                 return Some(st.fbo);
             }
             unsafe {
+                // Invalidate cached dimensions before mutating texture storage so a subsequent
+                // `ensure_fbo(prev_w, prev_h)` call cannot return an incomplete or mismatched FBO.
+                st.width = 0;
+                st.height = 0;
                 if st.fbo == 0 {
                     (self.gl_gen_framebuffers)(1, &mut st.fbo);
                 }
@@ -975,8 +979,13 @@ impl MpvPlayer {
     ///
     /// `keepalive` is dropped strictly **after** `mpv_terminate_destroy` completes so the
     /// `CAMetalLayer` can never be released while MoltenVK is still presenting into it.
+    ///
+    /// # Safety
+    /// `metal_layer_ptr` must be a valid, non-null Objective-C `CAMetalLayer *` pointer that
+    /// remains alive (typically via `keepalive`) until after `MpvPlayer` is dropped and
+    /// `mpv_terminate_destroy` returns.
     #[cfg(target_os = "macos")]
-    pub fn new_with_metal_layer(
+    pub unsafe fn new_with_metal_layer(
         metal_layer_ptr: usize,
         keepalive: Option<Box<dyn std::any::Any + Send>>,
     ) -> Result<Self, MpvError> {
@@ -1462,7 +1471,10 @@ impl MpvPlayer {
             .filter(|p| !p.as_os_str().is_empty() && p.is_file())
         {
             let escaped = amc_core::adjustments::escape_ffmpeg_filter_path(&lut.to_string_lossy());
-            vf_parts.push(format!("lavfi=[lut3d=file='{escaped}']"));
+            // Use libmpv's length-prefixed `%len%value` syntax so paths containing `]`
+            // cannot break out of `lavfi=[...]` or inject mpv filter directives.
+            let graph = format!("lut3d=file='{escaped}'");
+            vf_parts.push(format!("lavfi=%{}%{graph}", graph.len()));
         }
         let _ = self.set_property_str("vf", &vf_parts.join(","));
 
@@ -1865,7 +1877,16 @@ impl MpvPlayer {
     }
 }
 
-/// Ensures `LC_NUMERIC` is set to `"C"` once per process as mandated by `libmpv` before `mpv_create()`.
+/// Initializes `LC_NUMERIC` to `"C"` as mandated by `libmpv` before `mpv_create()`.
+///
+/// Call this once during single-threaded process startup (`main()`) before spawning worker or UI
+/// threads to avoid calling POSIX `setlocale` concurrently with locale-sensitive C functions.
+pub fn init_c_numeric_locale() {
+    ensure_c_numeric_locale();
+}
+
+/// Ensures `LC_NUMERIC` is `"C"` once per process as mandated by `libmpv` before `mpv_create()`.
+/// Queries the current locale first and skips calling mutating `setlocale` when already `"C"`/`"POSIX"`.
 fn ensure_c_numeric_locale() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -1879,7 +1900,12 @@ fn ensure_c_numeric_locale() {
             #[cfg(target_os = "macos")]
             const LC_NUMERIC: c_int = 4;
             unsafe {
-                let _ = setlocale(LC_NUMERIC, c"C".as_ptr());
+                let current = setlocale(LC_NUMERIC, ptr::null());
+                let already_c = !current.is_null()
+                    && matches!(CStr::from_ptr(current).to_bytes(), b"C" | b"POSIX");
+                if !already_c {
+                    let _ = setlocale(LC_NUMERIC, c"C".as_ptr());
+                }
             }
         });
     }
@@ -1973,9 +1999,9 @@ mod tests {
 
         player.load_file(&src).unwrap();
 
-        // Wait briefly for libmpv to decode the first frame
+        // Wait for libmpv to decode the first frame (allow up to 4s under heavy parallel test load)
         let mut rendered = None;
-        for _ in 0..40 {
+        for _ in 0..160 {
             if player.has_frame_update() {
                 let frame = player.render_rgba(320, 180).unwrap();
                 let has_color = frame

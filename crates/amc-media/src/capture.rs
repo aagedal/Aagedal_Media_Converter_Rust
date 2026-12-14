@@ -632,11 +632,9 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
         let stderr = String::from_utf8_lossy(&out.stderr);
         for line in stderr.lines() {
             if line.contains("Capture screen")
-                && let Some(open) = line.rfind('[')
-                && let Some(close) = line[open + 1..].find(']')
+                && let Some((idx_str, name_str)) = parse_avfoundation_device_line(line)
             {
-                let idx_str = &line[open + 1..open + 1 + close];
-                let name = line[open + close + 2..].trim().to_string();
+                let name = name_str.to_string();
                 let screen_ordinal = name
                     .split("Capture screen")
                     .nth(1)
@@ -735,29 +733,48 @@ pub fn parse_avfoundation_audio_devices(stderr: &str) -> Vec<CaptureAudioDevice>
         if !in_audio {
             continue;
         }
-        if let Some(open) = line.rfind('[')
-            && let Some(close) = line[open + 1..].find(']')
+        if let Some((id, label)) = parse_avfoundation_device_line(line)
+            && !label.is_empty()
         {
-            let id = line[open + 1..open + 1 + close].trim();
-            if id.chars().all(|c| c.is_ascii_digit()) && !id.is_empty() {
-                let label = line[open + 1 + close + 1..].trim();
-                if !label.is_empty() {
-                    let lower = label.to_ascii_lowercase();
-                    let is_monitor = lower.contains("blackhole")
-                        || lower.contains("loopback")
-                        || lower.contains("soundflower")
-                        || lower.contains("system")
-                        || lower.contains("monitor");
-                    out.push(CaptureAudioDevice {
-                        id: id.to_string(),
-                        label: label.to_string(),
-                        is_monitor,
-                    });
-                }
-            }
+            let lower = label.to_ascii_lowercase();
+            let is_monitor = lower.contains("blackhole")
+                || lower.contains("loopback")
+                || lower.contains("soundflower")
+                || lower.contains("system")
+                || lower.contains("monitor");
+            out.push(CaptureAudioDevice {
+                id: id.to_string(),
+                label: label.to_string(),
+                is_monitor,
+            });
         }
     }
     out
+}
+
+/// Parses an FFmpeg AVFoundation device listing line like
+/// `[AVFoundation indev @ 0x...] [1] USB Audio [2ch]` by skipping the leading log prefix
+/// and scanning forward for the first `[<digits>]` token so brackets inside device names
+/// are preserved intact.
+fn parse_avfoundation_device_line(line: &str) -> Option<(&str, &str)> {
+    let after_prefix = if line.trim_start().starts_with('[') {
+        let first_close = line.find(']')?;
+        &line[first_close + 1..]
+    } else {
+        line
+    };
+    let mut rest = after_prefix;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(']')?;
+        let token = after_open[..close].trim();
+        if !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()) {
+            let label = after_open[close + 1..].trim();
+            return Some((token, label));
+        }
+        rest = &after_open[close + 1..];
+    }
+    None
 }
 
 /// Launches the interactive Wayland crosshair region picker (`slurp`).
@@ -1068,10 +1085,9 @@ impl ScreenCaptureSession {
             String::from_utf8_lossy(&ring).into_owned()
         });
 
-        let reg_path = crate::system::GrowingRecordingRegistry::default_path();
-        let mut reg = crate::system::GrowingRecordingRegistry::load_from(&reg_path);
-        reg.register(request.output_path.clone());
-        let _ = reg.save_to(&reg_path);
+        crate::system::GrowingRecordingRegistry::update_default(|reg| {
+            reg.register(request.output_path.clone());
+        });
 
         Ok(Self {
             child,
@@ -1102,10 +1118,9 @@ impl ScreenCaptureSession {
     }
 
     fn clear_registry(&self) {
-        let reg_path = crate::system::GrowingRecordingRegistry::default_path();
-        let mut reg = crate::system::GrowingRecordingRegistry::load_from(&reg_path);
-        reg.clear(&self.output_path);
-        let _ = reg.save_to(&reg_path);
+        crate::system::GrowingRecordingRegistry::update_default(|reg| {
+            reg.clear(&self.output_path);
+        });
     }
 
     /// Gracefully stops the recording (`SIGINT` on Unix so the container header/trailer
@@ -1277,5 +1292,25 @@ mod tests {
         assert_eq!(sway_mons[0].width, 2880);
         assert!((sway_mons[0].refresh_hz.unwrap() - 120.0).abs() < 0.01);
         assert!(sway_mons[0].is_primary);
+
+        // AVFoundation device names containing `[...]` must not hijack the device index
+        let avf_stderr = "\
+[AVFoundation indev @ 0x7f8] AVFoundation video devices:\n\
+[AVFoundation indev @ 0x7f8] [2] Capture screen 0 [Built-in]\n\
+[AVFoundation indev @ 0x7f8] AVFoundation audio devices:\n\
+[AVFoundation indev @ 0x7f8] [0] BlackHole 2ch [Virtual]\n\
+[AVFoundation indev @ 0x7f8] [1] USB Audio [2ch]\n";
+        let (vid_id, vid_name) =
+            parse_avfoundation_device_line("[AVFoundation indev @ 0x7f8] [2] Capture screen 0 [Built-in]")
+                .unwrap();
+        assert_eq!(vid_id, "2");
+        assert_eq!(vid_name, "Capture screen 0 [Built-in]");
+        let avf_audio = parse_avfoundation_audio_devices(avf_stderr);
+        assert_eq!(avf_audio.len(), 2);
+        assert_eq!(avf_audio[0].id, "0");
+        assert_eq!(avf_audio[0].label, "BlackHole 2ch [Virtual]");
+        assert!(avf_audio[0].is_monitor);
+        assert_eq!(avf_audio[1].id, "1");
+        assert_eq!(avf_audio[1].label, "USB Audio [2ch]");
     }
 }

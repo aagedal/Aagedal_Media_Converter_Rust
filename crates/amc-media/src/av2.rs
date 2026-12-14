@@ -564,8 +564,14 @@ impl Av2RecoveryStore {
         let tmp = self
             .directory
             .join(format!("manifest_{}.tmp", uuid::Uuid::new_v4()));
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, self.directory.join("manifest.json"))?;
+        if let Err(e) = fs::write(&tmp, data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, self.directory.join("manifest.json")) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -586,6 +592,7 @@ impl Av2RecoveryStore {
             }
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && (name.starts_with("pending_")
+                    || (name.starts_with("manifest_") && name.ends_with(".tmp"))
                     || (name.starts_with("chunk_") && !keep.contains(name)))
             {
                 let _ = fs::remove_file(&path);
@@ -1058,6 +1065,7 @@ where
         return Err(Av2RunError::Cancelled);
     }
 
+    let existed_before = output.exists();
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1203,7 +1211,7 @@ where
         let concat = match concatenate_ivf_segments(&seg_paths, &target_ivf) {
             Ok(c) => c,
             Err(err) => {
-                if settings.container == Av2Container::Ivf {
+                if settings.container == Av2Container::Ivf && !existed_before {
                     let _ = std::fs::remove_file(output);
                 }
                 return Err(err.into());
@@ -1247,7 +1255,7 @@ where
                 });
             }),
         ) {
-            if settings.container == Av2Container::Ivf {
+            if settings.container == Av2Container::Ivf && !existed_before {
                 let _ = fs::remove_file(output);
             }
             return Err(err);
@@ -1299,7 +1307,9 @@ where
             &audio_tracks,
             metadata,
         ) {
-            let _ = fs::remove_file(output);
+            if !existed_before {
+                let _ = fs::remove_file(output);
+            }
             return Err(err.into());
         }
     }

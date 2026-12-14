@@ -1114,19 +1114,23 @@ pub fn analyze_audio_phase(
             "null".into(),
             "-".into(),
         ];
-        if let Ok(fold_stderr) = run_ffmpeg_stderr_capture(ffmpeg_path, &fold_args, cancel) {
-            let means: Vec<f64> = fold_stderr
-                .lines()
-                .filter_map(|line| {
-                    let rest = line.split("mean_volume:").nth(1)?;
-                    let num = rest.split_whitespace().next()?;
-                    num.parse::<f64>().ok().filter(|v| v.is_finite())
-                })
-                .collect();
-            if means.len() >= 2 {
-                report.mono_folddown_db = Some(means[1] - means[0]);
-                report.mono_folddown_measured = true;
+        match run_ffmpeg_stderr_capture(ffmpeg_path, &fold_args, cancel) {
+            Ok(fold_stderr) => {
+                let means: Vec<f64> = fold_stderr
+                    .lines()
+                    .filter_map(|line| {
+                        let rest = line.split("mean_volume:").nth(1)?;
+                        let num = rest.split_whitespace().next()?;
+                        num.parse::<f64>().ok().filter(|v| v.is_finite())
+                    })
+                    .collect();
+                if means.len() >= 2 {
+                    report.mono_folddown_db = Some(means[1] - means[0]);
+                    report.mono_folddown_measured = true;
+                }
             }
+            Err(AnalyticsError::Cancelled) => return Err(AnalyticsError::Cancelled),
+            Err(_) => {}
         }
     }
 

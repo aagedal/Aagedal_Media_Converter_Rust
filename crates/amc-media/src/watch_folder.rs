@@ -584,7 +584,7 @@ pub fn cleanup_old_outputs(
     protected_paths: &HashSet<PathBuf>,
 ) -> OutputCleanupReport {
     let ledger_path = crate::system::CompletedOutputLedger::default_path();
-    let mut ledger = crate::system::CompletedOutputLedger::load_from(&ledger_path);
+    let ledger = crate::system::CompletedOutputLedger::load_from(&ledger_path);
     let mut removed_canon_keys = Vec::new();
     let report = cleanup_old_outputs_with_ledger_inner(
         output_dir,
@@ -595,14 +595,15 @@ pub fn cleanup_old_outputs(
         Some(&mut removed_canon_keys),
     );
     if !report.removed_paths.is_empty() || !removed_canon_keys.is_empty() {
-        for canon_key in &removed_canon_keys {
-            ledger.entries.remove(canon_key);
-        }
-        for removed in &report.removed_paths {
-            let raw_key = removed.to_string_lossy().into_owned();
-            ledger.entries.remove(&raw_key);
-        }
-        let _ = ledger.save_to(&ledger_path);
+        crate::system::CompletedOutputLedger::update_default(|live_ledger| {
+            for canon_key in &removed_canon_keys {
+                live_ledger.entries.remove(canon_key);
+            }
+            for removed in &report.removed_paths {
+                let raw_key = removed.to_string_lossy().into_owned();
+                live_ledger.entries.remove(&raw_key);
+            }
+        });
     }
     report
 }

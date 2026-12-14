@@ -556,15 +556,17 @@ pub fn probe_mcp_server(mcp_binary: &Path) -> McpSelfTestReport {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let mut lines = Vec::new();
         for _ in 0..8 {
             let mut line = String::new();
             match reader.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => lines.push(line),
+                Ok(_) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
             }
         }
-        let _ = tx.send(lines);
     });
 
     let mut protocol_version = None;
@@ -573,16 +575,22 @@ pub fn probe_mcp_server(mcp_binary: &Path) -> McpSelfTestReport {
     let mut saw_init = false;
     let mut saw_tools = false;
 
-    let lines = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(lines) => lines,
-        Err(_) => {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !(saw_init && saw_tools) {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             let _ = child.kill();
             let _ = child.wait();
             return fail("MCP server self-test timed out after 5 seconds.".into());
-        }
-    };
-
-    for line in lines {
+        };
+        let line = match rx.recv_timeout(remaining) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return fail("MCP server self-test timed out after 5 seconds.".into());
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

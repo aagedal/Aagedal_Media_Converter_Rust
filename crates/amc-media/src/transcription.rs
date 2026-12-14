@@ -297,6 +297,10 @@ where
     let mut child = Command::new("curl")
         .args([
             "-fL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "20",
             "--silent",
@@ -304,6 +308,7 @@ where
             "-o",
         ])
         .arg(&temp)
+        .arg("--")
         .arg(model.download_url())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -499,8 +504,19 @@ where
         let stdout_handle = thread::spawn(move || {
             let mut lines = Vec::new();
             if let Some(out) = stdout {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    lines.push(line);
+                let mut reader = BufReader::new(out);
+                let mut raw = Vec::new();
+                loop {
+                    raw.clear();
+                    match reader.read_until(b'\n', &mut raw) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&raw)
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string();
+                            lines.push(line);
+                        }
+                    }
                 }
             }
             lines
@@ -508,11 +524,21 @@ where
 
         let mut stderr_tail = Vec::new();
         if let Some(err) = child.stderr.take() {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(err);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
                 if cancel.load(Ordering::Relaxed) {
                     let _ = child.kill();
                     break;
                 }
+                let line = String::from_utf8_lossy(&raw)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
                 if let Some(p) = parse_whisper_progress_line(&line) {
                     on_progress(WhisperProgress {
                         fraction: 0.12 + p * 0.85,
@@ -777,12 +803,11 @@ where
             format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
         )
     };
-    let effective_stem = config
+    let sanitized_override = config
         .output_stem_override
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(stem);
+        .and_then(SubtitleSrtOwnershipLedger::sanitize_stem);
+    let effective_stem = sanitized_override.as_deref().unwrap_or(stem);
     let clean_suffix: Option<String> = config
         .output_suffix
         .as_deref()
@@ -798,6 +823,17 @@ where
         None => effective_stem.to_string(),
     };
 
+    let write_companion_srt = |stem_label: &str, srt: &str| -> PathBuf {
+        let cache_dir = crate::system::preview_cache_dir().join("amc_transcript_srt");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let companion_srt = cache_dir.join(format!(
+            "{stem_label}_{}.srt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = amc_core::atomic_write_string(&companion_srt, srt);
+        companion_srt
+    };
+
     let (output_path, srt_path) = match config.format {
         TranscriptFormat::Srt => {
             let mut srt_ledger = SubtitleSrtOwnershipLedger::load_default();
@@ -805,7 +841,7 @@ where
                 output_dir,
                 input,
                 SubtitleSrtMethod::Whisper,
-                config.output_stem_override.as_deref(),
+                sanitized_override.as_deref(),
                 config.output_suffix.as_deref(),
                 &srt_content,
             )?;
@@ -813,29 +849,16 @@ where
             (srt_path.clone(), srt_path)
         }
         TranscriptFormat::Vtt => {
-            // Avoid polluting output_dir with an unrequested `.srt`; keep a companion `.srt` in
-            // temp cache for subtitle attach/embed operations with a unique suffix to avoid races.
-            let cache_dir = std::env::temp_dir().join("amc_transcript_srt");
-            let _ = std::fs::create_dir_all(&cache_dir);
-            let companion_srt = cache_dir.join(format!(
-                "{output_stem_with_suffix}_{}.srt",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let _ = amc_core::atomic_write_string(&companion_srt, &srt_content);
+            // Write the primary `.vtt` first so a write failure never leaks a companion `.srt`.
             let p = output_dir.join(format!("{output_stem_with_suffix}.vtt"));
             amc_core::atomic_write_string(&p, &vtt_content)?;
+            let companion_srt = write_companion_srt(&output_stem_with_suffix, &srt_content);
             (p, companion_srt)
         }
         TranscriptFormat::Txt => {
-            let cache_dir = std::env::temp_dir().join("amc_transcript_srt");
-            let _ = std::fs::create_dir_all(&cache_dir);
-            let companion_srt = cache_dir.join(format!(
-                "{output_stem_with_suffix}_{}.srt",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let _ = amc_core::atomic_write_string(&companion_srt, &srt_content);
             let p = output_dir.join(format!("{output_stem_with_suffix}.txt"));
             amc_core::atomic_write_string(&p, &format_txt(&segments))?;
+            let companion_srt = write_companion_srt(&output_stem_with_suffix, &srt_content);
             (p, companion_srt)
         }
     };

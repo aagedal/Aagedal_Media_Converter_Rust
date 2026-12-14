@@ -238,6 +238,7 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(WaveformError::Cancelled);
     }
+    let existed_before = output.exists();
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -483,18 +484,24 @@ where
     let enc_err_text = err_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(output);
+        if !existed_before {
+            let _ = std::fs::remove_file(output);
+        }
         return Err(WaveformError::Cancelled);
     }
     if !enc_status.success() {
-        let _ = std::fs::remove_file(output);
+        if !existed_before {
+            let _ = std::fs::remove_file(output);
+        }
         let msg = extract_ffmpeg_error_reason(&enc_err_text, enc_status.code());
         return Err(WaveformError::EncodeFailed(msg));
     }
     if let Some(e) = write_err
         && e.kind() != std::io::ErrorKind::BrokenPipe
     {
-        let _ = std::fs::remove_file(output);
+        if !existed_before {
+            let _ = std::fs::remove_file(output);
+        }
         return Err(WaveformError::Spawn(e));
     }
 
@@ -527,6 +534,7 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(WaveformError::Cancelled);
     }
+    let existed_before = output.exists();
 
     const SAMPLE_RATE: u32 = 48_000;
     let fps = config.fps.clamp(15, 60);
@@ -765,17 +773,23 @@ where
     let ff_status = ff_status_res?;
 
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(output);
+        if !existed_before {
+            let _ = std::fs::remove_file(output);
+        }
         return Err(WaveformError::Cancelled);
     }
     if !avm_status.success() {
-        let _ = std::fs::remove_file(output);
+        if !existed_before {
+            let _ = std::fs::remove_file(output);
+        }
         return Err(WaveformError::EncodeFailed(
             amc_core::extract_avmenc_error_reason(&avm_err_text, avm_status.code()),
         ));
     }
     if !ff_status.success() {
-        let _ = std::fs::remove_file(output);
+        if !existed_before {
+            let _ = std::fs::remove_file(output);
+        }
         return Err(WaveformError::EncodeFailed(extract_ffmpeg_error_reason(
             &ff_err_text,
             ff_status.code(),
@@ -784,7 +798,9 @@ where
     if let Some(e) = write_err
         && e.kind() != std::io::ErrorKind::BrokenPipe
     {
-        let _ = std::fs::remove_file(output);
+        if !existed_before {
+            let _ = std::fs::remove_file(output);
+        }
         return Err(WaveformError::Spawn(e));
     }
 
@@ -833,7 +849,9 @@ where
             &audio_tracks,
             None,
         ) {
-            let _ = std::fs::remove_file(output);
+            if !existed_before {
+                let _ = std::fs::remove_file(output);
+            }
             return Err(WaveformError::EncodeFailed(err.to_string()));
         }
     }

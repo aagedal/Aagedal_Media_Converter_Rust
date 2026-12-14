@@ -524,7 +524,7 @@ where
     // (avoids FFmpeg's implicit xyz12le D65 white highlight clipping), cached in user cache dir.
     let lut_cache_dir = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
         .map(|d| d.cache_dir().to_path_buf())
-        .unwrap_or_else(|| package_dir.to_path_buf());
+        .unwrap_or_else(|| std::env::temp_dir().join("amc-dcp-lut-cache"));
     let color_filter = if ffmpeg_supports_filter(ffmpeg_path, "lut3d")
         && let Ok(lut_path) = ensure_dcp_lut_file(&lut_cache_dir)
     {
