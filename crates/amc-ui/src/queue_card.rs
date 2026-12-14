@@ -320,23 +320,19 @@ pub fn render_queue_card(
             | ExportPreset::TvAvcIntra
             | ExportPreset::XdcamHd422
     );
-    let effective_dur_secs = {
-        let s = item.trim.start.unwrap_or(0.0);
-        item.trim
-            .end
-            .or_else(|| item.metadata.as_ref().and_then(|m| m.duration))
-            .map(|e| (e - s).max(0.0))
-    };
+    let effective_dur_secs = item.trimmed_duration();
     let videoloop_long_warning = matches!(
         eff_preset,
         ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
-    ) && effective_dur_secs.is_some_and(|d| d > 15.0);
-    let trimmed_dur_label = if item.trim.start.is_some() || item.trim.end.is_some() {
-        let s = item.trim.start.unwrap_or(0.0);
-        item.trim
-            .end
-            .or_else(|| item.metadata.as_ref().and_then(|m| m.duration))
-            .map(|e| format_duration((e - s).max(0.0)))
+    ) && effective_dur_secs > 15.0;
+    let trimmed_dur_label = if item.trim.start.is_some()
+        || item.trim.end.is_some()
+        || item
+            .adjustments
+            .as_ref()
+            .is_some_and(|a| (a.speed - 1.0).abs() > 0.001)
+    {
+        (effective_dur_secs > 0.0).then(|| format_duration(effective_dur_secs))
     } else {
         None
     };
@@ -829,6 +825,25 @@ pub fn render_queue_card(
                                 .text_color(theme.muted_foreground)
                                 .flex_shrink_0()
                                 .child(dur),
+                        )
+                    })
+                    .when(videoloop_long_warning, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("q-vloop-warn-compact-{id}")))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(design::radius::PILL)
+                                .bg(design::chip::AMBER.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::chip::AMBER.border)
+                                .text_xs()
+                                .text_color(design::chip::AMBER.fg)
+                                .flex_shrink_0()
+                                .tooltip(design::tooltip(
+                                    "VideoLoop clips longer than 15s may produce large files",
+                                ))
+                                .child("⚠ >15s"),
                         )
                     }),
             )

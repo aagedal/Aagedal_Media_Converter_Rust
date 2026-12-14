@@ -896,6 +896,8 @@ pub fn detect_video_events_with_options(
         "-nostdin".into(),
         "-i".into(),
         input.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:V:0".into(),
         "-an".into(),
         "-sn".into(),
         "-dn".into(),
@@ -906,7 +908,12 @@ pub fn detect_video_events_with_options(
         "-".into(),
     ];
     let stderr = run_ffmpeg_stderr_capture(ffmpeg_path, &args, cancel)?;
-    Ok(parse_video_events_stderr(&stderr))
+    let mut report = parse_video_events_stderr(&stderr);
+    report.minimum_duration = b_dur;
+    report.picture_black_ratio = pic_th;
+    report.pixel_threshold = pix_th;
+    report.scene_threshold = sc_thresh;
+    Ok(report)
 }
 
 #[cfg(test)]

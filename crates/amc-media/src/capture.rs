@@ -126,6 +126,14 @@ pub fn parse_hyprctl_monitors_json(raw: &str) -> Vec<CaptureDisplay> {
             Some(d) => format!("{name} — {}", d.chars().take(28).collect::<String>()),
             None => name.to_string(),
         };
+        let supports_hdr = item
+            .get("currentFormat")
+            .and_then(|v| v.as_str())
+            .is_some_and(|f| f.contains("10") || f.to_ascii_lowercase().contains("hdr"))
+            || item
+                .get("colorManagementPreset")
+                .and_then(|v| v.as_str())
+                .is_some_and(|f| f.to_ascii_lowercase().contains("hdr"));
         displays.push(CaptureDisplay {
             id: name.to_string(),
             name: label,
@@ -135,7 +143,65 @@ pub fn parse_hyprctl_monitors_json(raw: &str) -> Vec<CaptureDisplay> {
             y,
             refresh_hz: refresh,
             is_primary: focused,
+            supports_hdr,
         });
+    }
+    displays
+}
+
+/// Parses `xrandr --query` stdout into `CaptureDisplay` entries for X11 multi-monitor capture.
+pub fn parse_xrandr_monitors(raw: &str) -> Vec<CaptureDisplay> {
+    let mut displays: Vec<CaptureDisplay> = Vec::new();
+    for line in raw.lines() {
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[1] == "connected" {
+                let id = parts[0].to_string();
+                let is_primary = parts.get(2).copied() == Some("primary");
+                // Find geometry token `WxH+X+Y`
+                let geom = parts.iter().skip(2).find_map(|tok| {
+                    let (dims, rest) = tok.split_once('+')?;
+                    let (w_s, h_s) = dims.split_once('x')?;
+                    let (x_s, y_s) = rest.split_once('+')?;
+                    Some((
+                        w_s.parse::<u32>().ok()?,
+                        h_s.parse::<u32>().ok()?,
+                        x_s.parse::<i32>().ok()?,
+                        y_s.parse::<i32>().ok()?,
+                    ))
+                });
+                if let Some((width, height, x, y)) = geom {
+                    displays.push(CaptureDisplay {
+                        id: id.clone(),
+                        name: id,
+                        width,
+                        height,
+                        x,
+                        y,
+                        refresh_hz: None,
+                        is_primary,
+                        supports_hdr: false,
+                    });
+                }
+            }
+        } else if let Some(last) = displays.last_mut()
+            && last.refresh_hz.is_none()
+            && line.contains('*')
+        {
+            // Active mode line e.g. `   2560x1440     143.91*+  59.95`
+            for tok in line.split_whitespace().skip(1) {
+                if tok.contains('*') {
+                    let cleaned = tok.trim_end_matches(['*', '+']);
+                    if let Ok(hz) = cleaned.parse::<f64>()
+                        && hz.is_finite()
+                        && hz > 0.0
+                    {
+                        last.refresh_hz = Some(hz);
+                        break;
+                    }
+                }
+            }
+        }
     }
     displays
 }
@@ -161,6 +227,7 @@ pub fn parse_gsr_monitors(raw: &str) -> Vec<CaptureDisplay> {
             y: 0,
             refresh_hz: None,
             is_primary: idx == 0,
+            supports_hdr: false,
         });
     }
     displays
@@ -231,6 +298,14 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
         displays = parse_gsr_monitors(&String::from_utf8_lossy(&out.stdout));
     }
 
+    if displays.is_empty()
+        && let Some(xrandr) = &caps.xrandr
+        && let Ok(out) = Command::new(xrandr).arg("--query").output()
+        && out.status.success()
+    {
+        displays = parse_xrandr_monitors(&String::from_utf8_lossy(&out.stdout));
+    }
+
     #[cfg(target_os = "macos")]
     if displays.is_empty()
         && let Some(ffmpeg) = &caps.ffmpeg
@@ -255,6 +330,7 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
                     y: 0,
                     refresh_hz: Some(60.0),
                     is_primary: displays.is_empty(),
+                    supports_hdr: false,
                 });
             }
         }
@@ -270,6 +346,7 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
             y: 0,
             refresh_hz: Some(60.0),
             is_primary: true,
+            supports_hdr: false,
         });
     }
 
@@ -286,6 +363,7 @@ pub fn discover_capture_displays(caps: &CaptureCapabilities) -> Vec<CaptureDispl
             y: 0,
             refresh_hz: None,
             is_primary: false,
+            supports_hdr: false,
         });
     }
 
@@ -792,5 +870,14 @@ mod tests {
         let reg = parse_slurp_region("120 80 1920 1080\n").unwrap();
         assert_eq!(reg.gsr_geometry(), "1920x1080+120+80");
         assert_eq!(reg.wl_geometry(), "120,80 1920x1080");
+
+        let xrandr = "Screen 0: minimum 320 x 200\nDP-1 connected primary 2560x1440+0+0 (normal)\n   2560x1440     143.91*+  59.95\nHDMI-1 connected 1920x1080+2560+0 (normal)\n   1920x1080     60.00*+\n";
+        let xmons = parse_xrandr_monitors(xrandr);
+        assert_eq!(xmons.len(), 2);
+        assert_eq!(xmons[0].id, "DP-1");
+        assert!(xmons[0].is_primary);
+        assert_eq!(xmons[0].width, 2560);
+        assert!((xmons[0].refresh_hz.unwrap() - 143.91).abs() < 0.05);
+        assert_eq!(xmons[1].x, 2560);
     }
 }

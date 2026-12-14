@@ -74,6 +74,8 @@ pub struct HistoryView {
     session_deselected_group_items: BTreeSet<(usize, usize)>,
     stats_period: StatisticsPeriod,
     stats_device_filter: Option<String>,
+    outcome_filter: Option<EncodeOutcome>,
+    show_all_history: bool,
     search_query: String,
     search_input: Entity<InputState>,
     dcp_report: Option<DcpValidationReport>,
@@ -121,6 +123,8 @@ impl HistoryView {
             session_deselected_group_items: BTreeSet::new(),
             stats_period: StatisticsPeriod::AllTime,
             stats_device_filter: None,
+            outcome_filter: None,
+            show_all_history: false,
             search_query: String::new(),
             search_input,
             dcp_report: None,
@@ -222,8 +226,13 @@ impl HistoryView {
     }
 
     fn requeue_entry(&self, entry: &EncodeHistoryEntry, cx: &mut Context<Self>) {
+        let fallback_preset =
+            amc_core::parse_preset_name(&entry.preset_name, &amc_core::PresetOptions::default());
         if let Some(mut recipe) = entry.recipe.clone() {
             recipe.source_path = self.resolve_path(&recipe.source_path);
+            if recipe.preset_override.is_none() {
+                recipe.preset_override = fallback_preset;
+            }
             if recipe.source_path.exists() {
                 cx.emit(HistoryEvent::RequeueItems(vec![recipe]));
                 return;
@@ -241,7 +250,19 @@ impl HistoryView {
             if p.exists() { vec![p] } else { Vec::new() }
         };
         if !paths.is_empty() {
-            cx.emit(HistoryEvent::RequeueFiles(paths));
+            if let Some(preset) = fallback_preset {
+                let items: Vec<SavedQueueItem> = paths
+                    .into_iter()
+                    .map(|p| {
+                        let mut item = amc_core::QueueItem::new(p);
+                        item.preset_override = Some(preset);
+                        SavedQueueItem::from_queue_item(&item)
+                    })
+                    .collect();
+                cx.emit(HistoryEvent::RequeueItems(items));
+            } else {
+                cx.emit(HistoryEvent::RequeueFiles(paths));
+            }
         }
     }
 
@@ -462,13 +483,18 @@ impl HistoryView {
 
     fn filtered_entries(&self) -> Vec<&EncodeHistoryEntry> {
         let q = self.search_query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return self.store.entries.iter().collect();
-        }
         self.store
             .entries
             .iter()
             .filter(|e| {
+                if let Some(out) = self.outcome_filter
+                    && e.outcome != out
+                {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
                 e.file_name().to_ascii_lowercase().contains(&q)
                     || e.preset_name.to_ascii_lowercase().contains(&q)
                     || e.error_message
@@ -509,6 +535,55 @@ impl HistoryView {
             .flex()
             .flex_col()
             .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(
+                        [
+                            (None, "All"),
+                            (Some(EncodeOutcome::Succeeded), "Done"),
+                            (Some(EncodeOutcome::Failed), "Failed"),
+                            (Some(EncodeOutcome::Cancelled), "Cancelled"),
+                            (Some(EncodeOutcome::Interrupted), "Interrupted"),
+                        ]
+                        .into_iter()
+                        .map(|(flt, lbl)| {
+                            let b = Button::new(SharedString::from(format!("hist-out-{lbl}")))
+                                .xsmall()
+                                .label(lbl);
+                            let b = if self.outcome_filter == flt {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.outcome_filter = flt;
+                                cx.notify();
+                            }))
+                        }),
+                    )
+                    .when(entries.len() > 150, |row| {
+                        let total = entries.len();
+                        let showing_all = self.show_all_history;
+                        row.child(
+                            Button::new("hist-show-all-toggle")
+                                .outline()
+                                .xsmall()
+                                .label(if showing_all {
+                                    "Show First 150".to_string()
+                                } else {
+                                    format!("Show All ({total})")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_all_history = !this.show_all_history;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -690,7 +765,8 @@ impl HistoryView {
 
                 // Group consecutive entries by session_id (or UTC date when session_id is None)
                 let mut sessions: Vec<(String, bool, Vec<EncodeHistoryEntry>)> = Vec::new();
-                for e in entries.into_iter().take(150) {
+                let limit = if self.show_all_history { usize::MAX } else { 150 };
+                for e in entries.into_iter().take(limit) {
                     let is_current = e.session_id == Some(self.current_session_id);
                     let key = if is_current {
                         "Current Session".to_string()
@@ -1701,6 +1777,15 @@ impl HistoryView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.session_deselected_items = (0..item_count).collect();
                                         this.session_deselected_groups = (0..group_count).collect();
+                                        this.session_deselected_group_items.clear();
+                                        if let Some(snap) = &this.last_session {
+                                            for (gi, g) in snap.groups.iter().enumerate() {
+                                                for ci in 0..g.items.len() {
+                                                    this.session_deselected_group_items
+                                                        .insert((gi, ci));
+                                                }
+                                            }
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -2438,6 +2523,8 @@ impl HistoryView {
                         )
                     })
                     .when_some(self.imf_summary.clone(), |el, imf| {
+                        let imf_title = imf.title.clone();
+                        let imf_tracks = imf.tracks.clone();
                         let essence = imf.essence_files.clone();
                         el.child(
                             div()
@@ -2472,6 +2559,46 @@ impl HistoryView {
                                                 .xsmall()
                                                 .primary()
                                                 .on_click(cx.listener(move |_, _, _, cx| {
+                                                    if !imf_tracks.is_empty() {
+                                                        let items: Vec<SavedQueueItem> = imf_tracks
+                                                            .iter()
+                                                            .filter(|t| t.file_path.exists())
+                                                            .enumerate()
+                                                            .map(|(i, t)| {
+                                                                let mut qi = amc_core::QueueItem::new(
+                                                                    t.file_path.clone(),
+                                                                );
+                                                                let clean_title: String = imf_title
+                                                                    .chars()
+                                                                    .map(|c| {
+                                                                        if c.is_ascii_alphanumeric()
+                                                                            || c == '-'
+                                                                            || c == '_'
+                                                                        {
+                                                                            c
+                                                                        } else {
+                                                                            '_'
+                                                                        }
+                                                                    })
+                                                                    .collect();
+                                                                let kind_tag =
+                                                                    t.kind.to_ascii_lowercase();
+                                                                qi.custom_output_stem = Some(
+                                                                    format!(
+                                                                        "{clean_title}_{kind_tag}_{}",
+                                                                        i + 1
+                                                                    ),
+                                                                );
+                                                                SavedQueueItem::from_queue_item(&qi)
+                                                            })
+                                                            .collect();
+                                                        if !items.is_empty() {
+                                                            cx.emit(HistoryEvent::RequeueItems(
+                                                                items,
+                                                            ));
+                                                            return;
+                                                        }
+                                                    }
                                                     cx.emit(HistoryEvent::RequeueFiles(
                                                         essence.clone(),
                                                     ));

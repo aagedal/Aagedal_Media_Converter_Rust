@@ -13,6 +13,10 @@ pub enum CameraCardKind {
     PanasonicP2,
     SonyXavc,
     SonyXdcam,
+    CanonCinema,
+    RedCinema,
+    ArriCinema,
+    BlackmagicBraw,
     DcimCard,
     CinemaCard,
     GenericFolder,
@@ -24,6 +28,10 @@ impl CameraCardKind {
             Self::PanasonicP2 => "Panasonic P2 Card (OP-Atom MXF)",
             Self::SonyXavc => "Sony XAVC Card",
             Self::SonyXdcam => "Sony XDCAM Card",
+            Self::CanonCinema => "Canon XF / Cinema RAW Card",
+            Self::RedCinema => "RED Cinema Card (R3D)",
+            Self::ArriCinema => "ARRI Cinema Reel",
+            Self::BlackmagicBraw => "Blackmagic RAW Card (BRAW)",
             Self::DcimCard => "Camera DCIM Card",
             Self::CinemaCard => "Cinema Camera Card",
             Self::GenericFolder => "Media Folder",
@@ -42,25 +50,37 @@ pub fn detect_camera_card_kind(root: &Path) -> CameraCardKind {
     {
         return CameraCardKind::PanasonicP2;
     }
+    if root.join("CONTENTS").join("CLIPS001").is_dir() || root.join("CANONMSC").is_dir() {
+        return CameraCardKind::CanonCinema;
+    }
     if root.join("PRIVATE").join("M4ROOT").is_dir() || root.join("M4ROOT").is_dir() {
         return CameraCardKind::SonyXavc;
     }
     if root.join("XDROOT").is_dir() || root.join("BPAV").is_dir() {
         return CameraCardKind::SonyXdcam;
     }
+    if root.join("RDC").is_dir() || has_red_subfolder(root) {
+        return CameraCardKind::RedCinema;
+    }
+    if has_extension_in_dir(root, "braw") {
+        return CameraCardKind::BlackmagicBraw;
+    }
+    if has_extension_in_dir(root, "ari") || has_extension_in_dir(root, "ale") {
+        return CameraCardKind::ArriCinema;
+    }
+    if has_extension_in_dir(root, "crm") {
+        return CameraCardKind::CanonCinema;
+    }
     if root.join("DCIM").is_dir() {
         return CameraCardKind::DcimCard;
     }
-    if root.join("PRIVATE").join("AVCHD").is_dir()
-        || root.join("RDC").is_dir()
-        || has_cinema_extension_subfolder(root)
-    {
+    if root.join("PRIVATE").join("AVCHD").is_dir() {
         return CameraCardKind::CinemaCard;
     }
     CameraCardKind::GenericFolder
 }
 
-fn has_cinema_extension_subfolder(root: &Path) -> bool {
+fn has_red_subfolder(root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
     };
@@ -68,6 +88,23 @@ fn has_cinema_extension_subfolder(root: &Path) -> bool {
         if entry.path().is_dir()
             && let Some(name) = entry.file_name().to_str()
             && (name.ends_with(".RDC") || name.ends_with(".RDM"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_extension_in_dir(root: &Path, ext_lc: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext_lc))
         {
             return true;
         }
@@ -381,6 +418,7 @@ pub enum CardGroupingMode {
     SingleTimeline,
     RecordingDay,
     RecordingDayAndGaps,
+    FolderReel,
 }
 
 impl CardGroupingMode {
@@ -388,6 +426,7 @@ impl CardGroupingMode {
         Self::SingleTimeline,
         Self::RecordingDay,
         Self::RecordingDayAndGaps,
+        Self::FolderReel,
     ];
 
     pub fn label(self) -> &'static str {
@@ -395,6 +434,7 @@ impl CardGroupingMode {
             Self::SingleTimeline => "Single Timeline",
             Self::RecordingDay => "Split by Recording Day",
             Self::RecordingDayAndGaps => "Split by Day & Gaps (>2h)",
+            Self::FolderReel => "Split by Folder / Reel",
         }
     }
 }
@@ -690,6 +730,37 @@ pub fn propose_card_groups(
             compatibility: compat,
             has_unmergeable_span: unmergeable,
         }];
+    }
+
+    if mode == CardGroupingMode::FolderReel {
+        let mut by_folder: BTreeMap<String, Vec<CardClipEntry>> = BTreeMap::new();
+        for clip in selected {
+            let folder_key = clip
+                .source_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Root")
+                .to_string();
+            by_folder.entry(folder_key).or_default().push(clip);
+        }
+        return by_folder
+            .into_iter()
+            .map(|(folder, folder_clips)| {
+                let merge_clips: Vec<MergeClip> = folder_clips
+                    .iter()
+                    .map(|c| c.to_merge_clip(c.source_path.clone()))
+                    .collect();
+                let compat = check_stream_copy_compatibility(&merge_clips);
+                let unmergeable = span_has_unmergeable_segments(&folder_clips);
+                ProposedCardGroup {
+                    label: format!("{base_name}_{folder}"),
+                    clips: folder_clips,
+                    compatibility: compat,
+                    has_unmergeable_span: unmergeable,
+                }
+            })
+            .collect();
     }
 
     // 0. Bind user-marked `continues_previous` clips into indivisible logical recording spans

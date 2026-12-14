@@ -23,6 +23,36 @@ pub type GroupItemAction = Rc<dyn Fn(EncodingGroupId, QueueItemId, &mut Window, 
 pub type GroupMoveItemAction = Rc<dyn Fn(EncodingGroupId, usize, isize, &mut Window, &mut App)>;
 pub type GroupDropCardAction = Box<dyn Fn(EncodingGroupId, QueueItemId, &mut Window, &mut App)>;
 pub type GroupDropPathsAction = Box<dyn Fn(EncodingGroupId, Vec<PathBuf>, &mut Window, &mut App)>;
+pub type GroupChildContextMenuAction =
+    Rc<dyn Fn(QueueItemId, Point<Pixels>, &mut Window, &mut App)>;
+pub type GroupReorderAction = Box<dyn Fn(EncodingGroupId, EncodingGroupId, &mut Window, &mut App)>;
+
+/// Drag payload for reordering Encoding Groups in the main queue.
+#[derive(Clone)]
+pub struct DraggedGroupCard {
+    pub id: EncodingGroupId,
+    pub label: String,
+}
+
+struct GroupDragPreview {
+    label: String,
+}
+
+impl Render for GroupDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(design::radius::MD)
+            .bg(rgb(0x1e293b))
+            .border_1()
+            .border_color(rgb(0x38bdf8))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xf8fafc))
+            .child(format!("Layers: {}", self.label))
+    }
+}
 
 pub struct GroupCardCallbacks {
     pub on_select: GroupAction,
@@ -47,6 +77,7 @@ pub struct GroupCardCallbacks {
     pub on_remove: GroupAction,
     pub on_drop_queue_card: GroupDropCardAction,
     pub on_drop_external_paths: GroupDropPathsAction,
+    pub on_reorder_group: GroupReorderAction,
     // Child item actions when expanded
     pub on_child_preview: GroupItemAction,
     pub on_child_reset: GroupItemAction,
@@ -54,6 +85,7 @@ pub struct GroupCardCallbacks {
     pub on_child_remove: GroupItemAction,
     pub on_child_move: GroupMoveItemAction,
     pub on_child_reveal: GroupItemAction,
+    pub on_child_context_menu: GroupChildContextMenuAction,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,10 +212,21 @@ pub fn render_group_card(
 
     let will_overwrite_concat =
         group.concat_enabled && status == ConversionStatus::Waiting && expected_out.exists();
-    let group_preset_label = group
-        .effective_preset(global_preset)
-        .resolved_display_name(options);
+    let eff_group_preset = group.effective_preset(global_preset);
+    let group_preset_label = eff_group_preset.resolved_display_name(options);
     let has_group_preset_override = group.preset.is_some();
+    let group_total_dur: f64 = group
+        .items
+        .iter()
+        .map(|i| i.trimmed_duration())
+        .sum();
+    let group_videoloop_long = group.concat_enabled
+        && matches!(
+            eff_group_preset,
+            ExportPreset::VideoLoop | ExportPreset::VideoLoopWithSound
+        )
+        && group_total_dur > 15.0;
+    let drag_group_label = group.name.clone();
 
     let on_select = callbacks.on_select;
     let on_context_menu = callbacks.on_context_menu;
@@ -207,12 +250,14 @@ pub fn render_group_card(
     let on_remove = callbacks.on_remove;
     let on_drop_queue_card = callbacks.on_drop_queue_card;
     let on_drop_external_paths = callbacks.on_drop_external_paths;
+    let on_reorder_group = callbacks.on_reorder_group;
     let on_child_preview = callbacks.on_child_preview;
     let on_child_reset = callbacks.on_child_reset;
     let on_child_extract = callbacks.on_child_extract;
     let on_child_remove = callbacks.on_child_remove;
     let on_child_move = callbacks.on_child_move;
     let on_child_reveal = callbacks.on_child_reveal;
+    let on_child_context_menu = callbacks.on_child_context_menu;
 
     let is_busy = status == ConversionStatus::Converting;
 
@@ -246,6 +291,25 @@ pub fn render_group_card(
                 .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     on_context_menu(gid, ev.position, window, cx);
+                })
+                .on_drag(
+                    DraggedGroupCard {
+                        id: gid,
+                        label: drag_group_label,
+                    },
+                    |drag: &DraggedGroupCard, _, _, cx| {
+                        cx.new(|_| GroupDragPreview {
+                            label: drag.label.clone(),
+                        })
+                    },
+                )
+                .drag_over::<DraggedGroupCard>(|style, _, _, _| {
+                    style.border_color(design::ring::DRAG_OVER)
+                })
+                .on_drop(move |drag: &DraggedGroupCard, window, cx| {
+                    if drag.id != gid {
+                        on_reorder_group(drag.id, gid, window, cx);
+                    }
                 })
                 .drag_over::<DraggedQueueCard>(|style, _, _, _| {
                     style
@@ -522,6 +586,24 @@ pub fn render_group_card(
                                                     "Choose format preset for this encoding group",
                                                 ))
                                                 .child(format!("{group_preset_label} ▾"))
+                                        })
+                                        .when(group_videoloop_long, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!("grp-vloop-warn-{gid}")))
+                                                    .px_1p5()
+                                                    .py(px(2.0))
+                                                    .rounded(design::radius::PILL)
+                                                    .bg(design::chip::AMBER.bg)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::chip::AMBER.border)
+                                                    .text_xs()
+                                                    .text_color(design::chip::AMBER.fg)
+                                                    .tooltip(design::tooltip(
+                                                        "Combined VideoLoop duration exceeds 15s",
+                                                    ))
+                                                    .child("⚠ >15s"),
+                                            )
                                         })
                                         .child({
                                             let tint = if group.concat_enabled {
@@ -1076,6 +1158,7 @@ pub fn render_group_card(
                             .unwrap_or("output")
                             .to_string();
 
+                        let on_child_ctx = on_child_context_menu.clone();
                         div()
                             .w_full()
                             .px_3()
@@ -1084,6 +1167,10 @@ pub fn render_group_card(
                             .bg(design::surface::SUBSURFACE)
                             .border(design::HAIRLINE)
                             .border_color(design::ring::SUBTLE)
+                            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                on_child_ctx(cid, ev.position, window, cx);
+                            })
                             .flex()
                             .items_center()
                             .justify_between()

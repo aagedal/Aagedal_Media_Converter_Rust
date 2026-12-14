@@ -17,6 +17,7 @@ pub mod error_reasons;
 pub mod filename;
 pub mod group;
 pub mod history;
+pub mod i18n;
 pub mod keyframes;
 pub mod loudness;
 pub mod marker_export;
@@ -76,9 +77,10 @@ pub use camera_card::{
     propose_card_groups, sorted_for_import, validate_card_name,
 };
 pub use capture::{
-    CaptureAudioDevice, CaptureBackend, CaptureDisplay, CaptureFrameRate, CapturePreset,
-    CaptureQuality, CaptureRegion, CaptureRequest, CaptureSettings, ScheduledCapture,
-    ScheduledCaptureQueue, generate_capture_output_path, generate_screenshot_output_path,
+    CaptureAudioCodec, CaptureAudioDevice, CaptureBackend, CaptureColorSpace, CaptureDisplay,
+    CaptureFrameRate, CapturePreset, CaptureQuality, CaptureRegion, CaptureRequest,
+    CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, generate_capture_output_path,
+    generate_screenshot_output_path, parse_wall_clock_hhmm_to_delay_secs,
 };
 pub use cinema::{
     DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
@@ -128,6 +130,7 @@ pub use history::{
     SavedQueueItem, StatisticsPeriod, StatisticsTimelineBucket, SyncedHistoryDevice,
     format_utc_timestamp, local_history_device_identity, now_utc_secs, relink_sibling_paths,
 };
+pub use i18n::{UiKey, UiLanguage, tr};
 pub use keyframes::{KeyframeIndex, parse_keyframe_timestamps};
 pub use loudness::{
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, LoudnessTimelineSample,
@@ -147,7 +150,8 @@ pub use merge::{
     ClipConformanceDiff, ConformanceReport, ConformanceTarget, MergeClip, MergeCompatibility,
     MergeMode, MergePlan, MergePlanError, MergeResolution, MergeTransition, StitchingTimeline,
     TimelineEditHistory, TimelineLocation, TimelineMarker, analyze_conformance,
-    build_clip_conformance_command, check_stream_copy_compatibility,
+    build_clip_conformance_command, build_clip_conformance_command_with_hw,
+    check_stream_copy_compatibility,
 };
 pub use amc_metadata::{
     AscCdl, C2paAction, C2paClaim, C2paData, C2paManifest, C2paSignatureInfo, CameraMetadata,
@@ -220,8 +224,8 @@ pub use settings::{
     default_capture_dir,
 };
 pub use shortcuts::{
-    KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutScope,
-    map_non_latin_key_to_us, normalize_key,
+    KeyBinding, ShortcutCommand, ShortcutExportFile, ShortcutMap, ShortcutPreset, ShortcutScope,
+    ShortcutSlot, map_non_latin_key_to_us, normalize_key,
 };
 pub use spectrum::{
     AudioFrequencyAnalyzer, AudioSpectrumFrame, AudioSpectrumTrack, SPECTRUM_BANDS,

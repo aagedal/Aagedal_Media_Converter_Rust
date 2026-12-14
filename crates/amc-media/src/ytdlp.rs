@@ -886,9 +886,18 @@ pub fn inspect_ytdlp_url_routed_with_policy(
     let mem = ytdlp_rs_failure_memory();
     let rs_version = ytdlp_rs_path.and_then(|p| probe_tool_version(p, "--version"));
     let rs_avail = prefer_rs && ytdlp_rs_path.is_some() && !mem.is_disabled();
+    let op = if url.contains("list=")
+        || url.contains("/playlist")
+        || url.contains("/channel/")
+        || url.contains("/@")
+    {
+        YtDlpOperation::PlaylistListing
+    } else {
+        YtDlpOperation::Metadata
+    };
     let decision = decide_ytdlp_engine(
         url,
-        YtDlpOperation::Metadata,
+        op,
         rs_avail,
         rs_version.as_deref(),
         mem.is_skipped(url),

@@ -6,15 +6,16 @@ use crate::mpv_preview::{
     mpv_bgra_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
 };
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, CropRect, METER_FLOOR_DB, MediaAdjustments,
+    AudioMeterSample, AudioMeterTrack, CropRect, KeyframeIndex, METER_FLOOR_DB, MediaAdjustments,
     PlaybackLoudnessSnapshot, PlayerTimecodeDisplayMode, QueueItemId, ScreenshotSettings,
     ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, format_duration, format_timecode,
     parse_timecode_jump,
 };
 use amc_media::{
-    MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot,
-    extract_audio_meter_track_with_channels, extract_filmstrip_png, extract_playback_lufs_timeline,
-    extract_waveform_png,
+    MediaBinaries, MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot,
+    extract_audio_meter_track_for_stream, extract_filmstrip_png,
+    extract_playback_lufs_timeline_for_stream, extract_waveform_png_for_stream_scaled,
+    probe_keyframes,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
@@ -122,6 +123,8 @@ pub struct FullscreenPlayerView {
     on_volume_sync: Option<VolumeSyncCallback>,
     tc_jump_active: bool,
     tc_jump_buffer: String,
+    keyframes: KeyframeIndex,
+    markers: Vec<(f64, String)>,
     precision_scrub_anchor: Option<(f64, f64)>,
     timeline_bounds: Rc<Cell<Bounds<Pixels>>>,
     _power_guard: Option<PowerAssertionGuard>,
@@ -271,6 +274,8 @@ impl FullscreenPlayerView {
             on_volume_sync: None,
             tc_jump_active: false,
             tc_jump_buffer: String::new(),
+            keyframes: KeyframeIndex::default(),
+            markers: Vec::new(),
             precision_scrub_anchor: None,
             timeline_bounds: Rc::new(Cell::new(Bounds::default())),
             _poll_task: None,
@@ -370,13 +375,23 @@ impl FullscreenPlayerView {
 
         let clip_for_wave = path.clone();
         let ff_for_wave = ffmpeg.clone();
+        let audio_stream_idx = self.selected_audio_track.and_then(|n| n.checked_sub(1));
         cx.spawn(async move |this, cx| {
             let wave = cx
                 .background_executor()
                 .spawn(async move {
-                    extract_waveform_png(&ff_for_wave, &clip_for_wave, 1280, 64)
-                        .ok()
-                        .and_then(|png| png_bytes_to_render_image(&png))
+                    extract_waveform_png_for_stream_scaled(
+                        &ff_for_wave,
+                        &clip_for_wave,
+                        audio_stream_idx,
+                        None,
+                        1280,
+                        64,
+                        false,
+                        1.0,
+                    )
+                    .ok()
+                    .and_then(|png| png_bytes_to_render_image(&png))
                 })
                 .await;
             if let Some(img) = wave {
@@ -392,11 +407,20 @@ impl FullscreenPlayerView {
 
         let ffmpeg_lufs = ffmpeg.clone();
         let path_lufs = path.clone();
+        let ffmpeg_kf = ffmpeg.clone();
+        let path_kf = path.clone();
         cx.spawn(async move |this, cx| {
             let track = cx
                 .background_executor()
                 .spawn(async move {
-                    extract_audio_meter_track_with_channels(&ffmpeg, &path, Some(2), 50).ok()
+                    extract_audio_meter_track_for_stream(
+                        &ffmpeg,
+                        &path,
+                        audio_stream_idx,
+                        Some(2),
+                        50,
+                    )
+                    .ok()
                 })
                 .await;
             if let Some(meter) = track {
@@ -414,7 +438,13 @@ impl FullscreenPlayerView {
             let lufs = cx
                 .background_executor()
                 .spawn(async move {
-                    extract_playback_lufs_timeline(&ffmpeg_lufs, &path_lufs, Some(2)).ok()
+                    extract_playback_lufs_timeline_for_stream(
+                        &ffmpeg_lufs,
+                        &path_lufs,
+                        audio_stream_idx,
+                        Some(2),
+                    )
+                    .ok()
                 })
                 .await;
             if let Some(timeline) = lufs {
@@ -427,6 +457,33 @@ impl FullscreenPlayerView {
             }
         })
         .detach();
+
+        // Probe packet-level I-frame keyframes via sibling ffprobe for [ / ] jump & Shift+K snap
+        if let Some(ffprobe) = ffmpeg_kf
+            .parent()
+            .map(|dir| {
+                let name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+                dir.join(name)
+            })
+            .filter(|p| p.is_file())
+            .or_else(|| MediaBinaries::discover().ffprobe)
+        {
+            cx.spawn(async move |this, cx| {
+                let kf = cx
+                    .background_executor()
+                    .spawn(async move { probe_keyframes(&ffprobe, &path_kf).ok() })
+                    .await;
+                if let Some(index) = kf {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.item_id == expected_id {
+                            view.keyframes = index;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn start_render_loop(&mut self, cx: &mut Context<Self>) {
@@ -1012,6 +1069,35 @@ impl FullscreenPlayerView {
         self
     }
 
+    /// Configures libmpv playback for an imported numbered image sequence (`mf://...`)
+    /// with exact frame rate (`mf-fps`) and optional external linked audio (`audio-files`).
+    pub fn with_sequence_playback(
+        mut self,
+        mf_url: PathBuf,
+        fps: f64,
+        external_audio: Option<PathBuf>,
+        start_secs: Option<f64>,
+    ) -> Self {
+        self.source_fps = fps.clamp(1.0, 240.0);
+        self.path = mf_url.clone();
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            if let Err(err) = guard.load_media_at(
+                &mf_url,
+                start_secs.or(self.trim.start),
+                Some(self.source_fps),
+                external_audio.as_deref(),
+            ) {
+                self.init_error = Some(err.to_string());
+            } else {
+                self.init_error = None;
+                let _ = guard.set_ab_loop(self.trim.start, self.trim.end);
+            }
+        }
+        self
+    }
+
     /// Seeks playback to an initial handoff playhead position (e.g. from the embedded Preview player),
     /// using `load_file_at` so libmpv starts at the exact timestamp without an async `loadfile` seek race.
     pub fn with_initial_position(mut self, start_secs: Option<f64>) -> Self {
@@ -1037,12 +1123,17 @@ impl FullscreenPlayerView {
         }
         self.notice = Some(match track {
             None => "Audio Track: Auto".into(),
+            Some(0) => "Audio Track: Off".into(),
             Some(n) => self
                 .audio_track_labels
                 .get(n.saturating_sub(1))
                 .cloned()
                 .unwrap_or_else(|| format!("Audio Track {n}/{}", self.audio_track_count)),
         });
+        // Re-extract stream-specific waveform, VU meter, and session LUFS for the selected track
+        if track != Some(0) {
+            self.spawn_clip_assets(cx);
+        }
         cx.notify();
     }
 
@@ -1407,8 +1498,51 @@ impl FullscreenPlayerView {
             match cmd {
                 ShortcutCommand::FullscreenExit => window.remove_window(),
                 ShortcutCommand::FullscreenPlayPause => self.toggle_pause(cx),
+                ShortcutCommand::FullscreenStepBack => self.step_frame(false, cx),
+                ShortcutCommand::FullscreenStepForward => self.step_frame(true, cx),
                 ShortcutCommand::FullscreenSetIn => self.set_trim_in(cx),
                 ShortcutCommand::FullscreenSetOut => self.set_trim_out(cx),
+                ShortcutCommand::FullscreenClearIn => self.clear_trim_in(cx),
+                ShortcutCommand::FullscreenClearOut => self.clear_trim_out(cx),
+                ShortcutCommand::FullscreenClearTrim => self.clear_trim(cx),
+                ShortcutCommand::FullscreenJumpToIn => {
+                    self.seek_absolute(self.trim.start.unwrap_or(0.0), cx);
+                }
+                ShortcutCommand::FullscreenJumpToOut => {
+                    let target = self.trim.end.unwrap_or(self.state.duration);
+                    self.seek_absolute(target, cx);
+                }
+                ShortcutCommand::FullscreenShuttleReverse => self.shuttle_jkl(-1, cx),
+                ShortcutCommand::FullscreenShuttlePause => self.shuttle_jkl(0, cx),
+                ShortcutCommand::FullscreenShuttleForward => self.shuttle_jkl(1, cx),
+                ShortcutCommand::FullscreenSlowReverse => self.set_slow_shuttle(true, cx),
+                ShortcutCommand::FullscreenSlowForward => self.set_slow_shuttle(false, cx),
+                ShortcutCommand::FullscreenToggleLoop => self.toggle_loop(cx),
+                ShortcutCommand::FullscreenCycleTimecode => {
+                    self.timecode_mode = self.timecode_mode.next();
+                    cx.notify();
+                }
+                ShortcutCommand::FullscreenJumpTimecode => {
+                    self.tc_jump_active = true;
+                    self.tc_jump_buffer.clear();
+                    cx.notify();
+                }
+                ShortcutCommand::FullscreenToggleHud => {
+                    self.show_hud = !self.show_hud;
+                    cx.notify();
+                }
+                ShortcutCommand::FullscreenAddMarker => {
+                    let pos = self.state.position.max(0.0);
+                    let label = format!("M{}", self.markers.len() + 1);
+                    self.markers.push((pos, label.clone()));
+                    self.markers
+                        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                    self.notice = Some(format!(
+                        "Added marker {label} at {}",
+                        format_timecode(pos, self.source_fps)
+                    ));
+                    cx.notify();
+                }
                 ShortcutCommand::FullscreenToggleMute => self.toggle_mute(cx),
                 ShortcutCommand::FullscreenVolumeUp => self.adjust_volume(10.0, cx),
                 ShortcutCommand::FullscreenVolumeDown => self.adjust_volume(-10.0, cx),
@@ -1455,32 +1589,11 @@ impl FullscreenPlayerView {
                 _ => {}
             }
         }
-        if alt && !primary && !shift {
-            match amc_core::normalize_key(&event.keystroke.key).as_str() {
-                "i" => {
-                    self.clear_trim_in(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "o" => {
-                    self.clear_trim_out(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "l" => {
-                    self.set_slow_shuttle(false, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
         if primary || alt {
             return;
         }
         let norm_key = amc_core::normalize_key(&event.keystroke.key);
         match norm_key.as_str() {
-            "f" if !shift => window.remove_window(),
             "a" if !shift => {
                 self.auto_next = !self.auto_next;
                 self.notice = Some(if self.auto_next {
@@ -1490,26 +1603,6 @@ impl FullscreenPlayerView {
                 });
                 self.sync_trim(cx);
             }
-            "g" if !shift => {
-                self.tc_jump_active = true;
-                self.tc_jump_buffer.clear();
-                cx.notify();
-            }
-            "j" if !shift => self.shuttle_jkl(-1, cx),
-            "j" if shift => self.set_slow_shuttle(true, cx),
-            "k" if !shift => self.shuttle_jkl(0, cx),
-            "l" if !shift => self.shuttle_jkl(1, cx),
-            "l" if shift => self.toggle_loop(cx),
-            "i" if shift => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
-            "o" if shift => {
-                let target = self.trim.end.unwrap_or(self.state.duration);
-                self.seek_absolute(target, cx);
-            }
-            "t" if !shift => {
-                self.timecode_mode = self.timecode_mode.next();
-                cx.notify();
-            }
-            "x" if shift => self.clear_trim(cx),
             "up" if shift => {
                 let step = 10.0 / self.source_fps.max(1.0);
                 let dur = self.state.duration.max(0.0);
@@ -1528,8 +1621,6 @@ impl FullscreenPlayerView {
                 let dur = self.state.duration.max(0.0);
                 self.seek_absolute((self.state.position + step).min(dur), cx);
             }
-            "left" => self.step_frame(false, cx),
-            "right" => self.step_frame(true, cx),
             "home" => self.seek_absolute(self.trim.start.unwrap_or(0.0), cx),
             "end" => {
                 let target = self
@@ -1538,9 +1629,27 @@ impl FullscreenPlayerView {
                     .unwrap_or_else(|| (self.state.duration - 0.1).max(0.0));
                 self.seek_absolute(target, cx);
             }
-            "h" if !shift => {
-                self.show_hud = !self.show_hud;
-                cx.notify();
+            "[" => {
+                if let Some(ts) = self.keyframes.previous_before(self.state.position) {
+                    self.seek_absolute(ts, cx);
+                }
+            }
+            "]" => {
+                if let Some(ts) = self.keyframes.next_after(self.state.position) {
+                    self.seek_absolute(ts, cx);
+                }
+            }
+            "k" if shift => {
+                if !self.keyframes.is_empty()
+                    && (self.trim.start.is_some() || self.trim.end.is_some())
+                {
+                    let dur_opt = (self.state.duration > 0.0).then_some(self.state.duration);
+                    let snapped = self.keyframes.snap_trim_lossless(&self.trim, dur_opt);
+                    self.trim = snapped;
+                    self.sync_trim(cx);
+                    self.notice = Some("Snapped trim range to nearest keyframes.".into());
+                    cx.notify();
+                }
             }
             _ => return,
         }
@@ -2430,6 +2539,62 @@ impl Render for FullscreenPlayerView {
                                                 .bg(rgb(0x111216)),
                                         ),
                                 )
+                            })
+                            // Keyframe ticks along bottom edge of timeline
+                            .when(dur > 0.0 && !self.keyframes.is_empty(), |el| {
+                                let step = (self.keyframes.timestamps.len() / 160).max(1);
+                                el.children(
+                                    self.keyframes
+                                        .timestamps
+                                        .iter()
+                                        .step_by(step)
+                                        .copied()
+                                        .map(|ts| {
+                                            let frac = (ts / dur).clamp(0.0, 1.0) as f32;
+                                            div()
+                                                .absolute()
+                                                .bottom_0()
+                                                .left(relative(frac))
+                                                .w(px(1.5))
+                                                .h(px(6.0))
+                                                .bg(rgba(0xfbbf24aa))
+                                        }),
+                                )
+                            })
+                            // Placed timeline markers (Shift+M)
+                            .when(dur > 0.0 && !self.markers.is_empty(), |el| {
+                                el.children(self.markers.iter().enumerate().map(|(mi, (ts, lbl))| {
+                                    let frac = (*ts / dur).clamp(0.0, 1.0) as f32;
+                                    let target_ts = *ts;
+                                    div()
+                                        .id(SharedString::from(format!("fs-marker-{mi}")))
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(frac))
+                                        .w(px(2.0))
+                                        .bg(rgb(0x22d3ee))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.seek_absolute(target_ts, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(2.0))
+                                                .left(px(3.0))
+                                                .px_1()
+                                                .rounded(px(2.0))
+                                                .bg(rgba(0x0891b2dd))
+                                                .text_size(px(9.0))
+                                                .text_color(rgb(0xf8fafc))
+                                                .child(lbl.clone()),
+                                        )
+                                }))
                             })
                             // Playhead
                             .child(

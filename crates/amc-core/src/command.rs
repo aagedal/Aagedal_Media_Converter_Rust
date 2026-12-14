@@ -115,6 +115,8 @@ pub struct CommandExtras<'a> {
     /// undecodable audio stream filtering, broadcast mono PCM splitting, `loudnorm` sample-rate
     /// preservation, and trimmed source timecode offsetting.
     pub source_metadata: Option<&'a MediaMetadata>,
+    /// Optional background image for classic FFmpeg Waveform Video styles.
+    pub waveform_background_image: Option<&'a Path>,
 }
 
 pub struct FfmpegCommandBuilder;
@@ -234,6 +236,7 @@ impl FfmpegCommandBuilder {
                 stream_copy_end_cut: None,
                 source_subtitle_codecs: Vec::new(),
                 source_metadata: None,
+                waveform_background_image: None,
             },
             source_dimensions,
             source_duration,
@@ -488,7 +491,7 @@ impl FfmpegCommandBuilder {
             }
         }
 
-        Self::append_preset_args(&mut args, preset, options);
+        Self::append_preset_args(&mut args, preset, options, extras.waveform_background_image);
 
         // ProRes 4444 / 4444 XQ: use `yuv444p10le` for opaque sources and `yuva444p10le` only
         // when the source video stream actually carries alpha (Swift FFMPEGCommandBuilder parity).
@@ -666,6 +669,15 @@ impl FfmpegCommandBuilder {
                         "-map".into(),
                         "[amc_aout]".into(),
                     ]);
+                }
+                ReplacementAudioMode::AddTrack => {
+                    if source_has_audio {
+                        args.extend(["-map".into(), "0:a?".into()]);
+                    }
+                    args.extend(["-map".into(), format!("{rep_in}:a:0")]);
+                    if !args.iter().any(|a| a == "-shortest") {
+                        args.push("-shortest".into());
+                    }
                 }
             }
         } else if let Some(seq_a_in) = seq_audio_input_idx {
@@ -1769,7 +1781,12 @@ impl FfmpegCommandBuilder {
         }
     }
 
-    fn append_preset_args(args: &mut Vec<String>, preset: ExportPreset, options: &PresetOptions) {
+    fn append_preset_args(
+        args: &mut Vec<String>,
+        preset: ExportPreset,
+        options: &PresetOptions,
+        waveform_bg_image: Option<&Path>,
+    ) {
         match preset {
             ExportPreset::VideoLoop => {
                 args.extend([
@@ -2723,11 +2740,27 @@ impl FfmpegCommandBuilder {
                     ""
                 };
                 let wave_h = ((h as f64) * 0.45).round() as u32;
+                let bg_image = waveform_bg_image
+                    .filter(|p| !options.waveform_transparent && !p.as_os_str().is_empty());
+                if let Some(bg_path) = bg_image {
+                    args.extend([
+                        "-loop".into(),
+                        "1".into(),
+                        "-i".into(),
+                        bg_path.to_string_lossy().into_owned(),
+                    ]);
+                }
                 let graph = if options.waveform_transparent {
                     format!(
                         "color=c=black@0.0:s={w}x{h}:r={fps},format=rgba[bg];\
                          [0:a]{audio_pre}showwaves=s={w}x{wave_h}:mode={mode}:rate={fps}:colors={color_spec},format=rgba[wave];\
                          [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuva444p10le[vout]"
+                    )
+                } else if bg_image.is_some() {
+                    format!(
+                        "[1:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}[bg];\
+                         [0:a]{audio_pre}showwaves=s={w}x{wave_h}:mode={mode}:rate={fps}:colors={color_spec}[wave];\
+                         [bg][wave]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[vout]"
                     )
                 } else {
                     format!(
@@ -4010,8 +4043,10 @@ mod tests {
         use crate::metadata::{AudioStream, VideoStream};
         use crate::preset::ProResProfile;
         // 1. ProRes 4444 uses yuv444p10le for opaque source and yuva444p10le for alpha source
-        let mut opts = PresetOptions::default();
-        opts.prores_profile = ProResProfile::FourFourFourFour;
+        let mut opts = PresetOptions {
+            prores_profile: ProResProfile::FourFourFourFour,
+            ..Default::default()
+        };
         let mut opaque_meta = MediaMetadata::default();
         opaque_meta.video_streams.push(VideoStream {
             codec: Some("h264".into()),
@@ -4121,8 +4156,10 @@ mod tests {
         assert!(svt.contains("variance-boost-curve=1"));
 
         // 4. Custom preset with -filter:v alias receives crop cleanly and skips metadata strip
-        let mut custom_opts = PresetOptions::default();
-        custom_opts.preserve_metadata = false;
+        let mut custom_opts = PresetOptions {
+            preserve_metadata: false,
+            ..Default::default()
+        };
         custom_opts.custom_slots[0].ffmpeg_args = "-c:v libx264 -filter:v scale=1280:-2".into();
         custom_opts.custom_slots[0].apply_crop = true;
         let crop = CropRect {
@@ -4170,8 +4207,10 @@ mod tests {
             ..Default::default()
         });
 
-        let mut loud = LoudnessConfig::default();
-        loud.target = LoudnessTarget::EbuR128;
+        let loud = LoudnessConfig {
+            target: LoudnessTarget::EbuR128,
+            ..Default::default()
+        };
         let adj = MediaAdjustments {
             audio_gain_db: 3.0,
             ..Default::default()
@@ -4201,11 +4240,13 @@ mod tests {
         assert!(fc.contains("loudnorm="));
 
         // 2. SplitToMono with loudnorm must splice upstream of channelsplit without `-af`
-        let mut routing = AudioRoutingConfig::default();
-        routing.channel_operation = Some(AudioChannelOperation::SplitToMono {
-            stream_index: 0,
-            layout: "stereo".into(),
-        });
+        let routing = AudioRoutingConfig {
+            channel_operation: Some(AudioChannelOperation::SplitToMono {
+                stream_index: 0,
+                layout: "stereo".into(),
+            }),
+            ..Default::default()
+        };
         let split_cmd = FfmpegCommandBuilder::build_with_extras(
             Path::new("/in/clip.mov"),
             Path::new("/out/clip.mp4"),
@@ -4241,8 +4282,10 @@ mod tests {
             channels: Some(1),
             ..Default::default()
         });
-        let mut merge_routing = AudioRoutingConfig::default();
-        merge_routing.channel_operation = Some(AudioChannelOperation::MergeToStereo(vec![0, 1]));
+        let merge_routing = AudioRoutingConfig {
+            channel_operation: Some(AudioChannelOperation::MergeToStereo(vec![0, 1])),
+            ..Default::default()
+        };
         let merge_cmd = FfmpegCommandBuilder::build_with_extras(
             Path::new("/in/clip.mov"),
             Path::new("/out/clip.mp4"),
@@ -4300,8 +4343,10 @@ mod tests {
         assert!(cmd.args.windows(2).any(|w| w[0] == "-fps_mode" && w[1] == "cfr"));
 
         // GIF respects max_dimension=900 instead of silently clamping to 480
-        let mut gif_opts = PresetOptions::default();
-        gif_opts.animated_still_format = AnimatedStillFormat::Gif;
+        let mut gif_opts = PresetOptions {
+            animated_still_format: AnimatedStillFormat::Gif,
+            ..Default::default()
+        };
         gif_opts.animated_still.max_dimension = 900;
         let gif_cmd = FfmpegCommandBuilder::build(
             Path::new("/in/clip.mp4"),

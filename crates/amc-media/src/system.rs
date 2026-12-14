@@ -161,19 +161,18 @@ pub fn check_conversion_preflight(
                 return Err("Invalid DCP settings: frame rate and max bitrate must be greater than zero.".into());
             }
         }
-        ExportPreset::Imf => {
+        ExportPreset::Imf
             if options.imf_profile != amc_core::ImfProfile::App2eJ2k
                 && options.mxf_wrapper != MxfWrapperMode::FfmpegOnly
                 && binaries.bmxtranswrap.is_none()
-                && binaries.raw2bmx.is_none()
-            {
-                // Non-fatal fallback exists via FFmpeg; only enforce strict BMX when explicitly requested.
-                if !matches!(options.mxf_wrapper, MxfWrapperMode::AutoBmx) {
-                    return Err(format!(
-                        "{} requires `bmxtranswrap` or `raw2bmx` for strict MXF wrapping.",
-                        options.imf_profile.label()
-                    ));
-                }
+                && binaries.raw2bmx.is_none() =>
+        {
+            // Non-fatal fallback exists via FFmpeg; only enforce strict BMX when explicitly requested.
+            if !matches!(options.mxf_wrapper, MxfWrapperMode::AutoBmx) {
+                return Err(format!(
+                    "{} requires `bmxtranswrap` or `raw2bmx` for strict MXF wrapping.",
+                    options.imf_profile.label()
+                ));
             }
         }
         _ => {}

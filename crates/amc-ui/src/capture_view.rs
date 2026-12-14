@@ -2,10 +2,11 @@ use crate::mpv_preview::png_bytes_to_render_image;
 use crate::design;
 use crate::queue_card::render_draggable_file_chip;
 use amc_core::{
-    CaptureAudioDevice, CaptureBackend, CaptureDisplay, CaptureFrameRate, CapturePreset,
-    CaptureQuality, CaptureRegion, CaptureRequest, CaptureSettings, ScheduledCapture,
-    ScheduledCaptureQueue, default_capture_dir, format_bytes, format_duration,
-    generate_capture_output_path, generate_screenshot_output_path,
+    CaptureAudioCodec, CaptureAudioDevice, CaptureBackend, CaptureColorSpace, CaptureDisplay,
+    CaptureFrameRate, CapturePreset, CaptureQuality, CaptureRegion, CaptureRequest,
+    CaptureSettings, ScheduledCapture, ScheduledCaptureQueue, default_capture_dir, format_bytes,
+    format_duration, generate_capture_output_path, generate_screenshot_output_path,
+    parse_wall_clock_hhmm_to_delay_secs,
 };
 use amc_media::{
     CaptureCapabilities, MediaBinaries, ScreenCaptureSession, capture_preview_png,
@@ -13,6 +14,7 @@ use amc_media::{
     take_screenshot_to_file,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -92,6 +94,11 @@ pub struct CaptureView {
     schedule_queue: ScheduledCaptureQueue,
     schedule_delay_secs: u64,
     schedule_duration_secs: Option<u64>,
+    schedule_time_input: Entity<InputState>,
+    region_x_input: Entity<InputState>,
+    region_y_input: Entity<InputState>,
+    region_w_input: Entity<InputState>,
+    region_h_input: Entity<InputState>,
     _schedule_guard: Option<amc_media::PowerAssertionGuard>,
 
     // History of captures in this session
@@ -117,9 +124,41 @@ impl CaptureView {
     pub fn new(
         binaries: MediaBinaries,
         settings: CaptureSettings,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let bins_for_probe = binaries.clone();
+        let loaded_queue = ScheduledCaptureQueue::load_default();
+        let initial_reg = settings.region.unwrap_or(CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        let schedule_time_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("HH:MM (24h)")
+        });
+        let region_x_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("X")
+                .default_value(initial_reg.x.to_string())
+        });
+        let region_y_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Y")
+                .default_value(initial_reg.y.to_string())
+        });
+        let region_w_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("W")
+                .default_value(initial_reg.width.to_string())
+        });
+        let region_h_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("H")
+                .default_value(initial_reg.height.to_string())
+        });
+        let has_schedules = !loaded_queue.entries().is_empty();
         let mut view = Self {
             binaries,
             caps: CaptureCapabilities::default(),
@@ -138,10 +177,17 @@ impl CaptureView {
             is_stopping: false,
             elapsed_secs: 0.0,
             live_size_bytes: 0,
-            schedule_queue: ScheduledCaptureQueue::default(),
+            schedule_queue: loaded_queue,
             schedule_delay_secs: 300,
             schedule_duration_secs: Some(300),
-            _schedule_guard: None,
+            schedule_time_input,
+            region_x_input,
+            region_y_input,
+            region_w_input,
+            region_h_input,
+            _schedule_guard: has_schedules.then(|| {
+                amc_media::PowerAssertionGuard::acquire("Waiting for scheduled screen recording")
+            }),
             recent_captures: Vec::new(),
             notice: None,
             _tick_task: None,
@@ -224,10 +270,19 @@ impl CaptureView {
                 y: 0,
                 refresh_hz: Some(60.0),
                 is_primary: true,
+                supports_hdr: false,
             })
     }
 
     fn default_system_audio_source(&self) -> Option<String> {
+        if let Some(custom) = self
+            .settings
+            .system_audio_device_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            return Some(custom.to_string());
+        }
         if self.selected_backend == Some(CaptureBackend::GpuScreenRecorder) {
             return Some("default_output".to_string());
         }
@@ -235,6 +290,47 @@ impl CaptureView {
             .iter()
             .find(|d| d.is_monitor)
             .map(|d| d.id.clone())
+    }
+
+    fn apply_manual_region(&mut self, cx: &mut Context<Self>) {
+        let x = self.region_x_input.read(cx).value().trim().parse::<i32>();
+        let y = self.region_y_input.read(cx).value().trim().parse::<i32>();
+        let w = self.region_w_input.read(cx).value().trim().parse::<u32>();
+        let h = self.region_h_input.read(cx).value().trim().parse::<u32>();
+        match (x, y, w, h) {
+            (Ok(x), Ok(y), Ok(width), Ok(height)) => {
+                let reg = CaptureRegion { x, y, width, height }.normalized();
+                if reg.is_valid() {
+                    self.settings.region_mode = true;
+                    self.settings.region = Some(reg);
+                    self.notice = Some(format!("Manual region set: {}", reg.display()));
+                    self.emit_settings(cx);
+                    self.refresh_preview(cx);
+                } else {
+                    self.notice = Some("Region width and height must be at least 16px.".into());
+                }
+            }
+            _ => {
+                self.notice = Some("Enter valid integers for X, Y, Width, and Height.".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_wall_clock_schedule(&mut self, cx: &mut Context<Self>) {
+        let raw = self.schedule_time_input.read(cx).value().trim().to_string();
+        let now = now_epoch_secs();
+        let offset = local_utc_offset_secs();
+        if let Some(delay) = parse_wall_clock_hhmm_to_delay_secs(&raw, now, offset) {
+            self.schedule_delay_secs = delay;
+            self.notice = Some(format!(
+                "Start time set to {raw} (in {}).",
+                format_duration(delay as f64)
+            ));
+        } else {
+            self.notice = Some("Enter a valid 24-hour wall-clock time like 14:30 or 22:00.".into());
+        }
+        cx.notify();
     }
 
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -444,6 +540,16 @@ impl CaptureView {
     }
 
     fn start_recording(&mut self, auto_stop_override: Option<u64>, cx: &mut Context<Self>) {
+        self.start_recording_with_override(auto_stop_override, None, None, cx);
+    }
+
+    fn start_recording_with_override(
+        &mut self,
+        auto_stop_override: Option<u64>,
+        settings_override: Option<CaptureSettings>,
+        display_id_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_recording || self.is_stopping {
             return;
         }
@@ -455,14 +561,28 @@ impl CaptureView {
             return;
         };
 
-        let out_dir = self.resolved_output_dir();
-        let output_path = generate_capture_output_path(&out_dir, self.settings.preset);
+        let effective_settings = settings_override.unwrap_or_else(|| self.settings.clone());
+        let display = display_id_override
+            .as_deref()
+            .and_then(|id| self.displays.iter().find(|d| d.id == id).cloned())
+            .unwrap_or_else(|| self.current_display());
+        let out_dir = effective_settings
+            .output_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(default_capture_dir);
+        let output_path = generate_capture_output_path(&out_dir, effective_settings.preset);
+        let sys_audio = effective_settings
+            .system_audio_device_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.default_system_audio_source());
         let request = CaptureRequest {
             backend,
-            display: self.current_display(),
-            settings: self.settings.clone(),
+            display,
+            settings: effective_settings.clone(),
             output_path: output_path.clone(),
-            system_audio_source: self.default_system_audio_source(),
+            system_audio_source: sys_audio,
         };
 
         match ScreenCaptureSession::start(&self.caps, &request) {
@@ -470,7 +590,7 @@ impl CaptureView {
                 self.active_session = Some(Arc::new(Mutex::new(Some(session))));
                 self.active_output_path = Some(output_path);
                 self.active_auto_stop_secs =
-                    auto_stop_override.or(self.settings.auto_stop_seconds);
+                    auto_stop_override.or(effective_settings.auto_stop_seconds);
                 self.is_recording = true;
                 self.is_stopping = false;
                 self.elapsed_secs = 0.0;
@@ -567,20 +687,28 @@ impl CaptureView {
     fn schedule_capture(&mut self, cx: &mut Context<Self>) {
         let now = now_epoch_secs();
         let start = now + self.schedule_delay_secs;
+        let disp = self.current_display();
         let label = format!(
             "{} ({})",
             self.settings.preset.short_label(),
-            self.current_display().id
+            disp.id
         );
-        let entry = ScheduledCapture::new(start, self.schedule_duration_secs, label);
+        let entry = ScheduledCapture::with_snapshot(
+            start,
+            self.schedule_duration_secs,
+            label,
+            self.settings.clone(),
+            Some(disp.id),
+        );
         if self.schedule_queue.save(entry) {
+            self.schedule_queue.save_default();
             if self._schedule_guard.is_none() {
                 self._schedule_guard = Some(amc_media::PowerAssertionGuard::acquire(
                     "Waiting for scheduled screen recording",
                 ));
             }
             self.notice = Some(format!(
-                "Scheduled recording to start in {}.",
+                "Scheduled recording to start in {} (settings snapshot saved).",
                 format_duration(self.schedule_delay_secs as f64)
             ));
         } else {
@@ -631,10 +759,16 @@ impl CaptureView {
                         && !view.schedule_queue.entries().is_empty()
                     {
                         if let Some(due) = view.schedule_queue.take_due(now) {
+                            view.schedule_queue.save_default();
                             if view.schedule_queue.entries().is_empty() {
                                 view._schedule_guard = None;
                             }
-                            view.start_recording(due.duration_secs, cx);
+                            view.start_recording_with_override(
+                                due.duration_secs,
+                                due.settings_snapshot,
+                                due.display_id,
+                                cx,
+                            );
                         } else {
                             // Refresh countdown labels
                             cx.notify();
@@ -660,6 +794,22 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn local_utc_offset_secs() -> i64 {
+    let Ok(out) = std::process::Command::new("date").arg("+%z").output() else {
+        return 0;
+    };
+    let s = String::from_utf8_lossy(&out.stdout);
+    let trimmed = s.trim();
+    if trimmed.len() == 5
+        && (trimmed.starts_with('+') || trimmed.starts_with('-'))
+        && let (Ok(hh), Ok(mm)) = (trimmed[1..3].parse::<i64>(), trimmed[3..5].parse::<i64>())
+    {
+        let sign = if trimmed.starts_with('-') { -1 } else { 1 };
+        return sign * (hh * 3600 + mm * 60);
+    }
+    0
+}
+
 fn reveal_path_in_os(path: &std::path::Path) {
     crate::reveal_path_on_disk(path);
 }
@@ -678,6 +828,25 @@ impl Render for CaptureView {
             .filter(|d| !d.is_monitor)
             .cloned()
             .collect();
+        let monitors: Vec<CaptureAudioDevice> = self
+            .audio_devices
+            .iter()
+            .filter(|d| d.is_monitor)
+            .cloned()
+            .collect();
+        let backend_warnings: Vec<String> = self
+            .selected_backend
+            .map(|backend| {
+                CaptureRequest {
+                    backend,
+                    display: self.current_display(),
+                    settings: self.settings.clone(),
+                    output_path: PathBuf::new(),
+                    system_audio_source: self.default_system_audio_source(),
+                }
+                .backend_warnings()
+            })
+            .unwrap_or_default();
         let now = now_epoch_secs();
         let busy = self.is_recording || self.is_stopping;
 
@@ -1182,6 +1351,39 @@ impl Render for CaptureView {
                                         },
                                     ),
                             )
+                            // Manual Region Coordinates (X / Y / W / H — works on macOS, X11, and Wayland)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Manual Region:"),
+                                    )
+                                    .child(div().text_xs().text_color(theme_muted).child("X"))
+                                    .child(div().w(px(62.0)).child(Input::new(&self.region_x_input).xsmall()))
+                                    .child(div().text_xs().text_color(theme_muted).child("Y"))
+                                    .child(div().w(px(62.0)).child(Input::new(&self.region_y_input).xsmall()))
+                                    .child(div().text_xs().text_color(theme_muted).child("W"))
+                                    .child(div().w(px(68.0)).child(Input::new(&self.region_w_input).xsmall()))
+                                    .child(div().text_xs().text_color(theme_muted).child("H"))
+                                    .child(div().w(px(68.0)).child(Input::new(&self.region_h_input).xsmall()))
+                                    .child(
+                                        Button::new("creg-apply-manual")
+                                            .outline()
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label("Apply Region")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_manual_region(cx);
+                                            })),
+                                    ),
+                            )
                             // Preset selector
                             .child(
                                 div()
@@ -1271,6 +1473,86 @@ impl Render for CaptureView {
                                         }))
                                     })),
                             )
+                            // Color Space (SDR / HDR10 PQ / HDR HLG) & Audio Codec
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Color Space:"),
+                                    )
+                                    .children(CaptureColorSpace::ALL.iter().copied().map(|cs| {
+                                        let active = self.settings.color_space == cs;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "cap-cs-{cs:?}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(cs.label());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.color_space = cs;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(105.0))
+                                            .text_xs()
+                                            .text_color(theme_muted)
+                                            .child("Audio Codec:"),
+                                    )
+                                    .children(CaptureAudioCodec::ALL.iter().copied().map(|ac| {
+                                        let active = self.settings.audio_codec == ac;
+                                        let btn = Button::new(SharedString::from(format!(
+                                            "cap-ac-{ac:?}"
+                                        )))
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .label(ac.label());
+                                        let btn = if active { btn.primary() } else { btn.ghost() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.audio_codec = ac;
+                                            this.emit_settings(cx);
+                                            cx.notify();
+                                        }))
+                                    })),
+                            )
+                            .when(!backend_warnings.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(design::radius::MD)
+                                        .bg(design::banner::WARNING.bg)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::banner::WARNING.border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(backend_warnings.into_iter().map(|w| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(design::banner::WARNING.fg)
+                                                .child(format!("⚠ {w}"))
+                                        })),
+                                )
+                            })
                             // Audio & Options toggles
                             .child(
                                 div()
@@ -1356,6 +1638,56 @@ impl Render for CaptureView {
                                         }))
                                     }),
                             )
+                            // System audio monitor selector when enabled
+                            .when(self.settings.include_system_audio && !monitors.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(105.0))
+                                                .text_xs()
+                                                .text_color(theme_muted)
+                                                .child("System Audio:"),
+                                        )
+                                        .child({
+                                            let active = self.settings.system_audio_device_id.is_none();
+                                            let btn = Button::new("cap-sys-default")
+                                                .xsmall()
+                                                .disabled(busy)
+                                                .label("Default Output");
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.system_audio_device_id = None;
+                                                this.emit_settings(cx);
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .children(monitors.into_iter().enumerate().map(|(i, m)| {
+                                            let active = self.settings.system_audio_device_id.as_deref()
+                                                == Some(m.id.as_str());
+                                            let dev_id = m.id.clone();
+                                            let btn = Button::new(SharedString::from(format!(
+                                                "cap-sys-{i}"
+                                            )))
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .label(m.label);
+                                            let btn =
+                                                if active { btn.primary() } else { btn.ghost() };
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.system_audio_device_id =
+                                                    Some(dev_id.clone());
+                                                this.emit_settings(cx);
+                                                cx.notify();
+                                            }))
+                                        })),
+                                )
+                            })
                             // Microphone device selector when enabled
                             .when(self.settings.include_microphone && !mics.is_empty(), |el| {
                                 el.child(
@@ -1619,6 +1951,7 @@ impl Render for CaptureView {
                                                             for id in ids {
                                                                 this.schedule_queue.remove(id);
                                                             }
+                                                            this.schedule_queue.save_default();
                                                             this.notice = Some(
                                                                 "Cancelled all scheduled recordings."
                                                                     .into(),
@@ -1721,6 +2054,21 @@ impl Render for CaptureView {
                                                             self.schedule_delay_secs as f64
                                                         )
                                                     )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .ml_2()
+                                                    .w(px(95.0))
+                                                    .child(Input::new(&self.schedule_time_input).xsmall()),
+                                            )
+                                            .child(
+                                                Button::new("csched-apply-clock")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Set HH:MM")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.apply_wall_clock_schedule(cx);
+                                                    })),
                                             ),
                                     )
                                     .child(
@@ -1852,6 +2200,7 @@ impl Render for CaptureView {
                                             .label("Cancel")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.schedule_queue.remove(id);
+                                                this.schedule_queue.save_default();
                                                 cx.notify();
                                             })),
                                     )

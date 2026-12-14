@@ -1364,31 +1364,71 @@ impl Render for UploadView {
                                                 )),
                                         )
                                         .when(backend == UploadBackendType::RcloneRemote, |el| {
+                                            let detected = self.detected_remotes.clone();
+                                            let cur_remote = prof.remote_name.clone();
                                             el.child(
                                                 div()
                                                     .flex()
-                                                    .items_center()
-                                                    .gap_2()
+                                                    .flex_col()
+                                                    .gap_1p5()
                                                     .child(
                                                         div()
-                                                            .w(px(92.0))
-                                                            .text_xs()
-                                                            .text_color(theme_muted)
-                                                            .child("Remote & Path:"),
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .w(px(92.0))
+                                                                    .text_xs()
+                                                                    .text_color(theme_muted)
+                                                                    .child("Remote & Path:"),
+                                                            )
+                                                            .child(
+                                                                div().w(px(190.0)).child(
+                                                                    Input::new(&self.profile_extra3_input)
+                                                                        .small(),
+                                                                ),
+                                                            )
+                                                            .child(div().text_xs().text_color(theme_muted).child(":"))
+                                                            .child(
+                                                                div().flex_1().child(
+                                                                    Input::new(&self.profile_path_input)
+                                                                        .small(),
+                                                                ),
+                                                            ),
                                                     )
-                                                    .child(
-                                                        div().w(px(190.0)).child(
-                                                            Input::new(&self.profile_extra3_input)
-                                                                .small(),
-                                                        ),
-                                                    )
-                                                    .child(div().text_xs().text_color(theme_muted).child(":"))
-                                                    .child(
-                                                        div().flex_1().child(
-                                                            Input::new(&self.profile_path_input)
-                                                                .small(),
-                                                        ),
-                                                    ),
+                                                    .when(!detected.is_empty(), |wrap| {
+                                                        wrap.child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .pl(px(98.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(theme_muted)
+                                                                        .child("Detected:"),
+                                                                )
+                                                                .children(detected.into_iter().enumerate().map(|(ri, rem)| {
+                                                                    let active = cur_remote.trim_end_matches(':') == rem;
+                                                                    let rem_click = rem.clone();
+                                                                    let b = Button::new(SharedString::from(format!("up-prof-rem-{ri}")))
+                                                                        .xsmall()
+                                                                        .label(rem);
+                                                                    let b = if active { b.primary() } else { b.ghost() };
+                                                                    b.on_click(cx.listener(move |this, _, window, cx| {
+                                                                        if let Some(p) = this.config.active_profile_mut() {
+                                                                            p.remote_name = rem_click.clone();
+                                                                        }
+                                                                        this.sync_profile_inputs(window, cx);
+                                                                        cx.emit(UploadEvent::ConfigChanged(this.config.clone()));
+                                                                        cx.notify();
+                                                                    }))
+                                                                })),
+                                                        )
+                                                    }),
                                             )
                                         })
                                         .when(
@@ -1397,8 +1437,14 @@ impl Render for UploadView {
                                                 UploadBackendType::Ftp
                                                     | UploadBackendType::Sftp
                                                     | UploadBackendType::Smb
+                                                    | UploadBackendType::WebDav
                                             ),
                                             |el| {
+                                                let srv_label = if backend == UploadBackendType::WebDav {
+                                                    "WebDAV URL:"
+                                                } else {
+                                                    "Server & Port:"
+                                                };
                                                 el.child(
                                                     div()
                                                         .flex()
@@ -1409,7 +1455,7 @@ impl Render for UploadView {
                                                                 .w(px(92.0))
                                                                 .text_xs()
                                                                 .text_color(theme_muted)
-                                                                .child("Server & Port:"),
+                                                                .child(srv_label),
                                                         )
                                                         .child(
                                                             div().flex_1().child(
@@ -1423,16 +1469,24 @@ impl Render for UploadView {
                                                                     .small(),
                                                             ),
                                                         )
-                                                        .when(backend == UploadBackendType::Ftp, |el| {
-                                                            let ftps = prof.use_ftps;
-                                                            let b = Button::new("up-prof-ftps")
-                                                                .xsmall()
-                                                                .label(if ftps {
-                                                                    "FTPS (TLS): On"
-                                                                } else {
-                                                                    "FTPS (TLS): Off"
-                                                                });
-                                                            let b = if ftps {
+                                                        .when(
+                                                            matches!(
+                                                                backend,
+                                                                UploadBackendType::Ftp
+                                                                    | UploadBackendType::WebDav
+                                                            ),
+                                                            |el| {
+                                                                let ftps = prof.use_ftps;
+                                                                let b = Button::new("up-prof-ftps")
+                                                                    .xsmall()
+                                                                    .label(if backend == UploadBackendType::WebDav {
+                                                                        if ftps { "HTTPS: On" } else { "HTTPS: Off" }
+                                                                    } else if ftps {
+                                                                        "FTPS (TLS): On"
+                                                                    } else {
+                                                                        "FTPS (TLS): Off"
+                                                                    });
+                                                                let b = if ftps {
                                                                 b.primary()
                                                             } else {
                                                                 b.ghost()

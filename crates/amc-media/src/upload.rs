@@ -147,6 +147,29 @@ pub fn build_profile_rclone_env(
                 env.push((format!("{PREFIX}SECRET_ACCESS_KEY"), sk.into()));
             }
         }
+        UploadBackendType::WebDav => {
+            env.push((format!("{PREFIX}TYPE"), "webdav".into()));
+            let raw = profile.server.trim();
+            let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+                raw.to_string()
+            } else {
+                let scheme = if profile.use_ftps || profile.effective_port() == 443 {
+                    "https"
+                } else {
+                    "http"
+                };
+                format!("{scheme}://{raw}:{}", profile.effective_port())
+            };
+            env.push((format!("{PREFIX}URL"), url));
+            env.push((format!("{PREFIX}VENDOR"), "other".into()));
+            if !profile.username.trim().is_empty() {
+                env.push((format!("{PREFIX}USER"), profile.username.trim().into()));
+            }
+            if let Some(pass) = profile.password.as_deref().filter(|p| !p.is_empty()) {
+                let obscured = obscure_secret(rclone_path, pass)?;
+                env.push((format!("{PREFIX}PASS"), obscured));
+            }
+        }
     }
     Ok(env)
 }

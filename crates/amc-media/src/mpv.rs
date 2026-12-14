@@ -1068,16 +1068,13 @@ impl MpvPlayer {
 
     /// Returns `true` when GPU-accelerated rendering (native Metal/MoltenVK or offscreen OpenGL) is active.
     pub fn is_gpu_accelerated(&self) -> bool {
-        if self.native_metal {
-            return true;
-        }
         #[cfg(target_os = "macos")]
         {
-            self.gl_offscreen.is_some()
+            self.native_metal || self.gl_offscreen.is_some()
         }
         #[cfg(not(target_os = "macos"))]
         {
-            false
+            self.native_metal
         }
     }
 
@@ -1186,6 +1183,18 @@ impl MpvPlayer {
     /// Loads `path` into libmpv, optionally starting playback at `start_secs` without a race
     /// against asynchronous file open.
     pub fn load_file_at(&mut self, path: &Path, start_secs: Option<f64>) -> Result<(), MpvError> {
+        self.load_media_at(path, start_secs, None, None)
+    }
+
+    /// Loads `path` (or an `mf://` image sequence URL) into libmpv, optionally configuring
+    /// image-sequence frame rate (`mf-fps`) and an external linked audio file (`audio-file`).
+    pub fn load_media_at(
+        &mut self,
+        path: &Path,
+        start_secs: Option<f64>,
+        mf_fps: Option<f64>,
+        external_audio: Option<&Path>,
+    ) -> Result<(), MpvError> {
         let s = path.to_string_lossy().into_owned();
         let _ = self.set_ab_loop(None, None);
         let _ = self.set_speed(1.0);
@@ -1206,6 +1215,17 @@ impl MpvPlayer {
         let _ = self.set_property_str("contrast", "0");
         let _ = self.set_property_str("saturation", "0");
         let _ = self.set_property_str("gamma", "0");
+        if let Some(fps) = mf_fps.filter(|f| f.is_finite() && *f > 0.0) {
+            let _ = self.set_property_str("mf-fps", &format!("{fps:.6}"));
+        }
+        match external_audio.filter(|p| !p.as_os_str().is_empty()) {
+            Some(audio_path) => {
+                let _ = self.set_property_str("audio-files", &audio_path.to_string_lossy());
+            }
+            None => {
+                let _ = self.set_property_str("audio-files", "");
+            }
+        }
         match start_secs.filter(|t| t.is_finite() && *t > 0.0005) {
             Some(t) => {
                 let _ = self.set_property_str("start", &format!("{t:.3}"));

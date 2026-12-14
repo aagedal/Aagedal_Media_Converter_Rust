@@ -95,7 +95,10 @@ pub struct TranscriptionView {
     cancel_flag: Option<CancelFlag>,
     generation: u64,
     result_source_path: Option<PathBuf>,
+    raw_segments: Vec<TranscriptSegment>,
     segments: Vec<TranscriptSegment>,
+    editing_cue_idx: Option<usize>,
+    cue_edit_input: Entity<InputState>,
     last_srt_path: Option<PathBuf>,
     last_output_path: Option<PathBuf>,
     notice: Option<String>,
@@ -127,6 +130,8 @@ impl TranscriptionView {
             st.set_value(initial_vocab, window, cx);
             st
         });
+        let cue_edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Edit subtitle cue text…"));
         let sub_vocab = cx.subscribe_in(&vocab_input, window, |this, state, ev, _, cx| {
             if !this.syncing_vocab_input && matches!(ev, InputEvent::Change) {
                 this.config.vocabulary = state.read(cx).value().to_string();
@@ -187,7 +192,10 @@ impl TranscriptionView {
             cancel_flag: None,
             generation: 0,
             result_source_path: None,
+            raw_segments: Vec::new(),
             segments: Vec::new(),
+            editing_cue_idx: None,
+            cue_edit_input,
             last_srt_path: None,
             last_output_path: None,
             notice: None,
@@ -542,6 +550,7 @@ impl TranscriptionView {
                             res.total_bitmap_frames,
                             res.format.label()
                         );
+                        view.raw_segments = res.segments.clone();
                         view.segments = res.segments;
                         view.last_srt_path = Some(res.srt_path.clone());
                         view.last_output_path = Some(res.srt_path);
@@ -882,6 +891,7 @@ impl TranscriptionView {
                 match result {
                     Ok((aligned_segs, word_count)) => {
                         view.progress = 1.0;
+                        view.raw_segments = aligned_segs.clone();
                         view.segments = aligned_segs;
                         view.notice = Some(format!(
                             "wav2vec2 CTC alignment complete ({word_count} words aligned)."
@@ -999,6 +1009,7 @@ impl TranscriptionView {
                 match result {
                     Ok(res) => {
                         view.progress = 1.0;
+                        view.raw_segments = res.segments.clone();
                         view.segments = res.segments;
                         view.last_srt_path = Some(res.srt_path);
                         view.last_output_path = Some(res.output_path);
@@ -1880,17 +1891,21 @@ impl Render for TranscriptionView {
                                                     btn.on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.config.speaker_style = style;
+                                                            let source_segs = if !this.raw_segments.is_empty() {
+                                                                &this.raw_segments
+                                                            } else {
+                                                                &this.segments
+                                                            };
                                                             if !this.diarization_segments.is_empty()
-                                                                && !this.segments.is_empty()
+                                                                && !source_segs.is_empty()
                                                             {
-                                                                let mut words = words_from_segments(&this.segments);
+                                                                let mut words = words_from_segments(source_segs);
                                                                 assign_speaker_segments_to_words(
                                                                     &mut words,
                                                                     &this.diarization_segments,
                                                                     0.5,
                                                                 );
-                                                                let sample: String = this
-                                                                    .segments
+                                                                let sample: String = source_segs
                                                                     .iter()
                                                                     .take(20)
                                                                     .map(|s| s.text.as_str())
@@ -2076,6 +2091,57 @@ impl Render for TranscriptionView {
                                                         })
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.pick_diarization_file(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("tr-embed-srt-now")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .disabled(self.is_running || self.result_source_path.is_none())
+                                                        .label("Embed SRT into Video")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let Some(ffmpeg) = this.binaries.ffmpeg.clone() else {
+                                                                this.notice = Some("FFmpeg binary not found.".into());
+                                                                cx.notify();
+                                                                return;
+                                                            };
+                                                            let Some(video_path) = this.result_source_path.clone() else {
+                                                                return;
+                                                            };
+                                                            let srt_content = amc_core::format_srt(&this.segments);
+                                                            let srt_path = this.last_srt_path.clone().unwrap_or_else(|| video_path.with_extension("srt"));
+                                                            if let Err(e) = std::fs::write(&srt_path, &srt_content) {
+                                                                this.notice = Some(format!("Failed to write SRT: {e}"));
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            let lang = (this.config.language != "auto")
+                                                                .then(|| this.config.language.clone());
+                                                            let cancel = Arc::new(AtomicBool::new(false));
+                                                            this.notice = Some("Embedding SRT track into video…".into());
+                                                            cx.notify();
+                                                            cx.spawn(async move |this, cx| {
+                                                                let res = cx
+                                                                    .background_executor()
+                                                                    .spawn(async move {
+                                                                        amc_media::embed_subtitle_into_video(
+                                                                            &ffmpeg,
+                                                                            &video_path,
+                                                                            &srt_path,
+                                                                            lang.as_deref(),
+                                                                            cancel,
+                                                                        )
+                                                                    })
+                                                                    .await;
+                                                                let _ = this.update(cx, |v, cx| {
+                                                                    v.notice = Some(match res {
+                                                                        Ok(codec) => format!("Embedded SRT subtitle track ({codec}) into video container."),
+                                                                        Err(e) => format!("Subtitle embed failed: {e}"),
+                                                                    });
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .detach();
                                                         })),
                                                 )
                                                 .child(
@@ -2268,12 +2334,70 @@ impl Render for TranscriptionView {
                                                             .flex()
                                                             .flex_col()
                                                             .gap(px(4.0))
-                                                            .child(
+                                                            .child(if self.editing_cue_idx == Some(seg_idx) {
                                                                 div()
-                                                                    .text_xs()
-                                                                    .text_color(theme_fg)
-                                                                    .child(seg.text.clone()),
-                                                            )
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                                    .child(div().flex_1().child(Input::new(&self.cue_edit_input).xsmall()))
+                                                                    .child(
+                                                                        Button::new(SharedString::from(format!("tr-cue-save-{seg_idx}")))
+                                                                            .primary()
+                                                                            .xsmall()
+                                                                            .label("Save")
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                let val = this.cue_edit_input.read(cx).value().trim().to_string();
+                                                                                if !val.is_empty() && seg_idx < this.segments.len() {
+                                                                                    this.segments[seg_idx].text = val;
+                                                                                }
+                                                                                this.editing_cue_idx = None;
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new(SharedString::from(format!("tr-cue-cancel-{seg_idx}")))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .label("Cancel")
+                                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                                this.editing_cue_idx = None;
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .into_any_element()
+                                                            } else {
+                                                                let cur_text = seg.text.clone();
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .text_xs()
+                                                                            .text_color(theme_fg)
+                                                                            .child(seg.text.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new(SharedString::from(format!("tr-cue-edit-{seg_idx}")))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .label("Edit")
+                                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.editing_cue_idx = Some(seg_idx);
+                                                                                let txt = cur_text.clone();
+                                                                                this.cue_edit_input.update(cx, |inp, cx| {
+                                                                                    inp.set_value(txt, window, cx);
+                                                                                    inp.focus(window, cx);
+                                                                                });
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .into_any_element()
+                                                            })
                                                             .when(!seg.words.is_empty(), |el| {
                                                                 el.child(
                                                                     div()

@@ -87,3 +87,50 @@ pub fn extract_thumbnail_png(
 
     Err(ThumbnailError::EmptyOutput)
 }
+
+/// Extracts a single paused-frame PNG at an exact `timestamp_secs` for inline preview inspection
+/// (e.g. clicking a black frame, scene cut, silence interval, or quality worst-frame in Analytics).
+pub fn extract_frame_png_at(
+    ffmpeg_path: &Path,
+    input: &Path,
+    timestamp_secs: f64,
+    max_width: u32,
+    max_height: u32,
+) -> Result<Vec<u8>, ThumbnailError> {
+    let max_width = max_width.max(1);
+    let max_height = max_height.max(1);
+    let ts = if timestamp_secs.is_finite() && timestamp_secs > 0.0 {
+        timestamp_secs
+    } else {
+        0.0
+    };
+    let scale_filter = format!(
+        "scale={max_width}:{max_height}:force_original_aspect_ratio=decrease:flags=fast_bilinear"
+    );
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if ts > 0.005 {
+        cmd.args(["-ss", &format!("{ts:.3}")]);
+    }
+    cmd.arg("-i")
+        .arg(input)
+        .args([
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale_filter,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::null());
+    let output = cmd.output()?;
+    if output.status.success() && output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(output.stdout);
+    }
+    Err(ThumbnailError::EmptyOutput)
+}

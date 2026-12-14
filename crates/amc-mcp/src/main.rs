@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use amc_core::{
     AppSettings, Av2SourceGeometry, Av2TrimPlan, CardGroupingMode, CodecContainer,
@@ -31,7 +31,7 @@ use amc_media::{
     probe_stream_copy_clean_end_cut, render_native_waveform_video, rewrap_mxf_in_place,
     run_av2_conversion,
     run_bitmap_subtitle_ocr, run_conformance_merge, run_conversion, run_dcp_package,
-    run_download_routed_with_policy, run_image_sequence_export, run_imf_package,
+    run_download_routed_with_policy, run_image_sequence_export_full, run_imf_package,
     run_merge_with_bmx, run_rclone_upload_with_sidecars, run_transcription, scan_camera_card,
     transwrap_mxf,
 };
@@ -113,8 +113,98 @@ static MCP_JOBS: OnceLock<Mutex<HashMap<Uuid, McpJobRecord>>> = OnceLock::new();
 const MAX_CONCURRENT_MCP_JOBS: usize = 4;
 const MAX_RETAINED_MCP_JOBS: usize = 200;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedMcpJob {
+    id: Uuid,
+    input_path: PathBuf,
+    output_path: PathBuf,
+    preset: String,
+    state: String,
+    progress: f64,
+    speed: Option<String>,
+    eta: Option<String>,
+    warnings: Vec<String>,
+    error: Option<String>,
+    created_at_utc: u64,
+    finished_at_utc: Option<u64>,
+}
+
+fn mcp_jobs_path() -> Option<PathBuf> {
+    AppSettings::config_path().and_then(|p| p.parent().map(|d| d.join("mcp_jobs.json")))
+}
+
+fn load_persisted_mcp_jobs() -> HashMap<Uuid, McpJobRecord> {
+    let Some(path) = mcp_jobs_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<PersistedMcpJob>>(&raw) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        let (state, error) = match item.state.as_str() {
+            "done" => (McpJobState::Done, item.error),
+            "cancelled" => (McpJobState::Cancelled, item.error),
+            "failed" => (McpJobState::Failed, item.error),
+            _ => (
+                McpJobState::Failed,
+                item.error
+                    .or_else(|| Some("Interrupted by MCP server restart".to_string())),
+            ),
+        };
+        map.insert(
+            item.id,
+            McpJobRecord {
+                id: item.id,
+                input_path: item.input_path,
+                output_path: item.output_path,
+                preset: item.preset,
+                state,
+                progress: item.progress,
+                speed: item.speed,
+                eta: item.eta,
+                warnings: item.warnings,
+                error,
+                created_at_utc: item.created_at_utc,
+                finished_at_utc: item.finished_at_utc,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            },
+        );
+    }
+    map
+}
+
+fn save_persisted_mcp_jobs(jobs: &HashMap<Uuid, McpJobRecord>) {
+    let Some(path) = mcp_jobs_path() else {
+        return;
+    };
+    let list: Vec<PersistedMcpJob> = jobs
+        .values()
+        .map(|r| PersistedMcpJob {
+            id: r.id,
+            input_path: r.input_path.clone(),
+            output_path: r.output_path.clone(),
+            preset: r.preset.clone(),
+            state: r.state.as_str().to_string(),
+            progress: r.progress,
+            speed: r.speed.clone(),
+            eta: r.eta.clone(),
+            warnings: r.warnings.clone(),
+            error: r.error.clone(),
+            created_at_utc: r.created_at_utc,
+            finished_at_utc: r.finished_at_utc,
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = amc_core::atomic_write_string(&path, &json);
+    }
+}
+
 fn mcp_jobs() -> &'static Mutex<HashMap<Uuid, McpJobRecord>> {
-    MCP_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+    MCP_JOBS.get_or_init(|| Mutex::new(load_persisted_mcp_jobs()))
 }
 
 fn prune_finished_mcp_jobs(jobs: &mut HashMap<Uuid, McpJobRecord>) {
@@ -430,10 +520,30 @@ fn tool_definitions() -> Value {
                     "audio_fade_out": { "type": "number", "description": "Optional audio fade-out duration in seconds." },
                     "audio_gain_db": { "type": "number", "description": "Optional audio gain in dB." },
                     "audio_offset_ms": { "type": "integer", "description": "Optional audio sync offset in milliseconds (-30000..=30000)." },
+                    "replacement_audio_path": { "type": "string", "description": "Optional external audio file path to replace, mix, or add as a track." },
+                    "replacement_audio_mode": { "type": "string", "description": "replace, mix, or add_track" },
+                    "hdr_tonemap": { "type": "string", "description": "HDR to SDR tonemapping: off, hable, mobius, reinhard, or bt2390." },
+                    "lut_path": { "type": "string", "description": "Optional 3D LUT (.cube/.3dl) file path." },
+                    "brightness": { "type": "number", "description": "Optional color EQ brightness (-1.0..=1.0)." },
+                    "contrast": { "type": "number", "description": "Optional color EQ contrast (0.0..=2.0, default 1.0)." },
+                    "saturation": { "type": "number", "description": "Optional color EQ saturation (0.0..=3.0, default 1.0)." },
+                    "gamma": { "type": "number", "description": "Optional color EQ gamma (0.1..=10.0, default 1.0)." },
+                    "target_fps": { "type": "string", "description": "Optional output frame rate override (e.g. 23.976, 24, 25, 29.97, 30, 50, 59.94, 60)." },
                     "container": { "type": "string", "description": "Optional container override: mp4, mov, mkv, or webm." },
                     "quality": { "type": "string", "description": "Optional quality override: high, good, balanced, or compact." },
                     "hardware_accel": { "type": "string", "description": "Optional hardware acceleration override: software, nvenc, vaapi, videotoolbox." },
                     "prores_profile": { "type": "string", "description": "Optional ProRes profile override: proxy, lt, 422, hq, 4444, 4444xq." },
+                    "av2_qp": { "type": "integer", "description": "Optional AV2 constant quality QP (0..=255)." },
+                    "av2_speed": { "type": "integer", "description": "Optional AV2 encoding speed preset (0..=9)." },
+                    "av2_container": { "type": "string", "description": "Optional AV2 container: mkv or ivf." },
+                    "dcp_resolution": { "type": "string", "description": "Optional DCP resolution: 2k_flat, 2k_scope, 4k_flat, 4k_scope." },
+                    "dcp_fps": { "type": "integer", "description": "Optional DCP frame rate (24..=48)." },
+                    "imf_profile": { "type": "string", "description": "Optional IMF profile: app2e_j2k, prores_hq, prores_4444." },
+                    "waveform_style": { "type": "string", "description": "Optional waveform style (e.g. capsules, bars, wire, halo, orb, ridgeline, led_meter, cline, line)." },
+                    "waveform_resolution": { "type": "string", "description": "Optional waveform resolution: 1080p, 720p, 4k, square, vertical." },
+                    "image_sequence_format": { "type": "string", "description": "Optional image sequence output format: png, jpg, tiff, exr, dpx, webp." },
+                    "image_sequence_jpeg_quality": { "type": "integer", "description": "Optional JPEG quality (1..=31, lower is better) for ImageSequence." },
+                    "image_sequence_padding": { "type": "integer", "description": "Optional frame number digit padding (3..=8) for ImageSequence." },
                     "title": { "type": "string" },
                     "artist": { "type": "string" },
                     "comment": { "type": "string" },
@@ -856,10 +966,30 @@ fn tool_definitions() -> Value {
                     "audio_fade_out": { "type": "number" },
                     "audio_gain_db": { "type": "number" },
                     "audio_offset_ms": { "type": "integer" },
+                    "replacement_audio_path": { "type": "string" },
+                    "replacement_audio_mode": { "type": "string" },
+                    "hdr_tonemap": { "type": "string" },
+                    "lut_path": { "type": "string" },
+                    "brightness": { "type": "number" },
+                    "contrast": { "type": "number" },
+                    "saturation": { "type": "number" },
+                    "gamma": { "type": "number" },
+                    "target_fps": { "type": "string" },
                     "container": { "type": "string" },
                     "quality": { "type": "string" },
                     "hardware_accel": { "type": "string" },
                     "prores_profile": { "type": "string" },
+                    "av2_qp": { "type": "integer" },
+                    "av2_speed": { "type": "integer" },
+                    "av2_container": { "type": "string" },
+                    "dcp_resolution": { "type": "string" },
+                    "dcp_fps": { "type": "integer" },
+                    "imf_profile": { "type": "string" },
+                    "waveform_style": { "type": "string" },
+                    "waveform_resolution": { "type": "string" },
+                    "image_sequence_format": { "type": "string" },
+                    "image_sequence_jpeg_quality": { "type": "integer" },
+                    "image_sequence_padding": { "type": "integer" },
                     "title": { "type": "string" },
                     "artist": { "type": "string" },
                     "comment": { "type": "string" },
@@ -899,10 +1029,30 @@ fn tool_definitions() -> Value {
                     "audio_fade_out": { "type": "number" },
                     "audio_gain_db": { "type": "number" },
                     "audio_offset_ms": { "type": "integer" },
+                    "replacement_audio_path": { "type": "string" },
+                    "replacement_audio_mode": { "type": "string" },
+                    "hdr_tonemap": { "type": "string" },
+                    "lut_path": { "type": "string" },
+                    "brightness": { "type": "number" },
+                    "contrast": { "type": "number" },
+                    "saturation": { "type": "number" },
+                    "gamma": { "type": "number" },
+                    "target_fps": { "type": "string" },
                     "container": { "type": "string" },
                     "quality": { "type": "string" },
                     "hardware_accel": { "type": "string" },
                     "prores_profile": { "type": "string" },
+                    "av2_qp": { "type": "integer" },
+                    "av2_speed": { "type": "integer" },
+                    "av2_container": { "type": "string" },
+                    "dcp_resolution": { "type": "string" },
+                    "dcp_fps": { "type": "integer" },
+                    "imf_profile": { "type": "string" },
+                    "waveform_style": { "type": "string" },
+                    "waveform_resolution": { "type": "string" },
+                    "image_sequence_format": { "type": "string" },
+                    "image_sequence_jpeg_quality": { "type": "integer" },
+                    "image_sequence_padding": { "type": "integer" },
                     "title": { "type": "string" },
                     "artist": { "type": "string" },
                     "comment": { "type": "string" },
@@ -1164,26 +1314,33 @@ fn normalize_policy_path(path: &Path) -> PathBuf {
     cleaned
 }
 
+fn is_agent_exposed_preset(preset: ExportPreset) -> bool {
+    !matches!(
+        preset,
+        ExportPreset::LosslessFfv1
+            | ExportPreset::Custom1
+            | ExportPreset::Custom2
+            | ExportPreset::Custom3
+            | ExportPreset::Custom4
+            | ExportPreset::Custom5
+            | ExportPreset::Custom6
+            | ExportPreset::Custom7
+            | ExportPreset::Custom8
+            | ExportPreset::Custom9
+            | ExportPreset::Custom10
+    )
+}
+
 fn enforce_mcp_approved_folders(
     tool_name: &str,
     args: &Value,
     settings: &AppSettings,
 ) -> Result<(), String> {
-    if settings.mcp_approved_folders.is_empty() || tool_name == "get_app_status" {
+    if tool_name == "get_app_status" {
         return Ok(());
     }
 
-    let mut allowed_roots: Vec<PathBuf> = settings
-        .mcp_approved_folders
-        .iter()
-        .map(|p| normalize_policy_path(p))
-        .collect();
-    // Permit reading/post-processing files in the app's configured output/download dirs
-    // (matching Swift SecurityScopedBookmarkManager's approved folders + output folder).
-    allowed_roots.push(normalize_policy_path(&settings.output_dir));
-    allowed_roots.push(normalize_policy_path(&settings.download_dir));
-
-    const PATH_KEYS: &[&str] = &[
+    const READ_PATH_KEYS: &[&str] = &[
         "path",
         "input",
         "input_path",
@@ -1204,7 +1361,9 @@ fn enforce_mcp_approved_folders(
         "wav2vec2_model_dir",
         "model_dir",
         "folder",
-        // Write targets are also enforced against approved roots + output/download dirs
+    ];
+
+    const WRITE_PATH_KEYS: &[&str] = &[
         "output_dir",
         "output_path",
         "output_srt",
@@ -1213,36 +1372,72 @@ fn enforce_mcp_approved_folders(
         "package_dir",
     ];
 
-    let mut candidate_paths: Vec<String> = Vec::new();
+    let mut read_paths: Vec<String> = Vec::new();
+    let mut write_paths: Vec<String> = Vec::new();
     if let Some(obj) = args.as_object() {
-        for key in PATH_KEYS {
+        for key in READ_PATH_KEYS {
             if let Some(s) = obj.get(*key).and_then(Value::as_str)
                 && !s.trim().is_empty()
             {
-                candidate_paths.push(s.to_string());
+                read_paths.push(s.to_string());
+            }
+        }
+        for key in WRITE_PATH_KEYS {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                write_paths.push(s.to_string());
             }
         }
         if let Some(inputs) = obj.get("inputs").and_then(Value::as_array) {
             for item in inputs {
                 if let Some(s) = item.as_str() {
                     if !s.trim().is_empty() {
-                        candidate_paths.push(s.to_string());
+                        read_paths.push(s.to_string());
                     }
                 } else if let Some(s) = item.get("path").and_then(Value::as_str)
                     && !s.trim().is_empty()
                 {
-                    candidate_paths.push(s.to_string());
+                    read_paths.push(s.to_string());
                 }
             }
         }
     }
 
-    for raw in candidate_paths {
+    if read_paths.is_empty() && write_paths.is_empty() {
+        return Ok(());
+    }
+
+    if settings.mcp_approved_folders.is_empty() {
+        return Err(
+            "Access denied: no approved MCP folders are configured. Add approved folders in Settings -> Agent / MCP."
+                .to_string(),
+        );
+    }
+
+    let approved_roots: Vec<PathBuf> = settings
+        .mcp_approved_folders
+        .iter()
+        .map(|p| normalize_policy_path(p))
+        .collect();
+    let mut write_roots = approved_roots.clone();
+    write_roots.push(normalize_policy_path(&settings.output_dir));
+
+    for raw in read_paths {
         let norm = normalize_policy_path(Path::new(&raw));
-        let permitted = allowed_roots.iter().any(|root| norm.starts_with(root));
+        let permitted = approved_roots.iter().any(|root| norm.starts_with(root));
         if !permitted {
             return Err(format!(
                 "Access denied: `{raw}` is outside the approved MCP source folders configured in Settings -> Agent / MCP."
+            ));
+        }
+    }
+    for raw in write_paths {
+        let norm = normalize_policy_path(Path::new(&raw));
+        let permitted = write_roots.iter().any(|root| norm.starts_with(root));
+        if !permitted {
+            return Err(format!(
+                "Access denied: write target `{raw}` is outside approved MCP folders and configured output folder."
             ));
         }
     }
@@ -1367,6 +1562,74 @@ fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> R
             }
         };
     }
+    if let Some(qp) = args.get("av2_qp").and_then(Value::as_u64) {
+        options.av2.quality_qp = qp.min(255) as u32;
+    }
+    if let Some(sp) = args.get("av2_speed").and_then(Value::as_u64) {
+        options.av2.speed = sp.min(9) as u32;
+    }
+    if let Some(c) = args.get("av2_container").and_then(Value::as_str) {
+        options.av2.container = match c.trim().to_ascii_lowercase().as_str() {
+            "ivf" => amc_core::Av2Container::Ivf,
+            "mkv" | "matroska" => amc_core::Av2Container::Mkv,
+            other => return Err(format!("Unknown av2_container `{other}` (expected mkv or ivf)")),
+        };
+    }
+    if let Some(res) = args.get("dcp_resolution").and_then(Value::as_str) {
+        options.dcp_resolution = match res.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "2k_flat" | "flat2k" => amc_core::DcpResolution::Flat2K,
+            "2k_scope" | "scope2k" => amc_core::DcpResolution::Scope2K,
+            "4k_flat" | "flat4k" => amc_core::DcpResolution::Flat4K,
+            "4k_scope" | "scope4k" => amc_core::DcpResolution::Scope4K,
+            other => return Err(format!("Unknown dcp_resolution `{other}`")),
+        };
+    }
+    if let Some(fps) = args.get("dcp_fps").and_then(Value::as_u64) {
+        options.dcp_fps = (fps as u32).clamp(24, 48);
+    }
+    if let Some(prof) = args.get("imf_profile").and_then(Value::as_str) {
+        options.imf_profile = match prof.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "app2e" | "app2e_j2k" | "j2k" => amc_core::ImfProfile::App2eJ2k,
+            "prores_hq" | "hq" | "rdd45_hq" => amc_core::ImfProfile::Rdd45ProResHq,
+            "prores_4444" | "4444" | "rdd45_4444" => amc_core::ImfProfile::Rdd45ProRes4444,
+            other => return Err(format!("Unknown imf_profile `{other}`")),
+        };
+    }
+    if let Some(st) = args.get("waveform_style").and_then(Value::as_str) {
+        let key = st.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        if let Some(found) = WaveformStyle::ALL.iter().copied().find(|s| {
+            format!("{s:?}").to_ascii_lowercase() == key.replace('_', "")
+                || s.label().to_ascii_lowercase().replace(' ', "_") == key
+        }) {
+            options.waveform_style = found;
+        }
+    }
+    if let Some(wr) = args.get("waveform_resolution").and_then(Value::as_str) {
+        options.waveform_resolution = match wr.trim().to_ascii_lowercase().as_str() {
+            "1080p" | "fhd" | "hd1080" => amc_core::WaveformResolution::Fhd1080p,
+            "720p" | "hd" | "hd720" => amc_core::WaveformResolution::Hd720p,
+            "square" | "1:1" => amc_core::WaveformResolution::Square1080,
+            "vertical" | "9:16" => amc_core::WaveformResolution::Vertical1080,
+            other => return Err(format!("Unknown waveform_resolution `{other}`")),
+        };
+    }
+    if let Some(fmt) = args.get("image_sequence_format").and_then(Value::as_str) {
+        options.image_sequence_format = match fmt.trim().to_ascii_lowercase().as_str() {
+            "png" => amc_core::ImageSequenceFormat::Png,
+            "jpg" | "jpeg" => amc_core::ImageSequenceFormat::Jpeg,
+            "tif" | "tiff" => amc_core::ImageSequenceFormat::Tiff,
+            "exr" => amc_core::ImageSequenceFormat::Exr,
+            "dpx" => amc_core::ImageSequenceFormat::Dpx,
+            "webp" => amc_core::ImageSequenceFormat::Webp,
+            other => return Err(format!("Unknown image_sequence_format `{other}`")),
+        };
+    }
+    if let Some(q) = args.get("image_sequence_jpeg_quality").and_then(Value::as_u64) {
+        options.image_sequence_jpeg_quality = (q as u8).clamp(1, 31);
+    }
+    if let Some(pad) = args.get("image_sequence_padding").and_then(Value::as_u64) {
+        options.image_sequence_padding = (pad as u8).clamp(3, 8);
+    }
     Ok(())
 }
 
@@ -1428,6 +1691,7 @@ fn parse_media_adjustments(args: &Value) -> Result<Option<MediaAdjustments>, Str
             .map(PathBuf::from),
         replacement_audio_mode: match args.get("replacement_audio_mode").and_then(Value::as_str) {
             Some("mix") => amc_core::ReplacementAudioMode::Mix,
+            Some("add_track") | Some("add") => amc_core::ReplacementAudioMode::AddTrack,
             _ => amc_core::ReplacementAudioMode::Replace,
         },
         hdr_tonemap: match args.get("hdr_tonemap").and_then(Value::as_str) {
@@ -1569,8 +1833,14 @@ fn dispatch_tool(
     let cancel = Arc::new(AtomicBool::new(false));
     match name {
         "list_presets" => {
+            let include_all = args
+                .get("include_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let list: Vec<Value> = ExportPreset::ALL
                 .iter()
+                .copied()
+                .filter(|p| include_all || is_agent_exposed_preset(*p))
                 .map(|p| {
                     json!({
                         "id": format!("{p:?}"),
@@ -1767,6 +2037,11 @@ fn dispatch_tool(
                 .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
                 .transpose()?
                 .unwrap_or(settings.default_preset);
+            if !is_agent_exposed_preset(preset) {
+                return Err(format!(
+                    "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
+                ));
+            }
             let started_at = std::time::Instant::now();
 
             let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
@@ -2030,12 +2305,16 @@ fn dispatch_tool(
                 }
                 ExportPreset::ImageSequence => {
                     let seq_dir = output_path.with_extension("");
-                    let out = run_image_sequence_export(
+                    let out = run_image_sequence_export_full(
                         ffmpeg,
                         &input_path,
                         &seq_dir,
                         options.image_sequence_format,
+                        options.image_sequence_jpeg_quality,
+                        options.image_sequence_padding,
                         &trim,
+                        crop.as_ref(),
+                        adjustments_opt.as_ref(),
                         duration,
                         cancel,
                         |_| {},
@@ -2135,6 +2414,7 @@ fn dispatch_tool(
                         })
                         .unwrap_or_default(),
                     source_metadata: meta.as_ref(),
+                    waveform_background_image: None,
                 },
                 dims,
                 duration,
@@ -3372,6 +3652,11 @@ fn dispatch_tool(
                 .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
                 .transpose()?
                 .unwrap_or(settings.default_preset);
+            if !is_agent_exposed_preset(preset) {
+                return Err(format!(
+                    "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
+                ));
+            }
             let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings);
             let overwrite = args
                 .get("overwrite")
@@ -3498,6 +3783,72 @@ fn dispatch_tool(
                 .as_deref()
                 .and_then(|p| p.to_str())
                 .unwrap_or("ffmpeg");
+            if preset == ExportPreset::Av2 {
+                let pv = meta.as_ref().and_then(|m| m.primary_video());
+                let (w, h) = dims.unwrap_or((1920, 1080));
+                let (fps_num, fps_den) = pv
+                    .and_then(|v| v.frame_rate.as_ref())
+                    .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
+                    .unwrap_or((30, 1));
+                let geom = Av2SourceGeometry {
+                    width: w,
+                    height: h,
+                    bit_depth: pv.and_then(|v| v.bit_depth),
+                    fps_numerator: fps_num,
+                    fps_denominator: fps_den,
+                    duration_secs: duration,
+                };
+                let av2_trim = Av2TrimPlan {
+                    start: trim.start.unwrap_or(0.0),
+                    end: trim.end,
+                };
+                let av2_cmd = amc_core::build_av2_command(
+                    &input_path,
+                    &effective_out,
+                    &geom,
+                    av2_trim,
+                    crop.as_ref(),
+                    &options.av2,
+                )
+                .map_err(|e| e.to_string())?;
+                let av2_seg_count = amc_core::build_av2_segment_plan(
+                    &input_path,
+                    out_dir.as_path(),
+                    &geom,
+                    av2_trim,
+                    crop.as_ref(),
+                    &options.av2,
+                )
+                .ok()
+                .flatten()
+                .map(|p| p.segments.len())
+                .unwrap_or(1);
+                let avmenc_bin = binaries
+                    .avmenc
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("avmenc");
+                let shell_cmd = format!(
+                    "{ffmpeg_bin} {} | {avmenc_bin} {}",
+                    av2_cmd.ffmpeg_args.join(" "),
+                    av2_cmd.avmenc_args.join(" "),
+                );
+                return Ok(json!({
+                    "input_path": input_path.display().to_string(),
+                    "output_dir": out_dir.display().to_string(),
+                    "output_path": effective_out.display().to_string(),
+                    "preset": format!("{preset:?}"),
+                    "preset_display_name": preset.resolved_display_name(&options),
+                    "pipeline": pipeline,
+                    "effective_duration_secs": cmd.effective_duration,
+                    "preflight_ok": preflight_error.is_none(),
+                    "preflight_error": preflight_error,
+                    "av2_ffmpeg_args": av2_cmd.ffmpeg_args,
+                    "av2_avmenc_args": av2_cmd.avmenc_args,
+                    "av2_segment_count": av2_seg_count,
+                    "shell_command": shell_cmd,
+                }));
+            }
             Ok(json!({
                 "input_path": input_path.display().to_string(),
                 "output_dir": out_dir.display().to_string(),
@@ -3530,6 +3881,11 @@ fn dispatch_tool(
                 .map(|s| parse_preset(s, &options).ok_or_else(|| format!("Unknown preset: {s}")))
                 .transpose()?
                 .unwrap_or(settings.default_preset);
+            if !is_agent_exposed_preset(preset) {
+                return Err(format!(
+                    "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
+                ));
+            }
             if let Err(reason) = check_conversion_preflight(preset, &options, binaries) {
                 return Err(format!("Preflight check failed: {reason}"));
             }
@@ -3637,6 +3993,7 @@ fn dispatch_tool(
                 }
                 guard.insert(job_id, record);
                 prune_finished_mcp_jobs(&mut guard);
+                save_persisted_mcp_jobs(&guard);
             }
 
             let bmx_bin = binaries.bmxtranswrap.clone();
@@ -3827,12 +4184,16 @@ fn dispatch_tool(
                     }
                     ExportPreset::ImageSequence => {
                         let seq_dir = output_path.with_extension("");
-                        match run_image_sequence_export(
+                        match run_image_sequence_export_full(
                             &ffmpeg,
                             &input_path,
                             &seq_dir,
                             options.image_sequence_format,
+                            options.image_sequence_jpeg_quality,
+                            options.image_sequence_padding,
                             &trim,
+                            crop.as_ref(),
+                            adjustments_opt.as_ref(),
                             duration,
                             job_cancel.clone(),
                             update_progress,
@@ -4075,6 +4436,7 @@ fn dispatch_tool(
                             }
                         }
                     }
+                    save_persisted_mcp_jobs(&guard);
                 }
             });
 
@@ -4633,7 +4995,9 @@ mod tests {
 
     #[test]
     fn handles_mcp_initialize_tools_list_probe_and_convert() {
-        let settings = AppSettings::default();
+        let mut settings = AppSettings::default();
+        assert!(!settings.mcp_enabled, "MCP access must default to opt-in (false)");
+        settings.mcp_enabled = true;
         let binaries = MediaBinaries::discover();
 
         // 1. initialize (with protocol version negotiation)
@@ -4743,6 +5107,7 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
+        settings.mcp_approved_folders = vec![dir.path().to_path_buf()];
         let src = dir.path().join("mcp_src.mp4");
         let status = Command::new(ffmpeg)
             .args([
@@ -5124,8 +5489,10 @@ mod tests {
         let binaries = MediaBinaries::discover();
 
         // 1. Disabled MCP rejects normal tools but still allows get_app_status
-        let mut disabled_settings = AppSettings::default();
-        disabled_settings.mcp_enabled = false;
+        let disabled_settings = AppSettings {
+            mcp_enabled: false,
+            ..Default::default()
+        };
         let denied = handle_request(
             &json!({
                 "jsonrpc": "2.0",
@@ -5160,11 +5527,13 @@ mod tests {
         assert_eq!(status["result"]["structuredContent"]["mcp_enabled"], false);
 
         // 2. Approved folders restricts access outside allowed_dir and supports list_media
-        let mut scoped_settings = AppSettings::default();
-        scoped_settings.mcp_enabled = true;
-        scoped_settings.output_dir = allowed_dir.path().join("out");
-        scoped_settings.download_dir = allowed_dir.path().join("dl");
-        scoped_settings.mcp_approved_folders = vec![allowed_dir.path().to_path_buf()];
+        let scoped_settings = AppSettings {
+            mcp_enabled: true,
+            output_dir: allowed_dir.path().join("out"),
+            download_dir: allowed_dir.path().join("dl"),
+            mcp_approved_folders: vec![allowed_dir.path().to_path_buf()],
+            ..Default::default()
+        };
 
         let blocked = handle_request(
             &json!({
@@ -5303,5 +5672,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lut_blocked["result"]["isError"], true);
+
+        // 7. Empty approved folders MUST deny filesystem tools (never allow arbitrary reads)
+        let empty_approved = AppSettings {
+            mcp_enabled: true,
+            mcp_approved_folders: Vec::new(),
+            ..Default::default()
+        };
+        let empty_denied = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "probe_media",
+                    "arguments": { "path": allowed_file.to_string_lossy() }
+                }
+            }),
+            &empty_approved,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(empty_denied["result"]["isError"], true);
+        assert!(
+            empty_denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("no approved MCP folders")
+        );
+
+        // 8. Agent preset contract excludes LosslessFfv1 & Custom1..Custom10 by default
+        let presets_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "list_presets", "arguments": {} }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        let presets_arr = presets_resp["result"]["structuredContent"]["presets"]
+            .as_array()
+            .unwrap();
+        assert!(!presets_arr.iter().any(|p| p["id"] == "LosslessFfv1" || p["id"] == "Custom1"));
+        let ffv1_blocked = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "plan_conversion",
+                    "arguments": {
+                        "input_path": allowed_file.to_string_lossy(),
+                        "preset": "LosslessFfv1"
+                    }
+                }
+            }),
+            &scoped_settings,
+            &binaries,
+        )
+        .unwrap();
+        assert_eq!(ffv1_blocked["result"]["isError"], true);
     }
 }

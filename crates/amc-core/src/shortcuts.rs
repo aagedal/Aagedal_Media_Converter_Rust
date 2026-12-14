@@ -21,6 +21,13 @@ impl ShortcutScope {
     }
 }
 
+/// Which binding slot of a command is being edited (SwiftUI supports up to 2 bindings per command).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShortcutSlot {
+    Primary,
+    Secondary,
+}
+
 /// Bindable application commands across global, preview/trim, and fullscreen scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ShortcutCommand {
@@ -35,13 +42,40 @@ pub enum ShortcutCommand {
     ToggleDateTag,
     OpenQuickUrlOverlay,
     NextTip,
+    NewEncodingGroup,
+    GroupSelected,
+    ToggleMuteSelected,
+    OpenTrimPreview,
+    OpenFullscreen,
+    OpenTimecode,
+    OpenAudioRouting,
+    OpenMetadata,
+    OpenCropMode,
+    SelectOutputFolder,
+    ToggleMerge,
     // Preview & Trim commands
     PreviewPlayPause,
     PreviewStepBack,
     PreviewStepForward,
+    PreviewStepBack10,
+    PreviewStepForward10,
     PreviewSetIn,
     PreviewSetOut,
+    PreviewClearIn,
+    PreviewClearOut,
     PreviewClearTrim,
+    PreviewJumpToIn,
+    PreviewJumpToOut,
+    PreviewShuttleReverse,
+    PreviewShuttlePause,
+    PreviewShuttleForward,
+    PreviewSlowReverse,
+    PreviewSlowForward,
+    PreviewToggleLoop,
+    PreviewCycleTimecode,
+    PreviewJumpTimecode,
+    PreviewToggleCropMode,
+    PreviewResetCrop,
     PreviewPrevKeyframe,
     PreviewNextKeyframe,
     PreviewSnapTrimKeyframes,
@@ -50,8 +84,25 @@ pub enum ShortcutCommand {
     PreviewToggleMute,
     // Fullscreen commands
     FullscreenPlayPause,
+    FullscreenStepBack,
+    FullscreenStepForward,
     FullscreenSetIn,
     FullscreenSetOut,
+    FullscreenClearIn,
+    FullscreenClearOut,
+    FullscreenClearTrim,
+    FullscreenJumpToIn,
+    FullscreenJumpToOut,
+    FullscreenShuttleReverse,
+    FullscreenShuttlePause,
+    FullscreenShuttleForward,
+    FullscreenSlowReverse,
+    FullscreenSlowForward,
+    FullscreenToggleLoop,
+    FullscreenCycleTimecode,
+    FullscreenJumpTimecode,
+    FullscreenToggleHud,
+    FullscreenAddMarker,
     FullscreenToggleMute,
     FullscreenVolumeUp,
     FullscreenVolumeDown,
@@ -61,6 +112,7 @@ pub enum ShortcutCommand {
 
 impl ShortcutCommand {
     pub const ALL: &'static [Self] = &[
+        // Global
         Self::OpenFiles,
         Self::StartOrCancelConversion,
         Self::TogglePresetQuickSelect,
@@ -71,21 +123,67 @@ impl ShortcutCommand {
         Self::ToggleDateTag,
         Self::OpenQuickUrlOverlay,
         Self::NextTip,
+        Self::NewEncodingGroup,
+        Self::GroupSelected,
+        Self::ToggleMuteSelected,
+        Self::OpenTrimPreview,
+        Self::OpenFullscreen,
+        Self::OpenTimecode,
+        Self::OpenAudioRouting,
+        Self::OpenMetadata,
+        Self::OpenCropMode,
+        Self::SelectOutputFolder,
+        Self::ToggleMerge,
+        // Preview & Trim
         Self::PreviewPlayPause,
         Self::PreviewStepBack,
         Self::PreviewStepForward,
+        Self::PreviewStepBack10,
+        Self::PreviewStepForward10,
         Self::PreviewSetIn,
         Self::PreviewSetOut,
+        Self::PreviewClearIn,
+        Self::PreviewClearOut,
         Self::PreviewClearTrim,
+        Self::PreviewJumpToIn,
+        Self::PreviewJumpToOut,
+        Self::PreviewShuttleReverse,
+        Self::PreviewShuttlePause,
+        Self::PreviewShuttleForward,
+        Self::PreviewSlowReverse,
+        Self::PreviewSlowForward,
+        Self::PreviewToggleLoop,
+        Self::PreviewCycleTimecode,
+        Self::PreviewJumpTimecode,
+        Self::PreviewToggleCropMode,
+        Self::PreviewResetCrop,
         Self::PreviewPrevKeyframe,
         Self::PreviewNextKeyframe,
         Self::PreviewSnapTrimKeyframes,
         Self::PreviewScreenshot,
         Self::PreviewToggleFullscreen,
         Self::PreviewToggleMute,
+        // Fullscreen
         Self::FullscreenPlayPause,
+        Self::FullscreenStepBack,
+        Self::FullscreenStepForward,
         Self::FullscreenSetIn,
         Self::FullscreenSetOut,
+        Self::FullscreenClearIn,
+        Self::FullscreenClearOut,
+        Self::FullscreenClearTrim,
+        Self::FullscreenJumpToIn,
+        Self::FullscreenJumpToOut,
+        Self::FullscreenShuttleReverse,
+        Self::FullscreenShuttlePause,
+        Self::FullscreenShuttleForward,
+        Self::FullscreenSlowReverse,
+        Self::FullscreenSlowForward,
+        Self::FullscreenToggleLoop,
+        Self::FullscreenCycleTimecode,
+        Self::FullscreenJumpTimecode,
+        Self::FullscreenToggleHud,
+        Self::FullscreenAddMarker,
         Self::FullscreenToggleMute,
         Self::FullscreenVolumeUp,
         Self::FullscreenVolumeDown,
@@ -104,13 +202,40 @@ impl ShortcutCommand {
             | Self::FocusSearch
             | Self::ToggleDateTag
             | Self::OpenQuickUrlOverlay
-            | Self::NextTip => ShortcutScope::Global,
+            | Self::NextTip
+            | Self::NewEncodingGroup
+            | Self::GroupSelected
+            | Self::ToggleMuteSelected
+            | Self::OpenTrimPreview
+            | Self::OpenFullscreen
+            | Self::OpenTimecode
+            | Self::OpenAudioRouting
+            | Self::OpenMetadata
+            | Self::OpenCropMode
+            | Self::SelectOutputFolder
+            | Self::ToggleMerge => ShortcutScope::Global,
             Self::PreviewPlayPause
             | Self::PreviewStepBack
             | Self::PreviewStepForward
+            | Self::PreviewStepBack10
+            | Self::PreviewStepForward10
             | Self::PreviewSetIn
             | Self::PreviewSetOut
+            | Self::PreviewClearIn
+            | Self::PreviewClearOut
             | Self::PreviewClearTrim
+            | Self::PreviewJumpToIn
+            | Self::PreviewJumpToOut
+            | Self::PreviewShuttleReverse
+            | Self::PreviewShuttlePause
+            | Self::PreviewShuttleForward
+            | Self::PreviewSlowReverse
+            | Self::PreviewSlowForward
+            | Self::PreviewToggleLoop
+            | Self::PreviewCycleTimecode
+            | Self::PreviewJumpTimecode
+            | Self::PreviewToggleCropMode
+            | Self::PreviewResetCrop
             | Self::PreviewPrevKeyframe
             | Self::PreviewNextKeyframe
             | Self::PreviewSnapTrimKeyframes
@@ -118,8 +243,25 @@ impl ShortcutCommand {
             | Self::PreviewToggleFullscreen
             | Self::PreviewToggleMute => ShortcutScope::Preview,
             Self::FullscreenPlayPause
+            | Self::FullscreenStepBack
+            | Self::FullscreenStepForward
             | Self::FullscreenSetIn
             | Self::FullscreenSetOut
+            | Self::FullscreenClearIn
+            | Self::FullscreenClearOut
+            | Self::FullscreenClearTrim
+            | Self::FullscreenJumpToIn
+            | Self::FullscreenJumpToOut
+            | Self::FullscreenShuttleReverse
+            | Self::FullscreenShuttlePause
+            | Self::FullscreenShuttleForward
+            | Self::FullscreenSlowReverse
+            | Self::FullscreenSlowForward
+            | Self::FullscreenToggleLoop
+            | Self::FullscreenCycleTimecode
+            | Self::FullscreenJumpTimecode
+            | Self::FullscreenToggleHud
+            | Self::FullscreenAddMarker
             | Self::FullscreenToggleMute
             | Self::FullscreenVolumeUp
             | Self::FullscreenVolumeDown
@@ -136,16 +278,43 @@ impl ShortcutCommand {
             Self::ToggleSettings => "Open / Close Settings",
             Self::ToggleInspector => "Toggle Clip Inspector",
             Self::ToggleWatchDrawer => "Toggle Watch Folder Drawer",
-            Self::FocusSearch => "Search Metadata",
+            Self::FocusSearch => "Search Queue / Metadata",
             Self::ToggleDateTag => "Toggle Date Tag on Selected Clip",
             Self::OpenQuickUrlOverlay => "Quick Download URL Overlay",
             Self::NextTip => "Show Next Workflow Tip",
+            Self::NewEncodingGroup => "New Encoding Group",
+            Self::GroupSelected => "Group Selected Clips",
+            Self::ToggleMuteSelected => "Mute / Unmute Selected Clip",
+            Self::OpenTrimPreview => "Open Trim & Preview",
+            Self::OpenFullscreen => "Open Fullscreen Player",
+            Self::OpenTimecode => "Open Timecode Override",
+            Self::OpenAudioRouting => "Open Audio Routing",
+            Self::OpenMetadata => "Open Metadata Viewer",
+            Self::OpenCropMode => "Open Crop Tool",
+            Self::SelectOutputFolder => "Select Output Folder",
+            Self::ToggleMerge => "Open Merge / Stitching Timeline",
             Self::PreviewPlayPause => "Play / Pause",
             Self::PreviewStepBack => "Step Frame Back",
             Self::PreviewStepForward => "Step Frame Forward",
+            Self::PreviewStepBack10 => "Step Back 10 Frames",
+            Self::PreviewStepForward10 => "Step Forward 10 Frames",
             Self::PreviewSetIn => "Set Trim In Point",
             Self::PreviewSetOut => "Set Trim Out Point",
+            Self::PreviewClearIn => "Clear Trim In Point",
+            Self::PreviewClearOut => "Clear Trim Out Point",
             Self::PreviewClearTrim => "Clear Trim In/Out",
+            Self::PreviewJumpToIn => "Jump to Trim In Point",
+            Self::PreviewJumpToOut => "Jump to Trim Out Point",
+            Self::PreviewShuttleReverse => "Shuttle Reverse (J)",
+            Self::PreviewShuttlePause => "Shuttle Pause (K)",
+            Self::PreviewShuttleForward => "Shuttle Forward (L)",
+            Self::PreviewSlowReverse => "Slow Reverse Shuttle",
+            Self::PreviewSlowForward => "Slow Forward Shuttle",
+            Self::PreviewToggleLoop => "Toggle Trim Loop",
+            Self::PreviewCycleTimecode => "Cycle Timecode Display Mode",
+            Self::PreviewJumpTimecode => "Jump to Timecode",
+            Self::PreviewToggleCropMode => "Toggle Crop Edit Mode",
+            Self::PreviewResetCrop => "Reset Crop",
             Self::PreviewPrevKeyframe => "Jump to Previous Keyframe",
             Self::PreviewNextKeyframe => "Jump to Next Keyframe",
             Self::PreviewSnapTrimKeyframes => "Snap Trim to Keyframes",
@@ -153,8 +322,25 @@ impl ShortcutCommand {
             Self::PreviewToggleFullscreen => "Open Fullscreen Player",
             Self::PreviewToggleMute => "Toggle Mute",
             Self::FullscreenPlayPause => "Play / Pause",
+            Self::FullscreenStepBack => "Step Frame Back",
+            Self::FullscreenStepForward => "Step Frame Forward",
             Self::FullscreenSetIn => "Set Trim In Point",
             Self::FullscreenSetOut => "Set Trim Out Point",
+            Self::FullscreenClearIn => "Clear Trim In Point",
+            Self::FullscreenClearOut => "Clear Trim Out Point",
+            Self::FullscreenClearTrim => "Clear Trim In/Out",
+            Self::FullscreenJumpToIn => "Jump to Trim In Point",
+            Self::FullscreenJumpToOut => "Jump to Trim Out Point",
+            Self::FullscreenShuttleReverse => "Shuttle Reverse (J)",
+            Self::FullscreenShuttlePause => "Shuttle Pause (K)",
+            Self::FullscreenShuttleForward => "Shuttle Forward (L)",
+            Self::FullscreenSlowReverse => "Slow Reverse Shuttle",
+            Self::FullscreenSlowForward => "Slow Forward Shuttle",
+            Self::FullscreenToggleLoop => "Toggle Loop",
+            Self::FullscreenCycleTimecode => "Cycle Timecode Display Mode",
+            Self::FullscreenJumpTimecode => "Jump to Timecode",
+            Self::FullscreenToggleHud => "Toggle Timecode HUD",
+            Self::FullscreenAddMarker => "Add Timeline Marker",
             Self::FullscreenToggleMute => "Toggle Mute",
             Self::FullscreenVolumeUp => "Volume Up (+10%)",
             Self::FullscreenVolumeDown => "Volume Down (-10%)",
@@ -175,12 +361,39 @@ impl ShortcutCommand {
             Self::ToggleDateTag => KeyBinding::primary("d"),
             Self::OpenQuickUrlOverlay => KeyBinding::primary("u"),
             Self::NextTip => KeyBinding::primary("r"),
+            Self::NewEncodingGroup => KeyBinding::primary("n"),
+            Self::GroupSelected => KeyBinding::primary("g"),
+            Self::ToggleMuteSelected => KeyBinding::primary("m"),
+            Self::OpenTrimPreview => KeyBinding::primary("t"),
+            Self::OpenFullscreen => KeyBinding::new("f", true, false, true),
+            Self::OpenTimecode => KeyBinding::alt("t"),
+            Self::OpenAudioRouting => KeyBinding::alt("a"),
+            Self::OpenMetadata => KeyBinding::alt("i"),
+            Self::OpenCropMode => KeyBinding::alt("c"),
+            Self::SelectOutputFolder => KeyBinding::alt("f"),
+            Self::ToggleMerge => KeyBinding::alt("m"),
             Self::PreviewPlayPause => KeyBinding::plain("space"),
             Self::PreviewStepBack => KeyBinding::plain("left"),
             Self::PreviewStepForward => KeyBinding::plain("right"),
+            Self::PreviewStepBack10 => KeyBinding::plain("up"),
+            Self::PreviewStepForward10 => KeyBinding::plain("down"),
             Self::PreviewSetIn => KeyBinding::plain("i"),
             Self::PreviewSetOut => KeyBinding::plain("o"),
-            Self::PreviewClearTrim => KeyBinding::shift("x"),
+            Self::PreviewClearIn => KeyBinding::alt("i"),
+            Self::PreviewClearOut => KeyBinding::alt("o"),
+            Self::PreviewClearTrim => KeyBinding::alt("x"),
+            Self::PreviewJumpToIn => KeyBinding::shift("i"),
+            Self::PreviewJumpToOut => KeyBinding::shift("o"),
+            Self::PreviewShuttleReverse => KeyBinding::plain("j"),
+            Self::PreviewShuttlePause => KeyBinding::plain("k"),
+            Self::PreviewShuttleForward => KeyBinding::plain("l"),
+            Self::PreviewSlowReverse => KeyBinding::alt("j"),
+            Self::PreviewSlowForward => KeyBinding::alt("l"),
+            Self::PreviewToggleLoop => KeyBinding::shift("l"),
+            Self::PreviewCycleTimecode => KeyBinding::plain("t"),
+            Self::PreviewJumpTimecode => KeyBinding::plain("g"),
+            Self::PreviewToggleCropMode => KeyBinding::plain("c"),
+            Self::PreviewResetCrop => KeyBinding::plain("r"),
             Self::PreviewPrevKeyframe => KeyBinding::plain("["),
             Self::PreviewNextKeyframe => KeyBinding::plain("]"),
             Self::PreviewSnapTrimKeyframes => KeyBinding::shift("k"),
@@ -188,13 +401,41 @@ impl ShortcutCommand {
             Self::PreviewToggleFullscreen => KeyBinding::plain("f"),
             Self::PreviewToggleMute => KeyBinding::plain("m"),
             Self::FullscreenPlayPause => KeyBinding::plain("space"),
+            Self::FullscreenStepBack => KeyBinding::plain("left"),
+            Self::FullscreenStepForward => KeyBinding::plain("right"),
             Self::FullscreenSetIn => KeyBinding::plain("i"),
             Self::FullscreenSetOut => KeyBinding::plain("o"),
+            Self::FullscreenClearIn => KeyBinding::alt("i"),
+            Self::FullscreenClearOut => KeyBinding::alt("o"),
+            Self::FullscreenClearTrim => KeyBinding::alt("x"),
+            Self::FullscreenJumpToIn => KeyBinding::shift("i"),
+            Self::FullscreenJumpToOut => KeyBinding::shift("o"),
+            Self::FullscreenShuttleReverse => KeyBinding::plain("j"),
+            Self::FullscreenShuttlePause => KeyBinding::plain("k"),
+            Self::FullscreenShuttleForward => KeyBinding::plain("l"),
+            Self::FullscreenSlowReverse => KeyBinding::alt("j"),
+            Self::FullscreenSlowForward => KeyBinding::alt("l"),
+            Self::FullscreenToggleLoop => KeyBinding::shift("l"),
+            Self::FullscreenCycleTimecode => KeyBinding::plain("t"),
+            Self::FullscreenJumpTimecode => KeyBinding::plain("g"),
+            Self::FullscreenToggleHud => KeyBinding::plain("h"),
+            Self::FullscreenAddMarker => KeyBinding::shift("m"),
             Self::FullscreenToggleMute => KeyBinding::plain("m"),
             Self::FullscreenVolumeUp => KeyBinding::plain("up"),
             Self::FullscreenVolumeDown => KeyBinding::plain("down"),
             Self::FullscreenScreenshot => KeyBinding::plain("s"),
             Self::FullscreenExit => KeyBinding::plain("escape"),
+        }
+    }
+
+    /// Optional built-in secondary shortcut for commands that ship with an alternate binding
+    /// (preserves SwiftUI parity + legacy Rust shortcuts simultaneously).
+    pub fn default_secondary_binding(self) -> Option<KeyBinding> {
+        match self {
+            Self::PreviewClearTrim | Self::FullscreenClearTrim => Some(KeyBinding::shift("x")),
+            Self::PreviewSlowReverse | Self::FullscreenSlowReverse => Some(KeyBinding::shift("j")),
+            Self::FullscreenExit => Some(KeyBinding::plain("f")),
+            _ => None,
         }
     }
 }
@@ -226,6 +467,15 @@ impl KeyBinding {
             key: normalize_key(&key.into()),
             primary: true,
             alt: false,
+            shift: false,
+        }
+    }
+
+    pub fn alt(key: impl Into<String>) -> Self {
+        Self {
+            key: normalize_key(&key.into()),
+            primary: false,
+            alt: true,
             shift: false,
         }
     }
@@ -272,6 +522,9 @@ impl KeyBinding {
             parts.push("Ctrl".to_string());
         }
         if self.alt {
+            #[cfg(target_os = "macos")]
+            parts.push("⌥".to_string());
+            #[cfg(not(target_os = "macos"))]
             parts.push("Alt".to_string());
         }
         if self.shift {
@@ -419,16 +672,32 @@ fn pretty_key_name(key: &str) -> String {
         "backspace" => "Backspace".to_string(),
         "delete" => "Del".to_string(),
         "tab" => "Tab".to_string(),
+        "pageup" => "PgUp".to_string(),
+        "pagedown" => "PgDn".to_string(),
         s if s.len() == 1 => s.to_ascii_uppercase(),
+        s if s.starts_with('f') && s[1..].chars().all(|c| c.is_ascii_digit()) => {
+            s.to_ascii_uppercase()
+        }
         other => other.to_string(),
     }
 }
 
-/// Persisted custom shortcut overrides; any omitted command falls back to its built-in default.
+/// Persisted custom shortcut overrides; supports up to 2 bindings (Primary + Secondary) per command.
+/// Any omitted command falls back to its built-in defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortcutMap {
     #[serde(default)]
     pub overrides: BTreeMap<ShortcutCommand, KeyBinding>,
+    /// Optional secondary binding overrides (`Some(None)` explicitly clears a default secondary binding).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secondary_overrides: BTreeMap<ShortcutCommand, Option<KeyBinding>>,
+}
+
+/// Named user-saved shortcut layout preset (mirrors Swift `ShortcutPreset`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutPreset {
+    pub name: String,
+    pub map: ShortcutMap,
 }
 
 /// Portable `.amckeys` export envelope (mirrors Swift `.amckeys` shortcut preset export).
@@ -437,6 +706,8 @@ pub struct ShortcutExportFile {
     pub version: u32,
     pub name: String,
     pub bindings: BTreeMap<ShortcutCommand, KeyBinding>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secondary_bindings: BTreeMap<ShortcutCommand, KeyBinding>,
 }
 
 impl ShortcutMap {
@@ -447,13 +718,36 @@ impl ShortcutMap {
             .unwrap_or_else(|| cmd.default_binding())
     }
 
-    pub fn is_customized(&self, cmd: ShortcutCommand) -> bool {
-        self.overrides
-            .get(&cmd)
-            .is_some_and(|b| *b != cmd.default_binding())
+    pub fn secondary_binding_for(&self, cmd: ShortcutCommand) -> Option<KeyBinding> {
+        match self.secondary_overrides.get(&cmd) {
+            Some(opt) => opt.clone(),
+            None => cmd.default_secondary_binding(),
+        }
     }
 
-    /// Finds another command in the same scope that currently uses `binding`.
+    pub fn bindings_for(&self, cmd: ShortcutCommand) -> Vec<KeyBinding> {
+        let mut out = vec![self.binding_for(cmd)];
+        if let Some(sec) = self.secondary_binding_for(cmd)
+            && sec != out[0]
+        {
+            out.push(sec);
+        }
+        out
+    }
+
+    pub fn is_customized(&self, cmd: ShortcutCommand) -> bool {
+        let primary_custom = self
+            .overrides
+            .get(&cmd)
+            .is_some_and(|b| *b != cmd.default_binding());
+        let secondary_custom = self
+            .secondary_overrides
+            .get(&cmd)
+            .is_some_and(|b| *b != cmd.default_secondary_binding());
+        primary_custom || secondary_custom
+    }
+
+    /// Finds another command in the same scope that currently uses `binding` (in either Primary or Secondary slot).
     pub fn find_conflict(
         &self,
         cmd: ShortcutCommand,
@@ -461,11 +755,14 @@ impl ShortcutMap {
     ) -> Option<ShortcutCommand> {
         let scope = cmd.scope();
         ShortcutCommand::ALL.iter().copied().find(|&other| {
-            other != cmd && other.scope() == scope && self.binding_for(other) == *binding
+            other != cmd
+                && other.scope() == scope
+                && (self.binding_for(other) == *binding
+                    || self.secondary_binding_for(other).as_ref() == Some(binding))
         })
     }
 
-    /// Assigns `binding` to `cmd`. If `binding` equals the default, removes the override entry.
+    /// Assigns primary `binding` to `cmd`. If `binding` equals the default, removes the override entry.
     pub fn set_binding(&mut self, cmd: ShortcutCommand, binding: KeyBinding) {
         if binding == cmd.default_binding() {
             self.overrides.remove(&cmd);
@@ -474,15 +771,39 @@ impl ShortcutMap {
         }
     }
 
+    /// Assigns or clears the secondary binding for `cmd`.
+    pub fn set_secondary_binding(&mut self, cmd: ShortcutCommand, binding: Option<KeyBinding>) {
+        if binding == cmd.default_secondary_binding() {
+            self.secondary_overrides.remove(&cmd);
+        } else {
+            self.secondary_overrides.insert(cmd, binding);
+        }
+    }
+
+    /// Assigns `binding` to the specified slot (`Primary` or `Secondary`) of `cmd`.
+    pub fn set_binding_slot(
+        &mut self,
+        cmd: ShortcutCommand,
+        slot: ShortcutSlot,
+        binding: KeyBinding,
+    ) {
+        match slot {
+            ShortcutSlot::Primary => self.set_binding(cmd, binding),
+            ShortcutSlot::Secondary => self.set_secondary_binding(cmd, Some(binding)),
+        }
+    }
+
     pub fn reset_command(&mut self, cmd: ShortcutCommand) {
         self.overrides.remove(&cmd);
+        self.secondary_overrides.remove(&cmd);
     }
 
     pub fn reset_all(&mut self) {
         self.overrides.clear();
+        self.secondary_overrides.clear();
     }
 
-    /// Resolves which command in `scope` matches a keystroke event.
+    /// Resolves which command in `scope` matches a keystroke event (checking both Primary and Secondary slots).
     pub fn resolve(
         &self,
         scope: ShortcutScope,
@@ -492,25 +813,60 @@ impl ShortcutMap {
         shift: bool,
     ) -> Option<ShortcutCommand> {
         ShortcutCommand::ALL.iter().copied().find(|&cmd| {
-            cmd.scope() == scope && self.binding_for(cmd).matches(key, primary, alt, shift)
+            cmd.scope() == scope
+                && (self.binding_for(cmd).matches(key, primary, alt, shift)
+                    || self
+                        .secondary_binding_for(cmd)
+                        .is_some_and(|b| b.matches(key, primary, alt, shift)))
         })
     }
 
-    /// Exports all effective bindings as `.amckeys` JSON.
+    /// Lists every `(command, slot, is_customized)` bound to the given keystroke across `scopes`.
+    pub fn commands_for_key(
+        &self,
+        scopes: &[ShortcutScope],
+        key: &str,
+        primary: bool,
+        alt: bool,
+        shift: bool,
+    ) -> Vec<(ShortcutCommand, ShortcutSlot, bool)> {
+        let mut out = Vec::new();
+        for &cmd in ShortcutCommand::ALL {
+            if !scopes.contains(&cmd.scope()) {
+                continue;
+            }
+            if self.binding_for(cmd).matches(key, primary, alt, shift) {
+                out.push((cmd, ShortcutSlot::Primary, self.is_customized(cmd)));
+            } else if self
+                .secondary_binding_for(cmd)
+                .is_some_and(|b| b.matches(key, primary, alt, shift))
+            {
+                out.push((cmd, ShortcutSlot::Secondary, self.is_customized(cmd)));
+            }
+        }
+        out
+    }
+
+    /// Exports all effective primary & secondary bindings as `.amckeys` JSON.
     pub fn export_amckeys_json(&self, name: impl Into<String>) -> Result<String, serde_json::Error> {
         let mut bindings = BTreeMap::new();
+        let mut secondary_bindings = BTreeMap::new();
         for &cmd in ShortcutCommand::ALL {
             bindings.insert(cmd, self.binding_for(cmd));
+            if let Some(sec) = self.secondary_binding_for(cmd) {
+                secondary_bindings.insert(cmd, sec);
+            }
         }
         let doc = ShortcutExportFile {
-            version: 1,
+            version: 2,
             name: name.into(),
             bindings,
+            secondary_bindings,
         };
         serde_json::to_string_pretty(&doc)
     }
 
-    /// Imports bindings from a `.amckeys` JSON document, storing only non-default overrides.
+    /// Imports bindings from a `.amckeys` JSON document (v1 or v2), storing only non-default overrides.
     /// Unknown command IDs from newer/older versions are skipped gracefully instead of failing
     /// the entire import, and imported keys are normalized.
     pub fn import_amckeys_json(raw: &str) -> Result<(String, Self), serde_json::Error> {
@@ -523,15 +879,32 @@ impl ShortcutMap {
             name: String,
             #[serde(default)]
             bindings: BTreeMap<String, KeyBinding>,
+            #[serde(default)]
+            secondary_bindings: BTreeMap<String, KeyBinding>,
         }
         let doc: RawShortcutExportFile = serde_json::from_str(raw)?;
         let mut map = Self::default();
         for (cmd_key, mut binding) in doc.bindings {
-            if let Ok(cmd) = serde_json::from_value::<ShortcutCommand>(serde_json::Value::String(
-                cmd_key,
-            )) {
+            if let Ok(cmd) =
+                serde_json::from_value::<ShortcutCommand>(serde_json::Value::String(cmd_key))
+            {
                 binding.key = normalize_key(&binding.key);
                 map.set_binding(cmd, binding);
+            }
+        }
+        if doc.version >= 2 {
+            for &cmd in ShortcutCommand::ALL {
+                let key_name = serde_json::to_value(cmd)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string));
+                if let Some(k) = key_name {
+                    if let Some(mut sec) = doc.secondary_bindings.get(&k).cloned() {
+                        sec.key = normalize_key(&sec.key);
+                        map.set_secondary_binding(cmd, Some(sec));
+                    } else if cmd.default_secondary_binding().is_some() {
+                        map.set_secondary_binding(cmd, None);
+                    }
+                }
             }
         }
         Ok((doc.name, map))
@@ -553,6 +926,23 @@ mod tests {
             map.resolve(ShortcutScope::Preview, "o", false, false, false),
             Some(ShortcutCommand::PreviewSetOut)
         );
+        // Option+J / Option+X SwiftUI defaults + Shift+J / Shift+X secondary defaults
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "j", false, true, false),
+            Some(ShortcutCommand::PreviewSlowReverse)
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "j", false, false, true),
+            Some(ShortcutCommand::PreviewSlowReverse)
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "x", false, true, false),
+            Some(ShortcutCommand::PreviewClearTrim)
+        );
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "x", false, false, true),
+            Some(ShortcutCommand::PreviewClearTrim)
+        );
 
         // Rebind OpenFiles to Ctrl+Shift+A and verify conflict detection
         let custom = KeyBinding::new("a", true, false, true);
@@ -570,9 +960,33 @@ mod tests {
     }
 
     #[test]
+    fn supports_dual_bindings_and_key_inspection_across_scopes() {
+        let mut map = ShortcutMap::default();
+        let alt_snap = KeyBinding::new("f12", false, false, false);
+        map.set_secondary_binding(ShortcutCommand::PreviewScreenshot, Some(alt_snap.clone()));
+        assert_eq!(
+            map.resolve(ShortcutScope::Preview, "f12", false, false, false),
+            Some(ShortcutCommand::PreviewScreenshot)
+        );
+        assert_eq!(
+            map.find_conflict(ShortcutCommand::PreviewPlayPause, &alt_snap),
+            Some(ShortcutCommand::PreviewScreenshot)
+        );
+
+        // Space is bound in both Preview and Fullscreen scopes
+        let hits = map.commands_for_key(ShortcutScope::ALL, "space", false, false, false);
+        assert!(hits.iter().any(|(c, _, _)| *c == ShortcutCommand::PreviewPlayPause));
+        assert!(hits.iter().any(|(c, _, _)| *c == ShortcutCommand::FullscreenPlayPause));
+    }
+
+    #[test]
     fn round_trips_amckeys_json_export_import() {
         let mut map = ShortcutMap::default();
         map.set_binding(ShortcutCommand::PreviewScreenshot, KeyBinding::primary("s"));
+        map.set_secondary_binding(
+            ShortcutCommand::OpenFiles,
+            Some(KeyBinding::new("o", true, false, true)),
+        );
         let json = map.export_amckeys_json("Broadcast Studio").unwrap();
         let (name, restored) = ShortcutMap::import_amckeys_json(&json).unwrap();
         assert_eq!(name, "Broadcast Studio");
@@ -581,12 +995,15 @@ mod tests {
             restored.binding_for(ShortcutCommand::PreviewScreenshot),
             KeyBinding::primary("s")
         );
+        assert_eq!(
+            restored.secondary_binding_for(ShortcutCommand::OpenFiles),
+            Some(KeyBinding::new("o", true, false, true))
+        );
     }
 
     #[test]
     fn matches_shortcuts_on_non_latin_and_azerty_keyboard_layouts() {
         let map = ShortcutMap::default();
-        // Russian ЙЦУКЕН: 'щ' is on the physical 'o' key, 'з' on 'p', 'ш' on 'i', 'ы' on 's'
         assert_eq!(
             map.resolve(ShortcutScope::Global, "щ", true, false, false),
             Some(ShortcutCommand::OpenFiles)
@@ -603,12 +1020,10 @@ mod tests {
             map.resolve(ShortcutScope::Preview, "ы", false, false, false),
             Some(ShortcutCommand::PreviewScreenshot)
         );
-        // Greek: 'π' is on physical 'p'
         assert_eq!(
             map.resolve(ShortcutScope::Global, "π", true, false, false),
             Some(ShortcutCommand::TogglePresetQuickSelect)
         );
-        // French AZERTY top row '&' maps to '1'
         assert_eq!(normalize_key("&"), "1");
     }
 }

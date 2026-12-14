@@ -1,4 +1,5 @@
 use crate::design;
+use crate::mpv_preview::png_bytes_to_render_image;
 use amc_core::{
     AudioPeakReport, AudioPhaseReport, BitrateAnalysisReport, CombinedAnalyticsReport,
     LoudnessConfig, LoudnessMeasurement, LoudnessTarget, QueueItemId, SilenceInterval,
@@ -8,7 +9,7 @@ use amc_core::{
 use amc_media::{
     AnalyticsError, CancelFlag, MediaBinaries, QualityMetricsSelection, analyze_audio_peaks,
     analyze_audio_phase, analyze_bitrate_stream, analyze_loudness, detect_silence,
-    detect_video_events_with_options, ffmpeg_supports_filter,
+    detect_video_events_with_options, extract_frame_png_at, ffmpeg_supports_filter,
     measure_video_quality_with_selection,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -88,6 +89,9 @@ pub struct AnalyticsView {
     // Quality comparison state
     quality_ref_override: Option<PathBuf>,
     quality_dist_override: Option<PathBuf>,
+    include_psnr: bool,
+    include_xpsnr: bool,
+    include_ssim: bool,
     include_vmaf: bool,
     include_ssimulacra2: bool,
     compare_at_source_res: bool,
@@ -95,6 +99,9 @@ pub struct AnalyticsView {
     ssimulacra2_max_frames: usize,
     quality_result: Option<VideoQualityMetrics>,
     quality_chart_metric: QualityChartMetric,
+    // Inline paused-frame preview (works for both queue items & custom files)
+    preview_frame: Option<(f64, Arc<RenderImage>)>,
+    preview_frame_loading: bool,
 
     // Extended pro analytics (Swift parity: Bitrate, Audio Peak, Stereo Phase, Video Events)
     bitrate_audio_stream: bool,
@@ -176,6 +183,9 @@ impl AnalyticsView {
             silence_results: None,
             quality_ref_override: None,
             quality_dist_override: None,
+            include_psnr: true,
+            include_xpsnr: true,
+            include_ssim: true,
             include_vmaf: false,
             include_ssimulacra2: false,
             compare_at_source_res: true,
@@ -183,6 +193,8 @@ impl AnalyticsView {
             ssimulacra2_max_frames: 30,
             quality_result: None,
             quality_chart_metric: QualityChartMetric::Auto,
+            preview_frame: None,
+            preview_frame_loading: false,
             bitrate_audio_stream: false,
             bitrate_bucket_secs: 1.0,
             bitrate_result: None,
@@ -194,7 +206,7 @@ impl AnalyticsView {
             audio_phase_result: None,
             video_events_result: None,
             video_event_filter: None,
-            video_event_black_min_dur: 0.25,
+            video_event_black_min_dur: 0.5,
             video_event_black_pic_th: 0.98,
             video_event_black_pix_th: 0.10,
             video_event_freeze_min_dur: 1.0,
@@ -214,6 +226,58 @@ impl AnalyticsView {
             cancel_flag: None,
             generation: 0,
             notice: None,
+        }
+    }
+
+    fn inspect_frame_at(&mut self, secs: f64, cx: &mut Context<Self>) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            self.notice = Some("FFmpeg binary not found for frame preview.".into());
+            cx.notify();
+            return;
+        };
+        let Some(path) = self.active_file_path() else {
+            return;
+        };
+        let ts = secs.max(0.0);
+        let run_gen = self.generation;
+        self.preview_frame_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let img = cx
+                .background_executor()
+                .spawn(async move {
+                    extract_frame_png_at(&ffmpeg, &path, ts, 480, 270)
+                        .ok()
+                        .and_then(|png| png_bytes_to_render_image(&png))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != run_gen {
+                    return;
+                }
+                view.preview_frame_loading = false;
+                if let Some(frame) = img {
+                    view.preview_frame = Some((ts, frame));
+                } else {
+                    view.notice = Some(format!(
+                        "Could not extract preview frame at {ts:.2}s."
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn format_iso8601_utc(unix_secs: u64) -> String {
+        let base = amc_core::format_utc_timestamp(unix_secs);
+        let sec = unix_secs % 60;
+        let parts: Vec<&str> = base.split_whitespace().collect();
+        if parts.len() >= 2 {
+            format!("{}T{}:{sec:02}Z", parts[0], parts[1])
+        } else {
+            format!("{base}Z")
         }
     }
 
@@ -480,9 +544,9 @@ impl AnalyticsView {
         let ssim2_bin = self.binaries.ssimulacra2.clone();
         let include_ssim2 = self.include_ssimulacra2 && ssim2_bin.is_some();
         let selection = QualityMetricsSelection {
-            psnr: true,
-            xpsnr: true,
-            ssim: true,
+            psnr: self.include_psnr,
+            xpsnr: self.include_xpsnr,
+            ssim: self.include_ssim,
             vmaf: include_vmaf,
             ssimulacra2: include_ssim2,
             ssimulacra2_max_frames: self.ssimulacra2_max_frames.clamp(1, 120),
@@ -1199,6 +1263,145 @@ impl Render for AnalyticsView {
                         .text_xs()
                         .text_color(design::banner::WARNING.fg)
                         .child(msg),
+                )
+            })
+            // Inline Paused-Frame Preview bar (Swift Analytics paused-frame inspection parity)
+            .when(self.preview_frame.is_some() || self.preview_frame_loading, |el| {
+                let sel_id = self.selected_item_id;
+                let preview_fps = sel_id
+                    .and_then(|id| self.items.iter().find(|i| i.id == id))
+                    .and_then(|i| i.fps)
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .unwrap_or(25.0);
+                let frame_ts = self.preview_frame.as_ref().map(|(t, _)| *t).unwrap_or(0.0);
+                let frame_img = self.preview_frame.as_ref().map(|(_, i)| i.clone());
+                el.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_3()
+                        .bg(design::surface::SUBSURFACE)
+                        .border_b(design::HAIRLINE)
+                        .border_color(design::ring::SELECTED)
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .child(
+                            div()
+                                .w(px(224.0))
+                                .h(px(126.0))
+                                .rounded(design::radius::MD)
+                                .overflow_hidden()
+                                .bg(rgb(0x09090b))
+                                .border(design::HAIRLINE)
+                                .border_color(design::ring::DEFAULT)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(frame_img, |box_el, img_handle| {
+                                    box_el.child(
+                                        img(img_handle)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme_fg)
+                                        .child(if self.preview_frame_loading {
+                                            "Extracting paused frame…".to_string()
+                                        } else {
+                                            format!(
+                                                "Paused Frame Preview · {} ({:.3}s)",
+                                                format_timecode(frame_ts, preview_fps),
+                                                frame_ts
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("an-prev-back1")
+                                                .outline()
+                                                .xsmall()
+                                                .label("−1s")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.inspect_frame_at((frame_ts - 1.0).max(0.0), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("an-prev-backf")
+                                                .outline()
+                                                .xsmall()
+                                                .label("−1f")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.inspect_frame_at(
+                                                        (frame_ts - 1.0 / preview_fps).max(0.0),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("an-prev-fwdf")
+                                                .outline()
+                                                .xsmall()
+                                                .label("+1f")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.inspect_frame_at(
+                                                        frame_ts + 1.0 / preview_fps,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("an-prev-fwd1")
+                                                .outline()
+                                                .xsmall()
+                                                .label("+1s")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.inspect_frame_at(frame_ts + 1.0, cx);
+                                                })),
+                                        )
+                                        .when_some(sel_id, |row, item_id| {
+                                            row.child(
+                                                Button::new("an-prev-open-player")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Open in Player →")
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(AnalyticsEvent::SeekPreview {
+                                                            item_id,
+                                                            time_secs: frame_ts,
+                                                        });
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("an-prev-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Close")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.preview_frame = None;
+                                                    this.preview_frame_loading = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        ),
                 )
             })
             // Scrollable main content
@@ -1939,7 +2142,48 @@ impl Render for AnalyticsView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child({
+                                                let btn = Button::new("an-psnr-toggle")
+                                                    .xsmall()
+                                                    .label(if self.include_psnr { "PSNR: On" } else { "PSNR: Off" });
+                                                let btn = if self.include_psnr { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.include_psnr = !this.include_psnr;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child({
+                                                let btn = Button::new("an-xpsnr-toggle")
+                                                    .xsmall()
+                                                    .label(if self.include_xpsnr { "XPSNR: On" } else { "XPSNR: Off" });
+                                                let btn = if self.include_xpsnr { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.include_xpsnr = !this.include_xpsnr;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child({
+                                                let btn = Button::new("an-ssim-toggle")
+                                                    .xsmall()
+                                                    .label(if self.include_ssim { "SSIM: On" } else { "SSIM: Off" });
+                                                let btn = if self.include_ssim { btn.primary() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.include_ssim = !this.include_ssim;
+                                                    cx.notify();
+                                                }))
+                                            })
+                                            .child({
+                                                let btn = Button::new("an-srcres-toggle")
+                                                    .xsmall()
+                                                    .label(if self.compare_at_source_res { "Source Res" } else { "Encoded Res" });
+                                                let btn = if self.compare_at_source_res { btn.outline() } else { btn.ghost() };
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.compare_at_source_res = !this.compare_at_source_res;
+                                                    cx.notify();
+                                                }))
+                                            })
                                             .child({
                                                 let lbl = if !self.vmaf_available {
                                                     "VMAF (unavailable)"
@@ -3360,25 +3604,80 @@ impl Render for AnalyticsView {
                                                     .and_then(|i| i.fps)
                                                     .filter(|f| f.is_finite() && *f > 0.0)
                                                     .unwrap_or(25.0);
+                                                let src_stem = active_path
+                                                    .as_ref()
+                                                    .and_then(|p| p.file_stem())
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("video")
+                                                    .to_string();
+                                                let stem_black_json = src_stem.clone();
+                                                let stem_cuts_json = src_stem.clone();
+                                                let stem_black_edl = src_stem.clone();
+                                                let stem_cuts_edl = src_stem.clone();
+                                                let ev_black_edl = ev_edl.clone();
+                                                let ev_cuts_edl = ev_edl.clone();
                                                 el.child(
                                                     Button::new("an-ev-edl")
                                                         .ghost()
                                                         .xsmall()
-                                                        .label("Export EDL")
+                                                        .label("All EDL")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let txt = ev_edl.export_edl("VIDEO_EVENTS", export_fps);
-                                                            this.save_text_export(
-                                                                "video_events.edl".into(),
-                                                                txt,
-                                                                cx,
-                                                            );
+                                                            match ev_edl.export_edl_filtered("VIDEO_EVENTS", export_fps, None) {
+                                                                Ok(txt) => this.save_text_export(
+                                                                    format!("{src_stem}_events.edl"),
+                                                                    txt,
+                                                                    cx,
+                                                                ),
+                                                                Err(err) => {
+                                                                    this.notice = Some(err);
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("an-ev-black-edl")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Black EDL")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            match ev_black_edl.export_edl_filtered("VIDEO_BLACK", export_fps, Some(VideoEventKind::BlackFrame)) {
+                                                                Ok(txt) => this.save_text_export(
+                                                                    format!("{stem_black_edl}_video_black.edl"),
+                                                                    txt,
+                                                                    cx,
+                                                                ),
+                                                                Err(err) => {
+                                                                    this.notice = Some(err);
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("an-ev-cuts-edl")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Scene EDL")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            match ev_cuts_edl.export_edl_filtered("SCENE_CUTS", export_fps, Some(VideoEventKind::SceneCut)) {
+                                                                Ok(txt) => this.save_text_export(
+                                                                    format!("{stem_cuts_edl}_scene_cuts.edl"),
+                                                                    txt,
+                                                                    cx,
+                                                                ),
+                                                                Err(err) => {
+                                                                    this.notice = Some(err);
+                                                                    cx.notify();
+                                                                }
+                                                            }
                                                         })),
                                                 )
                                                 .child(
                                                     Button::new("an-ev-csv")
                                                         .ghost()
                                                         .xsmall()
-                                                        .label("Export CSV")
+                                                        .label("CSV")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             let txt = ev_csv.export_csv(export_fps);
                                                             this.save_text_export(
@@ -3394,7 +3693,7 @@ impl Render for AnalyticsView {
                                                         .xsmall()
                                                         .label("Black JSON")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let ts = amc_core::format_utc_timestamp(
+                                                            let ts = Self::format_iso8601_utc(
                                                                 amc_core::now_utc_secs(),
                                                             );
                                                             let txt = ev_black
@@ -3402,7 +3701,7 @@ impl Render for AnalyticsView {
                                                                     &src_name, &ts,
                                                                 );
                                                             this.save_text_export(
-                                                                "black_events.json".into(),
+                                                                format!("{stem_black_json}_video_black.json"),
                                                                 txt,
                                                                 cx,
                                                             );
@@ -3414,7 +3713,7 @@ impl Render for AnalyticsView {
                                                         .xsmall()
                                                         .label("Cuts JSON")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            let ts = amc_core::format_utc_timestamp(
+                                                            let ts = Self::format_iso8601_utc(
                                                                 amc_core::now_utc_secs(),
                                                             );
                                                             let txt = ev_cuts
@@ -3422,7 +3721,7 @@ impl Render for AnalyticsView {
                                                                     &src_name_cuts, &ts,
                                                                 );
                                                             this.save_text_export(
-                                                                "scene_cuts.json".into(),
+                                                                format!("{stem_cuts_json}_scene_cuts.json"),
                                                                 txt,
                                                                 cx,
                                                             );
@@ -3705,23 +4004,47 @@ impl Render for AnalyticsView {
                                                                         .child(span),
                                                                 ),
                                                         )
-                                                        .when_some(sel_for_ev, |d, item_id| {
-                                                            d.child(
-                                                                div()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_1()
-                                                                    .child(
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "an-ev-start-{idx}"
+                                                                    )))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label(if end_t.is_some() {
+                                                                        "Inspect Start"
+                                                                    } else {
+                                                                        "Inspect Frame"
+                                                                    })
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.inspect_frame_at(start_t, cx);
+                                                                    })),
+                                                                )
+                                                                .when_some(end_t, |r, et| {
+                                                                    r.child(
                                                                         Button::new(SharedString::from(format!(
-                                                                            "an-ev-start-{idx}"
+                                                                            "an-ev-end-{idx}"
                                                                         )))
                                                                         .ghost()
                                                                         .xsmall()
-                                                                        .label(if end_t.is_some() {
-                                                                            "Start →"
-                                                                        } else {
-                                                                            "Preview →"
-                                                                        })
+                                                                        .label("Inspect End")
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.inspect_frame_at(et, cx);
+                                                                        })),
+                                                                    )
+                                                                })
+                                                                .when_some(sel_for_ev, |r, item_id| {
+                                                                    r.child(
+                                                                        Button::new(SharedString::from(format!(
+                                                                            "an-ev-open-{idx}"
+                                                                        )))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label("Player →")
                                                                         .on_click(cx.listener(move |_, _, _, cx| {
                                                                             cx.emit(AnalyticsEvent::SeekPreview {
                                                                                 item_id,
@@ -3729,24 +4052,8 @@ impl Render for AnalyticsView {
                                                                             });
                                                                         })),
                                                                     )
-                                                                    .when_some(end_t, |r, et| {
-                                                                        r.child(
-                                                                            Button::new(SharedString::from(format!(
-                                                                                "an-ev-end-{idx}"
-                                                                            )))
-                                                                            .ghost()
-                                                                            .xsmall()
-                                                                            .label("End →")
-                                                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                                                cx.emit(AnalyticsEvent::SeekPreview {
-                                                                                    item_id,
-                                                                                    time_secs: et,
-                                                                                });
-                                                                            })),
-                                                                        )
-                                                                    }),
-                                                            )
-                                                        })
+                                                                }),
+                                                        )
                                                 },
                                             ))
                                             .when(filtered_events.len() > 25, |list| {
