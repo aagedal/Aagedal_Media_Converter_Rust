@@ -335,17 +335,16 @@ pub fn detect_format(header: &[u8], path: Option<&Path>) -> Option<MediaFormat> 
         }
     }
 
-    // Text-based XML formats (XMP sidecar / SVG)
-    let trimmed_text = std::str::from_utf8(&header[..header.len().min(512)])
-        .ok()
-        .map(str::trim_start);
-    if let Some(txt) = trimmed_text {
-        if txt.contains("<x:xmpmeta") || txt.contains("<rdf:RDF") {
-            return Some(MediaFormat::XmpSidecar);
-        }
-        if txt.contains("<svg") {
-            return Some(MediaFormat::Image(ImageFormat::Svg));
-        }
+    // Text-based XML formats (XMP sidecar / SVG); use lossy decoding so a multibyte
+    // UTF-8 sequence straddling byte 512 never hides the XML root element.
+    let head = &header[..header.len().min(512)];
+    let txt_cow = String::from_utf8_lossy(head);
+    let txt = txt_cow.trim_start();
+    if txt.contains("<x:xmpmeta") || txt.contains("<rdf:RDF") {
+        return Some(MediaFormat::XmpSidecar);
+    }
+    if txt.contains("<svg") {
+        return Some(MediaFormat::Image(ImageFormat::Svg));
     }
 
     // Fallback to extension when header is ambiguous
@@ -359,6 +358,7 @@ pub fn detect_format(header: &[u8], path: Option<&Path>) -> Option<MediaFormat> 
         "braw" => Some(MediaFormat::Video(VideoFormat::Braw)),
         "r3d" => Some(MediaFormat::Video(VideoFormat::RedRaw)),
         "crm" => Some(MediaFormat::Video(VideoFormat::CanonCrm)),
+        "svg" => Some(MediaFormat::Image(ImageFormat::Svg)),
         "c2pa" => Some(MediaFormat::C2paSidecar),
         "xmp" => Some(MediaFormat::XmpSidecar),
         _ => None,
@@ -400,6 +400,19 @@ mod tests {
         assert_eq!(
             detect_format(b"\x89PNG\r\n\x1a\n\x00\x00\x00\r", None),
             Some(MediaFormat::Image(ImageFormat::Png))
+        );
+        // Multibyte UTF-8 character straddling byte 512 in an SVG header
+        let mut svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"><!-- ".to_vec();
+        svg.resize(511, b'a');
+        svg.extend_from_slice("é-->".as_bytes());
+        assert_eq!(
+            detect_format(&svg, None),
+            Some(MediaFormat::Image(ImageFormat::Svg))
+        );
+        // Extension fallback for `.svg` when header doesn't contain `<svg` within 512 bytes
+        assert_eq!(
+            detect_format(b"<?xml version=\"1.0\"?>", Some(Path::new("logo.svg"))),
+            Some(MediaFormat::Image(ImageFormat::Svg))
         );
     }
 }

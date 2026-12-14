@@ -85,6 +85,7 @@ pub struct CaptureView {
     active_session: Option<Arc<Mutex<Option<ScreenCaptureSession>>>>,
     active_output_path: Option<PathBuf>,
     active_auto_stop_secs: Option<u64>,
+    active_auto_enqueue: bool,
     is_recording: bool,
     is_stopping: bool,
     elapsed_secs: f64,
@@ -173,6 +174,7 @@ impl CaptureView {
             active_session: None,
             active_output_path: None,
             active_auto_stop_secs: None,
+            active_auto_enqueue: false,
             is_recording: false,
             is_stopping: false,
             elapsed_secs: 0.0,
@@ -553,12 +555,12 @@ impl CaptureView {
     }
 
     fn start_recording(&mut self, auto_stop_override: Option<u64>, cx: &mut Context<Self>) {
-        self.start_recording_with_override(auto_stop_override, None, None, cx);
+        self.start_recording_with_override(auto_stop_override.map(Some), None, None, cx);
     }
 
     fn start_recording_with_override(
         &mut self,
-        auto_stop_override: Option<u64>,
+        auto_stop_override: Option<Option<u64>>,
         settings_override: Option<CaptureSettings>,
         display_id_override: Option<String>,
         cx: &mut Context<Self>,
@@ -602,8 +604,11 @@ impl CaptureView {
             Ok(session) => {
                 self.active_session = Some(Arc::new(Mutex::new(Some(session))));
                 self.active_output_path = Some(output_path);
-                self.active_auto_stop_secs =
-                    auto_stop_override.or(effective_settings.auto_stop_seconds);
+                self.active_auto_stop_secs = match auto_stop_override {
+                    Some(explicit) => explicit,
+                    None => effective_settings.auto_stop_seconds,
+                };
+                self.active_auto_enqueue = effective_settings.auto_enqueue;
                 self.is_recording = true;
                 self.is_stopping = false;
                 self.elapsed_secs = 0.0;
@@ -633,7 +638,7 @@ impl CaptureView {
         };
         self.is_stopping = true;
         self.notice = Some("Finalizing recording container…".into());
-        let auto_enqueue = self.settings.auto_enqueue;
+        let auto_enqueue = self.active_auto_enqueue;
         let thumb = self.preview_image.clone();
         cx.notify();
 
@@ -777,7 +782,7 @@ impl CaptureView {
                                 view._schedule_guard = None;
                             }
                             view.start_recording_with_override(
-                                due.duration_secs,
+                                Some(due.duration_secs),
                                 due.settings_snapshot,
                                 due.display_id,
                                 cx,

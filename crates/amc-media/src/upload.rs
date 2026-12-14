@@ -408,11 +408,21 @@ where
 
         let mut stderr_tail = Vec::new();
         if let Some(err) = child.stderr.take() {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
+            let mut reader = BufReader::new(err);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
                 if cancel.load(Ordering::Relaxed) {
                     let _ = child.kill();
                     break;
                 }
+                let line = String::from_utf8_lossy(&raw)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
                 if let Some(prog) = parse_rclone_stats_line(&line) {
                     on_progress(prog);
                 }
@@ -483,9 +493,12 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(UploadError::Cancelled);
             }
-            // Don't reset primary progress or fail the already-uploaded primary on optional sidecar errors.
-            if run_rclone_upload(rclone_path, &sidecar, config, cancel.clone(), |_| {}).is_ok() {
-                sidecars_uploaded += 1;
+            // Don't reset primary progress or fail the already-uploaded primary on optional sidecar errors,
+            // but propagate explicit cancellation.
+            match run_rclone_upload(rclone_path, &sidecar, config, cancel.clone(), |_| {}) {
+                Ok(_) => sidecars_uploaded += 1,
+                Err(UploadError::Cancelled) => return Err(UploadError::Cancelled),
+                Err(_) => {}
             }
         }
     }

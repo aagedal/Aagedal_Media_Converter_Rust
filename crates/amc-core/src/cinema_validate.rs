@@ -246,8 +246,7 @@ where
         let rel_path = extract_tag_text(block, "Path").unwrap_or_default();
         let declared_len = extract_tag_text(block, "Length")
             .and_then(|s| s.parse::<u64>().ok());
-        let is_pkl = extract_tag_text(block, "PackingList")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let is_pkl = has_packing_list_marker(block);
 
         if id.is_empty() || rel_path.is_empty() {
             report.issues.push(DcpValidationIssue {
@@ -886,9 +885,7 @@ pub fn validate_imf_package(dir: &Path, verify_hashes: bool) -> ImfValidationRep
                 (extract_tag_text(&block, "Id"), extract_tag_text(&block, "Path"))
                 && let Some(full) = resolve_safe_package_path(dir, &rel)
             {
-                if extract_tag_text(&block, "PackingList")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-                {
+                if has_packing_list_marker(&block) {
                     pkl_paths.push(full.clone());
                 }
                 id_to_path.insert(id, full);
@@ -1116,6 +1113,42 @@ fn find_case_insensitive_file(dir: &Path, names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Returns true when an ASSETMAP `<Asset>` block marks a Packing List, supporting
+/// SMPTE (`<PackingList>true</PackingList>`, `<PackingList>1</PackingList>`) and
+/// Interop (`<PackingList/>`, `<PackingList></PackingList>`) forms while rejecting
+/// explicit `<PackingList>false</PackingList>` / `<PackingList>0</PackingList>`.
+fn has_packing_list_marker(xml: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(open_rel) = xml[cursor..].find('<') {
+        let open = cursor + open_rel;
+        let rest = &xml[open + 1..];
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let header = &rest[..gt_rel];
+        if !header.starts_with('/') && !header.starts_with('?') && !header.starts_with('!') {
+            let tag_token = header
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            let tag_local = tag_token.rsplit(':').next().unwrap_or(tag_token);
+            if tag_local == "PackingList" {
+                if header.trim_end().ends_with('/') {
+                    return true;
+                }
+                let content_start = open + 1 + gt_rel + 1;
+                let close_full = format!("</{tag_token}>");
+                if let Some(close_rel) = xml[content_start..].find(&close_full) {
+                    let val = xml[content_start..content_start + close_rel].trim();
+                    return val.is_empty() || val.eq_ignore_ascii_case("true") || val == "1";
+                }
+            }
+        }
+        cursor = open + 1 + gt_rel + 1;
+    }
+    false
 }
 
 /// Extracts text inside the first `<Tag>` or `<prefix:Tag>` element.

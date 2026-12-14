@@ -544,6 +544,26 @@ impl SubtitleSrtOwnershipLedger {
         self.plan_destination_with_suffix(directory, source_file, method, None, None)
     }
 
+    /// Sanitizes an untrusted subtitle filename stem to a single safe path component,
+    /// preventing directory traversal (`/`, `\`, `\0`, `..`, Windows drive prefixes).
+    pub fn sanitize_stem(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let cleaned: String = trimmed
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | '\0' | ':') && !c.is_control())
+            .collect();
+        let collapsed = cleaned.replace("..", "_");
+        let trimmed_dots = collapsed.trim_matches(|c: char| c == '.' || c.is_whitespace());
+        if trimmed_dots.is_empty() {
+            None
+        } else {
+            Some(trimmed_dots.to_string())
+        }
+    }
+
     /// Selects a collision-safe destination `.srt` path with an optional custom output stem and
     /// language/track suffix (e.g. `suffix = Some("nor")` → `<stem>.nor.srt`).
     pub fn plan_destination_with_suffix(
@@ -554,9 +574,9 @@ impl SubtitleSrtOwnershipLedger {
         stem_override: Option<&str>,
         suffix: Option<&str>,
     ) -> PathBuf {
-        let base_stem = stem_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let sanitized_override = stem_override.and_then(Self::sanitize_stem);
+        let base_stem = sanitized_override
+            .as_deref()
             .or_else(|| {
                 source_file
                     .file_stem()

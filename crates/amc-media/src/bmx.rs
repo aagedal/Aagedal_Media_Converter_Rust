@@ -233,6 +233,8 @@ where
         output_target.to_path_buf()
     };
 
+    let effective_existed_before = clip_type != "avid" && effective_output.exists();
+
     let mut args = vec![
         "-p".to_string(),
         "-t".to_string(),
@@ -336,7 +338,7 @@ where
             if avid_dir_created && let Some(dir) = effective_output.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
-        } else {
+        } else if !effective_existed_before {
             let _ = std::fs::remove_file(&effective_output);
         }
         return Err(BmxError::Cancelled);
@@ -347,7 +349,7 @@ where
             if avid_dir_created && let Some(dir) = effective_output.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
-        } else {
+        } else if !effective_existed_before {
             let _ = std::fs::remove_file(&effective_output);
         }
         return Err(BmxError::ToolFailed {

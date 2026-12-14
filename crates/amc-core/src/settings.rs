@@ -882,7 +882,7 @@ impl PlayerTimecodeDisplayMode {
     }
 }
 
-pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
 
 fn default_settings_schema_version() -> u32 {
     CURRENT_SETTINGS_SCHEMA_VERSION
@@ -1539,6 +1539,15 @@ impl AppSettings {
             .effective_for_current_platform();
         if self.whisper_max_line_length < 16 {
             self.whisper_max_line_length = default_whisper_max_line_length();
+        }
+        // One-time migration for legacy normalized fullscreen volume (`0.0..=1.5` -> `0..=150%`).
+        // Performing this once at schema v2->v3 avoids turning a user's legitimate `1%` volume
+        // into `100%` on every subsequent Fullscreen Player open.
+        if self.schema_version < 3
+            && self.fullscreen_player_volume > 0.0
+            && self.fullscreen_player_volume <= 1.5
+        {
+            self.fullscreen_player_volume = (self.fullscreen_player_volume * 100.0).clamp(0.0, 150.0);
         }
         if self.schema_version < CURRENT_SETTINGS_SCHEMA_VERSION {
             self.schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;

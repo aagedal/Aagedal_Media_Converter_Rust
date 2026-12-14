@@ -177,10 +177,8 @@ const IMAGE_SEQ_EXTENSIONS: &[&str] = &[
 
 /// Detects a numbered image sequence from any frame inside its directory (e.g. `shot_0001.png`).
 pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport> {
-    let ext = sample_frame
-        .extension()
-        .and_then(|e| e.to_str())?
-        .to_ascii_lowercase();
+    let raw_ext = sample_frame.extension().and_then(|e| e.to_str())?;
+    let ext = raw_ext.to_ascii_lowercase();
     if !IMAGE_SEQ_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
@@ -213,6 +211,11 @@ pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport>
         {
             associated_audio_path = Some(path.clone());
         }
+        #[cfg(unix)]
+        if e != raw_ext {
+            continue;
+        }
+        #[cfg(not(unix))]
         if !e.eq_ignore_ascii_case(&ext) {
             continue;
         }
@@ -240,9 +243,9 @@ pub fn detect_image_sequence(sample_frame: &Path) -> Option<ImageSequenceImport>
     let expected_span = (end_number as u64).saturating_sub(start_number as u64) + 1;
     let has_gaps = expected_span != frame_count as u64;
     let pattern_name = if pad_width > 1 {
-        format!("{prefix}%0{pad_width}d.{ext}")
+        format!("{prefix}%0{pad_width}d.{raw_ext}")
     } else {
-        format!("{prefix}%d.{ext}")
+        format!("{prefix}%d.{raw_ext}")
     };
 
     Some(ImageSequenceImport {
@@ -1112,9 +1115,14 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         ),
     };
 
+    let audio_sr = params.audio_sample_rate.max(48_000);
+    let audio_samples = ((params.duration_frames as f64) * (er_den as f64) / (er_num as f64)
+        * (audio_sr as f64))
+        .round()
+        .max(1.0) as u64;
+
     let audio_ed_xml = if let Some(ed_id) = audio_ed_uuid {
         let ch = params.audio_channels.max(1);
-        let sr = params.audio_sample_rate.max(48_000);
         let bits = params.audio_bit_depth.max(16);
         let lang_xml = match params
             .audio_language
@@ -1132,17 +1140,16 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
             r#"    <EssenceDescriptor>
       <Id>urn:uuid:{ed_id}</Id>
       <r0:WAVEPCMDescriptor xmlns:r0="http://www.smpte-ra.org/reg/395/2014/13/1/aaf" xmlns:r1="http://www.smpte-ra.org/reg/335/2012">
-        <r1:SampleRate>{er_num}/{er_den}</r1:SampleRate>
-        <r1:EssenceLength>{dur}</r1:EssenceLength>
-        <r1:AudioSampleRate>{sr}/1</r1:AudioSampleRate>
+        <r1:SampleRate>{audio_sr}/1</r1:SampleRate>
+        <r1:EssenceLength>{audio_samples}</r1:EssenceLength>
+        <r1:AudioSampleRate>{audio_sr}/1</r1:AudioSampleRate>
         <r1:Locked>True</r1:Locked>
         <r1:ChannelCount>{ch}</r1:ChannelCount>
         <r1:QuantizationBits>{bits}</r1:QuantizationBits>
         <r1:SoundCompression>urn:smpte:ul:060e2b34.04010101.04020201.01000000</r1:SoundCompression>{lang_xml}
       </r0:WAVEPCMDescriptor>
     </EssenceDescriptor>
-"#,
-            dur = params.duration_frames
+"#
         )
     } else {
         String::new()
@@ -1154,11 +1161,6 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         let seq_uuid = Uuid::new_v4();
         let track_id = Uuid::new_v4();
         let res_uuid = Uuid::new_v4();
-        let sr = params.audio_sample_rate.max(48_000);
-        let audio_samples = ((params.duration_frames as f64) * (er_den as f64) / (er_num as f64)
-            * (sr as f64))
-            .round()
-            .max(1.0) as u64;
         format!(
             r#"        <cc:MainAudioSequence>
           <Id>urn:uuid:{seq_uuid}</Id>
@@ -1166,7 +1168,7 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
           <ResourceList>
             <Resource xsi:type="TrackFileResourceType">
               <Id>urn:uuid:{res_uuid}</Id>
-              <EditRate>{sr} 1</EditRate>
+              <EditRate>{audio_sr} 1</EditRate>
               <IntrinsicDuration>{audio_samples}</IntrinsicDuration>
               <EntryPoint>0</EntryPoint>
               <SourceDuration>{audio_samples}</SourceDuration>
@@ -1379,5 +1381,17 @@ mod tests {
         let utf8_seq = detect_image_sequence(&utf8_dir.path().join("fjord_ø0001.png")).unwrap();
         assert_eq!(utf8_seq.frame_count, 2);
         assert_eq!(utf8_seq.start_number, 1);
+
+        // Uppercase extensions must be preserved in pattern_path for case-sensitive filesystems
+        let upper_dir = tempfile::tempdir().unwrap();
+        std::fs::write(upper_dir.path().join("SHOT_0001.DPX"), b"1").unwrap();
+        std::fs::write(upper_dir.path().join("SHOT_0002.DPX"), b"2").unwrap();
+        let upper_seq = detect_image_sequence(&upper_dir.path().join("SHOT_0001.DPX")).unwrap();
+        assert_eq!(upper_seq.frame_count, 2);
+        assert_eq!(
+            upper_seq.pattern_path.file_name().and_then(|s| s.to_str()),
+            Some("SHOT_%04d.DPX")
+        );
+        assert_eq!(upper_seq.extension, "dpx");
     }
 }

@@ -845,6 +845,7 @@ impl MacMetalVideoHost {
                         }
                     }
 
+                    objc_retain(ns_view);
                     Some(Self {
                         placement,
                         ns_view,
@@ -876,6 +877,7 @@ impl MacMetalVideoHost {
                     // NSWindowOrderingMode::Below = -1
                     msg_add_subview_positioned(content_view, host_view, -1, ns_view);
 
+                    objc_retain(ns_view);
                     Some(Self {
                         placement,
                         ns_view,
@@ -988,6 +990,9 @@ impl MacMetalVideoHost {
                     return;
                 }
 
+                if self.ns_view.is_null() {
+                    return;
+                }
                 let content_view = msg_ptr(self.ns_view, sel(c"superview"));
                 if content_view.is_null() {
                     return;
@@ -1190,7 +1195,11 @@ impl MacMetalVideoHost {
                     }
                 }
             };
-            let win = msg_ptr(self.ns_view, sel(c"window"));
+            let win = if !self.ns_view.is_null() {
+                msg_ptr(self.ns_view, sel(c"window"))
+            } else {
+                ptr::null_mut()
+            };
             let scr = if !win.is_null() {
                 msg_ptr(win, sel(c"screen"))
             } else {
@@ -1254,6 +1263,10 @@ impl MacMetalVideoHost {
                     objc_release(self.metal_layer);
                     self.metal_layer = ptr::null_mut();
                 }
+                if !self.ns_view.is_null() {
+                    objc_release(self.ns_view);
+                    self.ns_view = ptr::null_mut();
+                }
             });
         }
     }
@@ -1312,8 +1325,9 @@ mod tests {
         };
 
         let keepalive = MetalLayerKeepalive { layer };
-        let mut player =
-            match MpvPlayer::new_with_metal_layer(layer as usize, Some(Box::new(keepalive))) {
+        let mut player = match unsafe {
+            MpvPlayer::new_with_metal_layer(layer as usize, Some(Box::new(keepalive)))
+        } {
                 Ok(p) => p,
                 Err(amc_media::MpvError::LibraryNotFound(_)) => return,
                 Err(err) => panic!("MpvPlayer::new_with_metal_layer failed: {err}"),

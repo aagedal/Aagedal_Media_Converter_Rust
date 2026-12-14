@@ -289,40 +289,122 @@ pub struct YtDlpProgress {
 }
 
 /// Fetches a remote thumbnail image (`http://` or `https://`, capped at 5 MiB) via `curl`.
-/// Blocks private/loopback/link-local addresses to prevent SSRF via untrusted metadata.
+/// Validates every redirect hop against `is_private_or_local_url` to prevent SSRF via 30x
+/// redirects and streams stdout with a strict byte cap so chunked responses cannot OOM.
 pub fn fetch_remote_thumbnail_bytes(url: &str) -> Option<Vec<u8>> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+    const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+    const MAX_HEADER_BYTES: usize = 32 * 1024;
+    const MAX_REDIRECTS: usize = 3;
+
+    let mut current_url = url.trim().to_string();
+    for _hop in 0..=MAX_REDIRECTS {
+        if !current_url.starts_with("http://") && !current_url.starts_with("https://") {
+            return None;
+        }
+        if amc_core::is_private_or_local_url(&current_url) {
+            return None;
+        }
+        let mut child = Command::new("curl")
+            .args([
+                "-sS",
+                "-i",
+                "--proto",
+                "=http,https",
+                "--max-time",
+                "8",
+                "--max-filesize",
+                "5242880",
+                "--",
+                &current_url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let mut stdout = child.stdout.take()?;
+        let read_limit = MAX_BODY_BYTES + MAX_HEADER_BYTES + 1;
+        let mut raw = Vec::new();
+        let read_res = stdout.by_ref().take(read_limit as u64).read_to_end(&mut raw);
+        let overflowed = raw.len() > MAX_BODY_BYTES + MAX_HEADER_BYTES;
+        if overflowed || read_res.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let status = child.wait().ok()?;
+        if !status.success() || raw.is_empty() {
+            return None;
+        }
+
+        // Skip any interim `1xx` header blocks (e.g. `100 Continue`) and locate header/body split.
+        let mut slice = raw.as_slice();
+        let (headers_str, body) = loop {
+            let sep = slice
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| (p, 4usize))
+                .or_else(|| slice.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2usize)))?;
+            let head = std::str::from_utf8(&slice[..sep.0]).ok()?;
+            let rest = &slice[sep.0 + sep.1..];
+            let code = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())?;
+            if (100..200).contains(&code) {
+                slice = rest;
+                continue;
+            }
+            break (head, rest);
+        };
+
+        let status_code = headers_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())?;
+
+        if (200..300).contains(&status_code) {
+            if body.is_empty() || body.len() > MAX_BODY_BYTES {
+                return None;
+            }
+            return Some(body.to_vec());
+        }
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let location = headers_str.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("location") {
+                    Some(v.trim())
+                } else {
+                    None
+                }
+            })?;
+            if location.starts_with("http://") || location.starts_with("https://") {
+                current_url = location.to_string();
+                continue;
+            }
+            // Resolve scheme-relative or origin-relative redirects against current_url.
+            if location.starts_with("//") {
+                let scheme = current_url.split_once("://")?.0;
+                current_url = format!("{scheme}:{location}");
+                continue;
+            }
+            if location.starts_with('/') {
+                let scheme_end = current_url.find("://")? + 3;
+                let origin_end = current_url[scheme_end..]
+                    .find('/')
+                    .map(|p| scheme_end + p)
+                    .unwrap_or(current_url.len());
+                current_url = format!("{}{location}", &current_url[..origin_end]);
+                continue;
+            }
+            return None;
+        }
         return None;
     }
-    if amc_core::is_private_or_local_url(trimmed) {
-        return None;
-    }
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-redirs",
-            "3",
-            "--max-time",
-            "8",
-            "--max-filesize",
-            "5242880",
-            "--",
-            trimmed,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if output.status.success() && !output.stdout.is_empty() {
-        Some(output.stdout)
-    } else {
-        None
-    }
+    None
 }
 
 #[derive(Debug, Error)]
@@ -733,13 +815,20 @@ where
     let mut output_path: Option<PathBuf> = None;
     let mut seen_paths: Vec<String> = Vec::new();
     if let Some(out) = stdout {
-        let reader = BufReader::new(out);
-        for line in reader.lines() {
-            if cancel.load(Ordering::Relaxed) {
-                // Let the cancel watchdog send SIGTERM first so live streams finalize cleanly.
-                break;
+        let mut reader = BufReader::new(out);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
-            let Ok(line) = line else { break };
+            // If cancelled, keep draining stdout to EOF so yt-dlp does not hit SIGPIPE/EPIPE
+            // while the cancel watchdog sends SIGTERM and live streams finalize cleanly.
+            if cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&raw_line);
             let trimmed = line.trim();
             if let Some(fp) = trimmed.strip_prefix(FILEPATH_MARKER) {
                 let fp_trimmed = fp.trim();

@@ -80,75 +80,100 @@ impl UiLanguage {
         }
     }
 
-    /// Parses a POSIX or BCP-47 locale tag (e.g. `nb_NO.UTF-8`, `pt-BR`, `zh_CN`, `ja_JP`).
+    /// Parses a POSIX, colon-separated `LANGUAGE` list, or BCP-47 locale tag
+    /// (e.g. `nb_NO.UTF-8`, `sv:nb:en`, `pt-BR`, `zh_CN`, `ja_JP`).
     pub fn from_locale_tag(tag: &str) -> Option<Self> {
         let trimmed = tag.trim();
         if trimmed.is_empty() {
             return None;
         }
-        // Strip encoding (`.UTF-8`) and modifier (`@euro`) suffixes, take first entry if colon-separated.
-        let primary = trimmed
-            .split(':')
-            .next()
-            .unwrap_or(trimmed)
-            .split('.')
-            .next()
-            .unwrap_or(trimmed)
-            .split('@')
-            .next()
-            .unwrap_or(trimmed)
-            .to_ascii_lowercase()
-            .replace('_', "-");
-
-        if primary == "c" || primary == "posix" {
-            return Some(Self::English);
-        }
-        if primary == "system" || primary == "auto" {
-            return Some(Self::System);
-        }
-        if primary == "en" || primary.starts_with("en-") {
-            return Some(Self::English);
-        }
-        if primary == "nb"
-            || primary.starts_with("nb-")
-            || primary == "no"
-            || primary.starts_with("no-")
-            || primary == "nn"
-            || primary.starts_with("nn-")
-        {
-            return Some(Self::NorwegianBokmal);
-        }
-        if primary == "de" || primary.starts_with("de-") {
-            return Some(Self::German);
-        }
-        if primary == "es" || primary.starts_with("es-") {
-            return Some(Self::Spanish);
-        }
-        if primary == "fr" || primary.starts_with("fr-") {
-            return Some(Self::French);
-        }
-        if primary == "it" || primary.starts_with("it-") {
-            return Some(Self::Italian);
-        }
-        if primary == "ja" || primary.starts_with("ja-") {
-            return Some(Self::Japanese);
-        }
-        if primary == "ko" || primary.starts_with("ko-") {
-            return Some(Self::Korean);
-        }
-        if primary == "pt" || primary.starts_with("pt-") {
-            return Some(Self::PortugueseBrazil);
-        }
-        if primary == "zh" || primary.starts_with("zh-") {
-            return Some(Self::SimplifiedChinese);
+        // Iterate all colon-separated fallback entries (e.g. GNU gettext `LANGUAGE=sv:nb:en`),
+        // stripping encoding (`.UTF-8`) and modifier (`@euro`) suffixes per entry.
+        for segment in trimmed.split(':') {
+            let primary = segment
+                .trim()
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .split('@')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .replace('_', "-");
+            if primary.is_empty() {
+                continue;
+            }
+            if primary == "c" || primary == "posix" {
+                return Some(Self::English);
+            }
+            if primary == "system" || primary == "auto" {
+                return Some(Self::System);
+            }
+            if primary == "en" || primary.starts_with("en-") {
+                return Some(Self::English);
+            }
+            if primary == "nb"
+                || primary.starts_with("nb-")
+                || primary == "no"
+                || primary.starts_with("no-")
+                || primary == "nn"
+                || primary.starts_with("nn-")
+            {
+                return Some(Self::NorwegianBokmal);
+            }
+            if primary == "de" || primary.starts_with("de-") {
+                return Some(Self::German);
+            }
+            if primary == "es" || primary.starts_with("es-") {
+                return Some(Self::Spanish);
+            }
+            if primary == "fr" || primary.starts_with("fr-") {
+                return Some(Self::French);
+            }
+            if primary == "it" || primary.starts_with("it-") {
+                return Some(Self::Italian);
+            }
+            if primary == "ja" || primary.starts_with("ja-") {
+                return Some(Self::Japanese);
+            }
+            if primary == "ko" || primary.starts_with("ko-") {
+                return Some(Self::Korean);
+            }
+            if primary == "pt" || primary.starts_with("pt-") {
+                return Some(Self::PortugueseBrazil);
+            }
+            if primary == "zh" || primary.starts_with("zh-") {
+                return Some(Self::SimplifiedChinese);
+            }
         }
         None
     }
 
-    /// Detects the active OS locale from POSIX env vars, with macOS `AppleLanguages` fallback
-    /// for `.app` GUI launches where `LANG`/`LC_*` are unset.
+    /// Detects the active OS locale from POSIX env vars (honoring GNU gettext `LANGUAGE`
+    /// precedence over `LC_MESSAGES`/`LANG` unless the effective locale is `C`/`POSIX`),
+    /// with macOS `AppleLanguages` fallback for `.app` GUI launches where `LANG`/`LC_*` are unset.
     pub fn detect_system() -> Self {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        let is_c_posix = |val: &str| {
+            let base = val
+                .trim()
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .split('@')
+                .next()
+                .unwrap_or("");
+            base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix")
+        };
+        let effective_posix_locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .find_map(|v| std::env::var(v).ok().filter(|s| !s.trim().is_empty()));
+        let c_locale_forced = effective_posix_locale
+            .as_deref()
+            .is_some_and(is_c_posix);
+        if c_locale_forced {
+            return Self::English;
+        }
+        for var in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(var)
                 && let Some(lang) = Self::from_locale_tag(&val)
                 && lang != Self::System

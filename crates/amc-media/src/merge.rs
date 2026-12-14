@@ -505,6 +505,7 @@ where
     F: FnMut(FfmpegProgress),
 {
     let total_dur = plan.total_duration();
+    let existed_before = plan.output_path.exists();
     let _temp_dir: Option<tempfile::TempDir>;
     let segment_paths: Vec<PathBuf>;
 
@@ -669,7 +670,9 @@ where
     }) {
         Ok(ok) => ok,
         Err(err) => {
-            let _ = std::fs::remove_file(&plan.output_path);
+            if !existed_before {
+                let _ = std::fs::remove_file(&plan.output_path);
+            }
             return Err(err);
         }
     };
@@ -703,7 +706,9 @@ where
         });
         Ok(true)
     } else {
-        let _ = std::fs::remove_file(&plan.output_path);
+        if !existed_before {
+            let _ = std::fs::remove_file(&plan.output_path);
+        }
         Ok(false)
     }
 }

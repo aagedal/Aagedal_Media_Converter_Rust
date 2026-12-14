@@ -445,7 +445,9 @@ fn scan_partition_metadata(
                 if fp > 0 {
                     footer_partition = Some(fp);
                 }
-                let header_byte_count = u64::from_be_bytes(pack[40..48].try_into().unwrap());
+                // SMPTE ST 377-1 §7.1 Partition Pack:
+                // [24..32] FooterPartition, [32..40] HeaderByteCount, [40..48] IndexByteCount.
+                let header_byte_count = u64::from_be_bytes(pack[32..40].try_into().unwrap());
                 if header_byte_count > 0 {
                     header_meta_end = Some(next_pos.saturating_add(header_byte_count).min(scan_end));
                 }
@@ -1375,5 +1377,50 @@ mod tests {
         assert_eq!(meta.video_tracks[0].height, Some(1080));
         assert_eq!(meta.video_tracks[0].is_interlaced, Some(true));
         assert_eq!(meta.video_tracks[0].field_order.as_deref(), Some("tt"));
+    }
+
+    #[test]
+    fn uses_header_byte_count_not_index_byte_count_in_partition_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header_vs_index.mxf");
+
+        // Build a valid Header Partition Pack where HeaderByteCount = 512 and IndexByteCount = 16
+        // (smaller than the picture descriptor offset) to ensure we don't abort metadata scan early.
+        let mut pack = vec![0u8; 88];
+        pack[0..2].copy_from_slice(&1u16.to_be_bytes()); // MajorVersion
+        pack[2..4].copy_from_slice(&3u16.to_be_bytes()); // MinorVersion
+        pack[32..40].copy_from_slice(&512u64.to_be_bytes()); // HeaderByteCount
+        pack[40..48].copy_from_slice(&16u64.to_be_bytes()); // IndexByteCount (smaller!)
+
+        let mut pic_set = Vec::new();
+        push_tag(&mut pic_set, 0x3203, &3840u32.to_be_bytes());
+        push_tag(&mut pic_set, 0x3202, &2160u32.to_be_bytes());
+
+        let mut buf = Vec::new();
+        // Header Partition Pack key (Open/Complete = 0x02, 0x04, 0x00)
+        buf.extend_from_slice(&PARTITION_PACK_PREFIX);
+        buf.extend_from_slice(&[0x02, 0x04, 0x00]);
+        buf.push(pack.len() as u8);
+        buf.extend_from_slice(&pack);
+
+        // Insert a 64-byte KLV filler before the Picture Descriptor so its position > IndexByteCount (16)
+        buf.extend_from_slice(&[
+            0x06, 0x0E, 0x2B, 0x34, 0x01, 0x01, 0x01, 0x02, 0x03, 0x01, 0x02, 0x10, 0x01, 0x00,
+            0x00, 0x00,
+        ]);
+        buf.push(64);
+        buf.extend_from_slice(&[0u8; 64]);
+
+        // CDCI Picture Descriptor local set
+        buf.extend_from_slice(&HEADER_METADATA_PREFIX);
+        buf.extend_from_slice(&[0x01, 0x28, 0x00]);
+        buf.push(pic_set.len() as u8);
+        buf.extend_from_slice(&pic_set);
+
+        std::fs::write(&path, &buf).unwrap();
+        let parsed = read_mxf_metadata(&path).unwrap();
+        assert_eq!(parsed.video_tracks.len(), 1);
+        assert_eq!(parsed.video_tracks[0].width, Some(3840));
+        assert_eq!(parsed.video_tracks[0].height, Some(2160));
     }
 }

@@ -497,7 +497,10 @@ pub fn prepare_p2_shot(
         && mkv_tmp.is_file()
         && std::fs::metadata(&mkv_tmp).is_ok_and(|m| m.len() > 0)
     {
-        std::fs::rename(&mkv_tmp, &mkv_out)?;
+        if let Err(e) = std::fs::rename(&mkv_tmp, &mkv_out) {
+            let _ = std::fs::remove_file(&mkv_tmp);
+            return Err(e.into());
+        }
         let _ = std::fs::write(&fallback_marker, b"fallback\n");
         write_p2_card_root_marker(&mkv_out, &sources);
         Ok(mkv_out)

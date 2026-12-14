@@ -394,10 +394,12 @@ impl QueueItem {
             .metadata
             .as_ref()
             .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
-        let preset = if is_audio_only && self.waveform_video_enabled {
+        let effective = self.effective_preset(global_preset);
+        let preset = if is_audio_only && self.waveform_video_enabled && effective != ExportPreset::Av2
+        {
             ExportPreset::WaveformVideo
         } else {
-            self.effective_preset(global_preset)
+            effective
         };
         let framerate = self
             .metadata

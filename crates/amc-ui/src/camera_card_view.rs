@@ -39,6 +39,11 @@ pub enum CameraCardEvent {
     OpenUploadSettings,
     ImportToQueue {
         paths: Vec<PathBuf>,
+        preset: ExportPreset,
+        stream_copy_container: Option<StreamCopyContainer>,
+        upload_enabled: bool,
+        upload_profile_id: Option<Uuid>,
+        auto_encode: bool,
     },
     Close,
 }
@@ -512,7 +517,15 @@ impl CameraCardImportView {
         let needs_p2 = selected.iter().any(|c| c.p2_shot.is_some());
         if !needs_p2 {
             let paths = selected.into_iter().map(|c| c.source_path).collect();
-            cx.emit(CameraCardEvent::ImportToQueue { paths });
+            cx.emit(CameraCardEvent::ImportToQueue {
+                paths,
+                preset: self.selected_preset,
+                stream_copy_container: (self.selected_preset == ExportPreset::StreamCopy)
+                    .then_some(self.stream_copy_container),
+                upload_enabled: self.upload_enabled,
+                upload_profile_id: self.selected_upload_profile_id,
+                auto_encode: self.auto_encode_enabled,
+            });
             return;
         }
 
@@ -621,6 +634,12 @@ impl CameraCardImportView {
                 } else {
                     cx.emit(CameraCardEvent::ImportToQueue {
                         paths: prepared_paths,
+                        preset,
+                        stream_copy_container: (preset == ExportPreset::StreamCopy)
+                            .then_some(view.stream_copy_container),
+                        upload_enabled: view.upload_enabled,
+                        upload_profile_id: view.selected_upload_profile_id,
+                        auto_encode: view.auto_encode_enabled,
                     });
                 }
                 cx.notify();

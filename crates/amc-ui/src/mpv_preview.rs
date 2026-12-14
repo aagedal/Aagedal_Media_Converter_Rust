@@ -222,8 +222,10 @@ fn apply_crop_drag_with_options(
         }
         next.x = (cx - half_w).clamp(0.0, 1.0 - MIN_DIM);
         next.y = (cy - half_h).clamp(0.0, 1.0 - MIN_DIM);
-        next.width = (half_w * 2.0).clamp(MIN_DIM, 1.0 - next.x);
-        next.height = (half_h * 2.0).clamp(MIN_DIM, 1.0 - next.y);
+        let max_w = (1.0 - next.x).max(0.0);
+        let max_h = (1.0 - next.y).max(0.0);
+        next.width = (half_w * 2.0).clamp(MIN_DIM.min(max_w), max_w);
+        next.height = (half_h * 2.0).clamp(MIN_DIM.min(max_h), max_h);
         return next;
     }
     let mut next = start.clone();
@@ -236,10 +238,30 @@ fn apply_crop_drag_with_options(
             let right0 = start.x + start.width;
             let bottom0 = start.y + start.height;
             let (mut x0, mut y0, mut x1, mut y1) = match mode {
-                CropDragMode::ResizeN => (start.x, (start.y + dy).clamp(0.0, bottom0 - MIN_DIM), right0, bottom0),
-                CropDragMode::ResizeS => (start.x, start.y, right0, (bottom0 + dy).clamp(start.y + MIN_DIM, 1.0)),
-                CropDragMode::ResizeW => ((start.x + dx).clamp(0.0, right0 - MIN_DIM), start.y, right0, bottom0),
-                CropDragMode::ResizeE => (start.x, start.y, (right0 + dx).clamp(start.x + MIN_DIM, 1.0), bottom0),
+                CropDragMode::ResizeN => (
+                    start.x,
+                    (start.y + dy).clamp(0.0, (bottom0 - MIN_DIM).max(0.0)),
+                    right0,
+                    bottom0,
+                ),
+                CropDragMode::ResizeS => (
+                    start.x,
+                    start.y,
+                    right0,
+                    (bottom0 + dy).clamp((start.y + MIN_DIM).min(1.0), 1.0),
+                ),
+                CropDragMode::ResizeW => (
+                    (start.x + dx).clamp(0.0, (right0 - MIN_DIM).max(0.0)),
+                    start.y,
+                    right0,
+                    bottom0,
+                ),
+                CropDragMode::ResizeE => (
+                    start.x,
+                    start.y,
+                    (right0 + dx).clamp((start.x + MIN_DIM).min(1.0), 1.0),
+                    bottom0,
+                ),
                 _ => unreachable!(),
             };
             // Edge resize switches aspect to freeform unless Shift/preset locks it
@@ -270,8 +292,10 @@ fn apply_crop_drag_with_options(
             }
             next.x = x0.clamp(0.0, 1.0 - MIN_DIM);
             next.y = y0.clamp(0.0, 1.0 - MIN_DIM);
-            next.width = (x1 - x0).clamp(MIN_DIM, 1.0 - next.x);
-            next.height = (y1 - y0).clamp(MIN_DIM, 1.0 - next.y);
+            let max_w = (1.0 - next.x).max(0.0);
+            let max_h = (1.0 - next.y).max(0.0);
+            next.width = (x1 - x0).clamp(MIN_DIM.min(max_w), max_w);
+            next.height = (y1 - y0).clamp(MIN_DIM.min(max_h), max_h);
         }
         CropDragMode::ResizeNW | CropDragMode::ResizeNE | CropDragMode::ResizeSW | CropDragMode::ResizeSE => {
             let right0 = start.x + start.width;
@@ -279,8 +303,8 @@ fn apply_crop_drag_with_options(
 
             let (mut x0, mut y0, mut x1, mut y1) = match mode {
                 CropDragMode::ResizeNW => (
-                    (start.x + dx).clamp(0.0, right0 - MIN_DIM),
-                    (start.y + dy).clamp(0.0, bottom0 - MIN_DIM),
+                    (start.x + dx).clamp(0.0, (right0 - MIN_DIM).max(0.0)),
+                    (start.y + dy).clamp(0.0, (bottom0 - MIN_DIM).max(0.0)),
                     right0,
                     bottom0,
                 ),
@@ -316,8 +340,8 @@ fn apply_crop_drag_with_options(
                 // Derive height from width, then clamp to available anchor room
                 let mut adj_h = w / norm_ratio;
                 let max_h = match mode {
-                    CropDragMode::ResizeNW | CropDragMode::ResizeNE => bottom0,
-                    CropDragMode::ResizeSW | CropDragMode::ResizeSE => 1.0 - start.y,
+                    CropDragMode::ResizeNW | CropDragMode::ResizeNE => bottom0.clamp(0.0, 1.0),
+                    CropDragMode::ResizeSW | CropDragMode::ResizeSE => (1.0 - start.y).clamp(0.0, 1.0),
                     _ => 1.0,
                 };
                 if adj_h > max_h {
@@ -325,17 +349,17 @@ fn apply_crop_drag_with_options(
                     w = (adj_h * norm_ratio).clamp(MIN_DIM, 1.0);
                 }
                 if adj_h < MIN_DIM {
-                    adj_h = MIN_DIM;
+                    adj_h = MIN_DIM.min(max_h);
                     w = (adj_h * norm_ratio).clamp(MIN_DIM, 1.0);
                 }
                 let max_w = match mode {
-                    CropDragMode::ResizeNW | CropDragMode::ResizeSW => right0,
-                    CropDragMode::ResizeNE | CropDragMode::ResizeSE => 1.0 - start.x,
+                    CropDragMode::ResizeNW | CropDragMode::ResizeSW => right0.clamp(0.0, 1.0),
+                    CropDragMode::ResizeNE | CropDragMode::ResizeSE => (1.0 - start.x).clamp(0.0, 1.0),
                     _ => 1.0,
                 };
                 if w > max_w {
                     w = max_w;
-                    adj_h = (w / norm_ratio).clamp(MIN_DIM, max_h);
+                    adj_h = (w / norm_ratio).clamp(MIN_DIM.min(max_h), max_h);
                 }
                 let h = adj_h;
                 match mode {
@@ -369,8 +393,10 @@ fn apply_crop_drag_with_options(
 
             next.x = x0.clamp(0.0, 1.0 - MIN_DIM);
             next.y = y0.clamp(0.0, 1.0 - MIN_DIM);
-            next.width = (x1 - x0).clamp(MIN_DIM, 1.0 - next.x);
-            next.height = (y1 - y0).clamp(MIN_DIM, 1.0 - next.y);
+            let max_w = (1.0 - next.x).max(0.0);
+            let max_h = (1.0 - next.y).max(0.0);
+            next.width = (x1 - x0).clamp(MIN_DIM.min(max_w), max_w);
+            next.height = (y1 - y0).clamp(MIN_DIM.min(max_h), max_h);
         }
     }
     next
@@ -664,10 +690,12 @@ impl MpvPreviewView {
             {
                 let host = Rc::new(host);
                 let keepalive = host.create_keepalive();
-                match MpvPlayer::new_with_metal_layer(
-                    host.metal_layer_ptr(),
-                    Some(Box::new(keepalive)),
-                ) {
+                match unsafe {
+                    MpvPlayer::new_with_metal_layer(
+                        host.metal_layer_ptr(),
+                        Some(Box::new(keepalive)),
+                    )
+                } {
                     Ok(p) => (Some(host), Ok(p)),
                     Err(_) => {
                         drop(host);
@@ -1046,10 +1074,12 @@ impl MpvPreviewView {
             let created = {
                 #[cfg(target_os = "macos")]
                 if let Some(host) = &self.metal_host {
-                    MpvPlayer::new_with_metal_layer(
-                        host.metal_layer_ptr(),
-                        Some(Box::new(host.create_keepalive())),
-                    )
+                    unsafe {
+                        MpvPlayer::new_with_metal_layer(
+                            host.metal_layer_ptr(),
+                            Some(Box::new(host.create_keepalive())),
+                        )
+                    }
                     .or_else(|_| MpvPlayer::new())
                 } else {
                     MpvPlayer::new()
@@ -5073,5 +5103,30 @@ mod tests {
         assert!((orig_cy - new_cy).abs() < 1e-6);
         assert!((centered.width - 0.6).abs() < 1e-6);
         assert!((centered.height - 0.6).abs() < 1e-6);
+
+        // Regression: dragging near x0=0.92 / y0=0.92 (where 1.0_f64 - 0.92 < 0.08 in IEEE-754)
+        // and extreme small/edge crops must never panic in f64::clamp.
+        let edge_crop = CropRect {
+            x: 0.95,
+            y: 0.95,
+            width: 0.04,
+            height: 0.04,
+            preset: Some(CropAspectPreset::Ratio1x1),
+        };
+        for mode in [
+            CropDragMode::ResizeN,
+            CropDragMode::ResizeS,
+            CropDragMode::ResizeW,
+            CropDragMode::ResizeE,
+            CropDragMode::ResizeNW,
+            CropDragMode::ResizeNE,
+            CropDragMode::ResizeSW,
+            CropDragMode::ResizeSE,
+        ] {
+            let r = apply_crop_drag_with_options(mode, &edge_crop, 0.5, 0.5, 16.0 / 9.0, true, false);
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.width <= 1.0 + 1e-6 && r.y + r.height <= 1.0 + 1e-6);
+            let c = apply_crop_drag_with_options(mode, &edge_crop, 0.5, 0.5, 16.0 / 9.0, false, true);
+            assert!(c.x >= 0.0 && c.y >= 0.0 && c.x + c.width <= 1.0 + 1e-6 && c.y + c.height <= 1.0 + 1e-6);
+        }
     }
 }

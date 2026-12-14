@@ -1975,11 +1975,9 @@ impl ConverterAppView {
                     this.sync_encode_history_if_enabled(cx);
                 }
                 if output_path.is_file() {
-                    let ledger_path = amc_media::CompletedOutputLedger::default_path();
-                    let mut ledger = amc_media::CompletedOutputLedger::load_from(&ledger_path);
-                    if ledger.mark_completed(output_path) {
-                        let _ = ledger.save_to(&ledger_path);
-                    }
+                    amc_media::CompletedOutputLedger::update_default(|ledger| {
+                        ledger.mark_completed(output_path);
+                    });
                 }
                 this.status_notice = Some(format!(
                     "Merged clip saved: {}",
@@ -2105,9 +2103,40 @@ impl ConverterAppView {
                 CameraCardEvent::OpenUploadSettings => {
                     this.open_settings_tab(crate::settings_view::SettingsTab::Upload, window, cx);
                 }
-                CameraCardEvent::ImportToQueue { paths } => {
+                CameraCardEvent::ImportToQueue {
+                    paths,
+                    preset,
+                    stream_copy_container,
+                    upload_enabled,
+                    upload_profile_id,
+                    auto_encode,
+                } => {
+                    if let Some(pid) = upload_profile_id {
+                        this.settings.rclone.active_profile_id = Some(*pid);
+                        let _ = this.settings.save();
+                        let rc = this.settings.rclone.clone();
+                        let bins = this.binaries.clone();
+                        this.upload_view.update(cx, |uv, cx| {
+                            uv.sync_config(bins, rc, cx);
+                        });
+                    }
+                    if let Some(container) = stream_copy_container {
+                        this.settings.preset_options.stream_copy_container = *container;
+                        let _ = this.settings.save();
+                    }
+                    let existing_len = this.items.len();
                     this.enqueue_paths(paths.clone(), cx);
+                    for item in this.items.iter_mut().skip(existing_len) {
+                        item.preset_override = Some(*preset);
+                        if *upload_enabled {
+                            item.auto_upload = true;
+                        }
+                    }
+                    this.persist_last_session();
                     this.active_page = ActivePage::Queue;
+                    if *auto_encode && !this.is_converting {
+                        this.start_conversion(cx);
+                    }
                     cx.notify();
                 }
                 CameraCardEvent::Close => {
@@ -2595,8 +2624,8 @@ impl ConverterAppView {
                         if *auto_encode && !this.is_converting {
                             this.start_single_item_conversion(id, cx);
                         }
-                        cx.notify();
                     }
+                    cx.notify();
                 }
                 DownloadEvent::Failed { job_id, error } => {
                     if let Some(item) = this.items.iter_mut().find(|i| {
@@ -3123,15 +3152,13 @@ impl ConverterAppView {
 
         // Check for crash-orphaned growing screen recordings from an interrupted session.
         {
-            let reg_path = GrowingRecordingRegistry::default_path();
-            let mut reg = GrowingRecordingRegistry::load_from(&reg_path);
-            let stale: Vec<PathBuf> = reg
-                .drain_stale()
-                .into_iter()
-                .filter(|p| p.is_file())
-                .collect();
+            let stale: Vec<PathBuf> = GrowingRecordingRegistry::update_default(|reg| {
+                reg.drain_stale()
+                    .into_iter()
+                    .filter(|p| p.is_file())
+                    .collect()
+            });
             if !stale.is_empty() {
-                let _ = reg.save_to(&reg_path);
                 let count = stale.len();
                 view.enqueue_paths(stale, cx);
                 view.status_notice = Some(format!(
@@ -5830,13 +5857,7 @@ impl ConverterAppView {
         let shot_settings_fs = self.settings.screenshot.clone();
         let shortcuts_fs = self.settings.shortcuts.clone();
         let tc_pref_fs = self.settings.preferred_timecode_display_mode;
-        let raw_fs_vol = self.settings.fullscreen_player_volume;
-        // Migrate legacy normalized values (`0.0..=1.5`) saved by earlier builds into `0..=150%`.
-        let vol_pct_fs = if raw_fs_vol > 0.0 && raw_fs_vol <= 1.5 {
-            (raw_fs_vol * 100.0).clamp(0.0, 150.0)
-        } else {
-            raw_fs_vol.clamp(0.0, 150.0)
-        };
+        let vol_pct_fs = self.settings.fullscreen_player_volume.clamp(0.0, 150.0);
         let muted_fs = self.settings.fullscreen_player_muted;
         let _ = cx.open_window(options, move |window, cx| {
             let fs_entity = cx.new(|cx| {
@@ -6514,13 +6535,9 @@ impl ConverterAppView {
                             view.sync_encode_history_if_enabled(cx);
                         }
                         if let Some(path) = finished_out {
-                            {
-                                let ledger_path = amc_media::CompletedOutputLedger::default_path();
-                                let mut ledger = amc_media::CompletedOutputLedger::load_from(&ledger_path);
-                                if ledger.mark_completed(&path) {
-                                    let _ = ledger.save_to(&ledger_path);
-                                }
-                            }
+                            amc_media::CompletedOutputLedger::update_default(|ledger| {
+                                ledger.mark_completed(&path);
+                            });
                             let wants_group_upload = (group_upload
                                 || view.settings.rclone.auto_upload_converted)
                                 && view.settings.rclone.is_ready()
@@ -7616,13 +7633,9 @@ impl ConverterAppView {
                         view.sync_encode_history_if_enabled(cx);
                     }
                     if let Some(out_path) = probed_output {
-                        {
-                            let ledger_path = amc_media::CompletedOutputLedger::default_path();
-                            let mut ledger = amc_media::CompletedOutputLedger::load_from(&ledger_path);
-                            if ledger.mark_completed(&out_path) {
-                                let _ = ledger.save_to(&ledger_path);
-                            }
-                        }
+                        amc_media::CompletedOutputLedger::update_default(|ledger| {
+                            ledger.mark_completed(&out_path);
+                        });
                         let (
                             item_auto_analytics,
                             item_auto_transcribe,

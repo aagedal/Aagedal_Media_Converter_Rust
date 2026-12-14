@@ -298,6 +298,16 @@ fn main() {
     for handle in active_handlers {
         let _ = handle.join();
     }
+    // Re-scan jobs after joining active request handlers in case a concurrent submit raced with EOF.
+    if let Ok(mut guard) = mcp_jobs().lock() {
+        for rec in guard.values_mut() {
+            if rec.state.is_active() {
+                rec.cancel_flag.store(true, Ordering::Release);
+                rec.state = McpJobState::Cancelling;
+                had_active = true;
+            }
+        }
+    }
     if had_active {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
@@ -689,18 +699,19 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "upload_rclone",
-            "description": "Upload a local file to a configured rclone remote.",
+            "description": "Upload a local file to a configured rclone remote or named upload profile.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "local_path": { "type": "string" },
+                    "profile_name": { "type": "string", "description": "Named upload profile from Settings -> Upload (alternative to remote_name)." },
                     "remote_name": { "type": "string" },
                     "remote_path": { "type": "string" },
                     "bandwidth_limit": { "type": "string" },
                     "verify_checksum": { "type": "boolean" },
                     "upload_sidecars": { "type": "boolean" }
                 },
-                "required": ["local_path", "remote_name"]
+                "required": ["local_path"]
             }
         },
         {
@@ -1263,13 +1274,19 @@ fn tool_definitions() -> Value {
 }
 
 fn normalize_policy_path(path: &Path) -> PathBuf {
+    normalize_policy_path_depth(path, 0)
+}
+
+fn normalize_policy_path_depth(path: &Path, depth: usize) -> PathBuf {
+    const MAX_SYMLINK_DEPTH: usize = 40;
     // Always canonicalize existing paths directly first so symlinks are resolved BEFORE `..`
     // (matching the OS kernel and preventing `/approved/symlink/../secret` sandbox escapes).
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    // For non-existent paths, walk components left-to-right canonicalizing each existing prefix
-    // BEFORE applying `..` so symlinks followed by `..` resolve identically to the OS kernel.
+    // For non-existent paths (including dangling symlinks whose target does not exist yet),
+    // walk components left-to-right resolving both existing prefixes AND dangling symlinks
+    // BEFORE applying `..` so the policy matches OS kernel `O_CREAT` resolution.
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1290,9 +1307,21 @@ fn normalize_policy_path(path: &Path) -> PathBuf {
                 cur.pop();
             }
             std::path::Component::Normal(part) => {
+                let parent = cur.clone();
                 cur.push(part);
                 if let Ok(canon) = std::fs::canonicalize(&cur) {
                     cur = canon;
+                } else if depth < MAX_SYMLINK_DEPTH
+                    && let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = std::fs::read_link(&cur)
+                {
+                    let resolved_target = if target.is_absolute() {
+                        target
+                    } else {
+                        parent.join(target)
+                    };
+                    cur = normalize_policy_path_depth(&resolved_target, depth + 1);
                 }
             }
         }
@@ -1362,17 +1391,21 @@ fn enforce_mcp_approved_folders(
     let mut write_paths: Vec<String> = Vec::new();
     if let Some(obj) = args.as_object() {
         for key in READ_PATH_KEYS {
-            if let Some(s) = obj.get(*key).and_then(Value::as_str)
-                && !s.trim().is_empty()
-            {
-                read_paths.push(s.to_string());
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("Invalid empty path for `{key}`"));
+                }
+                read_paths.push(trimmed.to_string());
             }
         }
         for key in WRITE_PATH_KEYS {
-            if let Some(s) = obj.get(*key).and_then(Value::as_str)
-                && !s.trim().is_empty()
-            {
-                write_paths.push(s.to_string());
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("Invalid empty path for `{key}`"));
+                }
+                write_paths.push(trimmed.to_string());
             }
         }
         if let Some(inputs) = obj.get("inputs").and_then(Value::as_array) {
@@ -1645,7 +1678,7 @@ fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> R
         };
     }
     if let Some(fps) = args.get("dcp_fps").and_then(Value::as_u64) {
-        options.dcp_fps = (fps as u32).clamp(24, 48);
+        options.dcp_fps = fps.clamp(24, 48) as u32;
     }
     if let Some(prof) = args.get("imf_profile").and_then(Value::as_str) {
         options.imf_profile = match prof.trim().to_ascii_lowercase().replace('-', "_").as_str() {
@@ -1693,25 +1726,28 @@ fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> R
         };
     }
     if let Some(q) = args.get("image_sequence_jpeg_quality").and_then(Value::as_u64) {
-        options.image_sequence_jpeg_quality = (q as u8).clamp(1, 31);
+        options.image_sequence_jpeg_quality = q.clamp(1, 31) as u8;
     }
     if let Some(pad) = args.get("image_sequence_padding").and_then(Value::as_u64) {
-        options.image_sequence_padding = (pad as u8).clamp(3, 8);
+        options.image_sequence_padding = pad.clamp(3, 8) as u8;
     }
     Ok(())
 }
 
 fn parse_media_adjustments(args: &Value) -> Result<Option<MediaAdjustments>, String> {
-    let rotation = match args.get("rotation").and_then(Value::as_u64) {
-        None | Some(0) => VideoRotation::None,
-        Some(90) => VideoRotation::Clockwise90,
-        Some(180) => VideoRotation::Rotate180,
-        Some(270) => VideoRotation::CounterClockwise90,
-        Some(other) => {
-            return Err(format!(
-                "Invalid `rotation` `{other}` (valid: 0, 90, 180, 270)"
-            ));
-        }
+    let rotation = match args.get("rotation") {
+        None | Some(Value::Null) => VideoRotation::None,
+        Some(v) => match v.as_i64() {
+            Some(0) => VideoRotation::None,
+            Some(90) => VideoRotation::Clockwise90,
+            Some(180) => VideoRotation::Rotate180,
+            Some(270) => VideoRotation::CounterClockwise90,
+            _ => {
+                return Err(format!(
+                    "Invalid `rotation` `{v}` (valid: 0, 90, 180, 270)"
+                ));
+            }
+        },
     };
     let adj = MediaAdjustments {
         rotation,
@@ -1756,11 +1792,18 @@ fn parse_media_adjustments(args: &Value) -> Result<Option<MediaAdjustments>, Str
         replacement_audio_path: args
             .get("replacement_audio_path")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from),
         replacement_audio_mode: match args.get("replacement_audio_mode").and_then(Value::as_str) {
+            None | Some("replace") => amc_core::ReplacementAudioMode::Replace,
             Some("mix") => amc_core::ReplacementAudioMode::Mix,
             Some("add_track") | Some("add") => amc_core::ReplacementAudioMode::AddTrack,
-            _ => amc_core::ReplacementAudioMode::Replace,
+            Some(other) => {
+                return Err(format!(
+                    "Unknown replacement_audio_mode `{other}` (expected replace, mix, or add_track)"
+                ));
+            }
         },
         hdr_tonemap: match args.get("hdr_tonemap").and_then(Value::as_str) {
             Some(raw) => HdrTonemapAlgorithm::parse_key(raw)
@@ -1786,7 +1829,12 @@ fn parse_media_adjustments(args: &Value) -> Result<Option<MediaAdjustments>, Str
 }
 
 fn parse_subtitle_attachment(args: &Value) -> Result<Option<SubtitleAttachment>, String> {
-    let Some(p) = args.get("subtitle_path").and_then(Value::as_str) else {
+    let Some(p) = args
+        .get("subtitle_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(None);
     };
     let mut s = SubtitleAttachment::new(PathBuf::from(p));
@@ -1842,11 +1890,9 @@ fn record_mcp_completed_output(
 ) {
     let _guard = mcp_record_lock().lock().ok();
     if output_path.is_file() {
-        let ledger_path = CompletedOutputLedger::default_path();
-        let mut ledger = CompletedOutputLedger::load_from(&ledger_path);
-        if ledger.mark_completed(output_path) {
-            let _ = ledger.save_to(&ledger_path);
-        }
+        CompletedOutputLedger::update_default(|ledger| {
+            ledger.mark_completed(output_path);
+        });
     }
     let input_size_bytes = if input_path.is_dir() {
         amc_media::measure_dir_bytes(input_path)
@@ -1983,7 +2029,12 @@ fn dispatch_tool(
             }
             let tc = args.get("timecode").and_then(Value::as_str);
             let clip_name = args.get("clip_name").and_then(Value::as_str);
-            let result_path = if let Some(out_str) = args.get("output_path").and_then(Value::as_str) {
+            let result_path = if let Some(out_str) = args
+                .get("output_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 transwrap_mxf(
                     bmx_exe,
                     Path::new(input_str),
@@ -2848,6 +2899,8 @@ fn dispatch_tool(
             let out_dir = args
                 .get("output_dir")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| settings.download_dir.clone());
             let quality = match args.get("quality").and_then(Value::as_str) {
@@ -2918,6 +2971,8 @@ fn dispatch_tool(
             let out_dir = args
                 .get("output_dir")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| settings.output_dir.clone());
             let model = match args.get("model").and_then(Value::as_str) {
@@ -3130,6 +3185,11 @@ fn dispatch_tool(
             };
             if let Some(rp) = args.get("remote_path").and_then(Value::as_str) {
                 cfg.remote_path = rp.to_string();
+                if let Some(active_id) = cfg.active_profile_id
+                    && let Some(profile) = cfg.profiles.iter_mut().find(|p| p.id == active_id)
+                {
+                    profile.remote_path = rp.to_string();
+                }
             }
             if let Some(bw) = args.get("bandwidth_limit").and_then(Value::as_str) {
                 cfg.bandwidth_limit = Some(bw.to_string());
@@ -3293,6 +3353,8 @@ fn dispatch_tool(
             let output_srt = args
                 .get("output_srt")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.with_extension("ocr.srt"));
             let cfg = SubtitleOcrConfig {
@@ -3308,7 +3370,7 @@ fn dispatch_tool(
                 track_index,
                 &cfg,
                 &output_srt,
-                Arc::new(AtomicBool::new(false)),
+                cancel,
                 |_| {},
             )
             .map_err(|e| e.to_string())?;
@@ -3336,6 +3398,8 @@ fn dispatch_tool(
             let output_dir = args
                 .get("output_dir")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| settings.screenshot.resolve_output_dir(&settings.output_dir));
             let mut shot_settings = settings.screenshot.clone();
@@ -3624,11 +3688,21 @@ fn dispatch_tool(
                 .transpose()?;
             let cfg = NativeWaveformRenderConfig {
                 style,
-                width: (args.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32)
-                    .clamp(16, 7680),
-                height: (args.get("height").and_then(Value::as_u64).unwrap_or(720) as u32)
-                    .clamp(16, 4320),
-                fps: (args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32).clamp(1, 120),
+                width: args
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1280)
+                    .clamp(16, 7680) as u32,
+                height: args
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(720)
+                    .clamp(16, 4320) as u32,
+                fps: args
+                    .get("fps")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30)
+                    .clamp(1, 120) as u32,
                 foreground: Rgb::from_waveform_color(fg),
                 foreground_gradient_end: grad,
                 transparent_background: args
@@ -4169,6 +4243,9 @@ fn dispatch_tool(
                 let mut guard = mcp_jobs()
                     .lock()
                     .map_err(|_| "Job registry lock poisoned".to_string())?;
+                if server_shutdown_flag().load(Ordering::Acquire) {
+                    return Err("Server is shutting down; cannot submit new conversion jobs.".into());
+                }
                 let active_count = guard
                     .values()
                     .filter(|r| r.state.is_active())
@@ -4829,9 +4906,6 @@ fn dispatch_tool(
                 .and_then(Value::as_array)
                 .ok_or("Missing array `inputs`")?;
             if inputs.len() < 2 {
-                return Err("`merge_clips` requires at least 2 input paths".into());
-            }
-            if inputs.len() < 2 {
                 return Err("`conformance_merge_clips` requires at least 2 input paths".into());
             }
             let out_str = args
@@ -5100,7 +5174,12 @@ fn dispatch_tool(
                 fps,
                 fmt,
             );
-            if let Some(out_path) = args.get("output_path").and_then(Value::as_str) {
+            let out_path_opt = args
+                .get("output_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(out_path) = out_path_opt {
                 amc_core::atomic_write_string(Path::new(out_path), &content)
                     .map_err(|e| format!("Failed to write marker export: {e}"))?;
             }
@@ -5108,7 +5187,7 @@ fn dispatch_tool(
                 "format": fmt.label(),
                 "extension": fmt.extension(),
                 "marker_count": timeline_markers.len(),
-                "output_path": args.get("output_path").and_then(Value::as_str),
+                "output_path": out_path_opt,
                 "content": content,
             }))
         }
@@ -5136,6 +5215,8 @@ fn dispatch_tool(
             let dir = args
                 .get("output_dir")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| settings.output_dir.clone());
             let max_age_days = args
@@ -6273,5 +6354,51 @@ mod tests {
             )
             .is_err()
         );
+
+        // Regression: out-of-range u64 values must clamp BEFORE narrowing cast (no modulo wrap)
+        apply_preset_option_overrides(
+            &json!({
+                "dcp_fps": 1000,
+                "image_sequence_jpeg_quality": 256,
+                "image_sequence_padding": 256
+            }),
+            &mut opts,
+        )
+        .unwrap();
+        assert_eq!(opts.dcp_fps, 48);
+        assert_eq!(opts.image_sequence_jpeg_quality, 31);
+        assert_eq!(opts.image_sequence_padding, 8);
+
+        // Regression: negative rotation & unknown replacement_audio_mode must fail validation
+        assert!(parse_media_adjustments(&json!({ "rotation": -90 })).is_err());
+        assert!(parse_media_adjustments(&json!({ "replacement_audio_mode": "bogus" })).is_err());
+
+        // Regression: empty/whitespace path args and dangling symlinks cannot escape MCP sandbox
+        let approved = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let s = AppSettings {
+            mcp_enabled: true,
+            mcp_approved_folders: vec![approved.path().to_path_buf()],
+            output_dir: approved.path().to_path_buf(),
+            ..Default::default()
+        };
+        assert!(enforce_mcp_approved_folders("cleanup_old_outputs", &json!({ "output_dir": "" }), &s).is_err());
+        assert!(enforce_mcp_approved_folders("download_url", &json!({ "output_dir": "   " }), &s).is_err());
+
+        #[cfg(unix)]
+        {
+            let dangling = approved.path().join("escape_out.mp4");
+            let outside_target = outside.path().join("does_not_exist_yet.mp4");
+            std::os::unix::fs::symlink(&outside_target, &dangling).unwrap();
+            assert!(
+                enforce_mcp_approved_folders(
+                    "render_waveform_video",
+                    &json!({ "output_path": dangling.to_string_lossy() }),
+                    &s,
+                )
+                .is_err(),
+                "dangling symlink pointing outside approved folders must be denied"
+            );
+        }
     }
 }

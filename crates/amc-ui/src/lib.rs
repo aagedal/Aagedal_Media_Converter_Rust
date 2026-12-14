@@ -246,10 +246,13 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
                     });
                     // Poll for macOS Finder "Open With" / Dock drops and single-instance CLI forwards.
                     let weak_view = view.downgrade();
-                    cx.spawn(async move |cx| loop {
+                    cx.spawn(async move |cx| 'poll: loop {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(350))
                             .await;
+                        if weak_view.upgrade().is_none() {
+                            break 'poll;
+                        }
                         let incoming_paths: Vec<PathBuf> = PENDING_OPEN_URLS
                             .lock()
                             .map(|mut g| g.drain(..).collect())
@@ -263,14 +266,14 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
                                 .update(cx, |v, cx| v.enqueue_external_paths(incoming_paths, cx))
                                 .is_err()
                         {
-                            break;
+                            break 'poll;
                         }
                         for ipc_opts in incoming_ipc {
                             if weak_view
                                 .update(cx, |v, cx| v.apply_forwarded_cli_options(ipc_opts, cx))
                                 .is_err()
                             {
-                                break;
+                                break 'poll;
                             }
                         }
                     })

@@ -52,7 +52,7 @@ for tool in raw2bmx bmxtranswrap mxf2raw; do
         "${BMX_BUILD}/apps/${tool}/${tool}" \
         "${BMX_BUILD}/apps/${tool}" \
         "${BMX_BUILD}/${tool}"; do
-        if [ -x "${candidate}" ]; then
+        if [ -f "${candidate}" ] && [ -x "${candidate}" ]; then
             src_bin="${candidate}"
             break
         fi

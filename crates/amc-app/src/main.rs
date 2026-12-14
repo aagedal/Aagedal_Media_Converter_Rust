@@ -249,21 +249,25 @@ fn collect_headless_inputs(
 ) -> (Vec<(PathBuf, Option<ImageSequenceImport>)>, Vec<PathBuf>) {
     let mut files = Vec::new();
     let mut missing = Vec::new();
+    let mut claimed_patterns: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
     for p in paths {
         if p.is_file() {
-            let seq = if is_image_sequence_ext(p) {
-                detect_image_sequence(p).filter(|s| s.frame_count >= 2)
-            } else {
-                None
-            };
-            files.push((p.clone(), seq));
+            if is_image_sequence_ext(p)
+                && let Some(seq) = detect_image_sequence(p)
+                && seq.frame_count >= 2
+            {
+                if claimed_patterns.insert(seq.pattern_path.clone()) {
+                    files.push((p.clone(), Some(seq)));
+                }
+                continue;
+            }
+            files.push((p.clone(), None));
         } else if p.is_dir()
             && let Ok(entries) = std::fs::read_dir(p)
         {
             let mut sub: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             sub.sort();
-            let mut claimed_patterns: std::collections::HashSet<PathBuf> =
-                std::collections::HashSet::new();
             for c in &sub {
                 if !c.is_file() {
                     continue;
@@ -313,11 +317,9 @@ fn record_headless_output(
         let _ = std::fs::write(sc_path, content);
     }
     if output.is_file() {
-        let ledger_path = CompletedOutputLedger::default_path();
-        let mut ledger = CompletedOutputLedger::load_from(&ledger_path);
-        if ledger.mark_completed(output) {
-            let _ = ledger.save_to(&ledger_path);
-        }
+        CompletedOutputLedger::update_default(|ledger| {
+            ledger.mark_completed(output);
+        });
     }
 
     if !settings.post_conversion.record_encode_history {
@@ -504,9 +506,20 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             .and_then(|m| m.duration)
             .or_else(|| image_seq.as_ref().map(|s| s.estimated_duration()));
         let has_audio = meta.as_ref().map(|m| m.has_audio()).unwrap_or(true);
+        let is_audio_only = meta
+            .as_ref()
+            .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
+        let effective_preset = if is_audio_only
+            && settings.default_waveform_video_enabled
+            && preset != ExportPreset::Av2
+        {
+            ExportPreset::WaveformVideo
+        } else {
+            preset
+        };
         let target_dir = out_dir_override
             .clone()
-            .unwrap_or_else(|| settings.resolved_output_dir_for(input, preset));
+            .unwrap_or_else(|| settings.resolved_output_dir_for(input, effective_preset));
         if let Err(err) = std::fs::create_dir_all(&target_dir) {
             eprintln!(
                 "[{}/{}] FAILED {}: failed to create '{}': {err}",
@@ -533,7 +546,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         let output = resolve_output_path_with_processing(
             input,
             &target_dir,
-            preset,
+            effective_preset,
             &options,
             effective_template,
             None,
@@ -543,7 +556,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             &effective_processing,
             overwrite,
         );
-        let display_target = amc_media::effective_output_target(preset, &output);
+        let display_target = amc_media::effective_output_target(effective_preset, &output);
         eprintln!(
             "[{}/{}] Converting {} -> {}",
             idx + 1,
@@ -552,12 +565,11 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             display_target.display()
         );
 
-        let result: Result<PathBuf, String> = match preset {
+        let result: Result<PathBuf, String> = match effective_preset {
             ExportPreset::Av2 => {
-                let is_audio_only = meta
-                    .as_ref()
-                    .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
-                if let Some(avmenc) = binaries.avmenc.as_deref() {
+                if image_seq.is_some() {
+                    Err("Image sequence input is not supported directly with headless AV2 preset; encode to a video preset first.".into())
+                } else if let Some(avmenc) = binaries.avmenc.as_deref() {
                     if is_audio_only && settings.default_waveform_video_enabled {
                         let (w, h) = options.waveform_resolution.dimensions();
                         let (fr, fg, fb) = options.effective_waveform_fg_rgb();
@@ -629,73 +641,85 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 }
             }
             ExportPreset::Dcp => {
-                let pkg_dir = output.with_extension("");
-                let resolved = settings.package_metadata.resolve_dcp_metadata(None, input);
-                run_dcp_package(
-                    ffmpeg,
-                    input,
-                    &pkg_dir,
-                    &DcpConfig {
-                        resolution: options.dcp_resolution,
-                        fps: options.dcp_fps,
-                        max_bitrate_mbps: options.dcp_max_bitrate_mbps,
-                        content_title: resolved.content_title,
-                        content_kind: resolved.content_kind.as_str().to_string(),
-                        issuer: settings.package_metadata.issuer.clone(),
-                        annotation: resolved.annotation,
-                        rating_label: resolved.rating_label,
-                        audio_language: resolved.audio_language,
-                        keep_intermediate_files: options.dcp_keep_intermediate_files,
-                    },
-                    &TrimPlan::default(),
-                    has_audio,
-                    dur,
-                    cancel.clone(),
-                    |_| {},
-                )
-                .map_err(|e| e.to_string())
+                if image_seq.is_some() {
+                    Err("Image sequence input is not supported directly with headless DCP preset; encode to a video preset first.".into())
+                } else {
+                    let pkg_dir = output.with_extension("");
+                    let resolved = settings.package_metadata.resolve_dcp_metadata(None, input);
+                    run_dcp_package(
+                        ffmpeg,
+                        input,
+                        &pkg_dir,
+                        &DcpConfig {
+                            resolution: options.dcp_resolution,
+                            fps: options.dcp_fps,
+                            max_bitrate_mbps: options.dcp_max_bitrate_mbps,
+                            content_title: resolved.content_title,
+                            content_kind: resolved.content_kind.as_str().to_string(),
+                            issuer: settings.package_metadata.issuer.clone(),
+                            annotation: resolved.annotation,
+                            rating_label: resolved.rating_label,
+                            audio_language: resolved.audio_language,
+                            keep_intermediate_files: options.dcp_keep_intermediate_files,
+                        },
+                        &TrimPlan::default(),
+                        has_audio,
+                        dur,
+                        cancel.clone(),
+                        |_| {},
+                    )
+                    .map_err(|e| e.to_string())
+                }
             }
             ExportPreset::Imf => {
-                let pkg_dir = output.with_extension("");
-                let resolved = settings.package_metadata.resolve_imf_metadata(None, input);
-                run_imf_package(
-                    ffmpeg,
-                    input,
-                    &pkg_dir,
-                    &ImfConfig {
-                        profile: options.imf_profile,
-                        content_title: resolved.content_title,
-                        content_kind: resolved.content_kind.as_str().to_string(),
-                        issuer: settings.package_metadata.issuer.clone(),
-                        annotation: resolved.annotation,
-                        audio_language: resolved.audio_language,
-                        keep_intermediate_files: options.imf_keep_intermediate_files,
-                    },
-                    &TrimPlan::default(),
-                    has_audio,
-                    dur,
-                    cancel.clone(),
-                    |_| {},
-                )
-                .map_err(|e| e.to_string())
+                if image_seq.is_some() {
+                    Err("Image sequence input is not supported directly with headless IMF preset; encode to a video preset first.".into())
+                } else {
+                    let pkg_dir = output.with_extension("");
+                    let resolved = settings.package_metadata.resolve_imf_metadata(None, input);
+                    run_imf_package(
+                        ffmpeg,
+                        input,
+                        &pkg_dir,
+                        &ImfConfig {
+                            profile: options.imf_profile,
+                            content_title: resolved.content_title,
+                            content_kind: resolved.content_kind.as_str().to_string(),
+                            issuer: settings.package_metadata.issuer.clone(),
+                            annotation: resolved.annotation,
+                            audio_language: resolved.audio_language,
+                            keep_intermediate_files: options.imf_keep_intermediate_files,
+                        },
+                        &TrimPlan::default(),
+                        has_audio,
+                        dur,
+                        cancel.clone(),
+                        |_| {},
+                    )
+                    .map_err(|e| e.to_string())
+                }
             }
             ExportPreset::ImageSequence => {
-                let seq_dir = output.with_extension("");
-                run_image_sequence_export_full(
-                    ffmpeg,
-                    input,
-                    &seq_dir,
-                    options.image_sequence_format,
-                    options.image_sequence_jpeg_quality,
-                    options.image_sequence_padding,
-                    &TrimPlan::default(),
-                    None,
-                    None,
-                    dur,
-                    cancel.clone(),
-                    |_| {},
-                )
-                .map_err(|e| e.to_string())
+                if image_seq.is_some() {
+                    Err("Image sequence input is not supported directly with headless Image Sequence preset; encode to a video preset first.".into())
+                } else {
+                    let seq_dir = output.with_extension("");
+                    run_image_sequence_export_full(
+                        ffmpeg,
+                        input,
+                        &seq_dir,
+                        options.image_sequence_format,
+                        options.image_sequence_jpeg_quality,
+                        options.image_sequence_padding,
+                        &TrimPlan::default(),
+                        None,
+                        None,
+                        dur,
+                        cancel.clone(),
+                        |_| {},
+                    )
+                    .map_err(|e| e.to_string())
+                }
             }
             ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
                 let (w, h) = options.waveform_resolution.dimensions();
@@ -735,7 +759,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 let measured_res: Result<Option<amc_core::LoudnessMeasurement>, String> =
                     if options.loudness.is_enabled()
                         && options.loudness.two_pass
-                        && preset_supports_two_pass_loudness(preset, false)
+                        && preset_supports_two_pass_loudness(effective_preset, false)
                     {
                         match analyze_loudness(
                             ffmpeg,
@@ -766,7 +790,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     let c = FfmpegCommandBuilder::build_with_extras(
                         input,
                         &output,
-                        preset,
+                        effective_preset,
                         &options,
                         &TrimPlan::default(),
                         &CommandExtras {
@@ -784,7 +808,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                                         .collect()
                                 })
                                 .unwrap_or_default(),
-                            source_attachment_count: meta.as_ref().map(|m| m.attachments.len()),
+                            source_attachment_count: meta
+                                .as_ref()
+                                .map(|m| m.ffmpeg_attachment_stream_count())
+                                .filter(|&n| n > 0),
                             source_fps,
                             ..Default::default()
                         },
@@ -799,7 +826,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     match apply_post_encode_mxf_processing_with_mca_defaults(
                         Some(ffmpeg),
                         binaries.bmxtranswrap.as_deref(),
-                        preset,
+                        effective_preset,
                         &options,
                         &final_out,
                         meta.as_ref(),
@@ -836,7 +863,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     &settings,
                     input,
                     &final_out,
-                    preset,
+                    effective_preset,
                     &options,
                     meta.as_ref(),
                     dur,
@@ -863,7 +890,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 record_headless_failure(
                     &settings,
                     input,
-                    preset,
+                    effective_preset,
                     &options,
                     dur,
                     started_at.elapsed().as_secs_f64(),
@@ -879,6 +906,10 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
 }
 
 fn main() {
+    // Set LC_NUMERIC="C" during single-threaded startup as required by libmpv before any
+    // UI or worker threads are spawned.
+    amc_media::init_c_numeric_locale();
+
     let action = match parse_cli_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(err) => {
@@ -993,5 +1024,30 @@ mod tests {
         assert!(parse_cli_args(os(&["--log-level", "verbose"])).is_err());
         assert!(parse_cli_args(os(&["--quit-on-complete"])).is_err());
         assert!(parse_cli_args(os(&["--log-level=amc_media=debug,info"])).is_ok());
+    }
+
+    #[test]
+    fn collect_headless_inputs_deduplicates_globbed_image_sequence_frames() {
+        let dir = std::env::temp_dir().join(format!(
+            "amc-app-seq-dedup-test-{}-{}",
+            std::process::id(),
+            now_utc_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("shot_0001.png");
+        let f2 = dir.join("shot_0002.png");
+        let f3 = dir.join("shot_0003.png");
+        std::fs::write(&f1, b"1").unwrap();
+        std::fs::write(&f2, b"2").unwrap();
+        std::fs::write(&f3, b"3").unwrap();
+
+        let (collected, missing) =
+            collect_headless_inputs(&[f1.clone(), f2, f3, dir.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(missing.is_empty());
+        assert_eq!(collected.len(), 1, "expected 1 deduplicated sequence, got {collected:?}");
+        assert_eq!(collected[0].0, f1);
+        assert_eq!(collected[0].1.as_ref().map(|s| s.frame_count), Some(3));
     }
 }

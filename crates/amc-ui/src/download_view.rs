@@ -571,15 +571,21 @@ impl DownloadView {
         cx.spawn(async move |this, cx| {
             loop {
                 let mut finished = false;
-                while let Ok(msg) = rx.try_recv() {
-                    match msg {
-                        ToolInstallMsg::Stage(stage) => {
-                            let _ = this.update(cx, |view, cx| {
-                                view.notice = Some(stage);
-                                cx.notify();
-                            });
+                loop {
+                    match rx.try_recv() {
+                        Ok(ToolInstallMsg::Stage(stage)) => {
+                            if this
+                                .update(cx, |view, cx| {
+                                    view.notice = Some(stage);
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                finished = true;
+                                break;
+                            }
                         }
-                        ToolInstallMsg::Done(res) => {
+                        Ok(ToolInstallMsg::Done(res)) => {
                             let _ = this.update(cx, |view, cx| {
                                 view.is_installing_tools = false;
                                 view.tool_install_cancel = None;
@@ -600,10 +606,22 @@ impl DownloadView {
                                 cx.notify();
                             });
                             finished = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.is_installing_tools = false;
+                                view.tool_install_cancel = None;
+                                view.notice = Some("Tool install stopped unexpectedly.".into());
+                                cx.notify();
+                            });
+                            finished = true;
+                            break;
                         }
                     }
                 }
-                if finished {
+                if finished || this.upgrade().is_none() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(120)).await;

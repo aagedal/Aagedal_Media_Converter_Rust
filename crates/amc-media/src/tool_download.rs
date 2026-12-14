@@ -161,6 +161,10 @@ where
     let mut child = Command::new("curl")
         .args([
             "-fL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--retry",
             "2",
             "--connect-timeout",
@@ -170,6 +174,7 @@ where
             "-o",
         ])
         .arg(&download_part)
+        .arg("--")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -207,9 +212,15 @@ where
                 stage: format!("Downloading {}…", tool.display_name()),
             });
         }
-        match child.try_wait()? {
-            Some(st) => break st,
-            None => thread::sleep(std::time::Duration::from_millis(120)),
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => thread::sleep(std::time::Duration::from_millis(120)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&download_part);
+                return Err(e.into());
+            }
         }
     };
 
@@ -244,12 +255,17 @@ where
             &staged_bin,
         );
         let _ = fs::remove_file(&download_part);
-        extract_res.map_err(|detail| ToolDownloadError::ExtractFailed {
-            tool: tool.display_name(),
-            detail,
+        extract_res.map_err(|detail| {
+            let _ = fs::remove_file(&staged_bin);
+            ToolDownloadError::ExtractFailed {
+                tool: tool.display_name(),
+                detail,
+            }
         })?;
-    } else {
-        fs::rename(&download_part, &staged_bin)?;
+    } else if let Err(e) = fs::rename(&download_part, &staged_bin) {
+        let _ = fs::remove_file(&download_part);
+        let _ = fs::remove_file(&staged_bin);
+        return Err(e.into());
     }
 
     // Verify binary size and ELF/Mach-O architecture compatibility before installing.
@@ -263,7 +279,13 @@ where
     }
 
     let mut header = vec![0u8; 4096];
-    let n = File::open(&staged_bin)?.read(&mut header)?;
+    let n = match File::open(&staged_bin).and_then(|mut f| f.read(&mut header)) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&staged_bin);
+            return Err(e.into());
+        }
+    };
     header.truncate(n);
     let (arch, compatible) = inspect_binary_architecture(&header);
     if !compatible {
@@ -277,7 +299,10 @@ where
         });
     }
 
-    set_executable_permissions(&staged_bin)?;
+    if let Err(e) = set_executable_permissions(&staged_bin) {
+        let _ = fs::remove_file(&staged_bin);
+        return Err(e.into());
+    }
 
     on_progress(ToolDownloadProgress {
         tool,
@@ -295,7 +320,10 @@ where
                 .into(),
         });
     };
-    fs::rename(&staged_bin, &dest)?;
+    if let Err(e) = fs::rename(&staged_bin, &dest) {
+        let _ = fs::remove_file(&staged_bin);
+        return Err(e.into());
+    }
 
     on_progress(ToolDownloadProgress {
         tool,

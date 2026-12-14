@@ -715,6 +715,7 @@ impl FfmpegCommandBuilder {
         if let Some(sub) = soft_mux_sub
             && let Some(sub_in) = soft_mux_input_idx
         {
+            Self::ensure_explicit_primary_maps(&mut args, true);
             let ext = output
                 .extension()
                 .and_then(|e| e.to_str())
@@ -744,6 +745,7 @@ impl FfmpegCommandBuilder {
                 }
                 i += 1;
             }
+            Self::ensure_explicit_primary_maps(&mut args, false);
             Self::promote_audio_copy_to_aac(&mut args, options);
             let source_has_audio = extras
                 .source_metadata
@@ -795,6 +797,7 @@ impl FfmpegCommandBuilder {
                 }
                 i += 1;
             }
+            Self::ensure_explicit_primary_maps(&mut args, false);
             args.extend(["-map".into(), format!("{seq_a_in}:a:0?")]);
             if !args.iter().any(|a| a == "-shortest") {
                 args.push("-shortest".into());
@@ -1077,6 +1080,7 @@ impl FfmpegCommandBuilder {
                     args.extend(["-map".into(), "-0:s?".into()]);
                 }
             }
+            Self::ensure_explicit_primary_maps(&mut args, true);
             let mut out_sub_idx: usize = 0;
             let mut copied_embedded_to_mkv = false;
             for (track, ext_in_opt) in routed_soft_tracks.iter().zip(routed_ext_inputs.iter()) {
@@ -1166,11 +1170,7 @@ impl FfmpegCommandBuilder {
                     SubtitleAttachmentPlan::strips_stream_metadata(&args),
                     extras.source_attachment_count,
                 );
-                if preset != ExportPreset::StreamCopy
-                    || matches!(attach_plan, SubtitleAttachmentPlan::CopyRestoringTags { .. })
-                {
-                    args.extend(attach_plan.arguments());
-                }
+                Self::apply_subtitle_attachments(&mut args, attach_plan);
             }
         }
 
@@ -1225,6 +1225,7 @@ impl FfmpegCommandBuilder {
                         ]);
                     }
                 } else {
+                    Self::ensure_explicit_primary_maps(&mut args, true);
                     args.extend(sub_plan.arguments_for_codecs(&extras.source_subtitle_codecs));
                 }
                 let attach_plan = SubtitleAttachmentPlan::new(
@@ -1232,11 +1233,7 @@ impl FfmpegCommandBuilder {
                     SubtitleAttachmentPlan::strips_stream_metadata(&args),
                     extras.source_attachment_count,
                 );
-                if preset != ExportPreset::StreamCopy
-                    || matches!(attach_plan, SubtitleAttachmentPlan::CopyRestoringTags { .. })
-                {
-                    args.extend(attach_plan.arguments());
-                }
+                Self::apply_subtitle_attachments(&mut args, attach_plan);
             }
         }
 
@@ -1288,6 +1285,10 @@ impl FfmpegCommandBuilder {
         }
         if removed_whole_map {
             args.extend(["-map".into(), "0:v?".into()]);
+        } else if preset != ExportPreset::AudioOnly {
+            // Custom1..10 presets may omit `-map` altogether; preserve primary video before
+            // adding explicit audio maps so FFmpeg doesn't disable automatic video selection.
+            Self::ensure_explicit_primary_maps(args, false);
         }
 
         if routing.mute_all || (enabled.is_empty() && routing.channel_operation.is_none()) {
@@ -1574,8 +1575,9 @@ impl FfmpegCommandBuilder {
             }
             if graph.contains("[mono0]") {
                 // Broadcast mono PCM split: apply audio filters upstream on each `[0:a:<n>]`
-                // source pad before `asplit`/`pan=mono`/`aformat` so stereo/multichannel streams
-                // share linked loudness/gain/fades while keeping 48 kHz s32 mono PCM output.
+                // source pad immediately before `asplit`/`pan=mono`/`aformat` so multiple
+                // injected filters (adelay, atempo, volume, apad/atrim, afade, loudnorm)
+                // execute in FIFO order while keeping 48 kHz s32 mono PCM output.
                 let mut parts: Vec<String> = graph.split(';').map(str::to_string).collect();
                 let mut spliced = false;
                 for part in &mut parts {
@@ -1583,12 +1585,18 @@ impl FfmpegCommandBuilder {
                         && let Some(close_bracket) = part.find(']')
                         && !part.contains("volume=0")
                     {
-                        let insert_at = close_bracket + 1;
+                        let tail = &part[close_bracket + 1..];
+                        let anchor = ["asplit=", "pan=mono|", "aformat="]
+                            .iter()
+                            .filter_map(|needle| tail.find(needle))
+                            .min()
+                            .map(|offset| close_bracket + 1 + offset)
+                            .unwrap_or(close_bracket + 1);
                         let mut next = String::with_capacity(part.len() + audio_filter.len() + 1);
-                        next.push_str(&part[..insert_at]);
+                        next.push_str(&part[..anchor]);
                         next.push_str(audio_filter);
                         next.push(',');
-                        next.push_str(&part[insert_at..]);
+                        next.push_str(&part[anchor..]);
                         *part = next;
                         spliced = true;
                     }
@@ -1607,6 +1615,47 @@ impl FfmpegCommandBuilder {
         } else {
             args.push("-af".into());
             args.push(audio_filter.to_string());
+        }
+    }
+
+    /// Ensures primary video (and optionally audio) streams from input 0 remain mapped before
+    /// appending an explicit `-map` flag (for Custom1..10 presets that omit `-map` and would
+    /// otherwise lose automatic stream selection as soon as any explicit `-map` is added).
+    fn ensure_explicit_primary_maps(args: &mut Vec<String>, include_audio: bool) {
+        if args.iter().any(|a| a == "-map") {
+            return;
+        }
+        let has_vn = args.iter().any(|a| a == "-vn");
+        let has_an = args.iter().any(|a| a == "-an");
+        if !has_vn {
+            args.extend(["-map".into(), "0:v:0?".into()]);
+        }
+        if include_audio && !has_an {
+            args.extend(["-map".into(), "0:a?".into()]);
+        }
+    }
+
+    /// Emits Matroska font attachment mapping/tag restoration without duplicating `-map 0:t:N`
+    /// when whole-file `-map 0` is active (which already maps every attachment stream).
+    fn apply_subtitle_attachments(args: &mut Vec<String>, attach_plan: SubtitleAttachmentPlan) {
+        let has_whole_map = args.windows(2).any(|w| w[0] == "-map" && w[1] == "0");
+        if !has_whole_map {
+            args.extend(attach_plan.arguments());
+            return;
+        }
+        match attach_plan {
+            SubtitleAttachmentPlan::CopyRestoringTags { count } => {
+                for idx in 0..count {
+                    args.push(format!("-map_metadata:s:t:{idx}"));
+                    args.push(format!("0:s:t:{idx}"));
+                }
+            }
+            SubtitleAttachmentPlan::CopyAll => {}
+            SubtitleAttachmentPlan::Omit => {
+                if SubtitleAttachmentPlan::strips_stream_metadata(args) {
+                    args.extend(["-map".into(), "-0:t?".into()]);
+                }
+            }
         }
     }
 
@@ -4617,6 +4666,11 @@ mod tests {
         let fc = &mxf_cmd.args[fc_idx + 1];
         assert!(fc.contains("volume=3.00dB"));
         assert!(fc.contains("loudnorm="));
+        // volume must run BEFORE loudnorm (FIFO order) so EBU R128 loudness & true-peak hold
+        assert!(
+            fc.find("volume=3.00dB").unwrap() < fc.find("loudnorm=").unwrap(),
+            "volume must precede loudnorm in broadcast MXF graph: {fc}"
+        );
 
         // 2. SplitToMono with loudnorm must splice upstream of channelsplit without `-af`
         let routing = AudioRoutingConfig {
@@ -4925,5 +4979,144 @@ mod tests {
         let color_pos = vf.find("out_color_matrix=bt709").unwrap();
         let hw_pos = vf.find("format=nv12,hwupload").unwrap();
         assert!(color_pos < hw_pos, "color scale must precede hwupload: {vf}");
+    }
+
+    #[test]
+    fn custom_preset_preserves_video_and_audio_when_adding_explicit_maps() {
+        use crate::audio_routing::{AudioTrackEncoding, AudioTrackRoute, ChannelDownmix};
+
+        let mut opts = PresetOptions::default();
+        opts.custom_slots[0].apply_audio_routing = true;
+
+        // 1. Custom1 + keep_subtitles must map video & audio before mapping subtitles
+        let sub_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mkv"),
+            Path::new("/out/clip.mkv"),
+            ExportPreset::Custom1,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                keep_subtitles: true,
+                source_subtitle_codecs: vec!["subrip".into()],
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(sub_cmd.args.windows(2).any(|w| w == ["-map", "0:v:0?"]));
+        assert!(sub_cmd.args.windows(2).any(|w| w == ["-map", "0:a?"]));
+        assert!(sub_cmd.args.windows(2).any(|w| w == ["-map", "0:s?"]));
+
+        // 2. Custom1 + audio_routing must still map primary video
+        let routing = AudioRoutingConfig {
+            tracks: vec![AudioTrackRoute {
+                source_audio_index: 0,
+                enabled: true,
+                downmix: ChannelDownmix::default(),
+                encoding: AudioTrackEncoding::default(),
+                custom_title: None,
+                mca_override: Default::default(),
+                mca_audio_element: None,
+            }],
+            mixdown_to_stereo: true,
+            ..Default::default()
+        };
+        let route_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mov"),
+            Path::new("/out/clip.mp4"),
+            ExportPreset::Custom1,
+            &opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(route_cmd.args.windows(2).any(|w| w == ["-map", "0:v:0?"]));
+    }
+
+    #[test]
+    fn stream_copy_mkv_attachments_avoid_duplicates_and_preserve_fonts_with_audio_routing() {
+        use crate::audio_routing::{AudioTrackEncoding, AudioTrackRoute, ChannelDownmix};
+        use crate::preset::StreamCopyContainer;
+
+        let strip_opts = PresetOptions {
+            stream_copy_container: StreamCopyContainer::Mkv,
+            ..Default::default()
+        };
+        let strip_edits = MetadataEdits {
+            strip_existing_metadata: true,
+            ..Default::default()
+        };
+
+        // 1. StreamCopy + `-map 0` + `-map_metadata -1` must restore tags without re-mapping `0:t:N`
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mkv"),
+            Path::new("/out/clip.mkv"),
+            ExportPreset::StreamCopy,
+            &strip_opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                keep_subtitles: true,
+                source_subtitle_codecs: vec!["ass".into()],
+                source_attachment_count: Some(2),
+                metadata_edits: Some(&strip_edits),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(cmd.args.windows(2).any(|w| w == ["-map", "0"]));
+        assert!(
+            !cmd.args.windows(2).any(|w| w[0] == "-map" && w[1].starts_with("0:t:")),
+            "must not duplicate 0:t:N under -map 0: {:?}",
+            cmd.args
+        );
+        assert!(cmd.args.windows(2).any(|w| w == ["-map_metadata:s:t:0", "0:s:t:0"]));
+        assert!(cmd.args.windows(2).any(|w| w == ["-map_metadata:s:t:1", "0:s:t:1"]));
+
+        // 2. StreamCopy + custom audio routing (replaces `-map 0`) + preserve metadata must copy fonts
+        let keep_opts = PresetOptions {
+            stream_copy_container: StreamCopyContainer::Mkv,
+            ..Default::default()
+        };
+        let routing = AudioRoutingConfig {
+            tracks: vec![AudioTrackRoute {
+                source_audio_index: 0,
+                enabled: true,
+                downmix: ChannelDownmix::default(),
+                encoding: AudioTrackEncoding::default(),
+                custom_title: None,
+                mca_override: Default::default(),
+                mca_audio_element: None,
+            }],
+            mute_all: false,
+            mixdown_to_stereo: true,
+            ..Default::default()
+        };
+        let cmd2 = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/clip.mkv"),
+            Path::new("/out/clip.mkv"),
+            ExportPreset::StreamCopy,
+            &keep_opts,
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing),
+                keep_subtitles: true,
+                source_subtitle_codecs: vec!["ass".into()],
+                source_attachment_count: Some(2),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        assert!(cmd2.args.windows(2).any(|w| w == ["-map", "0:t?"]));
+        assert!(cmd2.args.windows(2).any(|w| w == ["-c:t", "copy"]));
     }
 }

@@ -565,8 +565,31 @@ pub fn build_clip_conformance_command_with_hw(
     args.push("-i".into());
     args.push(clip.path.to_string_lossy().into_owned());
 
+    let synthesize_video = target.has_video && !clip.has_video;
     let synthesize_silence = target.has_audio && !clip.has_audio;
-    if synthesize_silence {
+    let mut next_input_idx: usize = 1;
+    let synth_video_idx = if synthesize_video {
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        let w = target.width.max(2);
+        let h = target.height.max(2);
+        let fps_expr = format_conformance_fps_expr(target.fps);
+        let dur_opt = if !clip.has_audio {
+            format!(":d={:.3}", clip.effective_duration().max(0.05))
+        } else {
+            String::new()
+        };
+        args.push("-f".into());
+        args.push("lavfi".into());
+        args.push("-i".into());
+        args.push(format!("color=c=black:s={w}x{h}:r={fps_expr}{dur_opt}"));
+        Some(idx)
+    } else {
+        None
+    };
+
+    let synth_audio_idx = if synthesize_silence {
+        let idx = next_input_idx;
         let sr = target.audio_sample_rate.unwrap_or(48_000);
         let ch = target.audio_channels.unwrap_or(2).clamp(1, 8);
         let layout = match ch {
@@ -580,14 +603,40 @@ pub fn build_clip_conformance_command_with_hw(
         args.push("-f".into());
         args.push("lavfi".into());
         args.push("-i".into());
-        args.push(format!("anullsrc=channel_layout={layout}:sample_rate={sr}"));
-        if target.has_video {
-            args.push("-map".into());
-            args.push("0:v:0".into());
+        if !target.has_video || synthesize_video {
+            // Bound synthetic silence when no finite video stream is mapped, preventing infinite encoding.
+            let dur = clip.effective_duration().max(0.05);
+            args.push(format!(
+                "anullsrc=channel_layout={layout}:sample_rate={sr}:d={dur:.3}"
+            ));
+        } else {
+            args.push(format!("anullsrc=channel_layout={layout}:sample_rate={sr}"));
         }
-        args.push("-map".into());
-        args.push("1:a:0".into());
-        args.push("-shortest".into());
+        Some(idx)
+    } else {
+        None
+    };
+
+    if synthesize_video || synthesize_silence {
+        if target.has_video {
+            let v_src = synth_video_idx
+                .map(|i| format!("{i}:v:0"))
+                .unwrap_or_else(|| "0:v:0".to_string());
+            args.push("-map".into());
+            args.push(v_src);
+        }
+        if target.has_audio {
+            let a_src = synth_audio_idx
+                .map(|i| format!("{i}:a:0"))
+                .unwrap_or_else(|| "0:a:0".to_string());
+            args.push("-map".into());
+            args.push(a_src);
+        }
+        let has_finite_mapped =
+            (target.has_video && !synthesize_video) || (target.has_audio && !synthesize_silence);
+        if has_finite_mapped {
+            args.push("-shortest".into());
+        }
     }
 
     if target.has_video {
@@ -700,6 +749,16 @@ pub fn build_clip_conformance_command_with_hw(
                 },
                 "hevc_videotoolbox" => match target.pixel_format.as_deref() {
                     Some(p) if p.contains("422") && p.contains("10") => "p210le".into(),
+                    Some(p) if p.contains("10") => "p010le".into(),
+                    Some(p) => p.to_string(),
+                    None => "yuv420p".into(),
+                },
+                "h264_qsv" => "nv12".into(),
+                "hevc_qsv" => match target.pixel_format.as_deref() {
+                    Some(p) if p.contains("10") => "p010le".into(),
+                    _ => "nv12".into(),
+                },
+                "hevc_nvenc" | "hevc_amf" => match target.pixel_format.as_deref() {
                     Some(p) if p.contains("10") => "p010le".into(),
                     Some(p) => p.to_string(),
                     None => "yuv420p".into(),
@@ -1345,7 +1404,8 @@ impl MergePlan {
         }
 
         let any_video = self.clips.iter().any(|c| c.has_video);
-        let any_audio = self.clips.iter().any(|c| c.has_audio);
+        let any_audio = self.preset != ExportPreset::VideoLoop
+            && self.clips.iter().any(|c| c.has_audio);
         let (target_w, target_h) = self
             .resolution
             .dimensions(self.clips.iter().find_map(|c| c.dimensions));
@@ -1372,6 +1432,7 @@ impl MergePlan {
                     | ExportPreset::DnxHr
                     | ExportPreset::CineForm
                     | ExportPreset::LosslessFfv1
+                    | ExportPreset::TvAvcIntra
                     | ExportPreset::XdcamHd422
             );
         if uses_vaapi {
@@ -1412,6 +1473,13 @@ impl MergePlan {
                 }
             }
             ExportPreset::DnxHr => options.dnxhr_profile.pixel_format(),
+            ExportPreset::TvAvcIntra => {
+                if options.avc_intra_class == crate::preset::AvcIntraClass::Class50 {
+                    "yuv420p10le"
+                } else {
+                    "yuv422p10le"
+                }
+            }
             ExportPreset::XdcamHd422 => "yuv422p",
             ExportPreset::TvHevc => {
                 if effective_hw == HardwareAccel::VideoToolbox {
@@ -1827,6 +1895,39 @@ impl MergePlan {
                     ]);
                 }
             },
+            ExportPreset::TvAvcIntra => {
+                let cls = options.avc_intra_class;
+                let is_class_50 = cls == crate::preset::AvcIntraClass::Class50;
+                let pix_fmt = if is_class_50 {
+                    "yuv420p10le"
+                } else {
+                    "yuv422p10le"
+                };
+                let profile = if is_class_50 { "high10" } else { "high422" };
+                args.extend([
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-x264opts".into(),
+                    format!(
+                        "avcintra-class={}:colorprim=bt709:transfer=bt709:colormatrix=bt709:force-cfr=1",
+                        cls.class_number()
+                    ),
+                    "-coder".into(),
+                    "0".into(),
+                    "-b:v".into(),
+                    cls.bitrate().into(),
+                    "-g".into(),
+                    "1".into(),
+                    "-bf".into(),
+                    "0".into(),
+                    "-profile:v".into(),
+                    profile.into(),
+                    "-level:v".into(),
+                    "4.1".into(),
+                    "-pix_fmt".into(),
+                    pix_fmt.into(),
+                ]);
+            }
             _ => {
                 // Default to H.264
                 match hw {
@@ -2264,5 +2365,95 @@ mod tests {
         let vp9_cmd = vp9_plan.build_reencode_command(&opts).unwrap();
         let fc = &vp9_cmd.args[vp9_cmd.args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(!fc.contains("hwupload"), "VP9 merge must not inject VA-API hwupload: {fc}");
+    }
+
+    #[test]
+    fn conformance_handles_qsv_nvenc_pix_fmt_audio_only_and_video_only_clips() {
+        // 1. QSV / NVENC 10-bit HEVC conformance pixel format mapping
+        let clip = sample_clip("a.mp4", 5.0);
+        let hevc10_target = ConformanceTarget {
+            reference_clip_index: 0,
+            reference_file_name: "a.mp4".into(),
+            video_codec: "hevc".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            pixel_format: Some("yuv420p10le".into()),
+            has_video: true,
+            has_audio: true,
+            audio_codec: Some("aac".into()),
+            audio_sample_rate: Some(48_000),
+            audio_channels: Some(2),
+            container_ext: "mp4".into(),
+        };
+        let qsv_cmd = build_clip_conformance_command_with_hw(
+            &clip,
+            &hevc10_target,
+            Path::new("/tmp/qsv.mp4"),
+            HardwareAccel::Qsv,
+        );
+        if cfg!(not(target_os = "macos")) {
+            assert!(qsv_cmd.args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+        }
+
+        // 2. Audio-only clip conformed to video+audio target synthesizes black video
+        let mut audio_only = sample_clip("voice.wav", 4.0);
+        audio_only.has_video = false;
+        let av_cmd = build_clip_conformance_command_with_hw(
+            &audio_only,
+            &hevc10_target,
+            Path::new("/tmp/av.mp4"),
+            HardwareAccel::Software,
+        );
+        assert!(av_cmd.args.iter().any(|a| a.starts_with("color=c=black:s=1920x1080")));
+        assert!(av_cmd.args.windows(2).any(|w| w == ["-map", "1:v:0"]));
+        assert!(av_cmd.args.windows(2).any(|w| w == ["-map", "0:a:0"]));
+        assert!(av_cmd.args.iter().any(|a| a == "-shortest"));
+
+        // 3. Video-only clip conformed to audio-only target bounds synthetic silence duration
+        let mut video_only = sample_clip("silent.mp4", 3.5);
+        video_only.has_audio = false;
+        let audio_target = ConformanceTarget {
+            has_video: false,
+            has_audio: true,
+            ..hevc10_target
+        };
+        let ao_cmd = build_clip_conformance_command_with_hw(
+            &video_only,
+            &audio_target,
+            Path::new("/tmp/ao.m4a"),
+            HardwareAccel::Software,
+        );
+        assert!(ao_cmd.args.iter().any(|a| a.contains("anullsrc=") && a.contains(":d=3.500")));
+        assert!(!ao_cmd.args.iter().any(|a| a == "-shortest"));
+    }
+
+    #[test]
+    fn reencode_merge_supports_avc_intra_and_mutes_video_loop() {
+        let avc_plan = MergePlan {
+            clips: vec![sample_clip("a.mov", 4.0), sample_clip("b.mov", 4.0)],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: PathBuf::from("/tmp/out.mxf"),
+            preset: ExportPreset::TvAvcIntra,
+        };
+        let avc_cmd = avc_plan.build_reencode_command(&PresetOptions::default()).unwrap();
+        assert!(avc_cmd.args.iter().any(|a| a.contains("avcintra-class=")));
+        assert!(avc_cmd.args.windows(2).any(|w| w == ["-pix_fmt", "yuv422p10le"]));
+
+        let loop_plan = MergePlan {
+            clips: vec![sample_clip("a.mp4", 4.0), sample_clip("b.mp4", 4.0)],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Cut,
+            fps: 30,
+            output_path: PathBuf::from("/tmp/loop.mp4"),
+            preset: ExportPreset::VideoLoop,
+        };
+        let loop_cmd = loop_plan.build_reencode_command(&PresetOptions::default()).unwrap();
+        assert!(loop_cmd.args.iter().any(|a| a == "-an"));
+        assert!(!loop_cmd.args.windows(2).any(|w| w == ["-c:a", "aac"]));
     }
 }

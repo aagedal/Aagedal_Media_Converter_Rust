@@ -641,9 +641,19 @@ fn parse_vobsub_palette(idx_text: &str) -> [[u8; 3]; 16] {
 }
 
 fn parse_vobsub_idx_entries(idx_text: &str) -> Vec<VobSubEntry> {
-    let mut entries = Vec::new();
+    // Multi-language VobSub `.idx` files contain multiple `id: <lang>, index: <n>` sections whose
+    // `filepos` offsets restart per track. Group entries by track section and select the first
+    // non-empty track so distinct languages are never merged or dropped at track boundaries.
+    let mut tracks: Vec<Vec<VobSubEntry>> = Vec::new();
+    let mut current: Vec<VobSubEntry> = Vec::new();
     for line in idx_text.lines() {
         let trimmed = line.trim();
+        if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("id:") {
+            if !current.is_empty() {
+                tracks.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
         let Some(rest) = trimmed.strip_prefix("timestamp:") else {
             continue;
         };
@@ -666,12 +676,15 @@ fn parse_vobsub_idx_entries(idx_text: &str) -> Vec<VobSubEntry> {
         let Ok(filepos) = usize::from_str_radix(pos_hex, 16) else {
             continue;
         };
-        entries.push(VobSubEntry {
+        current.push(VobSubEntry {
             start_secs,
             filepos,
         });
     }
-    entries
+    if !current.is_empty() {
+        tracks.push(current);
+    }
+    tracks.into_iter().next().unwrap_or_default()
 }
 
 fn parse_idx_timestamp(s: &str) -> Option<f64> {

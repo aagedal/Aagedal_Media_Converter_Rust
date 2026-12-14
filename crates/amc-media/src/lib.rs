@@ -74,7 +74,9 @@ pub use merge::{
     MergeError, MergeRunOptions, run_conformance_merge, run_conformance_merge_with_options,
     run_merge, run_merge_with_bmx, run_merge_with_options,
 };
-pub use mpv::{MpvError, MpvFrame, MpvPlayer, MpvState, probe_libmpv_library_path};
+pub use mpv::{
+    MpvError, MpvFrame, MpvPlayer, MpvState, init_c_numeric_locale, probe_libmpv_library_path,
+};
 pub use pipeline::{
     MxfPostProcessResult, apply_post_encode_mxf_processing,
     apply_post_encode_mxf_processing_with_mca_defaults, build_mxf_mca_labels_for_output,
