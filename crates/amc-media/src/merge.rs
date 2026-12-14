@@ -328,7 +328,11 @@ where
 
     if non_conforming.is_empty() {
         let mut sc_plan = plan.clone();
-        sc_plan.mode = MergeMode::StreamCopy;
+        sc_plan.mode = if plan.transition.duration_secs() > 0.0 {
+            MergeMode::Reencode
+        } else {
+            MergeMode::StreamCopy
+        };
         run_merge_with_options(
             ffmpeg_path,
             bmxtranswrap_path,
@@ -432,11 +436,12 @@ where
     Ok(non_conforming.len())
 }
 
-/// Verifies via `mxf2raw --info` (when available) that an MXF clip uses intra-coded picture
-/// essence before attempting a trimmed BMX merge, avoiding Long-GOP B-frame corruption.
+/// Verifies via `mxf2raw --info` that an MXF clip uses intra-coded picture essence before
+/// attempting a trimmed BMX merge, failing closed (`false`) when `mxf2raw` is unavailable to
+/// avoid Long-GOP B-frame corruption.
 pub fn is_mxf_intra_coded_for_trim(mxf2raw_path: Option<&Path>, mxf_path: &Path) -> bool {
     let Some(bin) = mxf2raw_path else {
-        return true;
+        return false;
     };
     let Ok(out) = Command::new(bin)
         .args(["--info"])
@@ -444,8 +449,11 @@ pub fn is_mxf_intra_coded_for_trim(mxf2raw_path: Option<&Path>, mxf_path: &Path)
         .stdin(Stdio::null())
         .output()
     else {
-        return true;
+        return false;
     };
+    if !out.status.success() {
+        return false;
+    }
     let text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -767,7 +775,10 @@ fn find_sony_nrt_sidecar_path(media_path: &Path) -> Option<PathBuf> {
     let stem = media_path.file_stem()?.to_str()?;
     for suffix in ["M01.XML", "M01.xml", ".XML", ".xml"] {
         let candidate = media_path.with_file_name(format!("{stem}{suffix}"));
-        if candidate.is_file() {
+        if candidate.is_file()
+            && let Ok(text) = std::fs::read_to_string(&candidate)
+            && text.contains("NonRealTimeMeta")
+        {
             return Some(candidate);
         }
     }

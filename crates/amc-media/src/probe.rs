@@ -619,20 +619,27 @@ pub fn extract_container_attachment(
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let tmp_path = output_path.with_extension(format!(
+        "attach_tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     let dump_flag = format!("-dump_attachment:{stream_index}");
     let output = Command::new(ffmpeg_path)
         .args(["-hide_banner", "-y", "-nostdin"])
         .arg(&dump_flag)
-        .arg(output_path)
+        .arg(&tmp_path)
         .arg("-i")
         .arg(input)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("Failed to launch ffmpeg for attachment extraction: {e}"))?;
-    if output_path.is_file() && std::fs::metadata(output_path).map(|m| m.len() > 0).unwrap_or(false)
-    {
+    if tmp_path.is_file() && std::fs::metadata(&tmp_path).map(|m| m.len() > 0).unwrap_or(false) {
+        std::fs::rename(&tmp_path, output_path)
+            .map_err(|e| format!("Failed to move extracted attachment into place: {e}"))?;
         return Ok(());
     }
+    let _ = std::fs::remove_file(&tmp_path);
     let stderr = String::from_utf8_lossy(&output.stderr);
     Err(format!(
         "Failed to extract attachment stream #{stream_index}: {}",

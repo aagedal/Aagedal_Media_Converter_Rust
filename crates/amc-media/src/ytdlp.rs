@@ -281,14 +281,24 @@ pub struct YtDlpProgress {
 }
 
 /// Fetches a remote thumbnail image (`http://` or `https://`, capped at 5 MiB) via `curl`.
+/// Blocks private/loopback/link-local addresses to prevent SSRF via untrusted metadata.
 pub fn fetch_remote_thumbnail_bytes(url: &str) -> Option<Vec<u8>> {
     let trimmed = url.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return None;
     }
+    if amc_core::is_private_or_local_url(trimmed) {
+        return None;
+    }
     let output = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "3",
             "--max-time",
             "8",
             "--max-filesize",
@@ -716,7 +726,7 @@ where
         let reader = BufReader::new(out);
         for line in reader.lines() {
             if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
+                // Let the cancel watchdog send SIGTERM first so live streams finalize cleanly.
                 break;
             }
             let Ok(line) = line else { break };
@@ -733,10 +743,13 @@ where
         }
     }
 
-    finished_flag.store(true, Ordering::Release);
-    let _ = watchdog.join();
     if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
+        let _ = crate::converter::wait_child_cancellable(&mut child, &cancel);
+        finished_flag.store(true, Ordering::Release);
+        let _ = watchdog.join();
+    } else {
+        finished_flag.store(true, Ordering::Release);
+        let _ = watchdog.join();
     }
     let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();

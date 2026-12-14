@@ -36,16 +36,18 @@ pub fn capture_frame_screenshot(
 
     let preferred_format = settings.resolve_format(bit_depth, has_alpha);
     let mut vf_parts: Vec<String> = Vec::new();
+    if let Some(adj) = adjustments
+        && adj.deinterlace
+    {
+        vf_parts.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".into());
+    }
     if let Some(c) = crop
         && let Some(filter) = c.to_ffmpeg_filter(source_dimensions)
     {
         vf_parts.push(filter);
     }
     if let Some(adj) = adjustments {
-        // Apply still-frame visual adjustments (deinterlace, rotation, flip)
-        if adj.deinterlace {
-            vf_parts.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".into());
-        }
+        // Apply still-frame visual adjustments (rotation, flip, HDR tonemap, 3D LUT, Color EQ)
         if let Some(rot) = adj.rotation.ffmpeg_filter() {
             vf_parts.push(rot.into());
         }
@@ -55,6 +57,7 @@ pub fn capture_frame_screenshot(
         if adj.flip_vertical {
             vf_parts.push("vflip".into());
         }
+        vf_parts.extend(adj.color_video_filters());
     }
 
     let run_with_format = |fmt: ScreenshotFormat| -> Result<PathBuf, ScreenshotError> {

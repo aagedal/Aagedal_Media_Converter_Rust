@@ -287,7 +287,14 @@ where
         stage: format!("Verifying {}…", tool.display_name()),
     });
 
-    let version = probe_tool_version(&staged_bin, "--version");
+    let Some(version) = probe_tool_version(&staged_bin, "--version") else {
+        let _ = fs::remove_file(&staged_bin);
+        return Err(ToolDownloadError::VerificationFailed {
+            tool: tool.display_name(),
+            detail: "Downloaded binary failed `--version` self-check; keeping existing binary."
+                .into(),
+        });
+    };
     fs::rename(&staged_bin, &dest)?;
 
     on_progress(ToolDownloadProgress {
@@ -301,7 +308,7 @@ where
     Ok(ManagedToolInstallResult {
         tool,
         path: dest,
-        version,
+        version: Some(version),
         size_bytes,
     })
 }

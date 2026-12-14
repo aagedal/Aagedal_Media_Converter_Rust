@@ -26,8 +26,9 @@ pub mod waveform;
 pub mod ytdlp;
 
 pub use analytics::{
-    AnalyticsError, QualityMetricsSelection, analyze_audio_peaks, analyze_audio_phase,
-    analyze_bitrate, analyze_bitrate_stream, analyze_loudness, detect_silence, detect_video_events,
+    AnalyticsError, LoudnessAudioSelector, QualityMetricsSelection, analyze_audio_peaks,
+    analyze_audio_phase, analyze_bitrate, analyze_bitrate_stream, analyze_loudness,
+    analyze_loudness_with_selector, detect_silence, detect_video_events,
     detect_video_events_with_options, ffmpeg_supports_filter, measure_ssimulacra2_frames,
     measure_video_quality, measure_video_quality_extended, measure_video_quality_with_selection,
 };

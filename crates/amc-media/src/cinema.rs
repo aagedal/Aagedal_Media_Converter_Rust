@@ -484,9 +484,12 @@ where
     ];
     push_trim_input(&mut v_args, input, trim);
     // Use BT.1886 (2.4) -> DCI X'Y'Z' (2.6, 48/52.37) 3D LUT when FFmpeg has `lut3d`
-    // (avoids FFmpeg's implicit xyz12le D65 white highlight clipping), falling back to xyz12le.
+    // (avoids FFmpeg's implicit xyz12le D65 white highlight clipping), cached in user cache dir.
+    let lut_cache_dir = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+        .map(|d| d.cache_dir().to_path_buf())
+        .unwrap_or_else(|| package_dir.to_path_buf());
     let color_filter = if ffmpeg_supports_filter(ffmpeg_path, "lut3d")
-        && let Ok(lut_path) = ensure_dcp_lut_file(&std::env::temp_dir())
+        && let Ok(lut_path) = ensure_dcp_lut_file(&lut_cache_dir)
     {
         dcp_lut_filter_chain(&lut_path)
     } else {
@@ -677,13 +680,22 @@ where
 
     let audio_mxf_opt = if has_audio {
         let a_mxf = package_dir.join("audio_imf.mxf");
+        let imf_fps = crate::probe::probe_file_native(input)
+            .ok()
+            .and_then(|m| {
+                m.primary_video()
+                    .and_then(|v| v.frame_rate.as_ref().map(|f| f.as_f64()))
+            })
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f.round().clamp(24.0, 60.0) as u32)
+            .unwrap_or(24);
         if let Err(err) = encode_cinema_audio_mxf(
             ffmpeg_path,
             input,
             &a_mxf,
             trim,
             eff_dur,
-            24,
+            imf_fps,
             true,
             config.keep_intermediate_files,
             cancel,

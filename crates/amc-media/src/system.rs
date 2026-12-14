@@ -284,17 +284,29 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
                     dest_name = format!("{ts}_{name}");
                     dest = files_dir.join(&dest_name);
                 }
-                if std::fs::rename(path, &dest).is_ok() {
-                    let encoded_path = percent_encode_trash_path(&orig.to_string_lossy());
-                    let deletion_date = format_utc_trash_timestamp();
-                    let info_content = format!(
-                        "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
-                    );
-                    let _ = std::fs::write(
-                        info_dir.join(format!("{dest_name}.trashinfo")),
-                        info_content,
-                    );
-                    return Ok(());
+                match std::fs::rename(path, &dest) {
+                    Ok(()) => {
+                        let encoded_path = percent_encode_trash_path(&orig.to_string_lossy());
+                        let deletion_date = format_utc_trash_timestamp();
+                        let info_content = format!(
+                            "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
+                        );
+                        let _ = std::fs::write(
+                            info_dir.join(format!("{dest_name}.trashinfo")),
+                            info_content,
+                        );
+                        return Ok(());
+                    }
+                    Err(err) if err.raw_os_error() == Some(18) => {
+                        return Err(std::io::Error::new(
+                            err.kind(),
+                            format!(
+                                "Refusing to permanently delete '{}' after cross-volume Trash move failed",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -562,7 +574,11 @@ pub fn write_preview_cache_bytes(
     {
         return;
     }
-    let tmp = path.with_extension(format!("{ext}.tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!(
+        "{ext}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
