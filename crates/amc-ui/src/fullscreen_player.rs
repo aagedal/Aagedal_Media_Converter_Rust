@@ -6,10 +6,10 @@ use crate::mpv_preview::{
     mpv_bgra_frame_to_render_image, png_bytes_to_render_image, render_stereo_audio_meter,
 };
 use amc_core::{
-    AudioMeterSample, AudioMeterTrack, CropRect, KeyframeIndex, METER_FLOOR_DB, MediaAdjustments,
-    PlaybackLoudnessSnapshot, PlayerTimecodeDisplayMode, QueueItemId, ScreenshotSettings,
-    ShortcutCommand, ShortcutMap, ShortcutScope, TrimPlan, format_duration, format_timecode,
-    parse_timecode_jump,
+    AudioMeterSample, AudioMeterTrack, CropRect, KeyframeIndex, METER_FLOOR_DB, MarkerExportFormat,
+    MediaAdjustments, MergeTransition, PlaybackLoudnessSnapshot, PlayerTimecodeDisplayMode,
+    QueueItemId, ScreenshotSettings, ShortcutCommand, ShortcutMap, ShortcutScope, TimelineMarker,
+    TrimPlan, export_timeline_markers, format_duration, format_timecode, parse_timecode_jump,
 };
 use amc_media::{
     MediaBinaries, MpvPlayer, MpvState, PowerAssertionGuard, capture_frame_screenshot,
@@ -1209,6 +1209,57 @@ impl FullscreenPlayerView {
         cx.notify();
     }
 
+    fn export_markers_edl(&mut self, cx: &mut Context<Self>) {
+        if self.markers.is_empty() {
+            return;
+        }
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("clip");
+        let target_dir = if !self.output_dir.as_os_str().is_empty() {
+            self.output_dir.clone()
+        } else {
+            self.path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+        };
+        let _ = std::fs::create_dir_all(&target_dir);
+        let edl_path = target_dir.join(format!("{stem}_markers.edl"));
+        let timeline_markers: Vec<TimelineMarker> = self
+            .markers
+            .iter()
+            .map(|(ts, label)| TimelineMarker::new(*ts, label.clone()))
+            .collect();
+        let edl = export_timeline_markers(
+            &[],
+            &timeline_markers,
+            MergeTransition::Cut,
+            &self.title,
+            self.source_fps,
+            MarkerExportFormat::Cmx3600Edl,
+        );
+        match amc_core::atomic_write_string(&edl_path, &edl) {
+            Ok(()) => {
+                self.notice = Some(format!(
+                    "Exported {} marker(s) → {}",
+                    timeline_markers.len(),
+                    edl_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("markers.edl")
+                ));
+            }
+            Err(err) => {
+                self.notice = Some(format!("Failed to export markers: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn take_screenshot(&mut self, cx: &mut Context<Self>) {
         let Some(ffmpeg) = self.ffmpeg_path.clone() else {
             self.notice = Some("ffmpeg unavailable for frame capture.".into());
@@ -1598,6 +1649,9 @@ impl FullscreenPlayerView {
         }
         let norm_key = amc_core::normalize_key(&event.keystroke.key);
         match norm_key.as_str() {
+            "f" if !shift => {
+                window.toggle_fullscreen();
+            }
             "a" if !shift => {
                 self.auto_next = !self.auto_next;
                 self.notice = Some(if self.auto_next {
@@ -1662,7 +1716,7 @@ impl FullscreenPlayerView {
 }
 
 impl Render for FullscreenPlayerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let theme_muted = theme.muted_foreground;
         let dur = self.state.duration.max(0.0);
@@ -2201,6 +2255,30 @@ impl Render for FullscreenPlayerView {
                                         .child(note),
                                 )
                             })
+                            .when(!self.markers.is_empty(), |el| {
+                                let count = self.markers.len();
+                                el.child(
+                                    Button::new("fs-export-markers")
+                                        .outline()
+                                        .xsmall()
+                                        .label(format!("Export {count} Marker(s)"))
+                                        .tooltip("Export timeline markers as a DaVinci Resolve EDL sidecar")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_markers_edl(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("fs-clear-markers")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear Markers")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.markers.clear();
+                                            this.notice = Some("Cleared timeline markers.".into());
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("fs-snapshot")
                                     .outline()
@@ -2208,6 +2286,19 @@ impl Render for FullscreenPlayerView {
                                     .label("Snapshot [S]")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.take_screenshot(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("fs-os-fullscreen")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if window.is_fullscreen() {
+                                        "Exit Fullscreen [F]"
+                                    } else {
+                                        "Fullscreen [F]"
+                                    })
+                                    .on_click(cx.listener(|_, _, window, _| {
+                                        window.toggle_fullscreen();
                                     })),
                             )
                             .child(

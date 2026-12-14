@@ -28,6 +28,7 @@ use amc_media::{
     MediaBinaries, ModelDiagnostic, ReleaseUpdateCheck, ToolDiagnostic, WhisperModelStatus,
     available_disk_bytes, check_latest_github_release, delete_all_whisper_models,
     delete_whisper_model, download_managed_tool, download_whisper_model, ffmpeg_supports_filter,
+    remove_managed_tool,
     ffmpeg_supports_whisper, find_local_wav2vec2_model, find_tesseract_tessdata_dir,
     format_diagnostics_report, list_installed_whisper_models, list_tesseract_languages,
     probe_ffmpeg_capabilities, probe_mcp_server, probe_tool_version, run_model_diagnostics,
@@ -11201,6 +11202,37 @@ impl SettingsView {
                                 this.set_binary_override(BinaryOverrideTarget::YtDlp, None, cx);
                             }))
                             .into_any_element(),
+                        Button::new("si-ytdlp-remove-managed")
+                            .ghost()
+                            .xsmall()
+                            .disabled(
+                                self.tool_dl_active.is_some()
+                                    || !crate::cached_path_exists(
+                                        &amc_media::managed_tools_dir()
+                                            .join(ManagedTool::YtDlp.binary_name()),
+                                    ),
+                            )
+                            .label("Remove Managed")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match remove_managed_tool(ManagedTool::YtDlp) {
+                                    Ok(true) => {
+                                        this.tool_dl_error = None;
+                                        this.tool_dl_status =
+                                            Some("Removed managed yt-dlp binary.".into());
+                                        cx.emit(SettingsEvent::RedetectBinaries);
+                                    }
+                                    Ok(false) => {
+                                        this.tool_dl_status =
+                                            Some("No managed yt-dlp binary installed.".into());
+                                    }
+                                    Err(err) => {
+                                        this.tool_dl_error =
+                                            Some(format!("Failed to remove yt-dlp: {err}"));
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element(),
                     ],
                     cx,
                 ))
@@ -11264,6 +11296,37 @@ impl SettingsView {
                             .label("Reset")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_binary_override(BinaryOverrideTarget::Deno, None, cx);
+                            }))
+                            .into_any_element(),
+                        Button::new("si-deno-remove-managed")
+                            .ghost()
+                            .xsmall()
+                            .disabled(
+                                self.tool_dl_active.is_some()
+                                    || !crate::cached_path_exists(
+                                        &amc_media::managed_tools_dir()
+                                            .join(ManagedTool::Deno.binary_name()),
+                                    ),
+                            )
+                            .label("Remove Managed")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match remove_managed_tool(ManagedTool::Deno) {
+                                    Ok(true) => {
+                                        this.tool_dl_error = None;
+                                        this.tool_dl_status =
+                                            Some("Removed managed Deno binary.".into());
+                                        cx.emit(SettingsEvent::RedetectBinaries);
+                                    }
+                                    Ok(false) => {
+                                        this.tool_dl_status =
+                                            Some("No managed Deno binary installed.".into());
+                                    }
+                                    Err(err) => {
+                                        this.tool_dl_error =
+                                            Some(format!("Failed to remove Deno: {err}"));
+                                    }
+                                }
+                                cx.notify();
                             }))
                             .into_any_element(),
                     ],
@@ -13328,7 +13391,11 @@ impl SettingsView {
                 id: "libmpv",
                 name: "libmpv (embedded preview)",
                 path: if self.libmpv_ok {
-                    Some("Loaded via runtime FFI (MPV_RENDER_API_TYPE_SW)".to_string())
+                    #[cfg(target_os = "macos")]
+                    let detail = "Loaded via runtime FFI (Metal/MoltenVK EDR + SW fallback)";
+                    #[cfg(not(target_os = "macos"))]
+                    let detail = "Loaded via runtime FFI (MPV_RENDER_API_TYPE_SW)";
+                    Some(detail.to_string())
                 } else {
                     None
                 },
@@ -13410,7 +13477,7 @@ impl SettingsView {
                         .as_ref()
                         .map(|p| format!("Built-in Candle engine · Model: {}", p.display()))
                         .unwrap_or_else(|| {
-                            "Built-in Candle engine ready (select model folder in Web, Cloud & Whisper)"
+                            "Built-in Candle engine ready (select model folder in Settings → Transcription)"
                                 .to_string()
                         }),
                 ),
@@ -13503,6 +13570,15 @@ impl SettingsView {
                         .or(cap.wf_recorder.as_ref())
                         .or(cap.ffmpeg.as_ref())
                         .map(|p| p.display().to_string());
+                    #[cfg(target_os = "macos")]
+                    let h = format!(
+                        "Backend: {} · Preview (screencapture): {}",
+                        cap.preferred_backend()
+                            .map(|b| b.label())
+                            .unwrap_or("None"),
+                        if cap.can_preview() { "yes" } else { "no" },
+                    );
+                    #[cfg(not(target_os = "macos"))]
                     let h = format!(
                         "Backend: {} · Region (slurp): {} · Preview (grim): {}",
                         cap.preferred_backend()

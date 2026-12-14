@@ -807,6 +807,26 @@ impl ProResProfile {
             _ => "yuv422p10le",
         }
     }
+
+    /// VideoToolbox-supported pixel format (`prores_videotoolbox` does not accept planar
+    /// `yuv422p10le`/`yuv444p10le`/`yuva444p10le`; it requires `p210le`/`p410le`/`ayuv64le`).
+    pub fn videotoolbox_pixel_format(self) -> &'static str {
+        self.videotoolbox_pixel_format_for_alpha(true)
+    }
+
+    /// VideoToolbox-supported pixel format with conditional alpha handling for ProRes 4444/XQ.
+    pub fn videotoolbox_pixel_format_for_alpha(self, source_has_alpha: bool) -> &'static str {
+        match self {
+            Self::FourFourFourFour | Self::FourFourFourFourXq => {
+                if source_has_alpha {
+                    "ayuv64le"
+                } else {
+                    "p410le"
+                }
+            }
+            _ => "p210le",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1341,6 +1361,7 @@ pub enum WaveformResolution {
     #[default]
     Fhd1080p,
     Hd720p,
+    Uhd4k,
     Square1080,
     Vertical1080,
 }
@@ -1349,6 +1370,7 @@ impl WaveformResolution {
     pub const ALL: &'static [Self] = &[
         Self::Fhd1080p,
         Self::Hd720p,
+        Self::Uhd4k,
         Self::Square1080,
         Self::Vertical1080,
     ];
@@ -1357,6 +1379,7 @@ impl WaveformResolution {
         match self {
             Self::Fhd1080p => "1920×1080",
             Self::Hd720p => "1280×720",
+            Self::Uhd4k => "3840×2160",
             Self::Square1080 => "1080×1080",
             Self::Vertical1080 => "1080×1920",
         }
@@ -1366,6 +1389,7 @@ impl WaveformResolution {
         match self {
             Self::Fhd1080p => (1920, 1080),
             Self::Hd720p => (1280, 720),
+            Self::Uhd4k => (3840, 2160),
             Self::Square1080 => (1080, 1080),
             Self::Vertical1080 => (1080, 1920),
         }

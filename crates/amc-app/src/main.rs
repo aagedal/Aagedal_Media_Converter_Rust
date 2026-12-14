@@ -6,11 +6,12 @@ use amc_core::{
     resolve_output_path_with_processing, sidecar_path_for,
 };
 use amc_media::{
-    CancelFlag, CompletedOutputLedger, MediaBinaries, analyze_loudness,
+    CancelFlag, CompletedOutputLedger, MediaBinaries, PowerAssertionGuard, analyze_loudness,
     apply_post_encode_mxf_processing_with_mca_defaults, check_conversion_preflight,
     is_supported_media_file, preset_supports_two_pass_loudness, probe_with_native_fallback,
-    render_native_waveform_video, run_av2_conversion, run_conversion, run_dcp_package,
-    run_image_sequence_export_full, run_imf_package, run_rclone_upload,
+    render_native_waveform_av2, render_native_waveform_video, run_av2_conversion, run_conversion,
+    run_dcp_package, run_image_sequence_export_full, run_imf_package,
+    run_rclone_upload_with_sidecars,
 };
 use amc_ui::CliLaunchOptions;
 use std::ffi::OsString;
@@ -307,6 +308,9 @@ fn record_headless_output(
         }
     }
 
+    if !settings.post_conversion.record_encode_history {
+        return;
+    }
     let (device_id, machine_name) = local_history_device_identity();
     let in_size = if input.is_dir() {
         amc_media::measure_dir_bytes(input)
@@ -341,10 +345,15 @@ fn record_headless_output(
         source_facts: None,
         recipe: None,
     });
+    if settings.history_retention_days > 0 {
+        hist.prune_by_retention_days(settings.history_retention_days, now_utc_secs());
+    }
     let _ = hist.save();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_headless_failure(
+    settings: &AppSettings,
     input: &std::path::Path,
     preset: ExportPreset,
     options: &PresetOptions,
@@ -353,6 +362,9 @@ fn record_headless_failure(
     error_message: String,
     cancelled: bool,
 ) {
+    if !settings.post_conversion.record_encode_history {
+        return;
+    }
     let (device_id, machine_name) = local_history_device_identity();
     let in_size = if input.is_dir() {
         amc_media::measure_dir_bytes(input)
@@ -386,6 +398,9 @@ fn record_headless_failure(
         source_facts: None,
         recipe: None,
     });
+    if settings.history_retention_days > 0 {
+        hist.prune_by_retention_days(settings.history_retention_days, now_utc_secs());
+    }
     let _ = hist.save();
 }
 
@@ -446,6 +461,12 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         return 1;
     }
     let overwrite = launch.overwrite || settings.overwrite_existing;
+    let _power_guard = settings
+        .post_conversion
+        .prevent_sleep_during_conversion
+        .then(|| PowerAssertionGuard::acquire("Headless batch media conversion"));
+    let effective_template = settings.effective_filename_template();
+    let effective_processing = settings.effective_filename_processing();
     let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     install_headless_sigint_handler(Arc::clone(&cancel));
@@ -487,12 +508,12 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             &target_dir,
             preset,
             &options,
-            &settings.filename_template,
+            &effective_template,
             None,
             None,
             None,
             None,
-            &settings.filename_processing,
+            &effective_processing,
             overwrite,
         );
         eprintln!(
@@ -505,36 +526,77 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
 
         let result: Result<PathBuf, String> = match preset {
             ExportPreset::Av2 => {
+                let is_audio_only = meta
+                    .as_ref()
+                    .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
                 if let Some(avmenc) = binaries.avmenc.as_deref() {
-                    let pv = meta.as_ref().and_then(|m| m.primary_video());
-                    let (w, h) = dims.unwrap_or((1920, 1080));
-                    let (fps_num, fps_den) = pv
-                        .and_then(|v| v.frame_rate.as_ref())
-                        .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
-                        .unwrap_or((30, 1));
-                    let geom = Av2SourceGeometry {
-                        width: w,
-                        height: h,
-                        bit_depth: pv.and_then(|v| v.bit_depth),
-                        fps_numerator: fps_num,
-                        fps_denominator: fps_den,
-                        duration_secs: dur,
-                    };
-                    run_av2_conversion(
-                        ffmpeg,
-                        avmenc,
-                        input,
-                        &output,
-                        &geom,
-                        Av2TrimPlan { start: 0.0, end: None },
-                        None,
-                        &options.av2,
-                        None,
-                        cancel.clone(),
-                        |_| {},
-                    )
-                    .map(|()| output.clone())
-                    .map_err(|e| e.to_string())
+                    if is_audio_only && settings.default_waveform_video_enabled {
+                        let (w, h) = options.waveform_resolution.dimensions();
+                        let (fr, fg, fb) = options.effective_waveform_fg_rgb();
+                        let (br, bg, bb) = options.effective_waveform_bg_rgb();
+                        let wf_cfg = NativeWaveformRenderConfig {
+                            style: options.waveform_style,
+                            width: w,
+                            height: h,
+                            fps: options.waveform_fps.clamp(15, 60),
+                            foreground: Rgb::new(fr, fg, fb),
+                            foreground_gradient_end: options
+                                .effective_waveform_fg_gradient_rgb()
+                                .map(|(r, g, b)| Rgb::new(r, g, b)),
+                            background: Rgb::new(br, bg, bb),
+                            background_gradient_end: options
+                                .effective_waveform_bg_gradient_rgb()
+                                .map(|(r, g, b)| Rgb::new(r, g, b)),
+                            band_count: options.waveform_bands,
+                            normalize: options.waveform_normalize,
+                            opacity: options.waveform_opacity,
+                            transparent_background: options.waveform_transparent,
+                            ..Default::default()
+                        };
+                        render_native_waveform_av2(
+                            ffmpeg,
+                            avmenc,
+                            input,
+                            &output,
+                            &wf_cfg,
+                            &options.av2,
+                            &TrimPlan::default(),
+                            cancel.clone(),
+                            |_| {},
+                        )
+                        .map(|()| output.clone())
+                        .map_err(|e| e.to_string())
+                    } else {
+                        let pv = meta.as_ref().and_then(|m| m.primary_video());
+                        let (w, h) = dims.unwrap_or((1920, 1080));
+                        let (fps_num, fps_den) = pv
+                            .and_then(|v| v.frame_rate.as_ref())
+                            .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
+                            .unwrap_or((30, 1));
+                        let geom = Av2SourceGeometry {
+                            width: w,
+                            height: h,
+                            bit_depth: pv.and_then(|v| v.bit_depth),
+                            fps_numerator: fps_num,
+                            fps_denominator: fps_den,
+                            duration_secs: dur,
+                        };
+                        run_av2_conversion(
+                            ffmpeg,
+                            avmenc,
+                            input,
+                            &output,
+                            &geom,
+                            Av2TrimPlan { start: 0.0, end: None },
+                            None,
+                            &options.av2,
+                            None,
+                            cancel.clone(),
+                            |_| {},
+                        )
+                        .map(|()| output.clone())
+                        .map_err(|e| e.to_string())
+                    }
                 } else {
                     Err("avmenc binary not found (required for AV2 preset)".into())
                 }
@@ -622,6 +684,12 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                         .effective_waveform_fg_gradient_rgb()
                         .map(|(r, g, b)| Rgb::new(r, g, b)),
                     background: Rgb::new(br, bg, bb),
+                    background_gradient_end: options
+                        .effective_waveform_bg_gradient_rgb()
+                        .map(|(r, g, b)| Rgb::new(r, g, b)),
+                    band_count: options.waveform_bands,
+                    normalize: options.waveform_normalize,
+                    opacity: options.waveform_opacity,
                     transparent_background: options.waveform_transparent,
                     ..Default::default()
                 };
@@ -720,8 +788,13 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                     && (settings.rclone.active_profile().is_some()
                         || !settings.rclone.remote_name.trim().is_empty())
                     && let Some(rclone_bin) = binaries.rclone.as_deref()
-                    && let Err(err) =
-                        run_rclone_upload(rclone_bin, &final_out, &settings.rclone, cancel.clone(), |_| {})
+                    && let Err(err) = run_rclone_upload_with_sidecars(
+                        rclone_bin,
+                        &final_out,
+                        &settings.rclone,
+                        cancel.clone(),
+                        |_| {},
+                    )
                 {
                     eprintln!("Warning: post-conversion upload failed for {}: {err}", final_out.display());
                 }
@@ -730,6 +803,7 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             Err(err) => {
                 let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
                 record_headless_failure(
+                    &settings,
                     input,
                     preset,
                     &options,
@@ -776,10 +850,9 @@ fn main() {
                 output_dir_override: launch.output_dir,
                 auto_start: launch.auto_start,
                 quit_on_complete: launch.quit_on_complete,
+                overwrite: launch.overwrite,
             };
-            if !cli_opts.initial_files.is_empty()
-                && amc_ui::try_forward_to_running_instance(&cli_opts)
-            {
+            if amc_ui::try_forward_to_running_instance(&cli_opts) {
                 return;
             }
             amc_ui::launch_app_with_options(cli_opts);

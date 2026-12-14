@@ -115,8 +115,8 @@ fi
 
 # 3. Bundle media & helper binaries
 CORE_TOOLS=(ffmpeg ffprobe raw2bmx bmxtranswrap mxf2raw)
-EXTRA_TOOLS=(rclone avmenc avmdec ssimulacra2_rs tesseract)
-OPTIONAL_TOOLS=(mkvextract yt-dlp-rs)
+EXTRA_TOOLS=(rclone avmenc avmdec ssimulacra2_rs)
+OPTIONAL_TOOLS=(tesseract mkvextract yt-dlp-rs)
 
 bundle_tool() {
     local tool="$1"
@@ -158,15 +158,21 @@ for tool in "${OPTIONAL_TOOLS[@]}"; do
     bundle_tool "${tool}" 0
 done
 
-# 4. Bundle Tesseract traineddata
+# 4. Bundle Tesseract traineddata (when present or when tesseract was bundled)
 if [ -d "${MEDIA_DIR}/tessdata" ]; then
     for td in "${MEDIA_DIR}/tessdata"/*.traineddata; do
         [ -f "${td}" ] || continue
         cp "${td}" "${OUT_DIR}/Contents/Resources/tessdata/$(basename "${td}")"
     done
-elif [ "${EXTRA_REQUIRED}" -eq 1 ]; then
-    echo "ERROR: Bundled tessdata directory missing at ${MEDIA_DIR}/tessdata" >&2
-    exit 1
+elif [ -x "${OUT_DIR}/Contents/MacOS/bin/tesseract" ]; then
+    echo "WARNING: tesseract was bundled but ${MEDIA_DIR}/tessdata is missing." >&2
+fi
+
+# 5. Sign the assembled .app bundle (ad-hoc by default; set AMC_CODESIGN_IDENTITY for Developer ID)
+if command -v codesign >/dev/null 2>&1; then
+    SIGN_ID="${AMC_CODESIGN_IDENTITY:--}"
+    echo "Signing ${OUT_DIR} with identity '${SIGN_ID}'..."
+    codesign --force --deep --sign "${SIGN_ID}" "${OUT_DIR}"
 fi
 
 echo "Built self-contained macOS bundle at: ${OUT_DIR}"

@@ -753,17 +753,6 @@ where
             format_vtt_wrapped(&segments, Some(&config.language), max_line_len),
         )
     };
-    let mut srt_ledger = SubtitleSrtOwnershipLedger::load_default();
-    let srt_path = srt_ledger.publish_srt_with_suffix(
-        output_dir,
-        input,
-        SubtitleSrtMethod::Whisper,
-        config.output_stem_override.as_deref(),
-        config.output_suffix.as_deref(),
-        &srt_content,
-    )?;
-    let _ = srt_ledger.save_default();
-
     let effective_stem = config
         .output_stem_override
         .as_deref()
@@ -785,17 +774,39 @@ where
         None => effective_stem.to_string(),
     };
 
-    let output_path = match config.format {
-        TranscriptFormat::Srt => srt_path.clone(),
+    let (output_path, srt_path) = match config.format {
+        TranscriptFormat::Srt => {
+            let mut srt_ledger = SubtitleSrtOwnershipLedger::load_default();
+            let srt_path = srt_ledger.publish_srt_with_suffix(
+                output_dir,
+                input,
+                SubtitleSrtMethod::Whisper,
+                config.output_stem_override.as_deref(),
+                config.output_suffix.as_deref(),
+                &srt_content,
+            )?;
+            let _ = srt_ledger.save_default();
+            (srt_path.clone(), srt_path)
+        }
         TranscriptFormat::Vtt => {
+            // Avoid polluting output_dir with an unrequested `.srt`; keep a companion `.srt` in
+            // temp cache for subtitle attach/embed operations.
+            let cache_dir = std::env::temp_dir().join("amc_transcript_srt");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let companion_srt = cache_dir.join(format!("{output_stem_with_suffix}.srt"));
+            let _ = amc_core::atomic_write_string(&companion_srt, &srt_content);
             let p = output_dir.join(format!("{output_stem_with_suffix}.vtt"));
             amc_core::atomic_write_string(&p, &vtt_content)?;
-            p
+            (p, companion_srt)
         }
         TranscriptFormat::Txt => {
+            let cache_dir = std::env::temp_dir().join("amc_transcript_srt");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let companion_srt = cache_dir.join(format!("{output_stem_with_suffix}.srt"));
+            let _ = amc_core::atomic_write_string(&companion_srt, &srt_content);
             let p = output_dir.join(format!("{output_stem_with_suffix}.txt"));
             amc_core::atomic_write_string(&p, &format_txt(&segments))?;
-            p
+            (p, companion_srt)
         }
     };
 

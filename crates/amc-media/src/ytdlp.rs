@@ -223,13 +223,15 @@ pub fn inspect_ytdlp_url(
     url: &str,
     cookie_source: YtDlpCookieSource,
 ) -> Result<YtDlpInspectResult, YtDlpError> {
-    inspect_ytdlp_url_inner(ytdlp_path, url, cookie_source, false)
+    inspect_ytdlp_url_inner(ytdlp_path, url, cookie_source, None, None, false)
 }
 
 fn inspect_ytdlp_url_inner(
     ytdlp_path: &Path,
     url: &str,
     cookie_source: YtDlpCookieSource,
+    cookie_profile: Option<&str>,
+    deno_path: Option<&Path>,
     allow_private_network: bool,
 ) -> Result<YtDlpInspectResult, YtDlpError> {
     let clean_url = url.trim();
@@ -247,9 +249,15 @@ fn inspect_ytdlp_url_inner(
         "--no-warnings".to_string(),
         "--no-color".to_string(),
     ];
-    if let Some(browser) = cookie_source.ytdlp_arg() {
+    if let Some(browser) = cookie_source.ytdlp_arg_with_profile(cookie_profile) {
         args.push("--cookies-from-browser".to_string());
-        args.push(browser.to_string());
+        args.push(browser);
+    }
+    if let Some(deno) = deno_path
+        && !deno.as_os_str().is_empty()
+    {
+        args.push("--js-runtimes".to_string());
+        args.push(format!("deno:{}", deno.display()));
     }
     args.push("--".to_string());
     args.push(clean_url.to_string());
@@ -893,6 +901,31 @@ pub fn inspect_ytdlp_url_routed_with_policy(
     cookie_source: YtDlpCookieSource,
     allow_private_network: bool,
 ) -> Result<(YtDlpInspectResult, YtDlpEngine), YtDlpError> {
+    inspect_ytdlp_url_routed_with_options(
+        ytdlp_path,
+        ytdlp_rs_path,
+        prefer_rs,
+        url,
+        cookie_source,
+        None,
+        None,
+        allow_private_network,
+    )
+}
+
+/// Inspects a URL routing between `yt-dlp-rs` and upstream `yt-dlp`, forwarding browser cookie
+/// profile, custom/managed `deno` JS runtime path, and private-network URL policy.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_ytdlp_url_routed_with_options(
+    ytdlp_path: Option<&Path>,
+    ytdlp_rs_path: Option<&Path>,
+    prefer_rs: bool,
+    url: &str,
+    cookie_source: YtDlpCookieSource,
+    cookie_profile: Option<&str>,
+    deno_path: Option<&Path>,
+    allow_private_network: bool,
+) -> Result<(YtDlpInspectResult, YtDlpEngine), YtDlpError> {
     if !allow_private_network && amc_core::is_private_or_local_url(url) {
         return Err(YtDlpError::PrivateNetworkBlocked(url.trim().to_string()));
     }
@@ -919,7 +952,14 @@ pub fn inspect_ytdlp_url_routed_with_policy(
     if decision.engine == YtDlpEngine::YtDlpRs
         && let Some(rs_bin) = ytdlp_rs_path
     {
-        match inspect_ytdlp_url_inner(rs_bin, url, cookie_source, allow_private_network) {
+        match inspect_ytdlp_url_inner(
+            rs_bin,
+            url,
+            cookie_source,
+            cookie_profile,
+            deno_path,
+            allow_private_network,
+        ) {
             Ok(res) => return Ok((res, YtDlpEngine::YtDlpRs)),
             Err(err @ YtDlpError::Failed { code: Some(2), .. }) => {
                 mem.disable_for_session();
@@ -944,7 +984,14 @@ pub fn inspect_ytdlp_url_routed_with_policy(
     } else {
         YtDlpEngine::YtDlpRs
     };
-    let res = inspect_ytdlp_url_inner(bin, url, cookie_source, allow_private_network)?;
+    let res = inspect_ytdlp_url_inner(
+        bin,
+        url,
+        cookie_source,
+        cookie_profile,
+        deno_path,
+        allow_private_network,
+    )?;
     Ok((res, engine))
 }
 

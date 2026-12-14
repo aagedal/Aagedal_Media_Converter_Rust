@@ -698,10 +698,17 @@ impl CaptureRequest {
             }
         }
         if self.settings.preset.is_growing() {
-            args.extend([
-                "-p".into(),
-                "movflags=+frag_keyframe+empty_moov+default_base_moof".into(),
-            ]);
+            // Note: `wf-recorder -p` sets encoder codec options (not muxer flags). Use `-m` for
+            // muxer format when targeting fragmented/growing MP4 output.
+            let ext = self
+                .output_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "mp4" || ext == "mov" {
+                args.extend(["-m".into(), "mp4".into()]);
+            }
         }
         args.extend(["-f".into(), self.output_path.to_string_lossy().into_owned()]);
         args
@@ -777,7 +784,7 @@ impl CaptureRequest {
     pub fn build_avfoundation_args(&self) -> Vec<String> {
         let fps = self.resolved_fps();
         let screen_idx = if self.display.id.is_empty() || self.display.id == "focused" {
-            "1"
+            "Capture screen 0"
         } else {
             &self.display.id
         };
@@ -854,19 +861,27 @@ impl CaptureRequest {
         let crf = self.settings.quality.crf().to_string();
         match self.settings.preset {
             CapturePreset::ProRes4444 => {
-                args.extend([
-                    "-c:v".into(),
-                    if is_macos {
-                        "prores_videotoolbox"
-                    } else {
-                        "prores_ks"
-                    }
-                    .into(),
-                    "-profile:v".into(),
-                    "4".into(),
-                    "-pix_fmt".into(),
-                    "yuva444p10le".into(),
-                ]);
+                if is_macos {
+                    args.extend([
+                        "-c:v".into(),
+                        "prores_videotoolbox".into(),
+                        "-profile:v".into(),
+                        "4".into(),
+                        "-allow_sw".into(),
+                        "1".into(),
+                        "-pix_fmt".into(),
+                        "p410le".into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-c:v".into(),
+                        "prores_ks".into(),
+                        "-profile:v".into(),
+                        "4".into(),
+                        "-pix_fmt".into(),
+                        "yuva444p10le".into(),
+                    ]);
+                }
             }
             CapturePreset::HevcGrowing | CapturePreset::Hevc10BitVfr => {
                 if is_macos {
@@ -875,6 +890,10 @@ impl CaptureRequest {
                         "hevc_videotoolbox".into(),
                         "-q:v".into(),
                         self.settings.quality.videotoolbox_q().to_string(),
+                        "-pix_fmt".into(),
+                        "p010le".into(),
+                        "-tag:v".into(),
+                        "hvc1".into(),
                     ]);
                 } else {
                     args.extend([
@@ -884,9 +903,12 @@ impl CaptureRequest {
                         crf,
                         "-preset".into(),
                         "veryfast".into(),
+                        "-pix_fmt".into(),
+                        "yuv420p10le".into(),
+                        "-tag:v".into(),
+                        "hvc1".into(),
                     ]);
                 }
-                args.extend(["-pix_fmt".into(), "yuv420p10le".into(), "-tag:v".into(), "hvc1".into()]);
             }
             CapturePreset::Av110Bit => {
                 args.extend([
@@ -1255,6 +1277,15 @@ mod tests {
         let mac = req.build_avfoundation_args();
         assert!(mac.windows(2).any(|w| w == ["-f", "avfoundation"]));
         assert!(mac.windows(2).any(|w| w == ["-c:v", "prores_videotoolbox"]));
+        assert!(mac.windows(2).any(|w| w == ["-allow_sw", "1"]));
+        assert!(mac.windows(2).any(|w| w == ["-pix_fmt", "p410le"]));
+
+        let hevc_req = sample_request(CapturePreset::HevcGrowing, None);
+        let mac_hevc = hevc_req.build_avfoundation_args();
+        assert!(mac_hevc.windows(2).any(|w| w == ["-c:v", "hevc_videotoolbox"]));
+        assert!(mac_hevc.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+        let wf_args = hevc_req.build_wf_recorder_args();
+        assert!(!wf_args.iter().any(|a| a.contains("movflags=")));
     }
 
     #[test]

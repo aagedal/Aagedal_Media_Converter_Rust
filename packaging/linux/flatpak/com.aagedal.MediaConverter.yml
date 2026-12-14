@@ -65,3 +65,9 @@ modules:
       # Built via `./packaging/linux/media-build/build.sh` + `./packaging/linux/bundle-linux.sh`
       - type: dir
         path: ../../../dist/aagedal-media-converter-linux-x86_64
+        only-arches:
+          - x86_64
+      - type: dir
+        path: ../../../dist/aagedal-media-converter-linux-aarch64
+        only-arches:
+          - aarch64

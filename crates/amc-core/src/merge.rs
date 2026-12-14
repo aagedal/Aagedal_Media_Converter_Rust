@@ -519,6 +519,22 @@ pub fn build_clip_conformance_command_with_hw(
         "0.25".into(),
     ];
 
+    let codec_lc = target.video_codec.to_ascii_lowercase();
+    let effective_hw = hw.effective_for_current_platform();
+    let uses_vaapi = target.has_video
+        && effective_hw == crate::preset::HardwareAccel::Vaapi
+        && matches!(
+            codec_lc.as_str(),
+            "hevc" | "h265" | "hvc1" | "hev1" | "h264" | "avc1" | "avc"
+        );
+    if uses_vaapi {
+        let vaapi_dev = std::env::var("AMC_VAAPI_DEVICE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/dev/dri/renderD128".to_string());
+        args.extend(["-vaapi_device".into(), vaapi_dev]);
+    }
+
     if let Some(start) = clip.trim.start
         && start > 0.0005
     {
@@ -564,15 +580,11 @@ pub fn build_clip_conformance_command_with_hw(
         let w = target.width;
         let h = target.height;
         let fps = target.fps;
-        let vf = format!(
+        let mut vf = format!(
             "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:.3}"
         );
-        args.push("-vf".into());
-        args.push(vf);
 
         // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder, honoring hardware_accel when applicable
-        let codec_lc = target.video_codec.to_ascii_lowercase();
-        let effective_hw = hw.effective_for_current_platform();
         let prores_profile = match codec_lc.as_str() {
             "apco" => "0",
             "apcs" => "1",
@@ -615,7 +627,10 @@ pub fn build_clip_conformance_command_with_hw(
             },
             "prores" | "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
                 if effective_hw == crate::preset::HardwareAccel::VideoToolbox {
-                    ("prores_videotoolbox", vec!["-profile:v", prores_profile])
+                    (
+                        "prores_videotoolbox",
+                        vec!["-profile:v", prores_profile, "-allow_sw", "1"],
+                    )
                 } else {
                     ("prores_ks", vec!["-profile:v", prores_profile])
                 }
@@ -646,17 +661,42 @@ pub fn build_clip_conformance_command_with_hw(
                 _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
             },
         };
+        if uses_vaapi {
+            let upload = if v_enc == "hevc_vaapi" {
+                "format=p010|nv12,hwupload"
+            } else {
+                "format=nv12,hwupload"
+            };
+            vf.push(',');
+            vf.push_str(upload);
+        }
+        args.push("-vf".into());
+        args.push(vf);
         args.push("-c:v".into());
         args.push(v_enc.into());
         for a in extra_v {
             args.push(a.into());
         }
-        if let Some(pix) = &target.pixel_format {
+        if !uses_vaapi {
+            let mapped_pix_fmt: String = match v_enc {
+                "prores_videotoolbox" => match target.pixel_format.as_deref() {
+                    Some(p) if p.contains("yuva444") => "ayuv64le".into(),
+                    Some(p) if p.contains("444") => "p410le".into(),
+                    _ => "p210le".into(),
+                },
+                "hevc_videotoolbox" => match target.pixel_format.as_deref() {
+                    Some(p) if p.contains("422") && p.contains("10") => "p210le".into(),
+                    Some(p) if p.contains("10") => "p010le".into(),
+                    Some(p) => p.to_string(),
+                    None => "yuv420p".into(),
+                },
+                _ => target
+                    .pixel_format
+                    .clone()
+                    .unwrap_or_else(|| "yuv420p".into()),
+            };
             args.push("-pix_fmt".into());
-            args.push(pix.clone());
-        } else {
-            args.push("-pix_fmt".into());
-            args.push("yuv420p".into());
+            args.push(mapped_pix_fmt);
         }
     } else {
         args.push("-vn".into());
@@ -1308,11 +1348,13 @@ impl MergePlan {
             "0.25".into(),
         ];
 
+        let effective_hw = options.hardware_accel.effective_for_current_platform();
         let uses_vaapi = any_video
-            && options.hardware_accel.effective_for_current_platform() == HardwareAccel::Vaapi
+            && effective_hw == HardwareAccel::Vaapi
             && !matches!(
                 self.preset,
-                ExportPreset::ProRes
+                ExportPreset::Vp9
+                    | ExportPreset::ProRes
                     | ExportPreset::DnxHr
                     | ExportPreset::CineForm
                     | ExportPreset::LosslessFfv1
@@ -1348,13 +1390,26 @@ impl MergePlan {
         let n = self.clips.len();
 
         let merge_pix_fmt = match self.preset {
-            ExportPreset::ProRes => options.prores_profile.pixel_format(),
+            ExportPreset::ProRes => {
+                if effective_hw == HardwareAccel::VideoToolbox {
+                    options.prores_profile.videotoolbox_pixel_format()
+                } else {
+                    options.prores_profile.pixel_format()
+                }
+            }
             ExportPreset::DnxHr => options.dnxhr_profile.pixel_format(),
-            ExportPreset::TvHevc => "yuv422p10le",
+            ExportPreset::TvHevc => {
+                if effective_hw == HardwareAccel::VideoToolbox {
+                    "p210le"
+                } else {
+                    "yuv422p10le"
+                }
+            }
             ExportPreset::CineForm => options.cineform_profile.pixel_format(),
             ExportPreset::Vp9 if options.vp9_bit_depth == crate::preset::Vp9BitDepth::Bit10 => {
                 "yuv420p10le"
             }
+            ExportPreset::H265 if effective_hw == HardwareAccel::VideoToolbox => "p010le",
             ExportPreset::H265 | ExportPreset::Av1 if !uses_vaapi => "yuv420p10le",
             _ => "yuv420p",
         };
@@ -1456,7 +1511,10 @@ impl MergePlan {
         };
 
         let final_video_label = if uses_vaapi {
-            let upload = if matches!(self.preset, ExportPreset::H265 | ExportPreset::Av1) {
+            let upload = if matches!(
+                self.preset,
+                ExportPreset::H265 | ExportPreset::TvHevc | ExportPreset::Av1
+            ) {
                 "format=p010|nv12,hwupload"
             } else {
                 "format=nv12,hwupload"
@@ -1613,6 +1671,10 @@ impl MergePlan {
                         "prores_videotoolbox".into(),
                         "-profile:v".into(),
                         options.prores_profile.ks_profile_index().into(),
+                        "-allow_sw".into(),
+                        "1".into(),
+                        "-pix_fmt".into(),
+                        options.prores_profile.videotoolbox_pixel_format().into(),
                     ]);
                 } else {
                     args.extend([
@@ -2118,5 +2180,53 @@ mod tests {
         assert!(hist.redo_with_markers(&mut clips, &mut markers));
         assert_eq!(markers.len(), 2);
         assert_eq!(markers[1].label, "Climax");
+    }
+
+    #[test]
+    fn conformance_and_reencode_honor_videotoolbox_and_vaapi_pixel_formats() {
+        let clip = sample_clip("a.mov", 5.0);
+        let prores_target = ConformanceTarget {
+            reference_clip_index: 0,
+            reference_file_name: "a.mov".into(),
+            video_codec: "prores".into(),
+            width: 1920,
+            height: 1080,
+            fps: 25.0,
+            pixel_format: Some("yuv422p10le".into()),
+            has_video: true,
+            has_audio: true,
+            audio_codec: Some("pcm_s24le".into()),
+            audio_sample_rate: Some(48_000),
+            audio_channels: Some(2),
+            container_ext: "mov".into(),
+        };
+        let vt_cmd = build_clip_conformance_command_with_hw(
+            &clip,
+            &prores_target,
+            Path::new("/tmp/out.mov"),
+            HardwareAccel::VideoToolbox,
+        );
+        if cfg!(target_os = "macos") {
+            assert!(vt_cmd.args.windows(2).any(|w| w == ["-c:v", "prores_videotoolbox"]));
+            assert!(vt_cmd.args.windows(2).any(|w| w == ["-allow_sw", "1"]));
+            assert!(vt_cmd.args.windows(2).any(|w| w == ["-pix_fmt", "p210le"]));
+        }
+
+        let vp9_plan = MergePlan {
+            clips: vec![sample_clip("a.mp4", 4.0), sample_clip("b.mp4", 4.0)],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Cut,
+            fps: 30,
+            output_path: PathBuf::from("/tmp/out.webm"),
+            preset: ExportPreset::Vp9,
+        };
+        let opts = PresetOptions {
+            hardware_accel: HardwareAccel::Vaapi,
+            ..Default::default()
+        };
+        let vp9_cmd = vp9_plan.build_reencode_command(&opts).unwrap();
+        let fc = &vp9_cmd.args[vp9_cmd.args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(!fc.contains("hwupload"), "VP9 merge must not inject VA-API hwupload: {fc}");
     }
 }

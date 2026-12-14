@@ -7,7 +7,7 @@ use amc_core::{
 };
 use amc_media::{
     CancelFlag, MediaBinaries, PowerAssertionGuard, YtDlpError, YtDlpInspectResult,
-    ensure_ytdlp_and_deno, inspect_ytdlp_url_routed_with_policy, run_download_routed_with_policy,
+    ensure_ytdlp_and_deno, inspect_ytdlp_url_routed_with_options, run_download_routed_with_policy,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -659,6 +659,9 @@ impl DownloadView {
         let prefer_rs = self.prefer_ytdlp_rs;
         let allow_private = self.allow_private_network;
         let cookie_source = self.cookie_source;
+        let cookie_profile = (!self.cookie_profile.trim().is_empty())
+            .then(|| self.cookie_profile.clone());
+        let deno_path = self.binaries.deno.clone();
         self.is_inspecting = true;
         self.inspect_result = None;
         self.notice = Some("Inspecting URL metadata…".into());
@@ -668,12 +671,14 @@ impl DownloadView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    inspect_ytdlp_url_routed_with_policy(
+                    inspect_ytdlp_url_routed_with_options(
                         ytdlp.as_deref(),
                         ytdlp_rs.as_deref(),
                         prefer_rs,
                         &url,
                         cookie_source,
+                        cookie_profile.as_deref(),
+                        deno_path.as_deref(),
                         allow_private,
                     )
                 })

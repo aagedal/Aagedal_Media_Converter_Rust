@@ -2090,12 +2090,12 @@ impl MpvPreviewView {
                 ShortcutCommand::PreviewStepForward => self.step_frame(true, cx),
                 ShortcutCommand::PreviewStepBack10 => {
                     let step = 10.0 / self.source_fps.max(1.0);
-                    let dur = self.state.duration.max(0.0);
-                    self.seek_absolute((self.state.position + step).min(dur), cx);
+                    self.seek_absolute((self.state.position - step).max(0.0), cx);
                 }
                 ShortcutCommand::PreviewStepForward10 => {
                     let step = 10.0 / self.source_fps.max(1.0);
-                    self.seek_absolute((self.state.position - step).max(0.0), cx);
+                    let dur = self.state.duration.max(0.0);
+                    self.seek_absolute((self.state.position + step).min(dur), cx);
                 }
                 ShortcutCommand::PreviewSetIn => self.set_trim_in(cx),
                 ShortcutCommand::PreviewSetOut => self.set_trim_out(cx),
