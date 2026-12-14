@@ -15533,20 +15533,37 @@ impl ConverterAppView {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_0p5()
+                                    .items_center()
+                                    .gap_3()
+                                    .when_some(crate::app_icon_render_image(), |el, logo| {
+                                        el.child(
+                                            img(logo)
+                                                .w(px(48.0))
+                                                .h(px(48.0))
+                                                .rounded(design::radius::MD)
+                                                .flex_shrink_0(),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(fg)
-                                            .child("Aagedal Media Converter"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("Version {version}  •  Rust + GPUI")),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(fg)
+                                                    .child("Aagedal Media Converter"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!(
+                                                        "Version {version}  •  Rust + GPUI"
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(

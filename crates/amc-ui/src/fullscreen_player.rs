@@ -1691,7 +1691,6 @@ impl Render for FullscreenPlayerView {
             TimecodeDisplayMode::Frames => {
                 format!("{} f", (dur.max(0.0) * self.source_fps.max(1.0)).round() as u64)
             }
-            TimecodeDisplayMode::Elapsed => format!("{dur:.2}s"),
             _ => format_timecode(dur, self.source_fps),
         };
         let play_label = if self.state.paused { "Play" } else { "Pause" };

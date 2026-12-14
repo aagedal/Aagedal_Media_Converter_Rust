@@ -52,6 +52,59 @@ unsafe extern "C" {
     fn objc_msgSend_stret();
 }
 
+/// Sets the macOS Dock & Cmd+Tab application icon (`NSApplication.sharedApplication.applicationIconImage`)
+/// from embedded PNG bytes so `cargo run` displays the real app logo outside a `.app` bundle.
+pub(crate) fn set_macos_application_icon(png_bytes: &[u8]) {
+    if png_bytes.is_empty() {
+        return;
+    }
+    unsafe {
+        let ns_data_cls = cls(c"NSData");
+        let ns_image_cls = cls(c"NSImage");
+        let ns_app_cls = cls(c"NSApplication");
+        if ns_data_cls.is_null() || ns_image_cls.is_null() || ns_app_cls.is_null() {
+            return;
+        }
+        let data_with_bytes: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            usize,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+        let data = data_with_bytes(
+            ns_data_cls,
+            sel(c"dataWithBytes:length:"),
+            png_bytes.as_ptr() as *const c_void,
+            png_bytes.len(),
+        );
+        if data.is_null() {
+            return;
+        }
+        let alloc_fn: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let init_with_data: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
+        let img_alloc = alloc_fn(ns_image_cls, sel(c"alloc"));
+        if img_alloc.is_null() {
+            return;
+        }
+        let img = init_with_data(img_alloc, sel(c"initWithData:"), data);
+        if img.is_null() {
+            return;
+        }
+        let shared_app = alloc_fn(ns_app_cls, sel(c"sharedApplication"));
+        if !shared_app.is_null() {
+            let set_icon: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            set_icon(shared_app, sel(c"setApplicationIconImage:"), img);
+        }
+        objc_release(img);
+    }
+}
+
 unsafe extern "C" fn passthrough_hit_test(
     _this: *mut c_void,
     _cmd: *mut c_void,

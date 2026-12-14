@@ -25,6 +25,17 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
+/// Cached GPUI `RenderImage` of the Aagedal Media Converter app logo.
+pub(crate) fn app_icon_render_image() -> Option<std::sync::Arc<RenderImage>> {
+    static CACHED: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> =
+        std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| mpv_preview::png_bytes_to_render_image(APP_ICON_PNG))
+        .clone()
+}
+
 gpui_kit::actions!(amc, [Quit]);
 
 /// Reveals a file or directory in the native OS file manager (Finder / Explorer / xdg-open).
@@ -96,6 +107,8 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
     });
     app.run(move |cx| {
         gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        macos_metal::set_macos_application_icon(APP_ICON_PNG);
         Theme::change(ThemeMode::Dark, None, cx);
         design::apply_quiet_theme(cx);
 
