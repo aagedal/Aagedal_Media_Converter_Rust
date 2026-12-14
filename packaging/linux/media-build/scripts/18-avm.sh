@@ -40,14 +40,22 @@ cmake \
     -DCONFIG_AV2_DECODER=1 \
     "${AVM_SRC}"
 
-ninja -j "${CPU_COUNT}" aomenc aomdec
+# AVM executable targets are named `avmenc`/`avmdec` or `aomenc`/`aomdec` depending on release.
+TARGETS="$(ninja -t targets all 2>/dev/null | cut -d: -f1 || true)"
+if printf '%s\n' "${TARGETS}" | grep -qx "avmenc" && printf '%s\n' "${TARGETS}" | grep -qx "avmdec"; then
+    ninja -j "${CPU_COUNT}" avmenc avmdec
+elif printf '%s\n' "${TARGETS}" | grep -qx "aomenc" && printf '%s\n' "${TARGETS}" | grep -qx "aomdec"; then
+    ninja -j "${CPU_COUNT}" aomenc aomdec
+else
+    ninja -j "${CPU_COUNT}"
+fi
 
 # AVM builds binaries named `aomenc`/`aomdec` or `avmenc`/`avmdec` depending on release.
 find_built_tool() {
     local primary="$1"
     local fallback="$2"
     for cand in "${AVM_BUILD}/${primary}" "${AVM_BUILD}/${fallback}"; do
-        if [ -x "${cand}" ]; then
+        if [ -f "${cand}" ] && [ -x "${cand}" ]; then
             echo "${cand}"
             return 0
         fi

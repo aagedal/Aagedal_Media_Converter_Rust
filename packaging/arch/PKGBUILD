@@ -19,14 +19,19 @@ optdepends=(
   'gpu-screen-recorder: hardware-accelerated Wayland/X11 screen recording'
 )
 makedepends=('cargo' 'rust')
+_tag="5.0.0-alpha.1"
+source=("$pkgname-$_tag.tar.gz::$url/archive/refs/tags/v$_tag.tar.gz")
+sha256sums=('SKIP')
 
 build() {
+  cd "$srcdir/Aagedal-Media-Converter-$_tag"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --release --workspace
 }
 
 package() {
+  cd "$srcdir/Aagedal-Media-Converter-$_tag"
   install -Dm755 "target/release/aagedal-media-converter" "$pkgdir/usr/bin/aagedal-media-converter"
   install -Dm755 "target/release/aagedal-media-converter-mcp" "$pkgdir/usr/bin/aagedal-media-converter-mcp"
   install -Dm644 "packaging/linux/aagedal-media-converter.desktop" \

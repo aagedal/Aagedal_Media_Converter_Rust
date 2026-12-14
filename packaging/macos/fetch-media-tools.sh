@@ -113,12 +113,13 @@ if [ ! -x "${BIN_DIR}/avmenc" ] || [ ! -x "${BIN_DIR}/avmdec" ]; then
         -DENABLE_EXAMPLES=1 \
         -DENABLE_TOOLS=0 \
         -DCONFIG_AV2_DECODER=1
-    cmake --build "${AVM_BUILD}" -j "${CPU_COUNT}" --target aomenc aomdec
+    # Build default targets (tests/docs/tools are disabled) so both `avmenc`/`avmdec` and `aomenc`/`aomdec` target names work.
+    cmake --build "${AVM_BUILD}" -j "${CPU_COUNT}"
     for pair in "avmenc:aomenc" "avmdec:aomdec"; do
         dest_name="${pair%%:*}"
         fallback_name="${pair##*:}"
         src_bin="${AVM_BUILD}/${dest_name}"
-        [ -x "${src_bin}" ] || src_bin="${AVM_BUILD}/${fallback_name}"
+        [ -f "${src_bin}" ] && [ -x "${src_bin}" ] || src_bin="${AVM_BUILD}/${fallback_name}"
         install -m755 "${src_bin}" "${BIN_DIR}/${dest_name}"
     done
 fi

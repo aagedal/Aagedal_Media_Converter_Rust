@@ -21,6 +21,11 @@ fi
 mkdir -p "${BUILD_DIR}/libvpx-${LIBVPX_VERSION}"
 cd "${BUILD_DIR}/libvpx-${LIBVPX_VERSION}"
 
+VPX_EXTRA_FLAGS=()
+if [ "${ARCH}" = "x86_64" ]; then
+    VPX_EXTRA_FLAGS+=(--as=nasm)
+fi
+
 "${SOURCE_DIR}/libvpx-${LIBVPX_VERSION}/configure" \
     --prefix="${INSTALL_DIR}" \
     --libdir="${LIB_DIR}" \
@@ -34,7 +39,7 @@ cd "${BUILD_DIR}/libvpx-${LIBVPX_VERSION}"
     --enable-vp8 \
     --enable-vp9 \
     --enable-vp9-highbitdepth \
-    --as=nasm
+    "${VPX_EXTRA_FLAGS[@]}"
 
 make ${MAKEFLAGS}
 make install
