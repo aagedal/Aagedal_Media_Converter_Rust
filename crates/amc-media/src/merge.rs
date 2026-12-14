@@ -2,7 +2,8 @@ use crate::bmx::parse_bmx_progress_line;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
     FfmpegProgress, MarkerExportFormat, MergeClip, MergeMode, MergePlan, MergePlanError,
-    PresetOptions, TimelineMarker, TrimPlan, analyze_conformance, build_clip_conformance_command,
+    PresetOptions, TimelineMarker, TrimPlan, analyze_conformance,
+    build_clip_conformance_command_with_hw,
     export_timeline_markers, offset_timecode_by_seconds,
 };
 use std::io::{BufReader, Read, Write};
@@ -107,7 +108,13 @@ where
                 && (!plan.has_any_trims() || run_opts.native_mxf_trimmed_merge);
             if allow_bmx
                 && let Some(bmx) = bmxtranswrap_path
-                && try_bmx_native_mxf_merge(bmx, plan, cancel.clone(), &mut on_progress)?
+                && try_bmx_native_mxf_merge(
+                    bmx,
+                    plan,
+                    run_opts.ignore_stitch_timecode_trim_offset,
+                    cancel.clone(),
+                    &mut on_progress,
+                )?
             {
                 if run_opts.export_stitch_markers {
                     let _ = export_stitch_markers_after_merge(ffmpeg_path, plan, run_opts, cancel);
@@ -354,7 +361,12 @@ where
         let out_seg = work_dir
             .path()
             .join(format!("conformed_{clip_idx:03}.{ext}"));
-        let cmd = build_clip_conformance_command(clip, &target, &out_seg);
+        let cmd = build_clip_conformance_command_with_hw(
+            clip,
+            &target,
+            &out_seg,
+            options.hardware_accel,
+        );
         let base_frac = (step_idx as f64 / total_steps) * 0.85;
         let span = 0.85 / total_steps;
         run_conversion(ffmpeg_path, &cmd, cancel.clone(), |mut p| {
@@ -440,10 +452,7 @@ pub fn is_mxf_intra_coded_for_trim(mxf2raw_path: Option<&Path>, mxf_path: &Path)
         String::from_utf8_lossy(&out.stderr)
     )
     .to_ascii_lowercase();
-    if text.contains("longgop") || text.contains("long_gop") || text.contains("mpeg2lg") {
-        return false;
-    }
-    true
+    !(text.contains("longgop") || text.contains("long_gop") || text.contains("mpeg2lg"))
 }
 
 /// Updates a Sony NonRealTimeMeta (`M01.XML`) sidecar `<Duration value="..."/>` to match the
@@ -477,6 +486,7 @@ pub fn update_sony_nrt_xml_for_merge(xml: &str, total_frames: u64) -> String {
 fn try_bmx_native_mxf_merge<F>(
     bmxtranswrap_path: &Path,
     plan: &MergePlan,
+    ignore_trim_tc_offset: bool,
     cancel: CancelFlag,
     on_progress: &mut F,
 ) -> Result<bool, MergeError>
@@ -587,13 +597,22 @@ where
         .arg("Aagedal Media Converter")
         .arg("-o")
         .arg(&plan.output_path);
-    if let Some(start_tc) = plan
-        .clips
-        .first()
-        .and_then(|c| c.start_timecode.as_deref())
-        .filter(|tc| !tc.trim().is_empty())
+    if let Some(first_clip) = plan.clips.first()
+        && let Some(start_tc) = first_clip
+            .start_timecode
+            .as_deref()
+            .filter(|tc| !tc.trim().is_empty())
     {
-        cmd.arg("-y").arg(start_tc.trim());
+        let tc = if !ignore_trim_tc_offset
+            && let Some(trim_in) = first_clip.trim.start.filter(|s| *s > 0.0005)
+        {
+            let fps = first_clip.fps.filter(|f| *f > 0.0).unwrap_or(25.0);
+            amc_core::offset_timecode_by_seconds(start_tc.trim(), trim_in, fps)
+                .unwrap_or_else(|| start_tc.trim().to_string())
+        } else {
+            start_tc.trim().to_string()
+        };
+        cmd.arg("-y").arg(tc);
     }
     let patched_nrt_temp: Option<tempfile::NamedTempFile> = if let Some(nrt_path) = &sony_nrt_sidecar
         && let Ok(raw_xml) = std::fs::read_to_string(nrt_path)

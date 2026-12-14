@@ -990,6 +990,107 @@ impl MediaMetadata {
             );
         }
 
+        // XMP Metadata
+        if files
+            .iter()
+            .any(|m| m.xmp.as_ref().is_some_and(|x| !x.is_empty()))
+        {
+            let xmp_col = |f: fn(&XmpData) -> Option<String>| -> Vec<String> {
+                files
+                    .iter()
+                    .map(|m| {
+                        m.xmp
+                            .as_ref()
+                            .and_then(f)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect()
+            };
+            push("XMP Metadata", "Title", xmp_col(|x| x.title.clone()));
+            push(
+                "XMP Metadata",
+                "Description",
+                xmp_col(|x| x.description.clone()),
+            );
+            push(
+                "XMP Metadata",
+                "Creators",
+                xmp_col(|x| (!x.creators.is_empty()).then(|| x.creators.join(", "))),
+            );
+            push("XMP Metadata", "Rights", xmp_col(|x| x.rights.clone()));
+            push(
+                "XMP Metadata",
+                "Keywords",
+                xmp_col(|x| (!x.keywords.is_empty()).then(|| x.keywords.join(", "))),
+            );
+            push(
+                "XMP Metadata",
+                "Rating",
+                xmp_col(|x| x.rating.map(|r| format!("{r}/5"))),
+            );
+            push("XMP Metadata", "Label", xmp_col(|x| x.label.clone()));
+            push(
+                "XMP Metadata",
+                "Create Date",
+                xmp_col(|x| x.create_date.clone()),
+            );
+            push(
+                "XMP Metadata",
+                "Creator Tool",
+                xmp_col(|x| x.creator_tool.clone()),
+            );
+            push(
+                "XMP Metadata",
+                "Digital Source Type",
+                xmp_col(|x| x.digital_source_type.clone()),
+            );
+            push(
+                "XMP Metadata",
+                "Make / Model",
+                xmp_col(|x| {
+                    let parts: Vec<&str> = [x.make.as_deref(), x.model.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    (!parts.is_empty()).then(|| parts.join(" "))
+                }),
+            );
+            push("XMP Metadata", "Lens", xmp_col(|x| x.lens.clone()));
+            push(
+                "XMP Metadata",
+                "GPS",
+                xmp_col(|x| match (x.gps_latitude, x.gps_longitude) {
+                    (Some(lat), Some(lon)) => Some(format!("{lat:.6}, {lon:.6}")),
+                    _ => None,
+                }),
+            );
+        }
+
+        // Container Tags
+        let mut all_tag_keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for m in files {
+            for k in m.tags.keys() {
+                all_tag_keys.insert(k.as_str());
+            }
+        }
+        for key in all_tag_keys {
+            push(
+                "Container Tags",
+                key,
+                files
+                    .iter()
+                    .map(|m| {
+                        m.tags
+                            .get(key)
+                            .filter(|v| !v.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| dash.to_string())
+                    })
+                    .collect(),
+            );
+        }
+
         rows
     }
 

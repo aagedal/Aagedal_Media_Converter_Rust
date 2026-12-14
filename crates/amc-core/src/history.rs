@@ -985,6 +985,16 @@ impl EncodeHistoryStore {
         for row in &stats.by_device {
             add("device", &row.label, &row.count.to_string());
         }
+        for b in &stats.timeline {
+            out.push_str(&format!(
+                "timeline,{},{},{},{},{}\r\n",
+                csv_escape(&b.label),
+                b.total(),
+                b.succeeded,
+                b.failed,
+                b.other
+            ));
+        }
         out
     }
 
@@ -1020,9 +1030,9 @@ impl EncodeHistoryStore {
             let bar_w = ((row.count as f64 / max_count as f64) * 360.0).max(4.0);
             let name = html_escape(&row.preset_name);
             svg_bars.push_str(&format!(
-                "<text x=\"8\" y=\"{}\" fill=\"#cbd5e1\" font-size=\"12\">{name}</text>\
+                "<text x=\"8\" y=\"{}\" class=\"svg-lbl\" font-size=\"12\">{name}</text>\
                  <rect x=\"180\" y=\"{}\" width=\"{bar_w:.1}\" height=\"18\" rx=\"4\" fill=\"#38bdf8\"/>\
-                 <text x=\"{}\" y=\"{}\" fill=\"#f8fafc\" font-size=\"12\">{} ({})</text>",
+                 <text x=\"{}\" y=\"{}\" class=\"svg-val\" font-size=\"12\">{} ({})</text>",
                 y + 14,
                 y,
                 188.0 + bar_w,
@@ -1043,35 +1053,71 @@ impl EncodeHistoryStore {
             ));
         }
 
+        let cat_table = |title: &str, rows: &[CategoryStatsRow]| -> String {
+            if rows.is_empty() {
+                return String::new();
+            }
+            let body: String = rows
+                .iter()
+                .take(12)
+                .map(|r| {
+                    format!(
+                        "<tr><td>{}</td><td class=\"num\">{}</td></tr>",
+                        html_escape(&r.label),
+                        r.count
+                    )
+                })
+                .collect();
+            format!(
+                "<section><h2>{title}</h2><table><thead><tr><th>Name</th><th class=\"num\">Encodes</th></tr></thead><tbody>{body}</tbody></table></section>"
+            )
+        };
+        let extra_sections = format!(
+            "{}{}{}{}",
+            cat_table("Top Source Codecs", &stats.by_video_codec),
+            cat_table("Top Containers", &stats.by_container),
+            cat_table("Top Resolutions", &stats.by_resolution),
+            cat_table("Encodes By Machine", &stats.by_device),
+        );
+        let filter_desc = match device_filter {
+            Some(d) => format!("Period: {} · Device: {}", period.label(), html_escape(d)),
+            None => format!("Period: {}", period.label()),
+        };
+
         format!(
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
              <title>Aagedal Media Converter — Encode Statistics</title>\
              <style>\
+             @page{{size:A4;margin:14mm;}}\
              body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:24px;}}\
-             @media print{{body{{background:#fff;color:#0f172a;}}.card{{border:1px solid #cbd5e1;background:#f8fafc;}}}}\
+             .svg-lbl{{fill:#cbd5e1;}} .svg-val{{fill:#f8fafc;}}\
+             section{{break-inside:avoid;margin-top:18px;}}\
+             @media print{{body{{background:#fff;color:#0f172a;margin:0;}}.card{{border:1px solid #cbd5e1;background:#f8fafc;}}.svg-lbl{{fill:#334155;}}.svg-val{{fill:#0f172a;}}th,td{{border-bottom-color:#cbd5e1;}}}}\
              .grid{{display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:12px;margin:16px 0;}}\
-             .card{{background:#1e293b;border-radius:8px;padding:12px 14px;}}\
+             .card{{background:#1e293b;border-radius:8px;padding:12px 14px;break-inside:avoid;}}\
              .k{{font-size:12px;color:#94a3b8;}}.v{{font-size:20px;font-weight:700;margin-top:4px;}}\
-             table{{width:100%;border-collapse:collapse;margin-top:16px;}}\
-             th,td{{padding:8px 10px;border-bottom:1px solid #334155;text-align:left;}}\
+             table{{width:100%;border-collapse:collapse;margin-top:12px;}}\
+             th,td{{padding:7px 10px;border-bottom:1px solid #334155;text-align:left;}}\
              .num{{text-align:right;font-variant-numeric:tabular-nums;}}\
              </style></head><body>\
              <h1>Aagedal Media Converter — Encode Statistics</h1>\
-             <p class=\"k\">Generated {generated} UTC</p>\
+             <p class=\"k\">Generated {generated} UTC · {filter_desc}</p>\
              <div class=\"grid\">\
-               <div class=\"card\"><div class=\"k\">Total Encodes</div><div class=\"v\">{} ({} ok / {} fail)</div></div>\
+               <div class=\"card\"><div class=\"k\">Total Encodes</div><div class=\"v\">{} ({} ok / {} fail / {} int)</div></div>\
                <div class=\"card\"><div class=\"k\">Space Saved</div><div class=\"v\">{saved_str}</div></div>\
                <div class=\"card\"><div class=\"k\">Media Encoded</div><div class=\"v\">{}</div></div>\
                <div class=\"card\"><div class=\"k\">Avg Speed</div><div class=\"v\">{speed_str}</div></div>\
              </div>\
-             <h2>Presets</h2>\
+             <section><h2>Presets</h2>\
              <svg width=\"100%\" viewBox=\"0 0 680 {chart_h}\" xmlns=\"http://www.w3.org/2000/svg\">{svg_bars}</svg>\
              <table><thead><tr><th>Preset</th><th class=\"num\">Files</th><th class=\"num\">Input</th><th class=\"num\">Output</th></tr></thead>\
-             <tbody>{table_rows}</tbody></table>\
+             <tbody>{table_rows}</tbody></table></section>\
+             {extra_sections}\
              </body></html>",
             stats.total_jobs,
             stats.succeeded_jobs,
             stats.failed_jobs,
+            stats.interrupted_jobs,
             format_duration(stats.total_media_duration_secs),
         )
     }
@@ -1112,6 +1158,22 @@ pub struct SavedQueueItem {
     pub auto_upload: bool,
     #[serde(default)]
     pub upload_source_file: bool,
+    #[serde(default)]
+    pub waveform_video_enabled: bool,
+    #[serde(default)]
+    pub waveform_background_image: Option<PathBuf>,
+    #[serde(default)]
+    pub dcp_metadata: Option<crate::cinema::DcpItemMetadata>,
+    #[serde(default)]
+    pub imf_metadata: Option<crate::cinema::ImfItemMetadata>,
+    #[serde(default)]
+    pub recursive_generations: Option<u32>,
+    #[serde(default)]
+    pub selected_audio_stream_index: Option<usize>,
+    #[serde(default)]
+    pub selected_bitmap_subtitle_stream_index: Option<usize>,
+    #[serde(default)]
+    pub subtitle_method: crate::subtitles::SubtitleConversionMethod,
 }
 
 impl SavedQueueItem {
@@ -1137,6 +1199,14 @@ impl SavedQueueItem {
             embed_subtitles: item.embed_subtitles,
             auto_upload: item.auto_upload,
             upload_source_file: item.upload_source_file,
+            waveform_video_enabled: item.waveform_video_enabled,
+            waveform_background_image: item.waveform_background_image.clone(),
+            dcp_metadata: item.dcp_metadata.clone(),
+            imf_metadata: item.imf_metadata.clone(),
+            recursive_generations: item.recursive_generations,
+            selected_audio_stream_index: item.selected_audio_stream_index,
+            selected_bitmap_subtitle_stream_index: item.selected_bitmap_subtitle_stream_index,
+            subtitle_method: item.subtitle_method,
         }
     }
 
@@ -1206,6 +1276,14 @@ impl SavedQueueItem {
         item.embed_subtitles = self.embed_subtitles;
         item.auto_upload = self.auto_upload;
         item.upload_source_file = self.upload_source_file;
+        item.waveform_video_enabled = self.waveform_video_enabled;
+        item.waveform_background_image = self.waveform_background_image;
+        item.dcp_metadata = self.dcp_metadata;
+        item.imf_metadata = self.imf_metadata;
+        item.recursive_generations = self.recursive_generations;
+        item.selected_audio_stream_index = self.selected_audio_stream_index;
+        item.selected_bitmap_subtitle_stream_index = self.selected_bitmap_subtitle_stream_index;
+        item.subtitle_method = self.subtitle_method;
         item.status = ConversionStatus::Waiting;
         item
     }

@@ -173,6 +173,72 @@ impl CaptureQuality {
             Self::Ultra => 14,
         }
     }
+
+    /// Quality value (`1..=100`) for macOS VideoToolbox `-q:v`.
+    pub fn videotoolbox_q(self) -> u8 {
+        match self {
+            Self::Medium => 55,
+            Self::High => 68,
+            Self::VeryHigh => 80,
+            Self::Ultra => 92,
+        }
+    }
+}
+
+/// Color space / HDR mode for screen recording (Swift `CaptureColorSpace` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaptureColorSpace {
+    #[default]
+    SdrRec709,
+    HdrPqRec2020,
+    HdrHlgRec2020,
+}
+
+impl CaptureColorSpace {
+    pub const ALL: &'static [Self] = &[
+        Self::SdrRec709,
+        Self::HdrPqRec2020,
+        Self::HdrHlgRec2020,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SdrRec709 => "SDR (Rec.709)",
+            Self::HdrPqRec2020 => "HDR10 PQ (Rec.2020)",
+            Self::HdrHlgRec2020 => "HDR HLG (Rec.2020)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::SdrRec709 => "SDR",
+            Self::HdrPqRec2020 => "HDR10 PQ",
+            Self::HdrHlgRec2020 => "HDR HLG",
+        }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        !matches!(self, Self::SdrRec709)
+    }
+}
+
+/// Audio codec for screen capture (AAC compressed vs uncompressed 24-bit PCM / lossless).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaptureAudioCodec {
+    #[default]
+    Aac,
+    Pcm24,
+}
+
+impl CaptureAudioCodec {
+    pub const ALL: &'static [Self] = &[Self::Aac, Self::Pcm24];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aac => "AAC 192k",
+            Self::Pcm24 => "PCM 24-bit (Lossless)",
+        }
+    }
 }
 
 /// Recording backend available on the current OS/display server.
@@ -208,6 +274,8 @@ pub struct CaptureDisplay {
     pub y: i32,
     pub refresh_hz: Option<f64>,
     pub is_primary: bool,
+    #[serde(default)]
+    pub supports_hdr: bool,
 }
 
 impl CaptureDisplay {
@@ -217,6 +285,9 @@ impl CaptureDisplay {
             s.push_str(&format!(" ({}×{}", self.width, self.height));
             if let Some(hz) = self.refresh_hz {
                 s.push_str(&format!(" @ {:.0}Hz", hz));
+            }
+            if self.supports_hdr {
+                s.push_str(" HDR");
             }
             s.push(')');
         }
@@ -282,8 +353,14 @@ pub struct CaptureSettings {
     pub frame_rate: CaptureFrameRate,
     #[serde(default)]
     pub quality: CaptureQuality,
+    #[serde(default)]
+    pub color_space: CaptureColorSpace,
+    #[serde(default)]
+    pub audio_codec: CaptureAudioCodec,
     #[serde(default = "default_true")]
     pub include_system_audio: bool,
+    #[serde(default)]
+    pub system_audio_device_id: Option<String>,
     #[serde(default)]
     pub include_microphone: bool,
     #[serde(default)]
@@ -311,7 +388,10 @@ impl Default for CaptureSettings {
             preset: CapturePreset::default(),
             frame_rate: CaptureFrameRate::default(),
             quality: CaptureQuality::default(),
+            color_space: CaptureColorSpace::default(),
+            audio_codec: CaptureAudioCodec::default(),
             include_system_audio: true,
+            system_audio_device_id: None,
             include_microphone: false,
             microphone_device_id: None,
             hide_cursor: false,
@@ -346,6 +426,71 @@ impl CaptureRequest {
             .filter(|r| r.is_valid())
     }
 
+    /// Returns human-readable capability warnings when the selected backend falls back
+    /// from the chosen preset, HDR mode, or multi-track audio configuration.
+    pub fn backend_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self.backend {
+            CaptureBackend::GpuScreenRecorder => {
+                if self.settings.preset == CapturePreset::ProRes4444 {
+                    warnings.push(
+                        "GPU Screen Recorder does not encode ProRes; falling back to Ultra HEVC 10-bit."
+                            .into(),
+                    );
+                }
+            }
+            CaptureBackend::WlScreenrec => {
+                if self.settings.preset == CapturePreset::ProRes4444
+                    || self.settings.preset == CapturePreset::Av110Bit
+                {
+                    warnings.push(format!(
+                        "wl-screenrec does not support {}; falling back to HEVC.",
+                        self.settings.preset.short_label()
+                    ));
+                }
+                if self.settings.include_system_audio && self.settings.include_microphone {
+                    warnings.push(
+                        "wl-screenrec captures only a single audio track; switch to GPU Screen Recorder for separate System + Mic tracks."
+                            .into(),
+                    );
+                }
+                if self.settings.color_space.is_hdr() {
+                    warnings.push(
+                        "wl-screenrec HDR metadata signaling is limited; GPU Screen Recorder is recommended for HDR."
+                            .into(),
+                    );
+                }
+            }
+            CaptureBackend::WfRecorder => {
+                if self.settings.preset == CapturePreset::Av110Bit {
+                    warnings.push(
+                        "wf-recorder AV1 preset falls back to HEVC (libx265).".into(),
+                    );
+                }
+                if self.settings.include_system_audio && self.settings.include_microphone {
+                    warnings.push(
+                        "wf-recorder records a single audio source (System Audio takes priority over Microphone)."
+                            .into(),
+                    );
+                }
+                if self.settings.color_space.is_hdr() {
+                    warnings.push(
+                        "wf-recorder does not natively capture 10-bit HDR frames; output will be SDR."
+                            .into(),
+                    );
+                }
+            }
+            CaptureBackend::FfmpegX11Grab | CaptureBackend::FfmpegAvFoundation => {}
+        }
+        if self.settings.color_space.is_hdr() && self.settings.preset == CapturePreset::AvcGrowing {
+            warnings.push(
+                "H.264 Growing is 8-bit SDR only; switch to HEVC 10-bit, ProRes 4444, or AV1 10-bit for HDR."
+                    .into(),
+            );
+        }
+        warnings
+    }
+
     /// Builds CLI arguments for `gpu-screen-recorder`.
     pub fn build_gsr_args(&self) -> Vec<String> {
         let mut args = Vec::new();
@@ -369,11 +514,15 @@ impl CaptureRequest {
         args.extend(["-c".into(), container.into()]);
         args.extend(["-f".into(), self.resolved_fps().to_string()]);
 
+        let hdr = self.settings.color_space.is_hdr();
         let codec = match self.settings.preset {
-            CapturePreset::HevcGrowing | CapturePreset::Hevc10BitVfr => "hevc_10bit",
+            CapturePreset::HevcGrowing | CapturePreset::Hevc10BitVfr | CapturePreset::ProRes4444 => {
+                if hdr { "hevc_hdr" } else { "hevc_10bit" }
+            }
             CapturePreset::AvcGrowing => "h264",
-            CapturePreset::ProRes4444 => "hevc_10bit",
-            CapturePreset::Av110Bit => "av1_10bit",
+            CapturePreset::Av110Bit => {
+                if hdr { "av1_hdr" } else { "av1_10bit" }
+            }
         };
         args.extend(["-k".into(), codec.into()]);
 
@@ -401,13 +550,17 @@ impl CaptureRequest {
         ]);
 
         // Audio tracks: system audio + optional microphone (separate tracks in container)
+        let mut has_gsr_audio = false;
         if self.settings.include_system_audio {
             let sys = self
-                .system_audio_source
+                .settings
+                .system_audio_device_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
+                .or(self.system_audio_source.as_deref().filter(|s| !s.is_empty()))
                 .unwrap_or("default_output");
             args.extend(["-a".into(), sys.to_string()]);
+            has_gsr_audio = true;
         }
         if self.settings.include_microphone {
             let mic = self
@@ -417,6 +570,10 @@ impl CaptureRequest {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default_input");
             args.extend(["-a".into(), mic.to_string()]);
+            has_gsr_audio = true;
+        }
+        if has_gsr_audio && self.settings.audio_codec == CaptureAudioCodec::Pcm24 {
+            args.extend(["-ac".into(), "flac".into()]);
         }
 
         if self.settings.preset.is_growing() {
@@ -528,8 +685,11 @@ impl CaptureRequest {
         let mut audio_inputs = 0usize;
         if self.settings.include_system_audio {
             let src = self
-                .system_audio_source
+                .settings
+                .system_audio_device_id
                 .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(self.system_audio_source.as_deref())
                 .unwrap_or("default");
             args.extend(["-f".into(), "pulse".into(), "-i".into(), src.to_string()]);
             audio_inputs += 1;
@@ -628,7 +788,7 @@ impl CaptureRequest {
                         "-c:v".into(),
                         "hevc_videotoolbox".into(),
                         "-q:v".into(),
-                        "70".into(),
+                        self.settings.quality.videotoolbox_q().to_string(),
                     ]);
                 } else {
                     args.extend([
@@ -660,7 +820,7 @@ impl CaptureRequest {
                         "-c:v".into(),
                         "h264_videotoolbox".into(),
                         "-q:v".into(),
-                        "70".into(),
+                        self.settings.quality.videotoolbox_q().to_string(),
                     ]);
                 } else {
                     args.extend([
@@ -676,15 +836,44 @@ impl CaptureRequest {
             }
         }
 
-        if has_audio {
+        // HDR color signaling for 10-bit capable codecs
+        if self.settings.color_space.is_hdr() && self.settings.preset != CapturePreset::AvcGrowing {
+            let trc = match self.settings.color_space {
+                CaptureColorSpace::HdrPqRec2020 => "smpte2084",
+                CaptureColorSpace::HdrHlgRec2020 => "arib-std-b67",
+                CaptureColorSpace::SdrRec709 => "bt709",
+            };
             args.extend([
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "192k".into(),
-                "-ar".into(),
-                "48000".into(),
+                "-color_primaries".into(),
+                "bt2020".into(),
+                "-colorspace".into(),
+                "bt2020nc".into(),
+                "-color_trc".into(),
+                trc.into(),
             ]);
+        }
+
+        if has_audio {
+            match self.settings.audio_codec {
+                CaptureAudioCodec::Pcm24 => {
+                    args.extend([
+                        "-c:a".into(),
+                        "pcm_s24le".into(),
+                        "-ar".into(),
+                        "48000".into(),
+                    ]);
+                }
+                CaptureAudioCodec::Aac => {
+                    args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                        "-ar".into(),
+                        "48000".into(),
+                    ]);
+                }
+            }
         }
 
         if self.settings.preset.is_growing() {
@@ -747,7 +936,7 @@ fn unix_secs_to_utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 /// A scheduled future screen recording (matches Swift's `ScheduledCapture`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledCapture {
     pub id: Uuid,
     /// UTC unix epoch seconds when recording should start.
@@ -755,6 +944,12 @@ pub struct ScheduledCapture {
     /// Optional auto-stop duration in seconds (`None` = record until stopped).
     pub duration_secs: Option<u64>,
     pub label: String,
+    /// Snapshot of capture settings at schedule time so firing uses these settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_snapshot: Option<CaptureSettings>,
+    /// Target display ID captured at schedule time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
 }
 
 impl ScheduledCapture {
@@ -764,6 +959,25 @@ impl ScheduledCapture {
             start_epoch_secs,
             duration_secs,
             label: label.into(),
+            settings_snapshot: None,
+            display_id: None,
+        }
+    }
+
+    pub fn with_snapshot(
+        start_epoch_secs: u64,
+        duration_secs: Option<u64>,
+        label: impl Into<String>,
+        settings: CaptureSettings,
+        display_id: Option<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            start_epoch_secs,
+            duration_secs,
+            label: label.into(),
+            settings_snapshot: Some(settings),
+            display_id,
         }
     }
 
@@ -779,13 +993,67 @@ impl ScheduledCapture {
     }
 }
 
-/// Ordered, non-overlapping queue of scheduled screen captures.
-#[derive(Debug, Clone, Default)]
+/// Parses a 24-hour wall-clock `"HH:MM"` string into a delay in seconds from `now_epoch_secs`
+/// given `utc_offset_secs` (local seconds east of UTC). If the time has already passed today,
+/// schedules for the same clock time tomorrow.
+pub fn parse_wall_clock_hhmm_to_delay_secs(
+    hhmm: &str,
+    now_epoch_secs: u64,
+    utc_offset_secs: i64,
+) -> Option<u64> {
+    let trimmed = hhmm.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    let h: u64 = h_str.trim().parse().ok()?;
+    let m: u64 = m_str.trim().parse().ok()?;
+    if h >= 24 || m >= 60 {
+        return None;
+    }
+    let target_tod = h * 3600 + m * 60;
+    let local_now = (now_epoch_secs as i64).saturating_add(utc_offset_secs);
+    let current_tod = local_now.rem_euclid(86_400) as u64;
+    let delay = if target_tod > current_tod {
+        target_tod - current_tod
+    } else {
+        86_400 - current_tod + target_tod
+    };
+    Some(delay.max(1))
+}
+
+/// Ordered, non-overlapping queue of scheduled screen captures with disk persistence.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledCaptureQueue {
     entries: Vec<ScheduledCapture>,
 }
 
 impl ScheduledCaptureQueue {
+    pub fn default_path() -> PathBuf {
+        directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
+            .map(|d| d.data_local_dir().join("scheduled_captures.json"))
+            .unwrap_or_else(|| PathBuf::from("scheduled_captures.json"))
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut q: Self = serde_json::from_str(&raw).unwrap_or_default();
+        q.entries.sort_by_key(|e| e.start_epoch_secs);
+        q
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_from_path(&Self::default_path())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        crate::atomic_write_string(path, &json)
+    }
+
+    pub fn save_default(&self) {
+        let _ = self.save_to_path(&Self::default_path());
+    }
     pub fn entries(&self) -> &[ScheduledCapture] {
         &self.entries
     }
@@ -848,6 +1116,7 @@ mod tests {
                 y: 0,
                 refresh_hz: Some(120.0),
                 is_primary: true,
+                supports_hdr: true,
             },
             settings: CaptureSettings {
                 preset,
@@ -916,5 +1185,54 @@ mod tests {
         let first = q.take_due(1005).expect("first should be due");
         assert_eq!(first.label, "First");
         assert_eq!(q.entries().len(), 1);
+    }
+
+    #[test]
+    fn hdr_audio_codec_videotoolbox_quality_and_schedule_persistence() {
+        let mut req = sample_request(CapturePreset::HevcGrowing, None);
+        req.settings.color_space = CaptureColorSpace::HdrPqRec2020;
+        req.settings.audio_codec = CaptureAudioCodec::Pcm24;
+        req.settings.quality = CaptureQuality::Ultra;
+
+        let gsr = req.build_gsr_args();
+        assert!(gsr.windows(2).any(|w| w == ["-k", "hevc_hdr"]));
+        assert!(gsr.windows(2).any(|w| w == ["-ac", "flac"]));
+
+        let mac = req.build_avfoundation_args();
+        assert!(mac.windows(2).any(|w| w == ["-q:v", "92"]));
+        assert!(mac.windows(2).any(|w| w == ["-color_primaries", "bt2020"]));
+        assert!(mac.windows(2).any(|w| w == ["-color_trc", "smpte2084"]));
+        assert!(mac.windows(2).any(|w| w == ["-c:a", "pcm_s24le"]));
+
+        // Backend warnings detect ProRes fallback on GSR
+        req.settings.preset = CapturePreset::ProRes4444;
+        assert!(!req.backend_warnings().is_empty());
+
+        // Wall-clock HH:MM parser
+        assert_eq!(parse_wall_clock_hhmm_to_delay_secs("01:30", 3600, 0), Some(1800));
+        assert!(parse_wall_clock_hhmm_to_delay_secs("25:00", 3600, 0).is_none());
+
+        // ScheduledCaptureQueue disk persistence with settings snapshot
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        let mut q = ScheduledCaptureQueue::default();
+        assert!(q.save(ScheduledCapture::with_snapshot(
+            2000,
+            Some(600),
+            "Nightly HDR",
+            req.settings.clone(),
+            Some("DP-1".into()),
+        )));
+        q.save_to_path(&path).unwrap();
+        let loaded = ScheduledCaptureQueue::load_from_path(&path);
+        assert_eq!(loaded.entries().len(), 1);
+        assert_eq!(loaded.entries()[0].display_id.as_deref(), Some("DP-1"));
+        assert_eq!(
+            loaded.entries()[0]
+                .settings_snapshot
+                .as_ref()
+                .map(|s| s.color_space),
+            Some(CaptureColorSpace::HdrPqRec2020)
+        );
     }
 }

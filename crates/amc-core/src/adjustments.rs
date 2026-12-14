@@ -10,15 +10,18 @@ pub enum ReplacementAudioMode {
     Replace,
     /// Mix source audio and the external audio file together via `amix`.
     Mix,
+    /// Keep original audio tracks and add the external audio file as an additional selectable track.
+    AddTrack,
 }
 
 impl ReplacementAudioMode {
-    pub const ALL: &'static [Self] = &[Self::Replace, Self::Mix];
+    pub const ALL: &'static [Self] = &[Self::Replace, Self::Mix, Self::AddTrack];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Replace => "Replace Audio",
             Self::Mix => "Mix with Original",
+            Self::AddTrack => "Add Separate Track",
         }
     }
 
@@ -26,6 +29,7 @@ impl ReplacementAudioMode {
         match self {
             Self::Replace => "Replace",
             Self::Mix => "Mix",
+            Self::AddTrack => "Add Track",
         }
     }
 }
@@ -408,6 +412,37 @@ impl MediaAdjustments {
         Some((dur / speed).max(0.01))
     }
 
+    /// Proactive UI capability check: explains when `preset` disables adjustments or restricts
+    /// them to picture-only / audio-only, even when no adjustment is active yet.
+    pub fn preset_support(preset: crate::preset::ExportPreset) -> (bool, bool, Option<String>) {
+        use crate::preset::ExportPreset;
+        match preset {
+            ExportPreset::StreamCopy
+            | ExportPreset::Dcp
+            | ExportPreset::Imf
+            | ExportPreset::Av2
+            | ExportPreset::WaveformVideo => (
+                false,
+                false,
+                Some(format!(
+                    "Adjustments require a re-encoding preset and are disabled for {}.",
+                    preset.display_name()
+                )),
+            ),
+            ExportPreset::ImageSequence => (
+                true,
+                false,
+                Some("Image Sequence supports picture adjustments only (audio disabled).".to_string()),
+            ),
+            ExportPreset::AudioOnly => (
+                false,
+                true,
+                Some("Audio Only supports audio and speed adjustments only (picture disabled).".to_string()),
+            ),
+            _ => (true, true, None),
+        }
+    }
+
     /// Validates whether these adjustments are compatible with `preset` (Swift 4.8 policy).
     /// Stream Copy, DCP, IMF, AV2, and Waveform Video refuse active adjustments before encoding;
     /// Image Sequence accepts picture adjustments only.
@@ -610,6 +645,7 @@ impl MediaAdjustments {
             parts.push(match self.replacement_audio_mode {
                 ReplacementAudioMode::Replace => "Ext Audio".into(),
                 ReplacementAudioMode::Mix => "Mix Audio".into(),
+                ReplacementAudioMode::AddTrack => "+Audio Track".into(),
             });
         }
         if self.hdr_tonemap != HdrTonemapAlgorithm::Off {

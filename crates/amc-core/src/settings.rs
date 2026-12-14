@@ -1,10 +1,11 @@
 use crate::capture::CaptureSettings;
 use crate::filename::{DEFAULT_FILENAME_TEMPLATE, FileNameProcessingSettings};
+use crate::i18n::UiLanguage;
 use crate::metadata_edit::{MetadataSidecarFormat, TimecodeMode};
 use crate::mxf_broadcast::McaChannelDefaults;
 use crate::preset::{ExportPreset, PresetOptions};
 use crate::screenshot::ScreenshotSettings;
-use crate::shortcuts::ShortcutMap;
+use crate::shortcuts::{ShortcutMap, ShortcutPreset};
 use crate::transcription::{TranscriptFormat, WhisperModel};
 use crate::upload::RcloneConfig;
 use directories::{ProjectDirs, UserDirs};
@@ -952,6 +953,10 @@ pub struct AppSettings {
     pub watch_folder_auto_convert: bool,
     #[serde(default)]
     pub watch_folder_include_subfolders: bool,
+    /// When enabled alongside `watch_folder_include_subfolders`, mirrors the source file's
+    /// relative subfolder path under the watch folder into the output directory.
+    #[serde(default)]
+    pub watch_folder_preserve_subfolders: bool,
     #[serde(default = "default_watch_ledger_retention_days")]
     pub watch_folder_ledger_retention_days: u32,
     #[serde(default)]
@@ -1175,16 +1180,23 @@ pub struct AppSettings {
     #[serde(default)]
     pub metadata_collapsed_sections: Vec<String>,
     /// Master toggle enabling local MCP agent access (`AgentAccessSettingsView`).
-    #[serde(default = "default_true")]
+    /// Opt-in (`false` by default) matching SwiftUI security policy.
+    #[serde(default)]
     pub mcp_enabled: bool,
     /// Approved source folders allowlist for local MCP agents.
     #[serde(default)]
     pub mcp_approved_folders: Vec<PathBuf>,
+    /// UI display language (`System` follows the OS locale; 10 built-in languages supported).
+    #[serde(default)]
+    pub app_language: UiLanguage,
     /// Use logarithmic dB vertical scale for the Trim Player waveform overlay.
     #[serde(default)]
     pub trim_waveform_log_scale: bool,
     #[serde(default)]
     pub shortcuts: ShortcutMap,
+    /// User-saved named keyboard shortcut layout presets.
+    #[serde(default)]
+    pub shortcut_presets: Vec<ShortcutPreset>,
 }
 
 /// Check interval for automatic GitHub Releases update notifications (`UpdateSettingsView`).
@@ -1293,6 +1305,7 @@ impl Default for AppSettings {
             watch_folder_enabled: false,
             watch_folder_auto_convert: true,
             watch_folder_include_subfolders: false,
+            watch_folder_preserve_subfolders: false,
             watch_folder_ledger_retention_days: default_watch_ledger_retention_days(),
             output_cleanup_enabled: false,
             output_cleanup_days: default_output_cleanup_days(),
@@ -1382,10 +1395,12 @@ impl Default for AppSettings {
             update_check_frequency: UpdateCheckFrequency::Weekly,
             last_update_check_utc: None,
             metadata_collapsed_sections: Vec::new(),
-            mcp_enabled: true,
+            mcp_enabled: false,
             mcp_approved_folders: Vec::new(),
+            app_language: UiLanguage::System,
             trim_waveform_log_scale: false,
             shortcuts: ShortcutMap::default(),
+            shortcut_presets: Vec::new(),
         }
     }
 }
@@ -1554,12 +1569,23 @@ pub fn atomic_write_string(path: &std::path::Path, contents: &str) -> std::io::R
 
 impl AppSettings {
 
-    /// Resolves the output directory for a source clip, honoring "Save Next to Original"
-    /// and optional subfolder settings.
+    /// Resolves the output directory for a source clip, honoring "Save Next to Original",
+    /// optional subfolder settings, and Watch Folder relative subfolder preservation.
     pub fn resolved_output_dir_for(&self, source: &std::path::Path, preset: ExportPreset) -> PathBuf {
         let suffix = preset.file_suffix(&self.preset_options);
-        self.output_destination
-            .resolve_dir_for_source(source, &self.output_dir, &suffix)
+        let base = self
+            .output_destination
+            .resolve_dir_for_source(source, &self.output_dir, &suffix);
+        if self.watch_folder_preserve_subfolders
+            && !self.output_destination.save_next_to_original
+            && let Some(watch_root) = self.watch_folder_path.as_deref()
+            && let Some(src_parent) = source.parent()
+            && let Ok(rel) = src_parent.strip_prefix(watch_root)
+            && !rel.as_os_str().is_empty()
+        {
+            return base.join(rel);
+        }
+        base
     }
 
     /// Exports a portable JSON settings snapshot (Swift `SettingsSnapshot.swift`),

@@ -140,6 +140,7 @@ pub type TargetCallback = Box<dyn Fn(CompareTarget, &mut Window, &mut App)>;
 pub type StringCallback = Box<dyn Fn(String, &mut Window, &mut App)>;
 pub type StringListCallback = Box<dyn Fn(Vec<String>, &mut Window, &mut App)>;
 pub type ExportCallback = Box<dyn Fn(String, String, &mut Window, &mut App)>;
+pub type ExtractAttachmentCallback = Box<dyn Fn(PathBuf, usize, String, &mut Window, &mut App)>;
 
 pub struct MetadataViewerCallbacks {
     pub on_close: UnitCallback,
@@ -154,6 +155,7 @@ pub struct MetadataViewerCallbacks {
     pub on_copy_json: StringCallback,
     pub on_copy_text: StringCallback,
     pub on_export_report: ExportCallback,
+    pub on_extract_attachment: ExtractAttachmentCallback,
     pub on_clear_search: UnitCallback,
 }
 
@@ -260,6 +262,7 @@ pub fn render_metadata_viewer(
     let on_copy_json = callbacks.on_copy_json;
     let on_copy_text = Rc::new(callbacks.on_copy_text);
     let on_export_report = Rc::new(callbacks.on_export_report);
+    let on_extract_attachment = Rc::new(callbacks.on_extract_attachment);
     let on_clear_search = callbacks.on_clear_search;
 
     let search_q = state.search_query.trim().to_ascii_lowercase();
@@ -502,10 +505,41 @@ pub fn render_metadata_viewer(
                         .when_some(copy_payload, |el, json| {
                             let json_for_save = json.clone();
                             let cb_save = on_export_report.clone();
-                            let json_fname = left_resolved
-                                .as_ref()
-                                .map(|r| format!("{}_metadata.json", r.name))
-                                .unwrap_or_else(|| "metadata.json".into());
+                            let json_fname = if state.mode == MetadataMode::Compare
+                                && compare_resolved.len() >= 2
+                            {
+                                format!(
+                                    "{}_vs_{}_metadata.json",
+                                    compare_resolved[0].name, compare_resolved[1].name
+                                )
+                            } else {
+                                left_resolved
+                                    .as_ref()
+                                    .map(|r| format!("{}_metadata.json", r.name))
+                                    .unwrap_or_else(|| "metadata.json".into())
+                            };
+                            let md_sidecar = if state.mode == MetadataMode::Single {
+                                left_resolved.as_ref().map(|r| {
+                                    let p = r
+                                        .path
+                                        .clone()
+                                        .unwrap_or_else(|| PathBuf::from(&r.name));
+                                    (
+                                        format!("{}_metadata.md", r.name),
+                                        amc_core::render_metadata_sidecar(
+                                            &p,
+                                            &p,
+                                            "Metadata Inspection",
+                                            Some(r.meta),
+                                            None,
+                                            amc_core::MetadataSidecarFormat::Markdown,
+                                        ),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            let cb_md = on_export_report.clone();
                             el.child(
                                 Button::new("meta-copy-json")
                                     .outline()
@@ -526,6 +560,17 @@ pub fn render_metadata_viewer(
                                         cb_save(json_fname.clone(), json_for_save.clone(), w, cx)
                                     }),
                             )
+                            .when_some(md_sidecar, |b, (md_name, md_body)| {
+                                b.child(
+                                    Button::new("meta-save-md")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Export .md")
+                                        .on_click(move |_, w, cx| {
+                                            cb_md(md_name.clone(), md_body.clone(), w, cx)
+                                        }),
+                                )
+                            })
                         })
                         .when_some(html_payload, |el, (fname, html)| {
                             let cb = on_export_report.clone();
@@ -692,10 +737,12 @@ pub fn render_metadata_viewer(
                             .child(render_file_header_card(&target, 0, fg, muted))
                             .child(render_single_metadata(
                                 &target.name,
+                                target.path.clone(),
                                 target.meta,
                                 &search_q,
                                 &state.collapsed_sections,
                                 on_toggle_section.clone(),
+                                on_extract_attachment.clone(),
                                 fg,
                                 muted,
                                 border,
@@ -802,11 +849,14 @@ fn render_highlighted_text(text: &str, query: &str, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+type SectionToggleCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type AttachmentExtractCallback = Rc<dyn Fn(PathBuf, usize, String, &mut Window, &mut App)>;
+
 fn section_card_collapsible(
     title: &str,
     collapsed: &BTreeSet<String>,
     force_expand: bool,
-    on_toggle: &Rc<dyn Fn(String, &mut Window, &mut App)>,
+    on_toggle: &SectionToggleCallback,
     muted: Hsla,
     content: AnyElement,
 ) -> AnyElement {
@@ -922,10 +972,12 @@ fn kv_grid_filtered(
 #[allow(clippy::too_many_arguments)]
 fn render_single_metadata(
     name: &str,
+    source_path: Option<PathBuf>,
     meta: &MediaMetadata,
     query: &str,
     collapsed: &BTreeSet<String>,
-    on_toggle_section: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    on_toggle_section: SectionToggleCallback,
+    on_extract_attachment: AttachmentExtractCallback,
     fg: Hsla,
     muted: Hsla,
     border: Hsla,
@@ -1156,17 +1208,16 @@ fn render_single_metadata(
         }
     }
 
-    // 4b. Container Attachments (Matroska subtitle fonts, cover art, etc.)
+    // 4b. Container Attachments (Matroska subtitle fonts, cover art, etc.) with Extract button
     if !meta.attachments.is_empty() {
-        let mut rows = Vec::new();
+        let mut att_rows: Vec<AnyElement> = Vec::new();
         for (i, att) in meta.attachments.iter().enumerate() {
-            let mut parts = Vec::new();
-            parts.push(
-                att.file_name
-                    .as_deref()
-                    .unwrap_or("unnamed attachment")
-                    .to_string(),
-            );
+            let fname = att
+                .file_name
+                .as_deref()
+                .unwrap_or("attachment.bin")
+                .to_string();
+            let mut parts = vec![fname.clone()];
             if let Some(mime) = att.mime_type.as_deref() {
                 parts.push(mime.to_string());
             }
@@ -1176,17 +1227,54 @@ fn render_single_metadata(
             if let Some(desc) = att.description.as_deref().filter(|d| !d.is_empty()) {
                 parts.push(desc.to_string());
             }
-            rows.push((
-                if i == 0 { "Attachment" } else { "Attachment +" },
-                parts.join(" · "),
-            ));
+            let summary = parts.join(" · ");
+            if !matches_query(query, "Attachment", &summary) {
+                continue;
+            }
+            let src_opt = source_path.clone();
+            let cb_ext = on_extract_attachment.clone();
+            let stream_idx = att.index.unwrap_or(i);
+            att_rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono.clone())
+                            .text_color(fg)
+                            .truncate()
+                            .child(summary),
+                    )
+                    .when_some(src_opt, |el, sp| {
+                        el.child(
+                            Button::new(SharedString::from(format!("meta-att-ext-{i}")))
+                                .outline()
+                                .xsmall()
+                                .label("Extract…")
+                                .on_click(move |_, w, cx| {
+                                    cb_ext(sp.clone(), stream_idx, fname.clone(), w, cx);
+                                }),
+                        )
+                    })
+                    .into_any_element(),
+            );
         }
-        if let Some(grid) = kv_grid_filtered(rows, query, fg, muted, &mono) {
+        if !att_rows.is_empty() {
             sections.push(section_card(
                 &format!("Container Attachments ({})", meta.attachments.len()),
                 border,
                 muted,
-                grid,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(att_rows)
+                    .into_any_element(),
             ));
         }
     }
@@ -2015,9 +2103,10 @@ fn render_multi_comparison_html(
     };
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Metadata Comparison</title>\
-         <style>body{{background:#111216;color:#e5e7eb;font-family:system-ui,sans-serif;padding:24px}}\
+         <style>@page{{size:A4;margin:14mm;}}body{{background:#111216;color:#e5e7eb;font-family:system-ui,sans-serif;padding:24px}}\
          table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #2b2f3a;padding:8px 10px;text-align:left;font-size:13px}}\
-         th{{background:#181b22}}tr.diff{{background:rgba(59,130,246,0.14)}}</style>\
+         th{{background:#181b22}}tr.diff{{background:rgba(59,130,246,0.14)}}\
+         @media print{{body{{background:#ffffff;color:#0f172a;padding:0;}}th{{background:#f1f5f9;color:#0f172a;}}th,td{{border-color:#cbd5e1;color:#0f172a;}}tr.diff{{background:#dbeafe;}}}}</style>\
          </head><body><h1>Metadata Comparison{filter_note}</h1>\
          <table><thead><tr><th>Field</th>{th_cols}</tr></thead><tbody>\n{tr}</tbody></table></body></html>"
     )

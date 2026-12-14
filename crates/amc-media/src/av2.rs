@@ -238,6 +238,42 @@ impl Av2RecoveryStore {
         }
     }
 
+    /// Computes total disk usage (in bytes) of the AV2 recovery checkpoint directory.
+    pub fn cache_size_bytes(root: &Path) -> u64 {
+        fn dir_size(p: &Path) -> u64 {
+            let Ok(entries) = fs::read_dir(p) else {
+                return 0;
+            };
+            let mut sum = 0u64;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sum = sum.saturating_add(dir_size(&path));
+                } else if let Ok(meta) = entry.metadata() {
+                    sum = sum.saturating_add(meta.len());
+                }
+            }
+            sum
+        }
+        if root.is_dir() { dir_size(root) } else { 0 }
+    }
+
+    /// Removes all cached AV2 recovery checkpoints under `root` and returns bytes freed.
+    pub fn purge_cache(root: &Path) -> std::io::Result<u64> {
+        let bytes = Self::cache_size_bytes(root);
+        if root.is_dir() {
+            for entry in fs::read_dir(root)?.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Opens or creates an exclusively locked recovery checkpoint for `plan`.
     /// Returns `Ok(None)` if another conversion currently holds the lease for the exact same job.
     pub fn open(
@@ -804,14 +840,32 @@ pub fn extract_av2_audio_tracks(
 // Single & Chunked Pipe Runner
 // ---------------------------------------------------------------------------
 
-/// Runs a single `ffmpeg (y4m) | avmenc (.ivf)` piped encode with cooperative cancellation.
-fn run_ffmpeg_to_avmenc_pipe(
+/// Parses encoded frame count from an `avmenc` stderr status line (e.g. `Pass 1/1 frame  42/120`).
+pub fn parse_avmenc_encoded_frame(text: &str) -> Option<u64> {
+    let mut best = None;
+    for part in text.split(['\r', '\n']) {
+        if let Some(pos) = part.rfind("frame") {
+            let after = part[pos + 5..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                best = Some(best.map_or(n, |prev: u64| prev.max(n)));
+            }
+        }
+    }
+    best
+}
+
+fn run_ffmpeg_to_avmenc_pipe_with_progress<F>(
     ffmpeg_path: &Path,
     avmenc_path: &Path,
     ffmpeg_args: &[String],
     avmenc_args: &[String],
     cancel: &CancelFlag,
-) -> Result<(), Av2RunError> {
+    mut on_frame: Option<F>,
+) -> Result<(), Av2RunError>
+where
+    F: FnMut(u64),
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(Av2RunError::Cancelled);
     }
@@ -826,7 +880,7 @@ fn run_ffmpeg_to_avmenc_pipe(
     let ff_stdout = ff_child
         .stdout
         .take()
-        .ok_or_else(|| Av2RunError::ProcessFailed("Failed to capture ffmpeg y4m stdout".into()))?;
+        .ok_or_else(|| Av2RunError::ProcessFailed("Failed to capture ffmpeg stdout".into()))?;
     let ff_stderr = ff_child.stderr.take();
     let ff_err_handle = thread::spawn(move || {
         let mut s = String::new();
@@ -847,20 +901,70 @@ fn run_ffmpeg_to_avmenc_pipe(
         Err(e) => {
             let _ = ff_child.kill();
             let _ = ff_child.wait();
+            let _ = ff_err_handle.join();
             return Err(Av2RunError::Io(e));
         }
     };
 
+    let latest_frame = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let latest_frame_bg = Arc::clone(&latest_frame);
     let avm_stderr = avm_child.stderr.take();
     let avm_err_handle = thread::spawn(move || {
-        let mut s = String::new();
+        let mut full = String::new();
         if let Some(mut e) = avm_stderr {
-            let _ = e.read_to_string(&mut s);
+            let mut buf = [0u8; 1024];
+            let mut tail = String::new();
+            loop {
+                match e.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        full.push_str(&chunk);
+                        tail.push_str(&chunk);
+                        if let Some(frame) = parse_avmenc_encoded_frame(&tail) {
+                            latest_frame_bg.fetch_max(frame, Ordering::Relaxed);
+                        }
+                        if tail.len() > 256 {
+                            let keep = tail.len() - 128;
+                            tail.drain(..keep);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
-        s
+        full
     });
 
-    let avm_status = wait_child_cancellable(&mut avm_child, cancel)?;
+    let mut last_reported = 0u64;
+    let avm_status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = avm_child.kill();
+            let _ = avm_child.wait();
+            let _ = ff_child.kill();
+            let _ = ff_child.wait();
+            let _ = avm_err_handle.join();
+            let _ = ff_err_handle.join();
+            return Err(Av2RunError::Cancelled);
+        }
+        if let Some(ref mut cb) = on_frame {
+            let cur = latest_frame.load(Ordering::Relaxed);
+            if cur > last_reported {
+                last_reported = cur;
+                cb(cur);
+            }
+        }
+        if let Some(status) = avm_child.try_wait()? {
+            break status;
+        }
+        thread::sleep(std::time::Duration::from_millis(40));
+    };
+    if let Some(ref mut cb) = on_frame {
+        let cur = latest_frame.load(Ordering::Relaxed);
+        if cur > last_reported {
+            cb(cur);
+        }
+    }
     if cancel.load(Ordering::Relaxed) || !avm_status.success() {
         let _ = ff_child.kill();
     }
@@ -885,6 +989,23 @@ fn run_ffmpeg_to_avmenc_pipe(
         )));
     }
     Ok(())
+}
+
+fn run_ffmpeg_to_avmenc_pipe(
+    ffmpeg_path: &Path,
+    avmenc_path: &Path,
+    ffmpeg_args: &[String],
+    avmenc_args: &[String],
+    cancel: &CancelFlag,
+) -> Result<(), Av2RunError> {
+    run_ffmpeg_to_avmenc_pipe_with_progress::<fn(u64)>(
+        ffmpeg_path,
+        avmenc_path,
+        ffmpeg_args,
+        avmenc_args,
+        cancel,
+        None,
+    )
 }
 
 /// Runs an end-to-end AV2 export (single or memory-bounded parallel chunked `ffmpeg | avmenc`
@@ -1065,16 +1186,32 @@ where
     } else {
         let cmd = build_av2_command(input, &target_ivf, geometry, trim, crop, settings)
             .map_err(Av2RunError::Plan)?;
+        let eff_dur = match trim.end {
+            Some(e) if e > trim.start => Some(e - trim.start),
+            _ => geometry.duration_secs.map(|d| (d - trim.start).max(0.1)),
+        };
+        let fps = cmd.fps_numerator as f64 / cmd.fps_denominator.max(1) as f64;
+        let expected_frames = eff_dur
+            .map(|d| (d * fps).round().max(1.0))
+            .unwrap_or(1.0);
         on_progress(FfmpegProgress {
             fraction: 0.05,
             ..Default::default()
         });
-        if let Err(err) = run_ffmpeg_to_avmenc_pipe(
+        if let Err(err) = run_ffmpeg_to_avmenc_pipe_with_progress(
             ffmpeg_path,
             avmenc_path,
             &cmd.ffmpeg_args,
             &cmd.avmenc_args,
             &cancel,
+            Some(|frame: u64| {
+                let frac = 0.05 + ((frame as f64 / expected_frames).clamp(0.0, 1.0) * 0.83);
+                on_progress(FfmpegProgress {
+                    fraction: frac,
+                    frame: Some(frame),
+                    ..Default::default()
+                });
+            }),
         ) {
             if settings.container == Av2Container::Ivf {
                 let _ = fs::remove_file(output);
@@ -1342,5 +1479,18 @@ mod tests {
             .expect("muxes with audio");
             assert!(fs::metadata(&out_mkv).unwrap().len() > 200);
         }
+    }
+
+    #[test]
+    fn parses_avmenc_stderr_frame_progress() {
+        assert_eq!(
+            parse_avmenc_encoded_frame("Pass 1/1 frame   42/120    12345B"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_avmenc_encoded_frame("frame 10/100\rPass 1/1 frame  87/100"),
+            Some(87)
+        );
+        assert_eq!(parse_avmenc_encoded_frame("starting encoder..."), None);
     }
 }

@@ -680,7 +680,6 @@ impl MergeView {
     /// Opens an `EncodingGroup` from the queue inside the Timeline Editor so trims,
     /// splits, and clip reordering can be saved back to the group.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn load_from_group(
         &mut self,
         group_id: EncodingGroupId,
@@ -788,6 +787,15 @@ impl MergeView {
                         if (new_playhead - view.playhead).abs() > 0.01 {
                             view.playhead = new_playhead;
                             changed = true;
+                        }
+                        // Update and gently decay VU meter peak-hold bars during playback
+                        if let Some(meter) = view.clip_audio_meters.get(&clip.path)
+                            && let Some(sample) = meter.sample_at(state.position)
+                        {
+                            view.peak_hold_l_db =
+                                (view.peak_hold_l_db - 0.6).max(sample.left_peak_db);
+                            view.peak_hold_r_db =
+                                (view.peak_hold_r_db - 0.6).max(sample.right_peak_db);
                         }
 
                         // Loop within selected range if active and loop_enabled
@@ -1247,12 +1255,10 @@ impl MergeView {
             2 => self
                 .clips
                 .sort_by(|a, b| a.effective_duration().total_cmp(&b.effective_duration())),
-            3 => self
-                .clips
-                .sort_by(|a, b| mtime_of(&a.path).cmp(&mtime_of(&b.path))),
+            3 => self.clips.sort_by_key(|a| mtime_of(&a.path)),
             _ => self
                 .clips
-                .sort_by(|a, b| mtime_of(&b.path).cmp(&mtime_of(&a.path))),
+                .sort_by_key(|a| std::cmp::Reverse(mtime_of(&a.path))),
         }
         self.resync_markers_to_clips();
         self.notice = Some(match mode {
@@ -1263,10 +1269,6 @@ impl MergeView {
             _ => "Sorted timeline clips by date (newest first).".into(),
         });
         cx.notify();
-    }
-
-    fn add_marker_at_playhead(&mut self, cx: &mut Context<Self>) {
-        self.add_or_edit_marker_at_playhead(None, cx);
     }
 
     /// Adds a marker at the playhead, or opens the note editor if a marker already exists on
@@ -1380,7 +1382,7 @@ impl MergeView {
 
             let _ = this.update(cx, |view, cx| {
                 let was_empty = view.clips.is_empty();
-                view.history.push_snapshot(&view.clips);
+                view.history.push_snapshot_with_markers(&view.clips, &view.markers);
                 view.clips.extend(probed);
                 view.schedule_clip_visuals(cx);
                 if was_empty && !view.clips.is_empty() {
@@ -1604,8 +1606,33 @@ impl MergeView {
 
         self.pause_playback(cx);
 
+        let ref_idx = if self.conformance_dialog_ref_idx < self.clips.len() {
+            self.conformance_dialog_ref_idx
+        } else {
+            self.selected_clip_id
+                .and_then(|sel| self.clips.iter().position(|c| c.id == sel))
+                .unwrap_or(0)
+        };
         // Conformance Merge always outputs a lossless StreamCopy mux in the reference clip's container.
-        let output_path = self.resolved_output_path_for_mode(MergeMode::StreamCopy, cx);
+        let stem = self.resolved_stem(cx);
+        let ref_ext = self
+            .clips
+            .get(ref_idx)
+            .or_else(|| self.clips.first())
+            .and_then(|c| c.path.extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let output_path = {
+            let base = self.output_dir.join(format!("{stem}.{ref_ext}"));
+            if !base.exists() {
+                base
+            } else {
+                (2..10_000u32)
+                    .map(|n| self.output_dir.join(format!("{stem}_{n}.{ref_ext}")))
+                    .find(|p| !p.exists())
+                    .unwrap_or(base)
+            }
+        };
         let plan = MergePlan {
             clips: self.clips.clone(),
             mode: MergeMode::StreamCopy,
@@ -1620,13 +1647,6 @@ impl MergeView {
         let cancel = Arc::new(AtomicBool::new(false));
         let source_paths: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
         let media_duration_secs = Some(plan.total_duration()).filter(|&d| d > 0.0);
-        let ref_idx = if self.conformance_dialog_ref_idx < self.clips.len() {
-            self.conformance_dialog_ref_idx
-        } else {
-            self.selected_clip_id
-                .and_then(|sel| self.clips.iter().position(|c| c.id == sel))
-                .unwrap_or(0)
-        };
         self.conformance_dialog_step = None;
         let started_at = std::time::Instant::now();
         let run_opts = MergeRunOptions {
@@ -2063,7 +2083,8 @@ impl Render for MergeView {
                                         .label("Clear")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pause_playback(cx);
-                                            this.history.push_snapshot(&this.clips);
+                                            this.history
+                                                .push_snapshot_with_markers(&this.clips, &this.markers);
                                             this.clips.clear();
                                             this.editing_group_id = None;
                                             this.selected_clip_id = None;
@@ -2588,8 +2609,11 @@ impl Render for MergeView {
                                                     .xsmall()
                                                     .disabled(self.clips.is_empty())
                                                     .label("⚑ Marker (M)")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.add_marker_at_playhead(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.add_or_edit_marker_at_playhead(
+                                                            Some(window),
+                                                            cx,
+                                                        );
                                                     })),
                                             )
                                             .child(
@@ -3257,15 +3281,18 @@ impl Render for MergeView {
                                                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                                                 cx.stop_propagation();
                                                                 this.seek_sequence(m_time, false, cx);
-                                                                if ev.modifiers().shift {
-                                                                    if let Some(cur) = this.markers.get(midx).map(|x| x.label.clone()) {
-                                                                        this.editing_marker_idx = Some(midx);
-                                                                        this.marker_label_input.update(cx, |inp, cx| {
-                                                                            inp.set_value(cur, window, cx);
-                                                                            inp.focus(window, cx);
-                                                                        });
-                                                                        cx.notify();
-                                                                    }
+                                                                if ev.modifiers().shift
+                                                                    && let Some(cur) = this
+                                                                        .markers
+                                                                        .get(midx)
+                                                                        .map(|x| x.label.clone())
+                                                                {
+                                                                    this.editing_marker_idx = Some(midx);
+                                                                    this.marker_label_input.update(cx, |inp, cx| {
+                                                                        inp.set_value(cur, window, cx);
+                                                                        inp.focus(window, cx);
+                                                                    });
+                                                                    cx.notify();
                                                                 }
                                                             }))
                                                             .child(
@@ -3400,6 +3427,11 @@ impl Render for MergeView {
                                                                         move |this, _, _, cx| {
                                                                             cx.stop_propagation();
                                                                             if midx < this.markers.len() {
+                                                                                this.history
+                                                                                    .push_snapshot_with_markers(
+                                                                                        &this.clips,
+                                                                                        &this.markers,
+                                                                                    );
                                                                                 this.markers.remove(midx);
                                                                                 cx.notify();
                                                                             }
@@ -3426,8 +3458,47 @@ impl Render for MergeView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .w(px(240.0))
+                                                            .w(px(210.0))
                                                             .child(Input::new(&self.marker_label_input).small()),
+                                                    )
+                                                    .children(
+                                                        [
+                                                            ("cyan", "Cyan"),
+                                                            ("blue", "Blue"),
+                                                            ("green", "Green"),
+                                                            ("yellow", "Yellow"),
+                                                            ("red", "Red"),
+                                                            ("magenta", "Magenta"),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(col_key, col_lbl)| {
+                                                            let cur_col = self
+                                                                .markers
+                                                                .get(midx)
+                                                                .map(|m| m.color.as_str())
+                                                                .unwrap_or("cyan");
+                                                            let b = Button::new(SharedString::from(format!(
+                                                                "tl-mcol-{col_key}"
+                                                            )))
+                                                            .xsmall()
+                                                            .label(col_lbl);
+                                                            let b = if cur_col.eq_ignore_ascii_case(col_key) {
+                                                                b.primary()
+                                                            } else {
+                                                                b.ghost()
+                                                            };
+                                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                                if midx < this.markers.len() {
+                                                                    this.history.push_snapshot_with_markers(
+                                                                        &this.clips,
+                                                                        &this.markers,
+                                                                    );
+                                                                    this.markers[midx].color =
+                                                                        col_key.to_string();
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                        }),
                                                     )
                                                     .child(
                                                         Button::new("tl-marker-edit-save")
@@ -3441,10 +3512,14 @@ impl Render for MergeView {
                                                                     .value()
                                                                     .trim()
                                                                     .to_string();
-                                                                if let Some(m) = this.markers.get_mut(midx)
-                                                                    && !text.is_empty()
+                                                                if !text.is_empty()
+                                                                    && midx < this.markers.len()
                                                                 {
-                                                                    m.label = text;
+                                                                    this.history.push_snapshot_with_markers(
+                                                                        &this.clips,
+                                                                        &this.markers,
+                                                                    );
+                                                                    this.markers[midx].label = text;
                                                                 }
                                                                 this.editing_marker_idx = None;
                                                                 cx.notify();

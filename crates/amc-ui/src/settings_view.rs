@@ -11,15 +11,16 @@ use amc_core::{
     MxfWrapperMode, NativeWaveformRenderConfig, OutputSubfolderMode, PackageMetadataSettings,
     PlayerTimecodeDisplayMode, PostConversionSettings, ProResProfile, ProxyCodec,
     ProxyResolutionLimit, Rgb, ScreenshotAlphaHandling, ScreenshotFormat, SettingsSyncOutcome,
-    ShortcutCommand, ShortcutMap, ShortcutScope, SpecialCharRemovalMode, StreamCopyContainer,
+    ShortcutCommand, ShortcutMap, ShortcutPreset, ShortcutScope, ShortcutSlot,
+    SpecialCharRemovalMode, StreamCopyContainer,
     SubtitleSpeakerStyle, TimecodeMode, TranscriptFormat, TvFramerateMode, TvResolutionLimit,
-    UpdateCheckFrequency, UploadBackendType, UploadProfile, UploadSidecarKind, Vp9BitDepth,
-    Vp9Container, Vp9Speed, WHISPER_LANGUAGES, WavBitDepth, WaveformAnimationState, WaveformColor,
-    WaveformResolution, WaveformStyle, WhisperModel, XdcamAudioChannels, XdcamFormat,
-    YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, format_bytes,
+    UiKey, UiLanguage, UpdateCheckFrequency, UploadBackendType, UploadProfile, UploadSidecarKind,
+    Vp9BitDepth, Vp9Container, Vp9Speed, WHISPER_LANGUAGES, WavBitDepth, WaveformAnimationState,
+    WaveformColor, WaveformResolution, WaveformStyle, WhisperModel, XdcamAudioChannels,
+    XdcamFormat, YtDlpCookieSource, YtDlpFilenameRestrictionMode, YtDlpQuality, format_bytes,
     format_utc_timestamp, is_non_text_tesseract_model, parse_filezilla_sites,
     render_filename_stem_full, render_simulated_waveform_preview_rgba, step_timecode,
-    tesseract_language_display_name,
+    tesseract_language_display_name, tr,
 };
 use amc_media::{
     CancelFlag, CaptureCapabilities, FfmpegCapabilities, McpSelfTestReport, MediaBinaries,
@@ -78,9 +79,35 @@ impl SettingsTab {
         }
     }
 
+    pub fn label_for(self, lang: UiLanguage) -> &'static str {
+        match self {
+            Self::General => tr(lang, UiKey::SettingsTabGeneral),
+            Self::Presets => tr(lang, UiKey::SettingsTabPresets),
+            Self::CustomSlots => tr(lang, UiKey::SettingsTabCustomSlots),
+            Self::Shortcuts => tr(lang, UiKey::SettingsTabShortcuts),
+            Self::WatchFolder => tr(lang, UiKey::SettingsTabWatchFolder),
+            Self::Integrations => tr(lang, UiKey::SettingsTabIntegrations),
+            Self::Agent => tr(lang, UiKey::SettingsTabAgent),
+            Self::Tools => tr(lang, UiKey::SettingsTabTools),
+        }
+    }
+
     pub fn search_terms(self) -> &'static [&'static str] {
         match self {
             Self::General => &[
+                "language",
+                "locale",
+                "translation",
+                "i18n",
+                "norsk",
+                "deutsch",
+                "español",
+                "français",
+                "italiano",
+                "japanese",
+                "korean",
+                "português",
+                "chinese",
                 "output folder",
                 "subfolder",
                 "filename template",
@@ -288,6 +315,26 @@ const OCR_LANGS: &[(&str, &str)] = &[
     ("jpn", "Japanese"),
 ];
 
+/// Drag payload for dragging a shortcut command row onto a visual keyboard keycap.
+#[derive(Clone)]
+struct DraggedShortcutCommand(ShortcutCommand);
+
+struct DragShortcutPill(&'static str);
+
+impl Render for DragShortcutPill {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded(design::radius::SM)
+            .bg(rgb(0x1d4ed8))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xf8fafc))
+            .child(self.0)
+    }
+}
+
 pub struct SettingsView {
     focus_handle: FocusHandle,
     tab: SettingsTab,
@@ -319,6 +366,10 @@ pub struct SettingsView {
     waveform_preview_state: WaveformAnimationState,
     waveform_preview_time: f32,
     waveform_preview_paused: bool,
+    wf_fg_hex_input: Entity<InputState>,
+    wf_grad_hex_input: Entity<InputState>,
+    wf_bg_hex_input: Entity<InputState>,
+    default_tc_input: Entity<InputState>,
     _waveform_timer_task: Option<Task<()>>,
     // Release Update Checker state (Swift `UpdateSettingsView` parity)
     update_check_running: bool,
@@ -329,7 +380,8 @@ pub struct SettingsView {
     shortcut_customized_only: bool,
     shortcut_search_query: String,
     shortcut_search_input: Entity<InputState>,
-    shortcut_conflict: Option<(ShortcutCommand, ShortcutCommand, KeyBinding)>,
+    shortcut_preset_name_input: Entity<InputState>,
+    shortcut_conflict: Option<(ShortcutCommand, ShortcutSlot, ShortcutCommand, KeyBinding)>,
     rclone_test_status: Option<Result<String, String>>,
     rclone_testing: bool,
     pending_sync_inputs: bool,
@@ -339,6 +391,8 @@ pub struct SettingsView {
     syncing_inputs: bool,
     watch_warning: Option<String>,
     recording_command: Option<ShortcutCommand>,
+    recording_slot: ShortcutSlot,
+    inspected_key: Option<KeyBinding>,
     shortcut_scope_filter: Option<ShortcutScope>,
     shortcut_notice: Option<String>,
     kb_mod_primary: bool,
@@ -573,7 +627,9 @@ impl SettingsView {
                     UploadBackendType::Sftp => p.sftp_key_file.clone().unwrap_or_default(),
                     UploadBackendType::Smb => p.smb_share.clone().unwrap_or_default(),
                     UploadBackendType::S3 => p.s3_endpoint.clone().unwrap_or_default(),
-                    UploadBackendType::Ftp | UploadBackendType::RcloneRemote => String::new(),
+                    UploadBackendType::Ftp
+                    | UploadBackendType::RcloneRemote
+                    | UploadBackendType::WebDav => String::new(),
                 };
                 s.set_value(v, window, cx);
             }
@@ -582,6 +638,9 @@ impl SettingsView {
 
         let shortcut_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search commands or keys…")
+        });
+        let shortcut_preset_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Preset name (e.g. DaVinci, Premiere)…")
         });
         let sub_shortcut_search =
             cx.subscribe_in(&shortcut_search_input, window, |this, state, event, _, cx| {
@@ -893,7 +952,9 @@ impl SettingsView {
                         UploadBackendType::Sftp => p.sftp_key_file = opt,
                         UploadBackendType::Smb => p.smb_share = opt,
                         UploadBackendType::S3 => p.s3_endpoint = opt,
-                        UploadBackendType::Ftp | UploadBackendType::RcloneRemote => {}
+                        UploadBackendType::Ftp
+                        | UploadBackendType::RcloneRemote
+                        | UploadBackendType::WebDav => {}
                     }
                     this.commit(cx);
                 }
@@ -927,6 +988,51 @@ impl SettingsView {
                 }
             },
         );
+
+        let wf_fg_hex_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("#38BDF8 (optional)");
+            s.set_value(
+                settings
+                    .preset_options
+                    .waveform_custom_fg_hex
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+            s
+        });
+        let wf_grad_hex_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("#818CF8 (optional)");
+            s.set_value(
+                settings
+                    .preset_options
+                    .waveform_custom_bg_gradient_hex
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+            s
+        });
+        let wf_bg_hex_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("#0F172A (optional)");
+            s.set_value(
+                settings
+                    .preset_options
+                    .waveform_custom_bg_hex
+                    .clone()
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+            s
+        });
+        let default_tc_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("01:00:00:00");
+            s.set_value(settings.default_manual_timecode.clone(), window, cx);
+            s
+        });
 
         let initial_preset = if settings.default_preset.custom_slot_index().is_some() {
             ExportPreset::H265
@@ -962,6 +1068,10 @@ impl SettingsView {
             waveform_preview_state: WaveformAnimationState::new(32),
             waveform_preview_time: 0.0,
             waveform_preview_paused: false,
+            wf_fg_hex_input,
+            wf_grad_hex_input,
+            wf_bg_hex_input,
+            default_tc_input,
             _waveform_timer_task: None,
             update_check_running: false,
             update_check_result: None,
@@ -971,6 +1081,7 @@ impl SettingsView {
             shortcut_customized_only: false,
             shortcut_search_query: String::new(),
             shortcut_search_input,
+            shortcut_preset_name_input,
             shortcut_conflict: None,
             rclone_test_status: None,
             rclone_testing: false,
@@ -981,6 +1092,8 @@ impl SettingsView {
             syncing_inputs: false,
             watch_warning: None,
             recording_command: None,
+            recording_slot: ShortcutSlot::Primary,
+            inspected_key: None,
             shortcut_scope_filter: None,
             shortcut_notice: None,
             kb_mod_primary: false,
@@ -1252,6 +1365,10 @@ impl SettingsView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.update_check_running = false;
+                if res.is_ok() {
+                    view.settings.last_update_check_utc = Some(amc_core::now_utc_secs());
+                    view.commit(cx);
+                }
                 view.update_check_result = Some(res);
                 cx.notify();
             });
@@ -1401,7 +1518,7 @@ impl SettingsView {
                     p.password.unwrap_or_default(),
                     p.smb_share.unwrap_or_default(),
                 ),
-                UploadBackendType::Ftp => (
+                UploadBackendType::Ftp | UploadBackendType::WebDav => (
                     p.server,
                     p.port.to_string(),
                     p.username,
@@ -3438,7 +3555,6 @@ impl SettingsView {
                 })
                 .child({
                     let active_tc = self.settings.default_timecode_mode;
-                    let manual_tc = self.settings.default_manual_timecode.clone();
                     div()
                         .flex()
                         .flex_col()
@@ -3481,16 +3597,33 @@ impl SettingsView {
                                     )
                                     .child(
                                         div()
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(design::radius::XS)
-                                            .bg(design::surface::WELL)
-                                            .border(design::HAIRLINE)
-                                            .border_color(design::ring::DEFAULT)
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(rgb(0x93c5fd))
-                                            .child(manual_tc),
+                                            .w(px(110.0))
+                                            .child(Input::new(&self.default_tc_input).xsmall()),
+                                    )
+                                    .child(
+                                        Button::new("s-mtc-apply")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Apply")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let val = this
+                                                    .default_tc_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if amc_core::validate_timecode(&val) {
+                                                    this.settings.default_manual_timecode = val;
+                                                    this.settings_notice = None;
+                                                    this.commit(cx);
+                                                } else {
+                                                    this.settings_notice = Some(
+                                                        "Invalid timecode format. Expected HH:MM:SS:FF or HH:MM:SS;FF."
+                                                            .into(),
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            })),
                                     )
                                     .children(
                                         [(-250i64, "-10s"), (-25, "-1s"), (-1, "-1f"), (1, "+1f"), (25, "+1s"), (250, "+10s")]
@@ -3502,14 +3635,17 @@ impl SettingsView {
                                                 .xsmall()
                                                 .ghost()
                                                 .label(lbl)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     if let Some(next) = step_timecode(
                                                         &this.settings.default_manual_timecode,
                                                         delta,
                                                         25.0,
                                                     ) {
                                                         this.settings.default_manual_timecode =
-                                                            next;
+                                                            next.clone();
+                                                        this.default_tc_input.update(cx, |i, cx| {
+                                                            i.set_value(next, window, cx)
+                                                        });
                                                         this.commit(cx);
                                                     }
                                                 }))
@@ -3520,9 +3656,12 @@ impl SettingsView {
                                             .xsmall()
                                             .ghost()
                                             .label("01:00:00:00")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings.default_manual_timecode =
-                                                    "01:00:00:00".to_string();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let tc = "01:00:00:00".to_string();
+                                                this.settings.default_manual_timecode = tc.clone();
+                                                this.default_tc_input.update(cx, |i, cx| {
+                                                    i.set_value(tc, window, cx)
+                                                });
                                                 this.commit(cx);
                                             })),
                                     ),
@@ -3808,24 +3947,22 @@ impl SettingsView {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(folder) =
                                                         this.settings.settings_sync_folder.clone()
-                                                    {
-                                                        if let Ok(removed) =
+                                                        && let Ok(removed) =
                                                             amc_core::EncodeHistoryStore::remove_synced_device(
                                                                 &folder, &dev_id,
                                                             )
-                                                        {
-                                                            this.settings_notice = Some(if removed {
-                                                                format!(
-                                                                    "Removed synced device \"{dev_name}\" from sync folder."
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "Device \"{dev_name}\" was already removed."
-                                                                )
-                                                            });
-                                                            this.refresh_synced_history_devices();
-                                                            cx.notify();
-                                                        }
+                                                    {
+                                                        this.settings_notice = Some(if removed {
+                                                            format!(
+                                                                "Removed synced device \"{dev_name}\" from sync folder."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Device \"{dev_name}\" was already removed."
+                                                            )
+                                                        });
+                                                        this.refresh_synced_history_devices();
+                                                        cx.notify();
                                                     }
                                                 })),
                                         )
@@ -3840,6 +3977,11 @@ impl SettingsView {
         // Screen Capture Defaults Card (Swift ScreenCaptureSettingsView parity)
         let cap_preset = self.settings.capture.preset;
         let cap_fps = self.settings.capture.frame_rate;
+        let cap_cs = self.settings.capture.color_space;
+        let cap_ac = self.settings.capture.audio_codec;
+        let cap_sys_audio = self.settings.capture.include_system_audio;
+        let cap_mic = self.settings.capture.include_microphone;
+        let cap_auto_stop = self.settings.capture.auto_stop_seconds;
         let cap_hide_cursor = self.settings.capture.hide_cursor;
         let cap_auto_enq = self.settings.capture.auto_enqueue;
         let capture_card = self.section_box(
@@ -3886,12 +4028,104 @@ impl SettingsView {
                         .collect(),
                     cx,
                 ))
+                .child(self.pill_row(
+                    "Color Space",
+                    amc_core::CaptureColorSpace::ALL
+                        .iter()
+                        .copied()
+                        .map(|cs| {
+                            let b = Button::new(SharedString::from(format!("s-cap-cs-{cs:?}")))
+                                .xsmall()
+                                .label(cs.short_label());
+                            let b = if cap_cs == cs { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.capture.color_space = cs;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Audio Codec",
+                    amc_core::CaptureAudioCodec::ALL
+                        .iter()
+                        .copied()
+                        .map(|ac| {
+                            let b = Button::new(SharedString::from(format!("s-cap-ac-{ac:?}")))
+                                .xsmall()
+                                .label(ac.label());
+                            let b = if cap_ac == ac { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.capture.audio_codec = ac;
+                                this.commit(cx);
+                            }))
+                            .into_any_element()
+                        })
+                        .collect(),
+                    cx,
+                ))
+                .child(self.pill_row(
+                    "Default Auto-Stop",
+                    [
+                        (None, "Unlimited"),
+                        (Some(300u64), "5m"),
+                        (Some(900), "15m"),
+                        (Some(1800), "30m"),
+                        (Some(3600), "60m"),
+                    ]
+                    .into_iter()
+                    .map(|(secs, lbl)| {
+                        let b = Button::new(SharedString::from(format!("s-cap-as-{lbl}")))
+                            .xsmall()
+                            .label(lbl);
+                        let b = if cap_auto_stop == secs {
+                            b.primary()
+                        } else {
+                            b.ghost()
+                        };
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.capture.auto_stop_seconds = secs;
+                            this.commit(cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .collect(),
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap_2()
+                        .child({
+                            let b = Button::new("s-cap-sys-aud").xsmall().label(if cap_sys_audio {
+                                "System Audio: On"
+                            } else {
+                                "System Audio: Off"
+                            });
+                            let b = if cap_sys_audio { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.capture.include_system_audio =
+                                    !this.settings.capture.include_system_audio;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let b = Button::new("s-cap-mic").xsmall().label(if cap_mic {
+                                "Microphone: On"
+                            } else {
+                                "Microphone: Off"
+                            });
+                            let b = if cap_mic { b.primary() } else { b.ghost() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.capture.include_microphone =
+                                    !this.settings.capture.include_microphone;
+                                this.commit(cx);
+                            }))
+                        })
                         .child({
                             let b = Button::new("s-cap-cursor").xsmall().label(if cap_hide_cursor {
                                 "Hide Cursor: On"
@@ -4013,6 +4247,55 @@ impl SettingsView {
             cx,
         );
 
+        let current_lang = self.settings.app_language;
+        let resolved_lang = current_lang.resolve();
+        let language_card = self.section_box(
+            tr(current_lang, UiKey::SettingsLanguageTitle),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(if current_lang == UiLanguage::System {
+                            format!(
+                                "{} (Active OS locale: {} [{}])",
+                                tr(current_lang, UiKey::SettingsLanguageSubtitle),
+                                resolved_lang.native_name(),
+                                resolved_lang.bcp47()
+                            )
+                        } else {
+                            tr(current_lang, UiKey::SettingsLanguageSubtitle).to_string()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(UiLanguage::ALL.iter().copied().map(|lang| {
+                            let active = current_lang == lang;
+                            let label = if lang == UiLanguage::System {
+                                format!("{} ({})", lang.native_name(), resolved_lang.bcp47())
+                            } else {
+                                format!("{} [{}]", lang.native_name(), lang.bcp47())
+                            };
+                            let btn = Button::new(SharedString::from(format!("s-lang-{lang:?}")))
+                                .xsmall()
+                                .label(label);
+                            let btn = if active { btn.primary() } else { btn.ghost() };
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.app_language = lang;
+                                this.commit(cx);
+                            }))
+                        })),
+                )
+                .into_any_element(),
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -4031,6 +4314,7 @@ impl SettingsView {
                         .child(note),
                 )
             })
+            .child(language_card)
             .child(folders_card)
             .child(default_preset_card)
             .child(naming_card)
@@ -4092,11 +4376,12 @@ impl SettingsView {
         };
 
         // Helper for macOS-style sliding toggle row
+        type SettingsToggleFn = Box<dyn Fn(&mut SettingsView, &mut Context<SettingsView>)>;
         let toggle_row = |id: &'static str,
                           title: &'static str,
                           subtitle: &'static str,
                           enabled: bool,
-                          on_toggle: Box<dyn Fn(&mut Self, &mut Context<Self>)>,
+                          on_toggle: SettingsToggleFn,
                           cx: &mut Context<Self>| {
             div()
                 .w_full()
@@ -4633,7 +4918,7 @@ impl SettingsView {
                         form_row(
                             "Quality (QP)",
                             vec![
-                                Button::new("pmd-av2-qp-m")
+                                Button::new("pmd-av2-qp-m10")
                                     .outline()
                                     .xsmall()
                                     .label("-10")
@@ -4643,13 +4928,53 @@ impl SettingsView {
                                         this.commit(cx);
                                     }))
                                     .into_any_element(),
+                                Button::new("pmd-av2-qp-m5")
+                                    .outline()
+                                    .xsmall()
+                                    .label("-5")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.av2.quality_qp =
+                                            this.settings.preset_options.av2.quality_qp.saturating_sub(5);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element(),
+                                Button::new("pmd-av2-qp-m1")
+                                    .outline()
+                                    .xsmall()
+                                    .label("-1")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.av2.quality_qp =
+                                            this.settings.preset_options.av2.quality_qp.saturating_sub(1);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element(),
                                 div()
                                     .px_2()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(format!("QP {qp}"))
                                     .into_any_element(),
-                                Button::new("pmd-av2-qp-p")
+                                Button::new("pmd-av2-qp-p1")
+                                    .outline()
+                                    .xsmall()
+                                    .label("+1")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.av2.quality_qp =
+                                            (this.settings.preset_options.av2.quality_qp + 1).min(255);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element(),
+                                Button::new("pmd-av2-qp-p5")
+                                    .outline()
+                                    .xsmall()
+                                    .label("+5")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.preset_options.av2.quality_qp =
+                                            (this.settings.preset_options.av2.quality_qp + 5).min(255);
+                                        this.commit(cx);
+                                    }))
+                                    .into_any_element(),
+                                Button::new("pmd-av2-qp-p10")
                                     .outline()
                                     .xsmall()
                                     .label("+10")
@@ -4691,8 +5016,7 @@ impl SettingsView {
                 detail_rows.push(
                     form_row(
                         "Encoding Speed",
-                        [2u32, 4, 6, 8, 9]
-                            .into_iter()
+                        (0u32..=9)
                             .map(|sp| {
                                 let b = Button::new(SharedString::from(format!("pmd-av2-sp-{sp}")))
                                     .xsmall()
@@ -4709,6 +5033,45 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
+                    )
+                    .into_any_element(),
+                );
+                let av2_cache_bytes = amc_media::Av2RecoveryStore::cache_size_bytes(
+                    &amc_media::Av2RecoveryStore::default_root(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Recovery Cache",
+                        vec![
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(amc_core::format_bytes(av2_cache_bytes))
+                                .into_any_element(),
+                            Button::new("pmd-av2-purge-cache")
+                                .outline()
+                                .xsmall()
+                                .disabled(av2_cache_bytes == 0)
+                                .label("Purge Cache")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let root = amc_media::Av2RecoveryStore::default_root();
+                                    match amc_media::Av2RecoveryStore::purge_cache(&root) {
+                                        Ok(freed) => {
+                                            this.settings_notice = Some(format!(
+                                                "Purged AV2 recovery cache ({} freed).",
+                                                amc_core::format_bytes(freed)
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            this.settings_notice = Some(format!(
+                                                "Failed to purge AV2 recovery cache: {e}"
+                                            ));
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        ],
                     )
                     .into_any_element(),
                 );
@@ -5215,6 +5578,81 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Custom Hex Colors",
+                        vec![
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(muted).child("FG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("BG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("Grad"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
+                                .child(
+                                    Button::new("pmd-wf-hex-apply")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Apply Hex")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let parse_opt = |s: &str| {
+                                                let t = s.trim();
+                                                if t.is_empty() {
+                                                    None
+                                                } else if amc_core::parse_hex_rgb(t).is_some() {
+                                                    Some(t.to_string())
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
+                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
+                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
+                                            this.settings.preset_options.waveform_custom_fg_hex =
+                                                parse_opt(&fg_raw);
+                                            this.settings.preset_options.waveform_custom_bg_hex =
+                                                parse_opt(&bg_raw);
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex =
+                                                parse_opt(&gr_raw);
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pmd-wf-hex-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.preset_options.waveform_custom_fg_hex = None;
+                                            this.settings.preset_options.waveform_custom_bg_hex = None;
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex = None;
+                                            this.wf_fg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_bg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_grad_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        ],
                     )
                     .into_any_element(),
                 );
@@ -5741,6 +6179,81 @@ impl SettingsView {
                 );
                 detail_rows.push(
                     form_row(
+                        "Custom Hex Colors",
+                        vec![
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(muted).child("FG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("BG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("Grad"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
+                                .child(
+                                    Button::new("pmd-wf-hex-apply")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Apply Hex")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let parse_opt = |s: &str| {
+                                                let t = s.trim();
+                                                if t.is_empty() {
+                                                    None
+                                                } else if amc_core::parse_hex_rgb(t).is_some() {
+                                                    Some(t.to_string())
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
+                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
+                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
+                                            this.settings.preset_options.waveform_custom_fg_hex =
+                                                parse_opt(&fg_raw);
+                                            this.settings.preset_options.waveform_custom_bg_hex =
+                                                parse_opt(&bg_raw);
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex =
+                                                parse_opt(&gr_raw);
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pmd-wf-hex-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.preset_options.waveform_custom_fg_hex = None;
+                                            this.settings.preset_options.waveform_custom_bg_hex = None;
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex = None;
+                                            this.wf_fg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_bg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_grad_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        ],
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
                         "Frame Rate",
                         [8u32, 12, 15, 24, 30]
                             .into_iter()
@@ -6129,6 +6642,81 @@ impl SettingsView {
                 );
                 detail_rows.push(
                     form_row(
+                        "Custom Hex Colors",
+                        vec![
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(muted).child("FG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("BG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("Grad"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
+                                .child(
+                                    Button::new("pmd-wf-hex-apply")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Apply Hex")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let parse_opt = |s: &str| {
+                                                let t = s.trim();
+                                                if t.is_empty() {
+                                                    None
+                                                } else if amc_core::parse_hex_rgb(t).is_some() {
+                                                    Some(t.to_string())
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
+                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
+                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
+                                            this.settings.preset_options.waveform_custom_fg_hex =
+                                                parse_opt(&fg_raw);
+                                            this.settings.preset_options.waveform_custom_bg_hex =
+                                                parse_opt(&bg_raw);
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex =
+                                                parse_opt(&gr_raw);
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pmd-wf-hex-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.preset_options.waveform_custom_fg_hex = None;
+                                            this.settings.preset_options.waveform_custom_bg_hex = None;
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex = None;
+                                            this.wf_fg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_bg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_grad_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        ],
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
                         "Frame Rate",
                         [15u32, 24, 30, 60]
                             .into_iter()
@@ -6361,6 +6949,81 @@ impl SettingsView {
                                 .into_any_element()
                             })
                             .collect(),
+                    )
+                    .into_any_element(),
+                );
+                detail_rows.push(
+                    form_row(
+                        "Custom Hex Colors",
+                        vec![
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(muted).child("FG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_fg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("BG"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_bg_hex_input).xsmall()))
+                                .child(div().text_xs().text_color(muted).child("Grad"))
+                                .child(div().w(px(92.0)).child(Input::new(&self.wf_grad_hex_input).xsmall()))
+                                .child(
+                                    Button::new("pmd-wf-hex-apply")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Apply Hex")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let parse_opt = |s: &str| {
+                                                let t = s.trim();
+                                                if t.is_empty() {
+                                                    None
+                                                } else if amc_core::parse_hex_rgb(t).is_some() {
+                                                    Some(t.to_string())
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            let fg_raw = this.wf_fg_hex_input.read(cx).value().to_string();
+                                            let bg_raw = this.wf_bg_hex_input.read(cx).value().to_string();
+                                            let gr_raw = this.wf_grad_hex_input.read(cx).value().to_string();
+                                            this.settings.preset_options.waveform_custom_fg_hex =
+                                                parse_opt(&fg_raw);
+                                            this.settings.preset_options.waveform_custom_bg_hex =
+                                                parse_opt(&bg_raw);
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex =
+                                                parse_opt(&gr_raw);
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("pmd-wf-hex-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.preset_options.waveform_custom_fg_hex = None;
+                                            this.settings.preset_options.waveform_custom_bg_hex = None;
+                                            this.settings
+                                                .preset_options
+                                                .waveform_custom_bg_gradient_hex = None;
+                                            this.wf_fg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_bg_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.wf_grad_hex_input.update(cx, |i, cx| {
+                                                i.set_value(String::new(), window, cx)
+                                            });
+                                            this.render_waveform_preview_frame();
+                                            this.commit(cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        ],
                     )
                     .into_any_element(),
                 );
@@ -7080,1119 +7743,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    #[allow(dead_code)]
-    fn render_presets_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let opts = &self.settings.preset_options;
-
-        let delivery_card = self.section_box(
-            "H.264 / H.265 / AV1 / VP9 Delivery Defaults",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(self.pill_row(
-                    "Hardware Accel",
-                    HardwareAccel::all()
-                        .iter()
-                        .copied()
-                        .map(|hw| {
-                            let b = Button::new(SharedString::from(format!("sp-hw-{hw:?}")))
-                                .xsmall()
-                                .label(hw.label());
-                            let b = if opts.hardware_accel == hw {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.hardware_accel = hw;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Container",
-                    CodecContainer::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let b = Button::new(SharedString::from(format!("sp-c-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let b = if opts.container == c {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.container = c;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Quality (CRF)",
-                    CodecQualityLevel::ALL
-                        .iter()
-                        .copied()
-                        .map(|q| {
-                            let b = Button::new(SharedString::from(format!("sp-q-{q:?}")))
-                                .xsmall()
-                                .label(q.label());
-                            let b = if opts.quality == q {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.quality = q;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Encoding Speed",
-                    EncodingSpeed::ALL
-                        .iter()
-                        .copied()
-                        .map(|sp| {
-                            let b = Button::new(SharedString::from(format!("sp-s-{sp:?}")))
-                                .xsmall()
-                                .label(sp.label());
-                            let b = if opts.speed == sp {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.speed = sp;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Max Resolution",
-                    CodecResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let b = Button::new(SharedString::from(format!("sp-r-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let b = if opts.resolution_limit == r {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.resolution_limit = r;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Audio Codec",
-                    CodecAudioFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|a| {
-                            let b = Button::new(SharedString::from(format!("sp-a-{a:?}")))
-                                .xsmall()
-                                .label(a.label());
-                            let b = if opts.audio_format == a {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.audio_format = a;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Audio Bitrate",
-                    AudioBitrate::ALL
-                        .iter()
-                        .copied()
-                        .map(|br| {
-                            let b = Button::new(SharedString::from(format!("sp-br-{br:?}")))
-                                .xsmall()
-                                .label(br.label());
-                            let b = if opts.audio_bitrate == br {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.audio_bitrate = br;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .into_any_element(),
-            cx,
-        );
-
-        let loud_target = opts.loudness.target;
-        let loud_two_pass = opts.loudness.two_pass;
-        let loudness_card = self.section_box(
-            "Loudness Normalization (EBU R128 / ATSC A/85 / Custom)",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(self.pill_row(
-                    "Target Standard",
-                    LoudnessTarget::ALL
-                        .iter()
-                        .copied()
-                        .map(|t| {
-                            let b = Button::new(SharedString::from(format!("sp-lt-{t:?}")))
-                                .xsmall()
-                                .label(t.label());
-                            let b = if loud_target == t {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                let two_pass = this.settings.preset_options.loudness.two_pass;
-                                let mut cfg = if t == LoudnessTarget::Custom {
-                                    let mut c = this.settings.preset_options.loudness.clone();
-                                    c.target = LoudnessTarget::Custom;
-                                    c
-                                } else {
-                                    LoudnessConfig::for_target(t)
-                                };
-                                cfg.two_pass = two_pass;
-                                this.settings.preset_options.loudness = cfg;
-                                this.sync_inputs_from_settings(window, cx);
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .when(opts.loudness.is_enabled(), |el| {
-                    el.child(self.pill_row(
-                        "Pass Mode",
-                        vec![
-                            {
-                                let b = Button::new("sp-l2p-on")
-                                    .xsmall()
-                                    .label("2-Pass Linear (Recommended)");
-                                let b = if loud_two_pass {
-                                    b.primary()
-                                } else {
-                                    b.ghost()
-                                };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.preset_options.loudness.two_pass = true;
-                                    this.commit(cx);
-                                }))
-                                .into_any_element()
-                            },
-                            {
-                                let b = Button::new("sp-l2p-off")
-                                    .xsmall()
-                                    .label("Single-Pass Dynamic");
-                                let b = if !loud_two_pass {
-                                    b.primary()
-                                } else {
-                                    b.ghost()
-                                };
-                                b.on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.preset_options.loudness.two_pass = false;
-                                    this.commit(cx);
-                                }))
-                                .into_any_element()
-                            },
-                        ],
-                        cx,
-                    ))
-                })
-                .when(loud_target == LoudnessTarget::Custom, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .pt_1()
-                            .child(div().w(px(150.0)).text_xs().text_color(muted).child("Custom Targets"))
-                            .child(
-                                div()
-                                    .w(px(110.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(div().text_xs().text_color(muted).child("Integrated LUFS"))
-                                    .child(Input::new(&self.loud_lufs_input).xsmall()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(110.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(div().text_xs().text_color(muted).child("LRA (LU)"))
-                                    .child(Input::new(&self.loud_lra_input).xsmall()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(110.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(div().text_xs().text_color(muted).child("True Peak dBTP"))
-                                    .child(Input::new(&self.loud_tp_input).xsmall()),
-                            ),
-                    )
-                })
-                .into_any_element(),
-            cx,
-        );
-
-        let broadcast_edit_card = self.section_box(
-            "Editing, Proxy & Broadcast MXF Defaults",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(self.pill_row(
-                    "ProRes Profile",
-                    ProResProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|p| {
-                            let b = Button::new(SharedString::from(format!("sp-pr-{p:?}")))
-                                .xsmall()
-                                .label(p.label());
-                            let b = if opts.prores_profile == p {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.prores_profile = p;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "DNxHR Profile",
-                    DnxHrProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|p| {
-                            let b = Button::new(SharedString::from(format!("sp-dnx-{p:?}")))
-                                .xsmall()
-                                .label(p.label());
-                            let b = if opts.dnxhr_profile == p {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.dnxhr_profile = p;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "DNxHR Container",
-                    DnxHrContainer::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let b = Button::new(SharedString::from(format!("sp-dnxc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let b = if opts.dnxhr_container == c {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.dnxhr_container = c;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "TV Resolution",
-                    TvResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let b = Button::new(SharedString::from(format!("sp-tvr-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let b = if opts.tv_resolution == r {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.tv_resolution = r;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "TV Frame Rate",
-                    TvFramerateMode::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let b = Button::new(SharedString::from(format!("sp-tvf-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let b = if opts.tv_framerate == f {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.tv_framerate = f;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "MXF Wrapper (bmx)",
-                    MxfWrapperMode::ALL
-                        .iter()
-                        .copied()
-                        .map(|w| {
-                            let b = Button::new(SharedString::from(format!("sp-mxfw-{w:?}")))
-                                .xsmall()
-                                .label(w.label());
-                            let b = if opts.mxf_wrapper == w {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.mxf_wrapper = w;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Proxy Codec",
-                    ProxyCodec::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let b = Button::new(SharedString::from(format!("sp-pxc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let b = if opts.proxy_codec == c {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.proxy_codec = c;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Proxy Resolution",
-                    ProxyResolutionLimit::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let b = Button::new(SharedString::from(format!("sp-pxr-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let b = if opts.proxy_resolution == r {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.proxy_resolution = r;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Stream Copy Cont.",
-                    StreamCopyContainer::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let b = Button::new(SharedString::from(format!("sp-scc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let b = if opts.stream_copy_container == c {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.stream_copy_container = c;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .into_any_element(),
-            cx,
-        );
-
-        let cinema_misc_card = self.section_box(
-            "Audio-Only, Stills, Waveform, Image Sequence & Cinema (DCP / IMF)",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(self.pill_row(
-                    "Audio Only Format",
-                    AudioOnlyFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let b = Button::new(SharedString::from(format!("sp-ao-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let b = if opts.audio_only_format == f {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.audio_only_format = f;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Animated Still",
-                    AnimatedStillFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let b = Button::new(SharedString::from(format!("sp-as-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let b = if opts.animated_still_format == f {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.animated_still_format = f;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Waveform Style",
-                    WaveformStyle::ALL
-                        .iter()
-                        .copied()
-                        .map(|st| {
-                            let b = Button::new(SharedString::from(format!("sp-wfs-{st:?}")))
-                                .xsmall()
-                                .label(st.label());
-                            let b = if opts.waveform_style == st {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.waveform_style = st;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Waveform Color",
-                    WaveformColor::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let b = Button::new(SharedString::from(format!("sp-wfc-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let b = if opts.waveform_color == c {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.waveform_color = c;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Waveform Res.",
-                    WaveformResolution::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let b = Button::new(SharedString::from(format!("sp-wfr-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let b = if opts.waveform_resolution == r {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.waveform_resolution = r;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Waveform Gradient",
-                    std::iter::once(None)
-                        .chain(WaveformColor::ALL.iter().copied().map(Some))
-                        .map(|gc| {
-                            let active = opts.waveform_gradient_color == gc;
-                            let lbl = gc.map(|c| c.label()).unwrap_or("Solid");
-                            let b = Button::new(SharedString::from(format!("sp-wfg-{gc:?}")))
-                                .xsmall()
-                                .label(lbl);
-                            let b = if active { b.primary() } else { b.ghost() };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.waveform_gradient_color = gc;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Waveform Alpha",
-                    [(false, "Dark MP4"), (true, "Transparent ProRes 4444")]
-                        .into_iter()
-                        .map(|(alpha, lbl)| {
-                            let b = Button::new(SharedString::from(format!("sp-wfa-{alpha}")))
-                                .xsmall()
-                                .label(lbl);
-                            let b = if opts.waveform_transparent == alpha {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.waveform_transparent = alpha;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "Image Sequence",
-                    ImageSequenceFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let b = Button::new(SharedString::from(format!("sp-is-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let b = if opts.image_sequence_format == f {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.image_sequence_format = f;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "DCP Container",
-                    DcpResolution::ALL
-                        .iter()
-                        .copied()
-                        .map(|r| {
-                            let b = Button::new(SharedString::from(format!("sp-dcp-{r:?}")))
-                                .xsmall()
-                                .label(r.label());
-                            let b = if opts.dcp_resolution == r {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.dcp_resolution = r;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "DCP Frame Rate",
-                    [24u32, 25, 30, 48]
-                        .into_iter()
-                        .map(|fps| {
-                            let b = Button::new(SharedString::from(format!("sp-dcpfps-{fps}")))
-                                .xsmall()
-                                .label(format!("{fps} fps"));
-                            let b = if opts.dcp_fps == fps {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.dcp_fps = fps;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "DCP Max Bitrate",
-                    [100u32, 150, 200, 250]
-                        .into_iter()
-                        .map(|mbps| {
-                            let b = Button::new(SharedString::from(format!("sp-dcpbr-{mbps}")))
-                                .xsmall()
-                                .label(format!("{mbps} Mbps"));
-                            let b = if opts.dcp_max_bitrate_mbps == mbps {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.dcp_max_bitrate_mbps = mbps;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "IMF Profile",
-                    ImfProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|p| {
-                            let b = Button::new(SharedString::from(format!("sp-imf-{p:?}")))
-                                .xsmall()
-                                .label(p.label());
-                            let b = if opts.imf_profile == p {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.imf_profile = p;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .into_any_element(),
-            cx,
-        );
-
-        let def_merge = self.settings.default_group_merge;
-        let def_seq = self.settings.default_group_sequential_naming;
-        let group_defaults_card = self.section_box(
-            "New Encoding Group Defaults",
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child({
-                    let b = Button::new("sp-grp-merge").xsmall().label(if def_merge {
-                        "Concatenate (Merge) Clips by Default: On"
-                    } else {
-                        "Concatenate (Merge) Clips by Default: Off"
-                    });
-                    let b = if def_merge { b.primary() } else { b.ghost() };
-                    b.on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.default_group_merge = !this.settings.default_group_merge;
-                        if this.settings.default_group_merge {
-                            this.settings.default_group_sequential_naming = false;
-                        }
-                        this.commit(cx);
-                    }))
-                })
-                .child({
-                    let b = Button::new("sp-grp-seq").xsmall().label(if def_seq {
-                        "Sequential File Numbering by Default: On"
-                    } else {
-                        "Sequential File Numbering by Default: Off"
-                    });
-                    let b = if def_seq { b.primary() } else { b.ghost() };
-                    b.on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.default_group_sequential_naming =
-                            !this.settings.default_group_sequential_naming;
-                        if this.settings.default_group_sequential_naming {
-                            this.settings.default_group_merge = false;
-                        }
-                        this.commit(cx);
-                    }))
-                })
-                .into_any_element(),
-            cx,
-        );
-
-        let extended_codecs_card = self.section_box(
-            "VP9, CineForm, XDCAM HD422 & AV2 (Experimental)",
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(self.pill_row(
-                    "VP9 Container",
-                    Vp9Container::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let b = Button::new(SharedString::from(format!("sp-vp9c-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let b = if opts.vp9_container == c {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.vp9_container = c;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "VP9 Bit Depth",
-                    Vp9BitDepth::ALL
-                        .iter()
-                        .copied()
-                        .map(|d| {
-                            let b = Button::new(SharedString::from(format!("sp-vp9d-{d:?}")))
-                                .xsmall()
-                                .label(d.label());
-                            let b = if opts.vp9_bit_depth == d {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.vp9_bit_depth = d;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "VP9 Speed",
-                    Vp9Speed::ALL
-                        .iter()
-                        .copied()
-                        .map(|s| {
-                            let b = Button::new(SharedString::from(format!("sp-vp9s-{s:?}")))
-                                .xsmall()
-                                .label(s.label());
-                            let b = if opts.vp9_speed == s {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.vp9_speed = s;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "CineForm Profile",
-                    CineFormProfile::ALL
-                        .iter()
-                        .copied()
-                        .map(|p| {
-                            let b = Button::new(SharedString::from(format!("sp-cfp-{p:?}")))
-                                .xsmall()
-                                .label(p.label());
-                            let b = if opts.cineform_profile == p {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.cineform_profile = p;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "CineForm Quality",
-                    CineFormQuality::ALL
-                        .iter()
-                        .copied()
-                        .map(|q| {
-                            let b = Button::new(SharedString::from(format!("sp-cfq-{q:?}")))
-                                .xsmall()
-                                .label(q.label());
-                            let b = if opts.cineform_quality == q {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.cineform_quality = q;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "XDCAM HD422 Format",
-                    XdcamFormat::ALL
-                        .iter()
-                        .copied()
-                        .map(|f| {
-                            let b = Button::new(SharedString::from(format!("sp-xdf-{f:?}")))
-                                .xsmall()
-                                .label(f.label());
-                            let b = if opts.xdcam_format == f {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.xdcam_format = f;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "XDCAM Audio Tracks",
-                    XdcamAudioChannels::ALL
-                        .iter()
-                        .copied()
-                        .map(|ch| {
-                            let b = Button::new(SharedString::from(format!("sp-xda-{ch:?}")))
-                                .xsmall()
-                                .label(ch.label());
-                            let b = if opts.xdcam_audio_channels == ch {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.xdcam_audio_channels = ch;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "AV2 Container",
-                    Av2Container::ALL
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let b = Button::new(SharedString::from(format!("sp-av2c-{c:?}")))
-                                .xsmall()
-                                .label(c.label());
-                            let b = if opts.av2.container == c {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.av2.container = c;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "AV2 Bit Depth",
-                    Av2BitDepth::ALL
-                        .iter()
-                        .copied()
-                        .map(|d| {
-                            let b = Button::new(SharedString::from(format!("sp-av2d-{d:?}")))
-                                .xsmall()
-                                .label(d.label());
-                            let b = if opts.av2.bit_depth == d {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.av2.bit_depth = d;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "AV2 Rate Control",
-                    Av2RateControl::ALL
-                        .iter()
-                        .copied()
-                        .map(|rc| {
-                            let b = Button::new(SharedString::from(format!("sp-av2rc-{rc:?}")))
-                                .xsmall()
-                                .label(rc.label());
-                            let b = if opts.av2.rate_control == rc {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.av2.rate_control = rc;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .child(self.pill_row(
-                    "AV2 Audio Codec",
-                    Av2AudioCodec::ALL
-                        .iter()
-                        .copied()
-                        .map(|ac| {
-                            let b = Button::new(SharedString::from(format!("sp-av2a-{ac:?}")))
-                                .xsmall()
-                                .label(ac.label());
-                            let b = if opts.av2.audio_codec == ac {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            };
-                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.preset_options.av2.audio_codec = ac;
-                                this.commit(cx);
-                            }))
-                            .into_any_element()
-                        })
-                        .collect(),
-                    cx,
-                ))
-                .into_any_element(),
-            cx,
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(delivery_card)
-            .child(loudness_card)
-            .child(broadcast_edit_card)
-            .child(extended_codecs_card)
-            .child(cinema_misc_card)
-            .child(group_defaults_card)
-            .into_any_element()
-    }
-
     fn render_custom_slots_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let slot_presets = [
@@ -8515,6 +8065,7 @@ impl SettingsView {
             return;
         }
 
+        let slot = self.recording_slot;
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let binding = KeyBinding::new(
             key,
@@ -8522,6 +8073,16 @@ impl SettingsView {
             event.keystroke.modifiers.alt,
             event.keystroke.modifiers.shift,
         );
+        self.apply_shortcut_assignment(cmd, slot, binding, cx);
+    }
+
+    fn apply_shortcut_assignment(
+        &mut self,
+        cmd: ShortcutCommand,
+        slot: ShortcutSlot,
+        binding: KeyBinding,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(conflict) = self.settings.shortcuts.find_conflict(cmd, &binding) {
             self.shortcut_notice = Some(format!(
                 "{} is already bound to '{}' in {}. Click Reassign to swap, or press another key.",
@@ -8529,17 +8090,21 @@ impl SettingsView {
                 conflict.label(),
                 cmd.scope().label()
             ));
-            self.shortcut_conflict = Some((cmd, conflict, binding));
+            self.shortcut_conflict = Some((cmd, slot, conflict, binding));
             self.recording_command = None;
             cx.notify();
             return;
         }
 
         let display = binding.display_label();
-        self.settings.shortcuts.set_binding(cmd, binding);
+        self.settings.shortcuts.set_binding_slot(cmd, slot, binding);
         self.shortcut_conflict = None;
         self.recording_command = None;
-        self.shortcut_notice = Some(format!("Bound '{}' to {display}.", cmd.label()));
+        let slot_tag = match slot {
+            ShortcutSlot::Primary => "",
+            ShortcutSlot::Secondary => " (secondary)",
+        };
+        self.shortcut_notice = Some(format!("Bound '{}'{slot_tag} to {display}.", cmd.label()));
         self.commit(cx);
     }
 
@@ -8716,7 +8281,11 @@ impl SettingsView {
             })
             .collect();
 
-        let customized_count = self.settings.shortcuts.overrides.len();
+        let customized_count = ShortcutCommand::ALL
+            .iter()
+            .filter(|cmd| self.settings.shortcuts.is_customized(**cmd))
+            .count();
+        let saved_presets = self.settings.shortcut_presets.clone();
 
         self.section_box(
             "Keyboard Shortcuts",
@@ -8724,6 +8293,140 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap_3()
+                // Named Shortcut Layout Presets bar
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(design::radius::SM)
+                        .bg(design::surface::SUBSURFACE)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::SUBTLE)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .child("Saved Presets:"),
+                                )
+                                .when(saved_presets.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("None yet — save your custom layout"),
+                                    )
+                                })
+                                .children(saved_presets.into_iter().enumerate().map(|(idx, preset)| {
+                                    let is_active = preset.map == self.settings.shortcuts;
+                                    let name_for_load = preset.name.clone();
+                                    let map_for_load = preset.map.clone();
+                                    let name_for_del = preset.name.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child({
+                                            let b = Button::new(SharedString::from(format!(
+                                                "sc-preset-load-{idx}"
+                                            )))
+                                            .xsmall()
+                                            .label(preset.name);
+                                            let b = if is_active { b.primary() } else { b.outline() };
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.shortcuts = map_for_load.clone();
+                                                this.recording_command = None;
+                                                this.shortcut_conflict = None;
+                                                this.shortcut_notice = Some(format!(
+                                                    "Applied shortcut preset '{name_for_load}'."
+                                                ));
+                                                this.commit(cx);
+                                            }))
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "sc-preset-del-{idx}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.settings.shortcut_presets.len() {
+                                                    this.settings.shortcut_presets.remove(idx);
+                                                    this.shortcut_notice = Some(format!(
+                                                        "Deleted shortcut preset '{name_for_del}'."
+                                                    ));
+                                                    this.commit(cx);
+                                                }
+                                            })),
+                                        )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w(px(195.0))
+                                        .child(Input::new(&self.shortcut_preset_name_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new("sc-preset-save")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Save Preset")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let raw_name = this
+                                                .shortcut_preset_name_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            let name = if raw_name.is_empty() {
+                                                format!(
+                                                    "Layout {}",
+                                                    this.settings.shortcut_presets.len() + 1
+                                                )
+                                            } else {
+                                                raw_name
+                                            };
+                                            let entry = ShortcutPreset {
+                                                name: name.clone(),
+                                                map: this.settings.shortcuts.clone(),
+                                            };
+                                            if let Some(existing) = this
+                                                .settings
+                                                .shortcut_presets
+                                                .iter_mut()
+                                                .find(|p| p.name.eq_ignore_ascii_case(&name))
+                                            {
+                                                existing.map = entry.map;
+                                            } else {
+                                                this.settings.shortcut_presets.push(entry);
+                                            }
+                                            this.shortcut_preset_name_input.update(cx, |inp, cx| {
+                                                inp.set_value(String::new(), window, cx);
+                                            });
+                                            this.shortcut_notice = Some(format!(
+                                                "Saved shortcut layout preset '{name}'."
+                                            ));
+                                            this.commit(cx);
+                                        })),
+                                ),
+                        ),
+                )
                 .child(
                     div()
                         .flex()
@@ -8834,6 +8537,10 @@ impl SettingsView {
                         ),
                 )
                 .when_some(self.recording_command, |el, cmd| {
+                    let slot_label = match self.recording_slot {
+                        ShortcutSlot::Primary => "primary",
+                        ShortcutSlot::Secondary => "secondary",
+                    };
                     el.child(
                         div()
                             .px_3()
@@ -8845,77 +8552,92 @@ impl SettingsView {
                             .text_xs()
                             .text_color(design::banner::WARNING.fg)
                             .child(format!(
-                                "Recording shortcut for '{}' ({}) — press any key combination, or Esc to cancel.",
+                                "Recording {slot_label} shortcut for '{}' ({}) — press any key combination, click a keycap, or press Esc to cancel.",
                                 cmd.label(),
                                 cmd.scope().label()
                             )),
                     )
                 })
-                .when_some(self.shortcut_conflict.clone(), |el, (target_cmd, conflict_cmd, binding)| {
-                    let prev_binding = self.settings.shortcuts.binding_for(target_cmd);
-                    el.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(design::radius::SM)
-                            .bg(design::banner::WARNING.bg)
-                            .border(design::HAIRLINE)
-                            .border_color(design::banner::WARNING.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(design::banner::WARNING.fg)
-                                    .child(format!(
-                                        "{} is bound to '{}'. Swap bindings with '{}'?",
-                                        binding.display_label(),
-                                        conflict_cmd.label(),
-                                        target_cmd.label(),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("sc-conflict-reassign")
-                                            .primary()
-                                            .xsmall()
-                                            .label("Reassign & Swap")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let lbl = binding.display_label();
-                                                this.settings
-                                                    .shortcuts
-                                                    .set_binding(conflict_cmd, prev_binding.clone());
-                                                this.settings
-                                                    .shortcuts
-                                                    .set_binding(target_cmd, binding.clone());
-                                                this.shortcut_conflict = None;
-                                                this.shortcut_notice = Some(format!(
-                                                    "Reassigned {lbl} to '{}' (swapped with '{}').",
-                                                    target_cmd.label(),
-                                                    conflict_cmd.label(),
-                                                ));
-                                                this.commit(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sc-conflict-dismiss")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Dismiss")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.shortcut_conflict = None;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                })
+                .when_some(
+                    self.shortcut_conflict.clone(),
+                    |el, (target_cmd, target_slot, conflict_cmd, binding)| {
+                        let prev_binding = match target_slot {
+                            ShortcutSlot::Primary => Some(self.settings.shortcuts.binding_for(target_cmd)),
+                            ShortcutSlot::Secondary => {
+                                self.settings.shortcuts.secondary_binding_for(target_cmd)
+                            }
+                        };
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(design::radius::SM)
+                                .bg(design::banner::WARNING.bg)
+                                .border(design::HAIRLINE)
+                                .border_color(design::banner::WARNING.border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(design::banner::WARNING.fg)
+                                        .child(format!(
+                                            "{} is bound to '{}'. Swap bindings with '{}'?",
+                                            binding.display_label(),
+                                            conflict_cmd.label(),
+                                            target_cmd.label(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("sc-conflict-reassign")
+                                                .primary()
+                                                .xsmall()
+                                                .label("Reassign & Swap")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let lbl = binding.display_label();
+                                                    // Clear or swap whichever slot on conflict_cmd held `binding`
+                                                    if this.settings.shortcuts.secondary_binding_for(conflict_cmd).as_ref() == Some(&binding) {
+                                                        this.settings.shortcuts.set_secondary_binding(conflict_cmd, prev_binding.clone());
+                                                    } else if let Some(prev) = prev_binding.clone() {
+                                                        this.settings.shortcuts.set_binding(conflict_cmd, prev);
+                                                    } else {
+                                                        this.settings.shortcuts.reset_command(conflict_cmd);
+                                                    }
+                                                    this.settings.shortcuts.set_binding_slot(
+                                                        target_cmd,
+                                                        target_slot,
+                                                        binding.clone(),
+                                                    );
+                                                    this.shortcut_conflict = None;
+                                                    this.shortcut_notice = Some(format!(
+                                                        "Reassigned {lbl} to '{}' (swapped with '{}').",
+                                                        target_cmd.label(),
+                                                        conflict_cmd.label(),
+                                                    ));
+                                                    this.commit(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("sc-conflict-dismiss")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Dismiss")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.shortcut_conflict = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    },
+                )
                 .when_some(self.shortcut_notice.clone(), |el, msg| {
                     el.child(div().text_xs().text_color(rgb(0x93c5fd)).child(msg))
                 })
@@ -8927,9 +8649,16 @@ impl SettingsView {
                         .gap_1()
                         .children(commands.into_iter().map(|cmd| {
                             let binding = self.settings.shortcuts.binding_for(cmd);
-                            let is_rec = self.recording_command == Some(cmd);
+                            let sec_binding = self.settings.shortcuts.secondary_binding_for(cmd);
+                            let is_rec_primary = self.recording_command == Some(cmd)
+                                && self.recording_slot == ShortcutSlot::Primary;
+                            let is_rec_secondary = self.recording_command == Some(cmd)
+                                && self.recording_slot == ShortcutSlot::Secondary;
+                            let is_rec = is_rec_primary || is_rec_secondary;
                             let is_custom = self.settings.shortcuts.is_customized(cmd);
+                            let drag_label = cmd.label();
                             div()
+                                .id(SharedString::from(format!("sc-row-{cmd:?}")))
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded(design::radius::SM)
@@ -8948,11 +8677,20 @@ impl SettingsView {
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
+                                .on_drag(DraggedShortcutCommand(cmd), move |_, _, _, cx| {
+                                    cx.new(|_| DragShortcutPill(drag_label))
+                                })
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("⋮⋮"),
+                                        )
                                         .child(div().text_xs().text_color(fg).child(cmd.label()))
                                         .child(
                                             div()
@@ -8970,6 +8708,7 @@ impl SettingsView {
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
+                                        // Primary slot badge + record
                                         .child(
                                             div()
                                                 .px_2()
@@ -8984,12 +8723,12 @@ impl SettingsView {
                                                 })
                                                 .text_xs()
                                                 .font_family(mono.clone())
-                                                .text_color(if is_rec {
+                                                .text_color(if is_rec_primary {
                                                     Hsla::from(rgb(0xfcd34d))
                                                 } else {
                                                     fg
                                                 })
-                                                .child(if is_rec {
+                                                .child(if is_rec_primary {
                                                     "Press keys…".to_string()
                                                 } else {
                                                     binding.display_label()
@@ -9000,17 +8739,99 @@ impl SettingsView {
                                                 "sc-rec-{cmd:?}"
                                             )))
                                             .xsmall()
-                                            .label(if is_rec { "Cancel" } else { "Record" });
-                                            let b = if is_rec { b.primary() } else { b.outline() };
+                                            .label(if is_rec_primary { "Cancel" } else { "1" });
+                                            let b =
+                                                if is_rec_primary { b.primary() } else { b.outline() };
                                             b.on_click(cx.listener(move |this, _, window, cx| {
-                                                if this.recording_command == Some(cmd) {
+                                                if this.recording_command == Some(cmd)
+                                                    && this.recording_slot == ShortcutSlot::Primary
+                                                {
                                                     this.recording_command = None;
                                                 } else {
                                                     this.recording_command = Some(cmd);
+                                                    this.recording_slot = ShortcutSlot::Primary;
                                                     this.focus_handle.focus(window, cx);
                                                 }
                                                 cx.notify();
                                             }))
+                                        })
+                                        // Secondary slot badge + record + clear
+                                        .when(sec_binding.is_some() || is_rec_secondary, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded(design::radius::XS)
+                                                    .bg(design::surface::SUBSURFACE)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(Hsla::from(design::ring::DEFAULT))
+                                                    .text_xs()
+                                                    .font_family(mono.clone())
+                                                    .text_color(if is_rec_secondary {
+                                                        Hsla::from(rgb(0xfcd34d))
+                                                    } else {
+                                                        muted
+                                                    })
+                                                    .child(if is_rec_secondary {
+                                                        "Press 2nd…".to_string()
+                                                    } else {
+                                                        sec_binding
+                                                            .as_ref()
+                                                            .map(KeyBinding::display_label)
+                                                            .unwrap_or_default()
+                                                    }),
+                                            )
+                                        })
+                                        .child({
+                                            let b = Button::new(SharedString::from(format!(
+                                                "sc-rec2-{cmd:?}"
+                                            )))
+                                            .xsmall()
+                                            .label(if is_rec_secondary {
+                                                "Cancel"
+                                            } else if sec_binding.is_some() {
+                                                "2"
+                                            } else {
+                                                "+2"
+                                            });
+                                            let b = if is_rec_secondary {
+                                                b.primary()
+                                            } else {
+                                                b.ghost()
+                                            };
+                                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.recording_command == Some(cmd)
+                                                    && this.recording_slot
+                                                        == ShortcutSlot::Secondary
+                                                {
+                                                    this.recording_command = None;
+                                                } else {
+                                                    this.recording_command = Some(cmd);
+                                                    this.recording_slot = ShortcutSlot::Secondary;
+                                                    this.focus_handle.focus(window, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                        })
+                                        .when(sec_binding.is_some(), |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "sc-clr2-{cmd:?}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings
+                                                        .shortcuts
+                                                        .set_secondary_binding(cmd, None);
+                                                    this.shortcut_notice = Some(format!(
+                                                        "Cleared secondary binding for '{}'.",
+                                                        cmd.label()
+                                                    ));
+                                                    this.commit(cx);
+                                                })),
+                                            )
                                         })
                                         .when(is_custom, |el| {
                                             el.child(
@@ -9055,78 +8876,95 @@ impl SettingsView {
             None => ShortcutScope::ALL.to_vec(),
         };
 
-        let lookup_key = |key_id: &str| -> Option<(ShortcutCommand, bool)> {
-            for &scope in &active_scopes {
-                if let Some(cmd) = self.settings.shortcuts.resolve(scope, key_id, p, a, s) {
-                    return Some((cmd, self.settings.shortcuts.is_customized(cmd)));
-                }
-            }
-            None
+        let lookup_key = |key_id: &str| -> Vec<(ShortcutCommand, ShortcutSlot, bool)> {
+            self.settings
+                .shortcuts
+                .commands_for_key(&active_scopes, key_id, p, a, s)
         };
 
         const ROWS: &[&[(&str, &str, f32)]] = &[
             &[
-                ("1", "1", 40.0),
-                ("2", "2", 40.0),
-                ("3", "3", 40.0),
-                ("4", "4", 40.0),
-                ("5", "5", 40.0),
-                ("6", "6", 40.0),
-                ("7", "7", 40.0),
-                ("8", "8", 40.0),
-                ("9", "9", 40.0),
-                ("0", "0", 40.0),
-                ("-", "-", 40.0),
-                ("=", "=", 40.0),
+                ("escape", "Esc", 42.0),
+                ("f1", "F1", 36.0),
+                ("f2", "F2", 36.0),
+                ("f3", "F3", 36.0),
+                ("f4", "F4", 36.0),
+                ("f5", "F5", 36.0),
+                ("f6", "F6", 36.0),
+                ("f7", "F7", 36.0),
+                ("f8", "F8", 36.0),
+                ("f9", "F9", 36.0),
+                ("f10", "F10", 38.0),
+                ("f11", "F11", 38.0),
+                ("f12", "F12", 38.0),
             ],
             &[
-                ("q", "Q", 42.0),
-                ("w", "W", 42.0),
-                ("e", "E", 42.0),
-                ("r", "R", 42.0),
-                ("t", "T", 42.0),
-                ("y", "Y", 42.0),
-                ("u", "U", 42.0),
-                ("i", "I", 42.0),
-                ("o", "O", 42.0),
-                ("p", "P", 42.0),
-                ("[", "[", 42.0),
-                ("]", "]", 42.0),
+                ("1", "1", 38.0),
+                ("2", "2", 38.0),
+                ("3", "3", 38.0),
+                ("4", "4", 38.0),
+                ("5", "5", 38.0),
+                ("6", "6", 38.0),
+                ("7", "7", 38.0),
+                ("8", "8", 38.0),
+                ("9", "9", 38.0),
+                ("0", "0", 38.0),
+                ("-", "-", 38.0),
+                ("=", "=", 38.0),
+                ("backspace", "⌫", 52.0),
             ],
             &[
-                ("a", "A", 42.0),
-                ("s", "S", 42.0),
-                ("d", "D", 42.0),
-                ("f", "F", 42.0),
-                ("g", "G", 42.0),
-                ("h", "H", 42.0),
-                ("j", "J", 42.0),
-                ("k", "K", 42.0),
-                ("l", "L", 42.0),
-                (";", ";", 42.0),
-                ("'", "'", 42.0),
-                ("enter", "↵", 54.0),
+                ("tab", "Tab", 46.0),
+                ("q", "Q", 38.0),
+                ("w", "W", 38.0),
+                ("e", "E", 38.0),
+                ("r", "R", 38.0),
+                ("t", "T", 38.0),
+                ("y", "Y", 38.0),
+                ("u", "U", 38.0),
+                ("i", "I", 38.0),
+                ("o", "O", 38.0),
+                ("p", "P", 38.0),
+                ("[", "[", 38.0),
+                ("]", "]", 38.0),
+                ("delete", "Del", 44.0),
             ],
             &[
-                ("z", "Z", 42.0),
-                ("x", "X", 42.0),
-                ("c", "C", 42.0),
-                ("v", "V", 42.0),
-                ("b", "B", 42.0),
-                ("n", "N", 42.0),
-                ("m", "M", 42.0),
-                (",", ",", 42.0),
-                (".", ".", 42.0),
-                ("/", "/", 42.0),
-                ("home", "Home", 48.0),
-                ("end", "End", 48.0),
+                ("a", "A", 40.0),
+                ("s", "S", 40.0),
+                ("d", "D", 40.0),
+                ("f", "F", 40.0),
+                ("g", "G", 40.0),
+                ("h", "H", 40.0),
+                ("j", "J", 40.0),
+                ("k", "K", 40.0),
+                ("l", "L", 40.0),
+                (";", ";", 40.0),
+                ("'", "'", 40.0),
+                ("enter", "↵", 58.0),
             ],
             &[
-                ("space", "Space", 200.0),
-                ("left", "←", 44.0),
-                ("down", "↓", 44.0),
-                ("up", "↑", 44.0),
-                ("right", "→", 44.0),
+                ("z", "Z", 40.0),
+                ("x", "X", 40.0),
+                ("c", "C", 40.0),
+                ("v", "V", 40.0),
+                ("b", "B", 40.0),
+                ("n", "N", 40.0),
+                ("m", "M", 40.0),
+                (",", ",", 40.0),
+                (".", ".", 40.0),
+                ("/", "/", 40.0),
+                ("home", "Home", 44.0),
+                ("end", "End", 44.0),
+            ],
+            &[
+                ("space", "Space", 190.0),
+                ("left", "←", 42.0),
+                ("down", "↓", 42.0),
+                ("up", "↑", 42.0),
+                ("right", "→", 42.0),
+                ("pageup", "PgUp", 46.0),
+                ("pagedown", "PgDn", 46.0),
             ],
         ];
 
@@ -9191,9 +9029,9 @@ impl SettingsView {
                     )
                     .child(div().text_xs().text_color(muted).child(
                         if self.recording_command.is_some() {
-                            "Click any key cap to assign with active modifiers"
+                            "Click any keycap to assign with active modifiers"
                         } else {
-                            "Highlighted keys are bound · Click any key to inspect"
+                            "Highlighted keys are bound · Click to inspect · Drag command onto keycap"
                         },
                     )),
             )
@@ -9203,11 +9041,16 @@ impl SettingsView {
                     .items_center()
                     .gap_1()
                     .children(row.iter().enumerate().map(|(col_idx, &(key_id, legend, w))| {
-                        let bound = lookup_key(key_id);
-                        let is_bound = bound.is_some();
-                        let is_custom = bound.is_some_and(|(_, custom)| custom);
+                        let hits = lookup_key(key_id);
+                        let is_bound = !hits.is_empty();
+                        let is_custom = hits.iter().any(|(_, _, custom)| *custom);
+                        let is_inspected = self.inspected_key.as_ref().is_some_and(|k| {
+                            k.key == key_id && k.primary == p && k.alt == a && k.shift == s
+                        });
                         let is_rec_target = self.recording_command.is_some();
-                        let bg = if is_bound {
+                        let bg = if is_inspected {
+                            rgb(0x1d4ed8)
+                        } else if is_bound {
                             if is_custom {
                                 rgb(0x16324f)
                             } else {
@@ -9216,7 +9059,9 @@ impl SettingsView {
                         } else {
                             rgb(0x171a22)
                         };
-                        let cap_border = if is_custom {
+                        let cap_border = if is_inspected {
+                            Hsla::from(rgb(0x60a5fa))
+                        } else if is_custom {
                             Hsla::from(rgb(0x38bdf8))
                         } else if is_bound {
                             Hsla::from(rgb(0x3b82f6))
@@ -9225,11 +9070,16 @@ impl SettingsView {
                         } else {
                             border
                         };
-                        let micro = bound.map(|(cmd, _)| {
-                            let label = cmd.label();
-                            label.chars().take(6).collect::<String>()
+                        let micro = hits.first().map(|(cmd, _, _)| {
+                            let short: String = cmd.label().chars().take(5).collect();
+                            if hits.len() > 1 {
+                                format!("{short}+{}", hits.len() - 1)
+                            } else {
+                                short
+                            }
                         });
                         let key_owned = key_id.to_string();
+                        let key_for_drop = key_id.to_string();
 
                         div()
                             .id(SharedString::from(format!("kb-cap-{row_idx}-{col_idx}")))
@@ -9245,16 +9095,31 @@ impl SettingsView {
                             .flex_col()
                             .items_center()
                             .justify_center()
+                            .on_drop(cx.listener(move |this, dragged: &DraggedShortcutCommand, _, cx| {
+                                let binding = KeyBinding::new(
+                                    &key_for_drop,
+                                    this.kb_mod_primary,
+                                    this.kb_mod_alt,
+                                    this.kb_mod_shift,
+                                );
+                                this.inspected_key = Some(binding.clone());
+                                this.apply_shortcut_assignment(
+                                    dragged.0,
+                                    ShortcutSlot::Primary,
+                                    binding,
+                                    cx,
+                                );
+                            }))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_family(mono.clone())
-                                    .font_weight(if is_bound {
+                                    .font_weight(if is_bound || is_inspected {
                                         FontWeight::SEMIBOLD
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if is_bound { fg } else { muted })
+                                    .text_color(if is_bound || is_inspected { fg } else { muted })
                                     .child(legend),
                             )
                             .when_some(micro, |el, m| {
@@ -9275,54 +9140,43 @@ impl SettingsView {
                                         this.kb_mod_alt,
                                         this.kb_mod_shift,
                                     );
+                                    this.inspected_key = Some(binding.clone());
                                     if let Some(cmd) = this.recording_command {
-                                        if let Some(conflict) =
-                                            this.settings.shortcuts.find_conflict(cmd, &binding)
-                                        {
-                                            this.shortcut_notice = Some(format!(
-                                                "{} is already bound to '{}' in {}.",
-                                                binding.display_label(),
-                                                conflict.label(),
-                                                cmd.scope().label()
-                                            ));
-                                            this.recording_command = None;
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let disp = binding.display_label();
-                                        this.settings.shortcuts.set_binding(cmd, binding);
-                                        this.recording_command = None;
-                                        this.shortcut_notice =
-                                            Some(format!("Bound '{}' to {disp}.", cmd.label()));
-                                        this.commit(cx);
+                                        let slot = this.recording_slot;
+                                        this.apply_shortcut_assignment(cmd, slot, binding, cx);
                                     } else {
                                         let scopes: Vec<ShortcutScope> =
                                             match this.shortcut_scope_filter {
                                                 Some(sc) => vec![sc],
                                                 None => ShortcutScope::ALL.to_vec(),
                                             };
-                                        let matches: Vec<String> = scopes
-                                            .into_iter()
-                                            .filter_map(|sc| {
-                                                this.settings
-                                                    .shortcuts
-                                                    .resolve(
-                                                        sc,
-                                                        &key_owned,
-                                                        this.kb_mod_primary,
-                                                        this.kb_mod_alt,
-                                                        this.kb_mod_shift,
-                                                    )
-                                                    .map(|cmd| {
-                                                        format!("{} ({})", cmd.label(), sc.label())
-                                                    })
-                                            })
-                                            .collect();
+                                        let matches = this.settings.shortcuts.commands_for_key(
+                                            &scopes,
+                                            &key_owned,
+                                            this.kb_mod_primary,
+                                            this.kb_mod_alt,
+                                            this.kb_mod_shift,
+                                        );
                                         let disp = binding.display_label();
                                         this.shortcut_notice = Some(if matches.is_empty() {
                                             format!("{disp} is unbound in the selected scope.")
                                         } else {
-                                            format!("{disp} → {}", matches.join(" · "))
+                                            let summary: Vec<String> = matches
+                                                .iter()
+                                                .map(|(cmd, slot, _)| {
+                                                    let tag = match slot {
+                                                        ShortcutSlot::Primary => "",
+                                                        ShortcutSlot::Secondary => " [2nd]",
+                                                    };
+                                                    format!(
+                                                        "{}{} ({})",
+                                                        cmd.label(),
+                                                        tag,
+                                                        cmd.scope().label()
+                                                    )
+                                                })
+                                                .collect();
+                                            format!("{disp} → {}", summary.join(" · "))
                                         });
                                         cx.notify();
                                     }
@@ -9330,6 +9184,143 @@ impl SettingsView {
                             )
                     }))
             }))
+            // Key Details Inspector Panel (Swift `ShortcutKeyboardView` Key Details parity)
+            .when_some(self.inspected_key.clone(), |el, key_b| {
+                let all_hits = self.settings.shortcuts.commands_for_key(
+                    ShortcutScope::ALL,
+                    &key_b.key,
+                    key_b.primary,
+                    key_b.alt,
+                    key_b.shift,
+                );
+                el.child(
+                    div()
+                        .mt_2()
+                        .p_2p5()
+                        .rounded(design::radius::SM)
+                        .bg(design::surface::SUBSURFACE)
+                        .border(design::HAIRLINE)
+                        .border_color(design::ring::SELECTED)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child(format!(
+                                                    "Key Details: {}",
+                                                    key_b.display_label()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!("{} binding(s) across all scopes", all_hits.len())),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("sc-key-details-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.inspected_key = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(all_hits.is_empty(), |inner| {
+                            inner.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("No commands bound to this key. Drag any command row onto this keycap or click Record (1 / +2) to assign."),
+                            )
+                        })
+                        .children(all_hits.into_iter().map(|(cmd, slot, is_custom)| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(div().text_xs().text_color(fg).child(cmd.label()))
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(design::radius::XS)
+                                                .bg(design::surface::PILL_NEUTRAL)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(cmd.scope().label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x93c5fd))
+                                                .child(match slot {
+                                                    ShortcutSlot::Primary => "Primary",
+                                                    ShortcutSlot::Secondary => "Secondary",
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(slot == ShortcutSlot::Secondary, |b| {
+                                            b.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "sc-kd-clr2-{cmd:?}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Clear 2nd")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings
+                                                        .shortcuts
+                                                        .set_secondary_binding(cmd, None);
+                                                    this.commit(cx);
+                                                })),
+                                            )
+                                        })
+                                        .when(is_custom, |b| {
+                                            b.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "sc-kd-rst-{cmd:?}"
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings.shortcuts.reset_command(cmd);
+                                                    this.commit(cx);
+                                                })),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -9476,6 +9467,20 @@ impl SettingsView {
                             b.on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.watch_folder_include_subfolders =
                                     !this.settings.watch_folder_include_subfolders;
+                                this.commit(cx);
+                            }))
+                        })
+                        .child({
+                            let pres = self.settings.watch_folder_preserve_subfolders;
+                            let b = Button::new("sw-preserve-sub").xsmall().label(if pres {
+                                "Preserve Subfolders in Output: On"
+                            } else {
+                                "Preserve Subfolders in Output: Off"
+                            });
+                            let b = if pres { b.primary() } else { b.outline() };
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.watch_folder_preserve_subfolders =
+                                    !this.settings.watch_folder_preserve_subfolders;
                                 this.commit(cx);
                             }))
                         }),
@@ -12327,6 +12332,14 @@ impl SettingsView {
                     .collect(),
                     cx,
                 ))
+                .when_some(self.settings.last_update_check_utc, |el, ts| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("Last checked: {} UTC", format_utc_timestamp(ts))),
+                    )
+                })
                 .when_some(self.update_check_result.clone(), |el, res| {
                     match res {
                         Ok(info) => {
@@ -12933,13 +12946,17 @@ impl Render for SettingsView {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg)
-                            .child("Settings"),
+                            .child(tr(self.settings.app_language, UiKey::NavSettings)),
                     )
                     .child(
                         Button::new("settings-close")
                             .ghost()
                             .xsmall()
-                            .label("Back to Queue")
+                            .label(format!(
+                                "{} · {}",
+                                tr(self.settings.app_language, UiKey::CommonBack),
+                                tr(self.settings.app_language, UiKey::NavQueue)
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.recording_command = None;
                                 cx.emit(SettingsEvent::Close);
@@ -13018,7 +13035,7 @@ impl Render for SettingsView {
                                 let btn = Button::new(SharedString::from(format!("stab-{t:?}")))
                                     .small()
                                     .w_full()
-                                    .label(t.label());
+                                    .label(t.label_for(self.settings.app_language));
                                 let btn = if active { btn.primary() } else { btn.ghost() };
                                 div()
                                     .flex()

@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "mxf", "avi", "webm", "m4v", "ts", "mts", "m2ts", "flv", "wmv", "mpg",
     "mpeg", "wav", "flac", "mp3", "m4a", "aac", "opus", "ogg", "aiff", "aif", "r3d", "braw",
+    "crm", "ari",
 ];
 
 const IGNORED_PARTIAL_EXTENSIONS: &[&str] = &["part", "tmp", "crdownload", "download", "partial"];
@@ -298,11 +299,26 @@ impl WatchFolderScanner {
     }
 
     /// Scans `dir` according to `options` and returns newly stabilized media files ready to enqueue.
+    /// Automatically skips active growing screen recordings registered in `GrowingRecordingRegistry`.
     pub fn poll_with_options(
         &mut self,
         dir: &Path,
         output_dir: Option<&Path>,
         options: WatchPollOptions,
+    ) -> Vec<PathBuf> {
+        let reg_path = crate::system::GrowingRecordingRegistry::default_path();
+        let active_recordings =
+            crate::system::GrowingRecordingRegistry::load_from(&reg_path).active_paths;
+        self.poll_with_options_and_active_recordings(dir, output_dir, options, &active_recordings)
+    }
+
+    /// Scans `dir` skipping any paths listed in `active_recordings` (active growing captures).
+    pub fn poll_with_options_and_active_recordings(
+        &mut self,
+        dir: &Path,
+        output_dir: Option<&Path>,
+        options: WatchPollOptions,
+        active_recordings: &[PathBuf],
     ) -> Vec<PathBuf> {
         if !dir.is_dir() {
             return Vec::new();
@@ -313,6 +329,11 @@ impl WatchFolderScanner {
         if canon_dir.is_some() && canon_dir == canon_output {
             return Vec::new();
         }
+
+        let active_keys: HashSet<PathBuf> = active_recordings
+            .iter()
+            .map(|p| normalize_key(p))
+            .collect();
 
         let mut candidates = Vec::new();
         collect_watch_files(
@@ -339,6 +360,20 @@ impl WatchFolderScanner {
         for path in candidates {
             let key = normalize_key(&path);
             present_keys.insert(key.clone());
+
+            // Never import an active growing screen recording until finalized & cleared from registry
+            if active_keys.contains(&key) {
+                if let Some(fp) = file_fingerprint(&path) {
+                    let first_seen = self
+                        .pending
+                        .get(&path)
+                        .map(|(_, _, fs, _)| *fs)
+                        .unwrap_or(now);
+                    self.pending.insert(path.clone(), (fp, true, first_seen, now));
+                    seen_this_poll.insert(path);
+                }
+                continue;
+            }
 
             let Some(fp) = file_fingerprint(&path) else {
                 continue;
@@ -878,5 +913,35 @@ mod tests {
             1
         );
         assert!(!clip.exists());
+    }
+
+    #[test]
+    fn skips_active_growing_screen_recordings_until_finalized() {
+        let dir = tempfile::tempdir().unwrap();
+        let growing = dir.path().join("ScreenCapture_live.mov");
+        fs::write(&growing, b"moof-growing-bytes").unwrap();
+
+        let mut scanner = WatchFolderScanner::new();
+        let opts = WatchPollOptions {
+            settling_secs: 0,
+            ..Default::default()
+        };
+        let active = vec![growing.clone()];
+        // While listed in active growing recordings, never emit even across multiple polls
+        assert!(scanner
+            .poll_with_options_and_active_recordings(dir.path(), None, opts, &active)
+            .is_empty());
+        assert!(scanner
+            .poll_with_options_and_active_recordings(dir.path(), None, opts, &active)
+            .is_empty());
+        assert!(scanner.pending_details()[0].is_growing);
+
+        // Once finalized & cleared from active list, next stable poll emits it
+        let ready = scanner.poll_with_options_and_active_recordings(dir.path(), None, opts, &[]);
+        assert_eq!(ready, vec![growing]);
+        // Subsequent poll does not re-emit
+        assert!(scanner
+            .poll_with_options_and_active_recordings(dir.path(), None, opts, &[])
+            .is_empty());
     }
 }

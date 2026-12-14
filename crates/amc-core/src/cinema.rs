@@ -143,6 +143,31 @@ impl ImageSequenceImport {
         let gap = if self.has_gaps { " ⚠gaps" } else { "" };
         format!("Seq {}f @ {fps_str}fps{gap}", self.frame_count)
     }
+
+    /// Converts FFmpeg `%0Nd` pattern path into a libmpv `mf://` glob URL for image sequence playback.
+    pub fn mpv_mf_url(&self) -> String {
+        let raw = self.pattern_path.to_string_lossy();
+        let mut glob = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'd' {
+                    glob.push('*');
+                    i = j + 1;
+                    continue;
+                }
+            }
+            let ch = raw[i..].chars().next().unwrap_or_default();
+            glob.push(ch);
+            i += ch.len_utf8();
+        }
+        format!("mf://{glob}")
+    }
 }
 
 const IMAGE_SEQ_EXTENSIONS: &[&str] = &[

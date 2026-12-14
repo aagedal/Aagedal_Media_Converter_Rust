@@ -39,6 +39,8 @@ pub enum UploadBackendType {
     Smb,
     /// Direct Amazon S3 or S3-compatible bucket via in-memory `rclone` env config.
     S3,
+    /// Direct WebDAV (HTTP/HTTPS, Nextcloud, OwnCloud, SharePoint, etc.) via in-memory `rclone` env config.
+    WebDav,
 }
 
 impl UploadBackendType {
@@ -48,6 +50,7 @@ impl UploadBackendType {
         Self::Sftp,
         Self::Smb,
         Self::S3,
+        Self::WebDav,
     ];
 
     pub fn label(self) -> &'static str {
@@ -57,6 +60,7 @@ impl UploadBackendType {
             Self::Sftp => "SFTP",
             Self::Smb => "SMB / CIFS",
             Self::S3 => "Amazon S3 / Compatible",
+            Self::WebDav => "WebDAV (HTTP/HTTPS)",
         }
     }
 
@@ -67,6 +71,7 @@ impl UploadBackendType {
             Self::Sftp => "SFTP",
             Self::Smb => "SMB",
             Self::S3 => "S3",
+            Self::WebDav => "WebDAV",
         }
     }
 
@@ -75,6 +80,7 @@ impl UploadBackendType {
             Self::Ftp => 21,
             Self::Sftp => 22,
             Self::Smb => 445,
+            Self::WebDav => 443,
             Self::S3 | Self::RcloneRemote => 0,
         }
     }
@@ -86,6 +92,7 @@ impl UploadBackendType {
             Self::Sftp => Some("sftp"),
             Self::Smb => Some("smb"),
             Self::S3 => Some("s3"),
+            Self::WebDav => Some("webdav"),
         }
     }
 }
@@ -154,6 +161,7 @@ impl UploadProfile {
             UploadBackendType::Sftp => "New SFTP Profile",
             UploadBackendType::Smb => "New SMB Profile",
             UploadBackendType::S3 => "New S3 Profile",
+            UploadBackendType::WebDav => "New WebDAV Profile",
         };
         Self {
             id: Uuid::new_v4(),
@@ -284,6 +292,13 @@ impl UploadProfile {
                     None
                 }
             }
+            UploadBackendType::WebDav => {
+                if self.server.trim().is_empty() {
+                    Some("Enter WebDAV URL or hostname (e.g. https://cloud.example.com/remote.php/dav/files/user).".into())
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -339,6 +354,26 @@ impl UploadProfile {
                     format!("s3://{bucket}/{clean_path}/")
                 }
             }
+            UploadBackendType::WebDav => {
+                let raw = self.server.trim().trim_end_matches('/');
+                let base = if raw.is_empty() {
+                    "https://webdav-host".to_string()
+                } else if raw.starts_with("http://") || raw.starts_with("https://") {
+                    raw.to_string()
+                } else {
+                    let scheme = if self.use_ftps || self.effective_port() == 443 {
+                        "https"
+                    } else {
+                        "http"
+                    };
+                    format!("{scheme}://{raw}:{}", self.effective_port())
+                };
+                if clean_path.is_empty() {
+                    base
+                } else {
+                    format!("{base}/{clean_path}")
+                }
+            }
         }
     }
 
@@ -386,6 +421,14 @@ impl UploadProfile {
                     Some(format!("{in_memory_name}:{bucket}/{stripped}"))
                 }
             }
+            UploadBackendType::WebDav => {
+                let stripped = self.remote_path.trim().trim_start_matches('/');
+                if stripped.is_empty() {
+                    Some(format!("{in_memory_name}:"))
+                } else {
+                    Some(format!("{in_memory_name}:{stripped}"))
+                }
+            }
         }
     }
 
@@ -428,7 +471,10 @@ impl UploadProfile {
                     .to_ascii_lowercase();
                 format!("rclone|{remote}|0|{p}")
             }
-            UploadBackendType::Ftp | UploadBackendType::Sftp | UploadBackendType::Smb => {
+            UploadBackendType::Ftp
+            | UploadBackendType::Sftp
+            | UploadBackendType::Smb
+            | UploadBackendType::WebDav => {
                 let host = self
                     .server
                     .trim()
@@ -917,6 +963,8 @@ fn map_filezilla_protocol(code: i32) -> Option<(UploadBackendType, bool)> {
         0 => Some((UploadBackendType::Ftp, false)),
         1 => Some((UploadBackendType::Sftp, false)),
         3 | 4 => Some((UploadBackendType::Ftp, true)),
+        9 => Some((UploadBackendType::WebDav, false)),
+        10 => Some((UploadBackendType::WebDav, true)),
         _ => None,
     }
 }
@@ -1383,7 +1431,16 @@ mod tests {
       <Host>webdav.example.com</Host>
       <Port>443</Port>
       <Protocol>10</Protocol>
-      <Name>Unsupported WebDAV</Name>
+      <Logontype>1</Logontype>
+      <User>davuser</User>
+      <Pass encoding="base64">ZGF2cGFzcw==</Pass>
+      <Name>Studio WebDAV</Name>
+    </Server>
+    <Server>
+      <Host>dropbox.example.com</Host>
+      <Port>443</Port>
+      <Protocol>15</Protocol>
+      <Name>Unsupported Cloud</Name>
     </Server>
     <Server>
       <Host>ask.example.com</Host>
@@ -1396,21 +1453,25 @@ mod tests {
   </Servers>
 </FileZilla3>"#;
         let sites = parse_filezilla_sites(xml).expect("valid FileZilla3 XML");
-        assert_eq!(sites.len(), 3);
+        assert_eq!(sites.len(), 4);
         assert_eq!(sites[0].suggested_backend, UploadBackendType::Ftp);
         assert!(sites[0].use_ftps);
         assert_eq!(sites[0].plain_password.as_deref(), Some("pass"));
         assert_eq!(sites[0].remote_path, "/Daily Clips/Export");
         assert_eq!(sites[0].status, FileZillaImportStatus::Importable);
 
-        assert_eq!(
-            sites[1].status,
-            FileZillaImportStatus::UnsupportedProtocol("WebDAV (HTTPS)".into())
-        );
-        assert!(!sites[1].status.can_import());
+        assert_eq!(sites[1].suggested_backend, UploadBackendType::WebDav);
+        assert_eq!(sites[1].status, FileZillaImportStatus::Importable);
+        assert!(sites[1].status.can_import());
 
-        assert_eq!(sites[2].status, FileZillaImportStatus::PasswordRequired);
-        assert!(sites[2].status.can_import());
+        assert!(matches!(
+            sites[2].status,
+            FileZillaImportStatus::UnsupportedProtocol(_)
+        ));
+        assert!(!sites[2].status.can_import());
+
+        assert_eq!(sites[3].status, FileZillaImportStatus::PasswordRequired);
+        assert!(sites[3].status.can_import());
 
         let profile = UploadProfile::from_filezilla_site(&sites[0]);
         assert_eq!(profile.display_label(), "Broadcast FTPS (FTPS)");
@@ -1418,6 +1479,9 @@ mod tests {
             profile.destination_preview(),
             "ftps://ftps.studio.example:21/Daily Clips/Export"
         );
+        let dav_profile = UploadProfile::from_filezilla_site(&sites[1]);
+        assert_eq!(dav_profile.backend, UploadBackendType::WebDav);
+        assert!(dav_profile.destination_preview().starts_with("https://webdav.example.com"));
     }
 
     #[test]

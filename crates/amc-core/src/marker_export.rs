@@ -45,6 +45,8 @@ pub struct ExportMarkerRecord {
     pub duration_secs: f64,
     pub source_timecode: Option<String>,
     pub is_manual: bool,
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 /// Collects clip boundary cut markers and manual timeline markers.
@@ -65,6 +67,7 @@ pub fn collect_timeline_markers(
             duration_secs: dur,
             source_timecode: clip.start_timecode.clone(),
             is_manual: false,
+            color: None,
         });
         cursor += dur;
         if idx + 1 < clips.len() && crossfade > 0.0 {
@@ -73,12 +76,23 @@ pub fn collect_timeline_markers(
     }
 
     for marker in markers {
+        let src_tc = marker
+            .clip_id
+            .and_then(|cid| clips.iter().find(|c| c.id == cid))
+            .and_then(|c| {
+                c.start_timecode.as_deref().map(|tc| {
+                    let rate = c.fps.filter(|f| *f > 0.0).unwrap_or(25.0);
+                    let local = marker.source_time.unwrap_or(0.0);
+                    crate::metadata_edit::offset_timecode_by_seconds(tc, local, rate)
+                })
+            });
         records.push(ExportMarkerRecord {
             label: marker.label.clone(),
             start_secs: marker.sequence_time,
             duration_secs: 0.0,
-            source_timecode: None,
+            source_timecode: src_tc.flatten(),
             is_manual: true,
+            color: (!marker.color.trim().is_empty()).then(|| marker.color.clone()),
         });
     }
 
@@ -197,11 +211,7 @@ fn render_edl(markers: &[ExportMarkerRecord], title: &str, fps: f64) -> String {
             .source_timecode
             .clone()
             .unwrap_or_else(|| if drop { "00:00:00;00".into() } else { "00:00:00:00".into() });
-        let color = if m.is_manual {
-            "ResolveColorBlue"
-        } else {
-            "ResolveColorGreen"
-        };
+        let color = resolve_edl_color(m.color.as_deref(), m.is_manual);
         out.push_str(&format!(
             "{:03}  001      V     C        {src_in} {rec_out} {rec_in} {rec_out}\r\n",
             idx + 1
@@ -214,6 +224,32 @@ fn render_edl(markers: &[ExportMarkerRecord], title: &str, fps: f64) -> String {
     out
 }
 
+fn resolve_edl_color(color: Option<&str>, is_manual: bool) -> &'static str {
+    match color.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("red") => "ResolveColorRed",
+        Some("green") => "ResolveColorGreen",
+        Some("yellow") | Some("amber") => "ResolveColorYellow",
+        Some("magenta") | Some("purple") | Some("pink") => "ResolveColorFuchsia",
+        Some("cyan") => "ResolveColorCyan",
+        Some("blue") => "ResolveColorBlue",
+        _ if is_manual => "ResolveColorBlue",
+        _ => "ResolveColorGreen",
+    }
+}
+
+fn resolve_csv_color(color: Option<&str>, is_manual: bool) -> &'static str {
+    match color.map(|c| c.trim().to_ascii_lowercase()).as_deref() {
+        Some("red") => "Red",
+        Some("green") => "Green",
+        Some("yellow") | Some("amber") => "Yellow",
+        Some("magenta") | Some("purple") | Some("pink") => "Fuchsia",
+        Some("cyan") => "Cyan",
+        Some("blue") => "Blue",
+        _ if is_manual => "Blue",
+        _ => "Green",
+    }
+}
+
 fn render_resolve_csv(markers: &[ExportMarkerRecord], fps: f64) -> String {
     let mut out = String::from(
         "#,Record In,Record Out,Duration,Color,Name,Notes,Source Timecode\n",
@@ -221,7 +257,7 @@ fn render_resolve_csv(markers: &[ExportMarkerRecord], fps: f64) -> String {
     for (idx, m) in markers.iter().enumerate() {
         let tc_in = format_timecode(m.start_secs, fps);
         let tc_out = format_timecode(m.start_secs + m.duration_secs, fps);
-        let color = if m.is_manual { "Blue" } else { "Green" };
+        let color = resolve_csv_color(m.color.as_deref(), m.is_manual);
         let note = if m.is_manual { "Marker" } else { "Clip Cut" };
         let src = m.source_timecode.as_deref().unwrap_or("");
         out.push_str(&format!(

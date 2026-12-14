@@ -1511,17 +1511,10 @@ impl Render for CameraCardImportView {
                                                                     .xsmall()
                                                                     .label("Open Conformance Merge")
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                                        let mut ordered = clips_for_launch.clone();
-                                                                        let ridx = this
-                                                                            .force_merge_ref_idx
-                                                                            .min(ordered.len().saturating_sub(1));
-                                                                        if ridx > 0 && ridx < ordered.len() {
-                                                                            let chosen = ordered.remove(ridx);
-                                                                            ordered.insert(0, chosen);
-                                                                        }
+                                                                        // Preserve natural clip order — do not move reference clip to index 0
                                                                         this.force_merge_group_idx = None;
                                                                         this.open_clips_in_timeline(
-                                                                            ordered,
+                                                                            clips_for_launch.clone(),
                                                                             label_for_launch.clone(),
                                                                             MergeCompatibility::Incompatible {
                                                                                 reasons: vec![

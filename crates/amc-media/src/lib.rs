@@ -48,12 +48,12 @@ pub use camera_card::{
 pub use capture::{
     CaptureCapabilities, CaptureCompleted, CaptureError, ScreenCaptureSession, capture_preview_png,
     discover_audio_devices, discover_capture_displays, parse_gsr_monitors,
-    parse_hyprctl_monitors_json, parse_pactl_sources, parse_slurp_region, pick_region_interactive,
-    take_screenshot_to_file,
+    parse_hyprctl_monitors_json, parse_pactl_sources, parse_slurp_region, parse_xrandr_monitors,
+    pick_region_interactive, take_screenshot_to_file,
 };
 pub use cinema::{
-    run_dcp_package, run_image_sequence_export, run_image_sequence_export_with_options,
-    run_imf_package,
+    run_dcp_package, run_image_sequence_export, run_image_sequence_export_full,
+    run_image_sequence_export_with_options, run_imf_package,
 };
 pub use converter::{
     CancelFlag, ConversionError, ConversionEvent, prepare_recursive_generation_dir,
@@ -79,8 +79,8 @@ pub use pipeline::{
     preset_is_directory_output, preset_supports_two_pass_loudness, probe_with_native_fallback,
 };
 pub use probe::{
-    ProbeError, detect_c2pa_presence, enrich_with_native_metadata, probe_file, probe_file_native,
-    probe_file_with_bmx,
+    ProbeError, detect_c2pa_presence, enrich_with_native_metadata, extract_container_attachment,
+    probe_file, probe_file_native, probe_file_with_bmx,
 };
 pub use screenshot::{
     ScreenshotError, build_pinned_channel_pan_filter, capture_frame_screenshot,
@@ -102,7 +102,7 @@ pub use system::{
     measure_preview_cache_bytes, move_to_trash, play_completion_sound, preview_cache_dir,
     send_desktop_notification,
 };
-pub use thumbnail::{ThumbnailError, extract_thumbnail_png};
+pub use thumbnail::{ThumbnailError, extract_frame_png_at, extract_thumbnail_png};
 pub use transcription::{
     TranscriptionError, TranscriptionResult, WhisperModelStatus, WhisperProgress,
     delete_all_whisper_models, delete_whisper_model, download_whisper_model,

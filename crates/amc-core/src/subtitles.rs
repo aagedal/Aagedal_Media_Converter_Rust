@@ -55,20 +55,22 @@ impl SubtitleMode {
     }
 }
 
-/// Vertical alignment for burned-in subtitles (ASS `Alignment`: `2` = bottom-center, `8` = top-center).
+/// Vertical alignment for burned-in subtitles (ASS `Alignment`: `2` = bottom-center, `5` = middle-center, `8` = top-center).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SubtitleBurnPosition {
     #[default]
     Bottom,
+    Middle,
     Top,
 }
 
 impl SubtitleBurnPosition {
-    pub const ALL: &'static [Self] = &[Self::Bottom, Self::Top];
+    pub const ALL: &'static [Self] = &[Self::Bottom, Self::Middle, Self::Top];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Bottom => "Bottom",
+            Self::Middle => "Middle",
             Self::Top => "Top",
         }
     }
@@ -76,9 +78,14 @@ impl SubtitleBurnPosition {
     pub fn ass_alignment(self) -> u8 {
         match self {
             Self::Bottom => 2,
+            Self::Middle => 5,
             Self::Top => 8,
         }
     }
+}
+
+fn default_outline_width() -> u8 {
+    2
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,18 +95,22 @@ pub struct SubtitleBurnStyle {
     /// Render a translucent dark opaque box behind burned-in captions (`BorderStyle=3`).
     #[serde(default)]
     pub background_box: bool,
-    /// Caption vertical anchor (`Bottom` or `Top`).
+    /// Caption vertical anchor (`Bottom`, `Middle`, or `Top`).
     #[serde(default)]
     pub position: SubtitleBurnPosition,
+    /// Outline width in pixels when `background_box` is off (`0..=6`, default `2`).
+    #[serde(default = "default_outline_width")]
+    pub outline_width: u8,
 }
 
 impl Default for SubtitleBurnStyle {
     fn default() -> Self {
         Self {
             font_size: 24,
-            margin_v: 24,
+            margin_v: 28,
             background_box: false,
             position: SubtitleBurnPosition::Bottom,
+            outline_width: default_outline_width(),
         }
     }
 }
@@ -191,6 +202,8 @@ impl SubtitleAttachment {
             parts.push("BorderStyle=3".into());
             parts.push("BackColour=&H80000000&".into());
             parts.push("Outline=1".into());
+        } else if self.burn_style.outline_width != default_outline_width() {
+            parts.push(format!("Outline={}", self.burn_style.outline_width.min(6)));
         }
         parts.join(",")
     }

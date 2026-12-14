@@ -262,13 +262,13 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
                 .and_then(amc_core::Ratio::parse),
             field_order: v.field_order,
             is_interlaced: v.is_interlaced,
-            hdr: (v.mastering_display.is_some() || v.content_light_level.is_some()).then(|| {
+            hdr: (v.mastering_display.is_some() || v.content_light_level.is_some()).then_some(
                 amc_core::HdrInfo {
                     mastering_display: v.mastering_display,
                     content_light_level: v.content_light_level,
                     dolby_vision: None,
-                }
-            }),
+                },
+            ),
             rotation: v.rotation,
             ..Default::default()
         });
@@ -596,6 +596,38 @@ fn tag_ci(tags: &HashMap<String, String>, key: &str) -> Option<String> {
         .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Extracts an embedded container attachment stream (e.g. Matroska font or cover art) by stream
+/// index to `output_path` using FFmpeg's `-dump_attachment:<idx>` option.
+pub fn extract_container_attachment(
+    ffmpeg_path: &Path,
+    input: &Path,
+    stream_index: usize,
+    output_path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = output_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let dump_flag = format!("-dump_attachment:{stream_index}");
+    let output = Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-y", "-nostdin"])
+        .arg(&dump_flag)
+        .arg(output_path)
+        .arg("-i")
+        .arg(input)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to launch ffmpeg for attachment extraction: {e}"))?;
+    if output_path.is_file() && std::fs::metadata(output_path).map(|m| m.len() > 0).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "Failed to extract attachment stream #{stream_index}: {}",
+        stderr.lines().last().unwrap_or("unknown error")
+    ))
 }
 
 #[cfg(test)]

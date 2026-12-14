@@ -495,6 +495,20 @@ pub fn build_clip_conformance_command(
     target: &ConformanceTarget,
     output_path: &Path,
 ) -> FfmpegCommand {
+    build_clip_conformance_command_with_hw(
+        clip,
+        target,
+        output_path,
+        crate::preset::HardwareAccel::Software,
+    )
+}
+
+pub fn build_clip_conformance_command_with_hw(
+    clip: &MergeClip,
+    target: &ConformanceTarget,
+    output_path: &Path,
+    hw: crate::preset::HardwareAccel,
+) -> FfmpegCommand {
     let mut args = vec![
         "-hide_banner".into(),
         "-y".into(),
@@ -524,8 +538,15 @@ pub fn build_clip_conformance_command(
     let synthesize_silence = target.has_audio && !clip.has_audio;
     if synthesize_silence {
         let sr = target.audio_sample_rate.unwrap_or(48_000);
-        let ch = target.audio_channels.unwrap_or(2);
-        let layout = if ch == 1 { "mono" } else { "stereo" };
+        let ch = target.audio_channels.unwrap_or(2).clamp(1, 8);
+        let layout = match ch {
+            1 => "mono",
+            2 => "stereo",
+            4 => "quad",
+            6 => "5.1",
+            8 => "7.1",
+            _ => "stereo",
+        };
         args.push("-f".into());
         args.push("lavfi".into());
         args.push("-i".into());
@@ -549,15 +570,29 @@ pub fn build_clip_conformance_command(
         args.push("-vf".into());
         args.push(vf);
 
-        // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder
+        // Map target video codec (including ISO-BMFF FourCCs) to an FFmpeg encoder, honoring hardware_accel when applicable
         let codec_lc = target.video_codec.to_ascii_lowercase();
         let (v_enc, extra_v): (&str, Vec<&str>) = match codec_lc.as_str() {
-            "hevc" | "h265" | "hvc1" | "hev1" => (
-                "libx265",
-                vec!["-crf", "18", "-preset", "medium", "-tag:v", "hvc1"],
-            ),
+            "hevc" | "h265" | "hvc1" | "hev1" => match hw {
+                crate::preset::HardwareAccel::VideoToolbox => (
+                    "hevc_videotoolbox",
+                    vec!["-q:v", "65", "-tag:v", "hvc1"],
+                ),
+                crate::preset::HardwareAccel::Nvenc => (
+                    "hevc_nvenc",
+                    vec!["-cq", "20", "-preset", "p5", "-tag:v", "hvc1"],
+                ),
+                _ => (
+                    "libx265",
+                    vec!["-crf", "18", "-preset", "medium", "-tag:v", "hvc1"],
+                ),
+            },
             "prores" | "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
-                ("prores_ks", vec!["-profile:v", "3"])
+                if hw == crate::preset::HardwareAccel::VideoToolbox {
+                    ("prores_videotoolbox", vec!["-profile:v", "3"])
+                } else {
+                    ("prores_ks", vec!["-profile:v", "3"])
+                }
             }
             "dnxhd" | "dnxhr" => ("dnxhd", vec!["-profile:v", "dnxhr_hq"]),
             "mpeg2video" => (
@@ -567,7 +602,15 @@ pub fn build_clip_conformance_command(
             "vp9" => ("libvpx-vp9", vec!["-crf", "24", "-b:v", "0"]),
             "av1" | "av01" => ("libsvtav1", vec!["-crf", "26", "-preset", "6"]),
             "cfhd" | "cineform" => ("cfhd", vec!["-quality", "film1"]),
-            _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
+            _ => match hw {
+                crate::preset::HardwareAccel::VideoToolbox => {
+                    ("h264_videotoolbox", vec!["-q:v", "65"])
+                }
+                crate::preset::HardwareAccel::Nvenc => {
+                    ("h264_nvenc", vec!["-cq", "19", "-preset", "p5"])
+                }
+                _ => ("libx264", vec!["-crf", "18", "-preset", "medium"]),
+            },
         };
         args.push("-c:v".into());
         args.push(v_enc.into());

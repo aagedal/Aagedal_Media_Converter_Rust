@@ -1,10 +1,16 @@
 use amc_core::{
-    AppSettings, CommandExtras, ExportPreset, FfmpegCommandBuilder, PresetOptions, TrimPlan,
-    resolve_output_path_with_processing,
+    AppSettings, Av2SourceGeometry, Av2TrimPlan, CommandExtras, DcpConfig, EncodeHistoryEntry,
+    EncodeHistoryStore, EncodeOutcome, ExportPreset, FfmpegCommandBuilder, ImageSequenceImport,
+    ImfConfig, NativeWaveformRenderConfig, PresetOptions, Rgb, TrimPlan, detect_image_sequence,
+    local_history_device_identity, now_utc_secs, render_metadata_sidecar,
+    resolve_output_path_with_processing, sidecar_path_for,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, apply_post_encode_mxf_processing_with_mca_defaults,
-    is_supported_media_file, probe_with_native_fallback, run_conversion,
+    CancelFlag, CompletedOutputLedger, MediaBinaries, analyze_loudness,
+    apply_post_encode_mxf_processing_with_mca_defaults, is_supported_media_file,
+    preset_supports_two_pass_loudness, probe_with_native_fallback, render_native_waveform_video,
+    run_av2_conversion, run_conversion, run_dcp_package, run_image_sequence_export_full,
+    run_imf_package,
 };
 use amc_ui::CliLaunchOptions;
 use std::ffi::OsString;
@@ -212,24 +218,130 @@ fn print_help() {
     }
 }
 
-fn collect_headless_inputs(paths: &[PathBuf]) -> Vec<PathBuf> {
+fn is_image_sequence_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "tif"
+                    | "tiff"
+                    | "webp"
+                    | "exr"
+                    | "dpx"
+                    | "bmp"
+                    | "tga"
+                    | "sgi"
+                    | "jxl"
+                    | "jp2"
+                    | "j2k"
+                    | "j2c"
+            )
+        })
+}
+
+fn collect_headless_inputs(paths: &[PathBuf]) -> Vec<(PathBuf, Option<ImageSequenceImport>)> {
     let mut files = Vec::new();
     for p in paths {
         if p.is_file() {
-            files.push(p.clone());
+            let seq = if is_image_sequence_ext(p) {
+                detect_image_sequence(p).filter(|s| s.frame_count >= 2)
+            } else {
+                None
+            };
+            files.push((p.clone(), seq));
         } else if p.is_dir()
             && let Ok(entries) = std::fs::read_dir(p)
         {
-            let mut sub: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|c| c.is_file() && is_supported_media_file(c))
-                .collect();
+            let mut sub: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             sub.sort();
-            files.extend(sub);
+            if let Some(first_img) = sub.iter().find(|c| c.is_file() && is_image_sequence_ext(c))
+                && let Some(seq) = detect_image_sequence(first_img)
+                && seq.frame_count >= 2
+            {
+                files.push((first_img.clone(), Some(seq)));
+                continue;
+            }
+            for c in sub {
+                if c.is_file() && is_supported_media_file(&c) {
+                    files.push((c, None));
+                }
+            }
         }
     }
     files
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_headless_output(
+    settings: &AppSettings,
+    input: &std::path::Path,
+    output: &std::path::Path,
+    preset: ExportPreset,
+    options: &PresetOptions,
+    meta: Option<&amc_core::MediaMetadata>,
+    duration_secs: Option<f64>,
+    elapsed_secs: f64,
+) {
+    let preset_display = preset.resolved_display_name(options);
+    if settings.post_conversion.generate_metadata_sidecar {
+        let sc_path = sidecar_path_for(output, settings.post_conversion.sidecar_format);
+        let content = render_metadata_sidecar(
+            input,
+            output,
+            &preset_display,
+            meta,
+            None,
+            settings.post_conversion.sidecar_format,
+        );
+        let _ = std::fs::write(sc_path, content);
+    }
+    if output.is_file() {
+        let ledger_path = CompletedOutputLedger::default_path();
+        let mut ledger = CompletedOutputLedger::load_from(&ledger_path);
+        if ledger.mark_completed(output) {
+            let _ = ledger.save_to(&ledger_path);
+        }
+    }
+
+    let (device_id, machine_name) = local_history_device_identity();
+    let in_size = if input.is_dir() {
+        amc_media::measure_dir_bytes(input)
+    } else {
+        std::fs::metadata(input).map(|m| m.len()).unwrap_or(0)
+    };
+    let out_size = if output.is_dir() {
+        amc_media::measure_dir_bytes(output)
+    } else {
+        std::fs::metadata(output).map(|m| m.len()).unwrap_or(0)
+    };
+    let mut hist = EncodeHistoryStore::load();
+    hist.record(EncodeHistoryEntry {
+        id: uuid::Uuid::new_v4(),
+        timestamp_utc: now_utc_secs(),
+        source_path: input.to_path_buf(),
+        output_path: Some(output.to_path_buf()),
+        preset_name: preset_display,
+        outcome: EncodeOutcome::Succeeded,
+        input_size_bytes: in_size,
+        output_size_bytes: out_size,
+        media_duration_secs: duration_secs,
+        encode_duration_secs: elapsed_secs,
+        error_message: None,
+        device_id: Some(device_id),
+        machine_name: Some(machine_name),
+        source_paths: Vec::new(),
+        is_merge: false,
+        package_metadata: None,
+        source_url: None,
+        session_id: None,
+        source_facts: None,
+        recipe: None,
+    });
+    let _ = hist.save();
 }
 
 fn run_headless_batch(launch: LaunchArgs) -> i32 {
@@ -246,25 +358,46 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
     }
     let preset = launch.preset.unwrap_or(settings.default_preset);
     let options = settings.preset_options.clone();
-    let out_dir = launch.output_dir.unwrap_or_else(|| settings.output_dir.clone());
-    if let Err(err) = std::fs::create_dir_all(&out_dir) {
-        eprintln!("Error: failed to create output directory '{}': {err}", out_dir.display());
+    let out_dir_override = launch.output_dir.clone();
+    if let Some(ref d) = out_dir_override
+        && let Err(err) = std::fs::create_dir_all(d)
+    {
+        eprintln!("Error: failed to create output directory '{}': {err}", d.display());
         return 1;
     }
     let overwrite = launch.overwrite || settings.overwrite_existing;
     let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
     let mut failed = 0usize;
 
-    for (idx, input) in inputs.iter().enumerate() {
+    for (idx, (input, image_seq)) in inputs.iter().enumerate() {
+        let started_at = std::time::Instant::now();
         let meta = probe_with_native_fallback(binaries.ffprobe.as_deref(), input);
         let dims = meta
             .as_ref()
             .and_then(|m| m.primary_video())
             .and_then(|v| v.oriented_dimensions());
-        let dur = meta.as_ref().and_then(|m| m.duration);
+        let dur = meta
+            .as_ref()
+            .and_then(|m| m.duration)
+            .or_else(|| image_seq.as_ref().map(|s| s.estimated_duration()));
+        let has_audio = meta.as_ref().map(|m| m.has_audio()).unwrap_or(true);
+        let target_dir = out_dir_override
+            .clone()
+            .unwrap_or_else(|| settings.resolved_output_dir_for(input, preset));
+        if let Err(err) = std::fs::create_dir_all(&target_dir) {
+            eprintln!(
+                "[{}/{}] FAILED {}: failed to create '{}': {err}",
+                idx + 1,
+                inputs.len(),
+                input.display(),
+                target_dir.display()
+            );
+            failed += 1;
+            continue;
+        }
         let output = resolve_output_path_with_processing(
             input,
-            &out_dir,
+            &target_dir,
             preset,
             &options,
             &settings.filename_template,
@@ -275,41 +408,6 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             &settings.filename_processing,
             overwrite,
         );
-        let cmd = match FfmpegCommandBuilder::build_with_extras(
-            input,
-            &output,
-            preset,
-            &options,
-            &TrimPlan::default(),
-            &CommandExtras {
-                keep_subtitles: settings.keep_subtitles,
-                source_metadata: meta.as_ref(),
-                source_subtitle_codecs: meta
-                    .as_ref()
-                    .map(|m| {
-                        m.subtitle_streams
-                            .iter()
-                            .filter_map(|s| s.codec.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                source_fps: meta
-                    .as_ref()
-                    .and_then(|m| m.primary_video())
-                    .and_then(|v| v.frame_rate.as_ref())
-                    .map(|f| f.as_f64()),
-                ..Default::default()
-            },
-            dims,
-            dur,
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("[{}/{}] FAILED {}: {err}", idx + 1, inputs.len(), input.display());
-                failed += 1;
-                continue;
-            }
-        };
         eprintln!(
             "[{}/{}] Converting {} -> {}",
             idx + 1,
@@ -317,25 +415,217 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
             input.display(),
             output.display()
         );
-        match run_conversion(ffmpeg, &cmd, cancel.clone(), |_| {}) {
-            Ok(()) => {
-                let mut final_out = output;
-                if let Ok(mxf_res) = apply_post_encode_mxf_processing_with_mca_defaults(
-                    Some(ffmpeg),
-                    binaries.bmxtranswrap.as_deref(),
-                    preset,
-                    &options,
-                    &final_out,
-                    meta.as_ref(),
-                    None,
-                    Some(&settings.avc_intra_mca_defaults),
-                    None,
-                    None,
+
+        let result: Result<PathBuf, String> = match preset {
+            ExportPreset::Av2 => {
+                if let Some(avmenc) = binaries.avmenc.as_deref() {
+                    let pv = meta.as_ref().and_then(|m| m.primary_video());
+                    let (w, h) = dims.unwrap_or((1920, 1080));
+                    let (fps_num, fps_den) = pv
+                        .and_then(|v| v.frame_rate.as_ref())
+                        .map(|f| (f.numerator.max(1) as u32, f.denominator.max(1) as u32))
+                        .unwrap_or((30, 1));
+                    let geom = Av2SourceGeometry {
+                        width: w,
+                        height: h,
+                        bit_depth: pv.and_then(|v| v.bit_depth),
+                        fps_numerator: fps_num,
+                        fps_denominator: fps_den,
+                        duration_secs: dur,
+                    };
+                    run_av2_conversion(
+                        ffmpeg,
+                        avmenc,
+                        input,
+                        &output,
+                        &geom,
+                        Av2TrimPlan { start: 0.0, end: None },
+                        None,
+                        &options.av2,
+                        None,
+                        cancel.clone(),
+                        |_| {},
+                    )
+                    .map(|()| output.clone())
+                    .map_err(|e| e.to_string())
+                } else {
+                    Err("avmenc binary not found (required for AV2 preset)".into())
+                }
+            }
+            ExportPreset::Dcp => {
+                let pkg_dir = output.with_extension("");
+                let resolved = settings.package_metadata.resolve_dcp_metadata(None, input);
+                run_dcp_package(
+                    ffmpeg,
+                    input,
+                    &pkg_dir,
+                    &DcpConfig {
+                        resolution: options.dcp_resolution,
+                        fps: options.dcp_fps,
+                        max_bitrate_mbps: options.dcp_max_bitrate_mbps,
+                        content_title: resolved.content_title,
+                        content_kind: resolved.content_kind.as_str().to_string(),
+                        issuer: settings.package_metadata.issuer.clone(),
+                        annotation: resolved.annotation,
+                        rating_label: resolved.rating_label,
+                        audio_language: resolved.audio_language,
+                        keep_intermediate_files: options.dcp_keep_intermediate_files,
+                    },
+                    &TrimPlan::default(),
+                    has_audio,
+                    dur,
                     cancel.clone(),
                     |_| {},
-                ) {
-                    final_out = mxf_res.output_path;
-                }
+                )
+                .map_err(|e| e.to_string())
+            }
+            ExportPreset::Imf => {
+                let pkg_dir = output.with_extension("");
+                let resolved = settings.package_metadata.resolve_imf_metadata(None, input);
+                run_imf_package(
+                    ffmpeg,
+                    input,
+                    &pkg_dir,
+                    &ImfConfig {
+                        profile: options.imf_profile,
+                        content_title: resolved.content_title,
+                        content_kind: resolved.content_kind.as_str().to_string(),
+                        issuer: settings.package_metadata.issuer.clone(),
+                        annotation: resolved.annotation,
+                        audio_language: resolved.audio_language,
+                        keep_intermediate_files: options.imf_keep_intermediate_files,
+                    },
+                    &TrimPlan::default(),
+                    has_audio,
+                    dur,
+                    cancel.clone(),
+                    |_| {},
+                )
+                .map_err(|e| e.to_string())
+            }
+            ExportPreset::ImageSequence => {
+                let seq_dir = output.with_extension("");
+                run_image_sequence_export_full(
+                    ffmpeg,
+                    input,
+                    &seq_dir,
+                    options.image_sequence_format,
+                    options.image_sequence_jpeg_quality,
+                    options.image_sequence_padding,
+                    &TrimPlan::default(),
+                    None,
+                    None,
+                    dur,
+                    cancel.clone(),
+                    |_| {},
+                )
+                .map_err(|e| e.to_string())
+            }
+            ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
+                let (w, h) = options.waveform_resolution.dimensions();
+                let wf_cfg = NativeWaveformRenderConfig {
+                    style: options.waveform_style,
+                    width: w,
+                    height: h,
+                    fps: options.waveform_fps.clamp(15, 60),
+                    foreground: Rgb::from_waveform_color(options.waveform_color),
+                    foreground_gradient_end: options
+                        .waveform_gradient_color
+                        .map(Rgb::from_waveform_color),
+                    transparent_background: options.waveform_transparent,
+                    ..Default::default()
+                };
+                render_native_waveform_video(
+                    ffmpeg,
+                    input,
+                    &output,
+                    &wf_cfg,
+                    &TrimPlan::default(),
+                    cancel.clone(),
+                    |_| {},
+                )
+                .map(|()| output.clone())
+                .map_err(|e| e.to_string())
+            }
+            _ => {
+                let measured = if options.loudness.is_enabled()
+                    && options.loudness.two_pass
+                    && preset_supports_two_pass_loudness(preset, false)
+                {
+                    analyze_loudness(ffmpeg, input, &options.loudness, None, cancel.clone()).ok()
+                } else {
+                    None
+                };
+                let cmd = FfmpegCommandBuilder::build_with_extras(
+                    input,
+                    &output,
+                    preset,
+                    &options,
+                    &TrimPlan::default(),
+                    &CommandExtras {
+                        image_sequence: image_seq.as_ref(),
+                        loudness: Some(&options.loudness),
+                        loudness_measurement: measured.as_ref(),
+                        keep_subtitles: settings.keep_subtitles,
+                        source_metadata: meta.as_ref(),
+                        source_subtitle_codecs: meta
+                            .as_ref()
+                            .map(|m| {
+                                m.subtitle_streams
+                                    .iter()
+                                    .filter_map(|s| s.codec.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        source_fps: meta
+                            .as_ref()
+                            .and_then(|m| m.primary_video())
+                            .and_then(|v| v.frame_rate.as_ref())
+                            .map(|f| f.as_f64()),
+                        ..Default::default()
+                    },
+                    dims,
+                    dur,
+                )
+                .map_err(|e| e.to_string());
+
+                cmd.and_then(|c| {
+                    run_conversion(ffmpeg, &c, cancel.clone(), |_| {})
+                        .map_err(|e| e.to_string())?;
+                    let mut final_out = output.clone();
+                    if let Ok(mxf_res) = apply_post_encode_mxf_processing_with_mca_defaults(
+                        Some(ffmpeg),
+                        binaries.bmxtranswrap.as_deref(),
+                        preset,
+                        &options,
+                        &final_out,
+                        meta.as_ref(),
+                        None,
+                        Some(&settings.avc_intra_mca_defaults),
+                        None,
+                        None,
+                        cancel.clone(),
+                        |_| {},
+                    ) {
+                        final_out = mxf_res.output_path;
+                    }
+                    Ok(final_out)
+                })
+            }
+        };
+
+        match result {
+            Ok(final_out) => {
+                record_headless_output(
+                    &settings,
+                    input,
+                    &final_out,
+                    preset,
+                    &options,
+                    meta.as_ref(),
+                    dur,
+                    started_at.elapsed().as_secs_f64(),
+                );
                 println!("{}", final_out.display());
             }
             Err(err) => {
@@ -371,13 +661,19 @@ fn main() {
                 std::process::exit(code);
             }
 
-            amc_ui::launch_app_with_options(CliLaunchOptions {
+            let cli_opts = CliLaunchOptions {
                 initial_files: launch.files,
                 preset_override: launch.preset,
                 output_dir_override: launch.output_dir,
                 auto_start: launch.auto_start,
                 quit_on_complete: launch.quit_on_complete,
-            });
+            };
+            if !cli_opts.initial_files.is_empty()
+                && amc_ui::try_forward_to_running_instance(&cli_opts)
+            {
+                return;
+            }
+            amc_ui::launch_app_with_options(cli_opts);
         }
     }
 }

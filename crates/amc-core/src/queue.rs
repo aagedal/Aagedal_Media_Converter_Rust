@@ -387,7 +387,15 @@ impl QueueItem {
         counter: Option<u64>,
         overwrite: bool,
     ) -> PathBuf {
-        let preset = self.effective_preset(global_preset);
+        let is_audio_only = self
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.video_streams.is_empty() && !m.audio_streams.is_empty());
+        let preset = if is_audio_only && self.waveform_video_enabled {
+            ExportPreset::WaveformVideo
+        } else {
+            self.effective_preset(global_preset)
+        };
         let framerate = self
             .metadata
             .as_ref()

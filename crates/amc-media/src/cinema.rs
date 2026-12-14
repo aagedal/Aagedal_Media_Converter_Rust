@@ -1,13 +1,38 @@
 use crate::analytics::ffmpeg_supports_filter;
 use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
-    DcpConfig, FfmpegCommand, FfmpegProgress, ImageSequenceFormat, ImfConfig, ImfProfile,
-    Sha1Hasher, SmptePackageAsset, TrimPlan, build_assetmap_xml_with_issuer, build_cpl_xml_full,
-    build_pkl_xml_with_metadata, build_volindex_xml, dcp_lut_filter_chain, ensure_dcp_lut_file,
+    CropRect, DcpConfig, DcpResolution, FfmpegCommand, FfmpegProgress, ImageSequenceFormat,
+    ImfConfig, ImfProfile, MediaAdjustments, Sha1Hasher, SmptePackageAsset, TrimPlan,
+    build_assetmap_xml_with_issuer, build_cpl_xml_full, build_pkl_xml_with_metadata,
+    build_volindex_xml, dcp_lut_filter_chain, ensure_dcp_lut_file,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+fn ffmpeg_supports_encoder(ffmpeg_path: &Path, encoder: &str) -> bool {
+    let Ok(out) = std::process::Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(encoder))
+}
+
+fn mxf_asset_uuid_or_new(path: &Path) -> Uuid {
+    amc_core::inspect_mxf_essence(path)
+        .ok()
+        .and_then(|e| e.asset_uuid)
+        .and_then(|s| Uuid::parse_str(&s).ok())
+        .unwrap_or_else(Uuid::new_v4)
+}
 
 fn hash_file_asset(
     path: &Path,
@@ -71,8 +96,8 @@ fn write_smpte_manifests(
     video_mxf: &Path,
     audio_mxf: Option<&Path>,
 ) -> Result<(), ConversionError> {
-    let video_uuid = Uuid::new_v4();
-    let audio_uuid = audio_mxf.map(|_| Uuid::new_v4());
+    let video_uuid = mxf_asset_uuid_or_new(video_mxf);
+    let audio_uuid = audio_mxf.map(mxf_asset_uuid_or_new);
     let cpl_uuid = Uuid::new_v4();
     let pkl_uuid = Uuid::new_v4();
     let map_uuid = Uuid::new_v4();
@@ -167,8 +192,8 @@ fn write_imf_smpte_manifests(
     video_mxf: &Path,
     audio_mxf: Option<&Path>,
 ) -> Result<(), ConversionError> {
-    let video_uuid = Uuid::new_v4();
-    let audio_uuid = audio_mxf.map(|_| Uuid::new_v4());
+    let video_uuid = mxf_asset_uuid_or_new(video_mxf);
+    let audio_uuid = audio_mxf.map(mxf_asset_uuid_or_new);
     let cpl_uuid = Uuid::new_v4();
     let pkl_uuid = Uuid::new_v4();
     let map_uuid = Uuid::new_v4();
@@ -307,7 +332,7 @@ fn write_imf_smpte_manifests(
 
 /// Encodes audio from `input` into a SMPTE DCP/IMF PCM 48 kHz 24-bit MXF file.
 /// Uses `raw2bmx` when available to preserve multi-channel (stereo / 5.1 / 7.1) PCM in true
-/// SMPTE OPAtom MXF; otherwise falls back to FFmpeg's single-channel `mxf_opatom` muxer.
+/// SMPTE OPAtom MXF; otherwise falls back to FFmpeg's multi-channel MXF muxer (preserving channels).
 #[allow(clippy::too_many_arguments)]
 fn encode_cinema_audio_mxf<F>(
     ffmpeg_path: &Path,
@@ -315,6 +340,7 @@ fn encode_cinema_audio_mxf<F>(
     a_mxf: &Path,
     trim: &TrimPlan,
     eff_dur: f64,
+    fps: u32,
     is_imf: bool,
     keep_intermediate_files: bool,
     cancel: CancelFlag,
@@ -366,8 +392,9 @@ where
             on_progress(p);
         })?;
         let bmx_type = if is_imf { "imf" } else { "dcp" };
+        let fps_str = fps.clamp(24, 60).to_string();
         let out = std::process::Command::new(raw2bmx)
-            .args(["-t", bmx_type, "-o"])
+            .args(["-t", bmx_type, "-f", &fps_str, "-o"])
             .arg(a_mxf)
             .args(["--wave"])
             .arg(&wav_path)
@@ -379,7 +406,7 @@ where
         let _ = std::fs::remove_file(a_mxf);
     }
 
-    // Fallback: stock FFmpeg `mxf_opatom` only supports single-channel PCM audio.
+    // Fallback when `raw2bmx` is absent: FFmpeg's `mxf_opatom` muxer only supports single-channel PCM audio.
     let mut a_args = vec![
         "-hide_banner".into(),
         "-y".into(),
@@ -470,8 +497,22 @@ where
         format!(
             "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},{color_filter}"
         ),
-        "-c:v".into(),
-        "jpeg2000".into(),
+    ]);
+    if ffmpeg_supports_encoder(ffmpeg_path, "libopenjpeg") {
+        let cinema_profile = match config.resolution {
+            DcpResolution::Scope4K | DcpResolution::Flat4K => "cinema4k",
+            _ => "cinema2k",
+        };
+        v_args.extend([
+            "-c:v".into(),
+            "libopenjpeg".into(),
+            "-profile:v".into(),
+            cinema_profile.into(),
+        ]);
+    } else {
+        v_args.extend(["-c:v".into(), "jpeg2000".into()]);
+    }
+    v_args.extend([
         "-b:v".into(),
         max_bps,
         "-f".into(),
@@ -502,6 +543,7 @@ where
             &a_mxf,
             trim,
             eff_dur,
+            fps,
             false,
             config.keep_intermediate_files,
             cancel,
@@ -573,9 +615,14 @@ where
 
     match config.profile {
         ImfProfile::App2eJ2k => {
+            let j2k_enc = if ffmpeg_supports_encoder(ffmpeg_path, "libopenjpeg") {
+                "libopenjpeg"
+            } else {
+                "jpeg2000"
+            };
             v_args.extend([
                 "-c:v".into(),
-                "jpeg2000".into(),
+                j2k_enc.into(),
                 "-pix_fmt".into(),
                 "yuv422p10le".into(),
                 "-b:v".into(),
@@ -632,6 +679,7 @@ where
             &a_mxf,
             trim,
             eff_dur,
+            24,
             true,
             config.keep_intermediate_files,
             cancel,
@@ -708,6 +756,41 @@ pub fn run_image_sequence_export_with_options<F>(
 where
     F: FnMut(FfmpegProgress),
 {
+    run_image_sequence_export_full(
+        ffmpeg_path,
+        input,
+        seq_dir,
+        format,
+        jpeg_quality,
+        padding,
+        trim,
+        None,
+        None,
+        source_duration,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Exports video frames into a numbered image sequence honoring crop and media adjustments.
+#[allow(clippy::too_many_arguments)]
+pub fn run_image_sequence_export_full<F>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    seq_dir: &Path,
+    format: ImageSequenceFormat,
+    jpeg_quality: u8,
+    padding: u8,
+    trim: &TrimPlan,
+    crop: Option<&CropRect>,
+    adjustments: Option<&MediaAdjustments>,
+    source_duration: Option<f64>,
+    cancel: CancelFlag,
+    on_progress: F,
+) -> Result<PathBuf, ConversionError>
+where
+    F: FnMut(FfmpegProgress),
+{
     let existed_before = seq_dir.exists();
     std::fs::create_dir_all(seq_dir)?;
     let pad = padding.clamp(3, 8);
@@ -725,6 +808,20 @@ where
     ];
     push_trim_input(&mut args, input, trim);
     args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
+
+    let mut vf_parts: Vec<String> = Vec::new();
+    if let Some(c) = crop
+        && let Some(cf) = c.to_ffmpeg_filter(None)
+    {
+        vf_parts.push(cf);
+    }
+    if let Some(adj) = adjustments {
+        vf_parts.extend(adj.video_filters(eff_dur));
+    }
+    if !vf_parts.is_empty() {
+        args.extend(["-vf".into(), vf_parts.join(",")]);
+    }
+
     args.extend(format.ffmpeg_codec_args_with_quality(jpeg_quality));
     args.push(pattern.to_string_lossy().into_owned());
 

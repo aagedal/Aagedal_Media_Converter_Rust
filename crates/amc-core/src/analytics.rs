@@ -386,9 +386,42 @@ impl VideoEvent {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_black_min_duration() -> f64 {
+    0.5
+}
+fn default_picture_black_ratio() -> f64 {
+    0.98
+}
+fn default_pixel_threshold() -> f64 {
+    0.10
+}
+fn default_scene_threshold() -> f64 {
+    10.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoEventReport {
     pub events: Vec<VideoEvent>,
+    #[serde(default = "default_black_min_duration")]
+    pub minimum_duration: f64,
+    #[serde(default = "default_picture_black_ratio")]
+    pub picture_black_ratio: f64,
+    #[serde(default = "default_pixel_threshold")]
+    pub pixel_threshold: f64,
+    #[serde(default = "default_scene_threshold")]
+    pub scene_threshold: f64,
+}
+
+impl Default for VideoEventReport {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            minimum_duration: default_black_min_duration(),
+            picture_black_ratio: default_picture_black_ratio(),
+            pixel_threshold: default_pixel_threshold(),
+            scene_threshold: default_scene_threshold(),
+        }
+    }
 }
 
 impl VideoEventReport {
@@ -427,11 +460,32 @@ impl VideoEventReport {
     /// Events landing on the exact same video frame are coalesced because Resolve keeps only one
     /// marker per frame (ported from Swift `VideoEventExport.swift`).
     pub fn export_edl(&self, title: &str, fps: f64) -> String {
+        self.export_edl_filtered(title, fps, None)
+            .unwrap_or_else(|_| format!("TITLE: {title}\r\nFCM: NON-DROP FRAME\r\n\r\n"))
+    }
+
+    /// Validated CMX 3600 DaVinci Resolve marker EDL export matching Swift's
+    /// `docs/video-black-report-format.md` contract:
+    /// - `Black N • <duration> s` / `Freeze N • <duration> s` / `Scene N • <score>` labels
+    /// - Rejects frame rates > 60 fps, > 999 coalesced markers, or timestamps >= 24 hours
+    /// - Uses `FCM: DROP FRAME` for 29.97/59.94 fps and CRLF line endings
+    pub fn export_edl_filtered(
+        &self,
+        title: &str,
+        fps: f64,
+        kind_filter: Option<VideoEventKind>,
+    ) -> Result<String, String> {
         let rate = if fps.is_finite() && fps > 0.0 {
             fps
         } else {
             25.0
         };
+        if rate > 60.05 {
+            return Err(format!(
+                "CMX 3600 EDL supports frame rates up to 60 fps (source is {rate:.2} fps)."
+            ));
+        }
+
         struct CoalescedMarker {
             frame: i64,
             start_secs: f64,
@@ -440,7 +494,22 @@ impl VideoEventReport {
             labels: Vec<String>,
         }
         let mut coalesced: Vec<CoalescedMarker> = Vec::new();
+        let mut black_n = 0usize;
+        let mut freeze_n = 0usize;
+        let mut scene_n = 0usize;
+
         for ev in &self.events {
+            if let Some(k) = kind_filter
+                && ev.kind != k
+            {
+                continue;
+            }
+            if ev.start_secs >= 86_400.0 || ev.end_secs.is_some_and(|e| e >= 86_400.0) {
+                return Err(
+                    "CMX 3600 EDL cannot represent events crossing the 24-hour timecode boundary."
+                        .to_string(),
+                );
+            }
             let frame = (ev.start_secs * rate).round() as i64;
             let end_secs = ev.end_secs.unwrap_or(ev.start_secs + (1.0 / rate));
             let color = match ev.kind {
@@ -448,15 +517,23 @@ impl VideoEventReport {
                 VideoEventKind::FreezeFrame => "ResolveColorYellow",
                 VideoEventKind::SceneCut => "ResolveColorCyan",
             };
-            let label = match (ev.kind, ev.score) {
-                (VideoEventKind::SceneCut, Some(sc)) => format!("Scene Cut ({sc:.1})"),
-                (VideoEventKind::BlackFrame, _) if ev.duration_secs() > 0.0 => {
-                    format!("Black ({:.2}s)", ev.duration_secs())
+            let label = match ev.kind {
+                VideoEventKind::BlackFrame => {
+                    black_n += 1;
+                    format!("Black {black_n} • {:.2} s", ev.duration_secs())
                 }
-                (VideoEventKind::FreezeFrame, _) if ev.duration_secs() > 0.0 => {
-                    format!("Freeze ({:.2}s)", ev.duration_secs())
+                VideoEventKind::FreezeFrame => {
+                    freeze_n += 1;
+                    format!("Freeze {freeze_n} • {:.2} s", ev.duration_secs())
                 }
-                _ => ev.kind.label().to_string(),
+                VideoEventKind::SceneCut => {
+                    scene_n += 1;
+                    if let Some(sc) = ev.score {
+                        format!("Scene {scene_n} • {sc:.1}")
+                    } else {
+                        format!("Scene {scene_n}")
+                    }
+                }
             };
             if let Some(last) = coalesced.last_mut()
                 && last.frame == frame
@@ -476,25 +553,35 @@ impl VideoEventReport {
             }
         }
 
-        let mut out = format!("TITLE: {title}\nFCM: NON-DROP FRAME\n\n");
+        if coalesced.len() > 999 {
+            return Err(format!(
+                "CMX 3600 EDL supports at most 999 markers (found {}). Increase the minimum duration or threshold.",
+                coalesced.len()
+            ));
+        }
+
+        let drop = crate::metadata_edit::is_drop_frame_rate(rate);
+        let fcm = if drop { "DROP FRAME" } else { "NON-DROP FRAME" };
+        let mut out = format!("TITLE: {title}\r\nFCM: {fcm}\r\n\r\n");
         for (idx, m) in coalesced.iter().enumerate() {
-            let tc_in = format_timecode(m.start_secs, rate);
-            let tc_out = format_timecode(m.end_secs, rate);
+            let tc_in = crate::marker_export::format_edl_timecode(m.start_secs, rate);
+            let tc_out = crate::marker_export::format_edl_timecode(m.end_secs, rate);
             let duration_frames = (((m.end_secs - m.start_secs) * rate).round() as i64).max(1);
             out.push_str(&format!(
-                "{:03}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}\n",
+                "{:03}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}\r\n",
                 idx + 1
             ));
             out.push_str(&format!(
-                " |C:{} |M:{} |D:{duration_frames}\n\n",
+                " |C:{} |M:{} |D:{duration_frames}\r\n\r\n",
                 m.color,
                 m.labels.join(" / ")
             ));
         }
-        out
+        Ok(out)
     }
 
-    /// Exports black-frame detection intervals in Swift `VideoEventExport` schemaVersion 1 JSON.
+    /// Exports black-frame detection intervals in Swift `VideoEventExport` schemaVersion 1 JSON
+    /// (`docs/video-black-report-format.md`).
     pub fn export_black_semantic_json(&self, source_file_name: &str, timestamp_iso: &str) -> String {
         let intervals: Vec<serde_json::Value> = self
             .events
@@ -525,6 +612,9 @@ impl VideoEventReport {
                 "scope": "complete_source_video_independent_of_conversion_trims",
             },
             "result": {
+                "minimumDuration": self.minimum_duration,
+                "pictureBlackRatio": self.picture_black_ratio,
+                "pixelThreshold": self.pixel_threshold,
                 "intervals": intervals,
             }
         });
@@ -565,6 +655,7 @@ impl VideoEventReport {
                 "scope": "complete_source_video_independent_of_conversion_trims",
             },
             "result": {
+                "threshold": self.scene_threshold,
                 "cuts": cuts,
             }
         });
@@ -624,7 +715,10 @@ pub fn parse_video_events_stderr(stderr: &str) -> VideoEventReport {
     }
 
     events.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-    VideoEventReport { events }
+    VideoEventReport {
+        events,
+        ..VideoEventReport::default()
+    }
 }
 
 /// Combined exportable analytics report (Swift `AnalyticsExporter.swift`).
@@ -782,6 +876,18 @@ impl CombinedAnalyticsReport {
             if let Some(v) = q.psnr_avg {
                 cards.push_str(&format!("<div class=\"card\"><div class=\"k\">PSNR</div><div class=\"v\">{v:.2} dB</div></div>"));
             }
+            if let Some(v) = q.psnr_y {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">PSNR Y</div><div class=\"v\">{v:.2} dB</div></div>"));
+            }
+            if let Some(v) = q.psnr_u {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">PSNR U</div><div class=\"v\">{v:.2} dB</div></div>"));
+            }
+            if let Some(v) = q.psnr_v {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">PSNR V</div><div class=\"v\">{v:.2} dB</div></div>"));
+            }
+            if let Some(v) = q.psnr_min {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">PSNR Min</div><div class=\"v\">{v:.2} dB</div></div>"));
+            }
             if let Some(v) = q.xpsnr {
                 cards.push_str(&format!("<div class=\"card\"><div class=\"k\">XPSNR</div><div class=\"v\">{v:.2} dB</div></div>"));
             }
@@ -794,8 +900,17 @@ impl CombinedAnalyticsReport {
             if let Some(v) = q.ssimulacra2 {
                 cards.push_str(&format!("<div class=\"card\"><div class=\"k\">SSIMULACRA2</div><div class=\"v\">{v:.2}</div></div>"));
             }
+            if let (Some(mn), Some(p5), Some(mx)) = (q.ssimulacra2_min, q.ssimulacra2_p5, q.ssimulacra2_max) {
+                cards.push_str(&format!("<div class=\"card\"><div class=\"k\">SSIMULACRA2 Min/P5/Max</div><div class=\"v\">{mn:.1} / {p5:.1} / {mx:.1}</div></div>"));
+            }
             cards.push_str(&format!("<div class=\"card\"><div class=\"k\">Verdict</div><div class=\"v\">{}</div></div>", esc(q.quality_verdict())));
-            sections.push_str(&format!("<section><h2>Video Quality Metrics</h2><div class=\"grid\">{cards}</div></section>"));
+            let q_vals: Vec<f64> = q
+                .frame_samples
+                .iter()
+                .filter_map(|s| s.vmaf.or(s.ssim.map(|x| x * 100.0)).or(s.psnr))
+                .collect();
+            let q_chart = svg_sparkline(&q_vals, "#22c55e", "rgba(34,197,94,0.18)");
+            sections.push_str(&format!("<section><h2>Video Quality Metrics</h2><div class=\"grid\">{cards}</div>{q_chart}</section>"));
         }
 
         if let Some(l) = &self.loudness {
@@ -807,6 +922,28 @@ impl CombinedAnalyticsReport {
                 <div class=\"card\"><div class=\"k\">Threshold</div><div class=\"v\">{:.2} LUFS</div></div>\
                 </div></section>",
                 l.input_i, l.input_tp, l.input_lra, l.input_thresh
+            ));
+        }
+
+        if let Some(sil) = &self.silence
+            && !sil.is_empty()
+        {
+            let rows: String = sil
+                .iter()
+                .enumerate()
+                .map(|(i, iv)| {
+                    format!(
+                        "<tr><td>{}</td><td>{:.2}s</td><td>{:.2}s</td><td>{:.2}s</td></tr>",
+                        i + 1,
+                        iv.start,
+                        iv.end.unwrap_or(iv.start),
+                        iv.duration.unwrap_or(0.0)
+                    )
+                })
+                .collect();
+            sections.push_str(&format!(
+                "<section><h2>Silence Intervals ({})</h2><table><thead><tr><th>#</th><th>Start</th><th>End</th><th>Duration</th></tr></thead><tbody>{rows}</tbody></table></section>",
+                sil.len()
             ));
         }
 
@@ -841,12 +978,33 @@ impl CombinedAnalyticsReport {
         }
 
         if let Some(ph) = &self.audio_phase {
+            let ph_vals: Vec<f64> = ph.samples.iter().map(|(_, v)| *v).collect();
+            let ph_chart = svg_sparkline(&ph_vals, "#a78bfa", "rgba(167,139,250,0.18)");
+            let iv_table = if ph.out_of_phase_intervals.is_empty() {
+                String::new()
+            } else {
+                let rows: String = ph
+                    .out_of_phase_intervals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, iv)| {
+                        format!(
+                            "<tr><td>{}</td><td>{:.2}s</td><td>{:.2}s</td><td>{:+.3}</td></tr>",
+                            i + 1,
+                            iv.start_secs,
+                            iv.end_secs,
+                            iv.min_phase
+                        )
+                    })
+                    .collect();
+                format!("<table><thead><tr><th>#</th><th>Start</th><th>End</th><th>Min Phase</th></tr></thead><tbody>{rows}</tbody></table>")
+            };
             sections.push_str(&format!(
                 "<section><h2>Stereo Phase Correlation</h2><div class=\"grid\">\
                 <div class=\"card\"><div class=\"k\">Avg Correlation</div><div class=\"v\">{:+.3}</div></div>\
                 <div class=\"card\"><div class=\"k\">Min Phase</div><div class=\"v\">{:+.3}</div></div>\
                 <div class=\"card\"><div class=\"k\">Out-of-Phase</div><div class=\"v\">{:.1}% ({})</div></div>\
-                </div></section>",
+                </div>{ph_chart}{iv_table}</section>",
                 ph.average_phase,
                 ph.min_phase,
                 ph.out_of_phase_percent,
@@ -855,12 +1013,32 @@ impl CombinedAnalyticsReport {
         }
 
         if let Some(ev) = &self.video_events {
+            let ev_table = if ev.events.is_empty() {
+                String::new()
+            } else {
+                let rows: String = ev
+                    .events
+                    .iter()
+                    .take(200)
+                    .enumerate()
+                    .map(|(i, e)| {
+                        format!(
+                            "<tr><td>{}</td><td>{}</td><td>{:.2}s</td><td>{:.2}s</td></tr>",
+                            i + 1,
+                            esc(e.kind.label()),
+                            e.start_secs,
+                            e.duration_secs()
+                        )
+                    })
+                    .collect();
+                format!("<table><thead><tr><th>#</th><th>Kind</th><th>Start</th><th>Duration</th></tr></thead><tbody>{rows}</tbody></table>")
+            };
             sections.push_str(&format!(
                 "<section><h2>Video Events</h2><div class=\"grid\">\
                 <div class=\"card\"><div class=\"k\">Black Frames</div><div class=\"v\">{}</div></div>\
                 <div class=\"card\"><div class=\"k\">Freeze Intervals</div><div class=\"v\">{}</div></div>\
                 <div class=\"card\"><div class=\"k\">Scene Cuts</div><div class=\"v\">{}</div></div>\
-                </div></section>",
+                </div>{ev_table}</section>",
                 ev.count_kind(VideoEventKind::BlackFrame),
                 ev.count_kind(VideoEventKind::FreezeFrame),
                 ev.count_kind(VideoEventKind::SceneCut)
@@ -871,13 +1049,26 @@ impl CombinedAnalyticsReport {
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
             <title>Analytics Report — {title}</title>\
             <style>\
+            @page{{size:A4;margin:14mm;}}\
             body{{background:#0b0f17;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;max-width:920px;margin:2rem auto;padding:0 1.25rem;}}\
-            h1{{font-size:1.5rem;margin-bottom:.25rem;}} h2{{font-size:1.05rem;color:#94a3b8;border-bottom:1px solid #1e293b;padding-bottom:.35rem;margin-top:1.75rem;}}\
+            section{{break-inside:avoid;margin-bottom:1.25rem;}}\
+            h1{{font-size:1.5rem;margin-bottom:.25rem;}} h2{{font-size:1.05rem;color:#94a3b8;border-bottom:1px solid #1e293b;padding-bottom:.35rem;margin-top:1.5rem;}}\
             .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.75rem;margin:.75rem 0;}}\
-            .card{{background:#111827;border:1px solid #1f2937;border-radius:8px;padding:.75rem;}}\
+            .card{{background:#111827;border:1px solid #1f2937;border-radius:8px;padding:.75rem;break-inside:avoid;}}\
             .k{{font-size:.75rem;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}}\
             .v{{font-size:1.15rem;font-weight:600;margin-top:.2rem;color:#f8fafc;}}\
             .chart{{width:100%;height:96px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;margin-top:.5rem;}}\
+            table{{width:100%;border-collapse:collapse;margin-top:.65rem;font-size:.82rem;}}\
+            th,td{{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #1e293b;}}\
+            th{{color:#94a3b8;font-weight:600;}}\
+            @media print{{\
+              body{{background:#ffffff;color:#0f172a;margin:0;max-width:none;}}\
+              h2{{color:#334155;border-bottom-color:#cbd5e1;}}\
+              .card{{background:#f8fafc;border-color:#cbd5e1;}}\
+              .k{{color:#475569;}} .v{{color:#0f172a;}}\
+              .chart{{background:#f8fafc;border-color:#cbd5e1;}}\
+              th,td{{border-bottom-color:#e2e8f0;color:#0f172a;}} th{{color:#334155;}}\
+            }}\
             </style></head><body>\
             <h1>Analytics Report — {title}</h1>\
             <p style=\"color:#64748b;font-size:.85rem;\">Generated by Aagedal Media Converter 5.0</p>\
@@ -978,6 +1169,22 @@ lavfi.aphasemeter.phase=0.85
         let edl = report.export_edl("TEST_EVENTS", 25.0);
         assert!(edl.contains("TITLE: TEST_EVENTS"));
         assert!(edl.contains("ResolveColorCyan"));
+        let black_edl = report
+            .export_edl_filtered("BLACK_ONLY", 25.0, Some(VideoEventKind::BlackFrame))
+            .unwrap();
+        assert!(black_edl.contains("Black 1"));
+        assert!(black_edl.contains("\r\n"));
+        assert!(report
+            .export_edl_filtered("TOO_FAST", 120.0, None)
+            .is_err());
+
+        let black_json = report.export_black_semantic_json("clip.mov", "2026-01-01T00:00:00Z");
+        assert!(black_json.contains("\"minimumDuration\""));
+        assert!(black_json.contains("\"pictureBlackRatio\""));
+        assert!(black_json.contains("\"pixelThreshold\""));
+        let scene_json = report.export_scene_cut_semantic_json("clip.mov", "2026-01-01T00:00:00Z");
+        assert!(scene_json.contains("\"threshold\""));
+
         let csv = report.export_csv(25.0);
         assert!(csv.contains("Scene Cut"));
     }

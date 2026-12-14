@@ -475,12 +475,17 @@ impl DownloadView {
             && !self.pending_playlist_queue.is_empty()
         {
             let (url, quality) = self.pending_playlist_queue.remove(0);
-            self.start_download_url_with_options(
-                url,
-                quality,
-                DownloadRequestOptions::default(),
-                cx,
-            );
+            let opts = DownloadRequestOptions {
+                filename_restriction: self.filename_restriction,
+                cookie_profile: (!self.cookie_profile.trim().is_empty())
+                    .then(|| self.cookie_profile.clone()),
+                auto_encode: self.auto_encode,
+                auto_upload: self.auto_upload,
+                deno_path: self.binaries.deno.clone(),
+                growing_file_recording: self.growing_file_recording,
+                ..Default::default()
+            };
+            self.start_download_url_with_options(url, quality, opts, cx);
         }
     }
 
@@ -2249,7 +2254,18 @@ impl Render for DownloadView {
                                                     cx,
                                                 );
                                             }))
-                                    }),
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!("dl-hist-del-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.history.remove(id);
+                                                let _ = this.history.save_default();
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .into_any_element()
                     })

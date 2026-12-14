@@ -35,12 +35,12 @@ use amc_core::{
     ReplacementAudioMode, Rgb, SavedQueueItem, ShortcutCommand, ShortcutScope,
     StreamCopyContainer, SubtitleAttachment, SubtitleBurnPosition, SubtitleConversionMethod,
     SubtitleMode, SubtitleOcrConfig, TargetFrameRate, TimecodeMode, TrimPlan, TvFramerateMode,
-    TvResolutionLimit, VideoRotation,
+    TvResolutionLimit, UiKey, VideoRotation,
     Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle,
     WhisperConfig, XdcamAudioChannels, XdcamFormat, detect_image_sequence, format_bytes,
     format_duration, is_bitmap_subtitle_codec, is_camera_card_directory,
     local_history_device_identity, now_utc_secs, render_metadata_sidecar, sidecar_path_for,
-    step_timecode, validate_timecode, validate_timecode_with_fps,
+    step_timecode, tr, validate_timecode, validate_timecode_with_fps,
 };
 use amc_media::{
     CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions,
@@ -52,7 +52,7 @@ use amc_media::{
     play_completion_sound, probe_file, probe_file_native, probe_file_with_bmx,
     probe_stream_copy_clean_end_cut, render_native_waveform_video_with_background,
     run_av2_conversion, run_bitmap_subtitle_ocr, run_conformance_merge_with_options,
-    run_conversion, run_dcp_package, run_image_sequence_export_with_options, run_imf_package,
+    run_conversion, run_dcp_package, run_image_sequence_export_full, run_imf_package,
     run_merge_with_options, run_transcription, send_desktop_notification,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -693,11 +693,24 @@ impl ConverterAppView {
     }
 
     fn visible_queue_item_ids(&self) -> Vec<QueueItemId> {
-        self.items
+        let mut out: Vec<QueueItemId> = self
+            .items
             .iter()
             .filter(|i| self.queue_filter.matches(i.status) && self.item_matches_queue_search(i))
             .map(|i| i.id)
-            .collect()
+            .collect();
+        for g in &self.groups {
+            if g.is_expanded && self.group_matches_queue_search(g) {
+                for child in &g.items {
+                    if self.queue_filter.matches(child.status)
+                        && self.item_matches_queue_search(child)
+                    {
+                        out.push(child.id);
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn apply_queue_sort(&mut self, mode: QueueSortMode, cx: &mut Context<Self>) {
@@ -1250,7 +1263,7 @@ impl ConverterAppView {
         let camera_card_view =
             cx.new(|cx| CameraCardImportView::new(binaries.clone(), window, cx));
         let capture_view =
-            cx.new(|cx| CaptureView::new(binaries.clone(), settings.capture.clone(), cx));
+            cx.new(|cx| CaptureView::new(binaries.clone(), settings.capture.clone(), window, cx));
         let merge_view = cx.new(|cx| {
             let mut mv = MergeView::new(
                 binaries.clone(),
@@ -1523,7 +1536,9 @@ impl ConverterAppView {
                     if let Some(item) = this.find_item_mut(*item_id)
                         && let Some(seq) = item.image_sequence.as_mut()
                     {
-                        seq.fps = (*fps).round().clamp(1.0, 240.0) as u32;
+                        let clamped = (*fps).clamp(1.0, 240.0);
+                        seq.fps = clamped.round() as u32;
+                        seq.fps_exact = Some(clamped);
                         this.persist_last_session();
                         cx.notify();
                     }
@@ -1552,6 +1567,8 @@ impl ConverterAppView {
                 SettingsEvent::Updated(new_settings) => {
                     let watch_dir_changed =
                         this.settings.watch_folder_path != new_settings.watch_folder_path;
+                    let watch_just_enabled =
+                        !this.settings.watch_folder_enabled && new_settings.watch_folder_enabled;
                     let preset_changed =
                         this.settings.default_preset != new_settings.default_preset;
                     this.settings = (**new_settings).clone();
@@ -1560,7 +1577,7 @@ impl ConverterAppView {
                         this.selected_preset = this.settings.default_preset;
                     }
                     this.binaries = MediaBinaries::discover_from_settings(&this.settings);
-                    if watch_dir_changed
+                    if (watch_dir_changed || watch_just_enabled)
                         && let Some(dir) = this.settings.watch_folder_path.as_deref()
                         && let Ok(mut guard) = this.watch_scanner.lock()
                     {
@@ -2946,7 +2963,7 @@ impl ConverterAppView {
                         }
                         let dir = view.settings.watch_folder_path.clone()?;
                         let delete_secs = view.settings.effective_watch_delete_source_secs();
-                        let protected = if delete_secs > 0 && poll_ticks % 15 == 0 {
+                        let protected = if delete_secs > 0 && poll_ticks.is_multiple_of(15) {
                             let mut set = HashSet::new();
                             for item in &view.items {
                                 set.insert(item.source_path.clone());
@@ -3819,6 +3836,19 @@ impl ConverterAppView {
         }
         let mut restored_groups = 0usize;
         for saved_grp in snap.existing_groups() {
+            let grp_paths: Vec<&PathBuf> = saved_grp.items.iter().map(|i| &i.source_path).collect();
+            let already_exists = self.groups.iter().any(|existing_grp| {
+                existing_grp.name == saved_grp.name
+                    && existing_grp.items.len() == grp_paths.len()
+                    && existing_grp
+                        .items
+                        .iter()
+                        .zip(grp_paths.iter())
+                        .all(|(a, b)| &a.source_path == *b)
+            });
+            if already_exists {
+                continue;
+            }
             let grp = saved_grp.into_group();
             for child in &grp.items {
                 added_ids.push(child.id);
@@ -3832,6 +3862,7 @@ impl ConverterAppView {
         for id in &added_ids {
             self.spawn_probe_and_thumbnail(*id, cx);
         }
+        self.persist_last_session();
         self.status_notice = Some(if restored_groups > 0 {
             format!(
                 "Restored {} item(s) and {} group(s) from last session.",
@@ -3889,14 +3920,7 @@ impl ConverterAppView {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "m4a") {
-            self.status_notice = Some(
-                "Lossless in-place XMP writing is supported for MP4/MOV/M4V/M4A containers. Use Fast Remux for other formats."
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
+        let is_isobmff = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "m4a");
         let creators = edits
             .artist
             .as_deref()
@@ -3904,17 +3928,56 @@ impl ConverterAppView {
             .filter(|s| !s.is_empty())
             .map(|s| vec![s.to_string()])
             .unwrap_or_default();
+        let desc = edits
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                edits
+                    .comment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string);
         let xmp = amc_metadata::XmpData {
             title: edits.title.clone(),
             creators,
-            description: edits.comment.clone(),
+            description: desc,
+            rights: edits.copyright.clone(),
             ..Default::default()
         };
-        if xmp.title.is_none() && xmp.creators.is_empty() && xmp.description.is_none() {
+        if xmp.title.is_none()
+            && xmp.creators.is_empty()
+            && xmp.description.is_none()
+            && xmp.rights.is_none()
+        {
             self.status_notice = Some(
-                "Enter Title, Artist/Creator, or Comment to write lossless XMP into MP4/MOV."
+                "Enter Title, Artist/Creator, Copyright, Comment, or Description to write XMP."
                     .into(),
             );
+            cx.notify();
+            return;
+        }
+        if !is_isobmff {
+            // For non-MP4/MOV containers, write a lossless `.xmp` sidecar alongside the file.
+            let sidecar_path = src.with_extension("xmp");
+            let xml = xmp.to_xml();
+            match std::fs::write(&sidecar_path, xml) {
+                Ok(()) => {
+                    self.status_notice = Some(format!(
+                        "Wrote XMP sidecar {}",
+                        sidecar_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("sidecar.xmp")
+                    ));
+                }
+                Err(e) => {
+                    self.status_notice = Some(format!("Failed to write XMP sidecar: {e}"));
+                }
+            }
             cx.notify();
             return;
         }
@@ -3942,6 +4005,9 @@ impl ConverterAppView {
                     }
                     if xmp.description.is_some() {
                         merged.description = xmp.description;
+                    }
+                    if xmp.rights.is_some() {
+                        merged.rights = xmp.rights;
                     }
                     amc_metadata::write_mp4_xmp(&src_bg, &merged).map_err(|e| e.to_string())?;
                     let refreshed = ffprobe
@@ -4171,7 +4237,21 @@ impl ConverterAppView {
                             .is_some_and(|e| {
                                 matches!(
                                     e.to_ascii_lowercase().as_str(),
-                                    "png" | "jpg" | "jpeg" | "tif" | "tiff" | "exr" | "dpx" | "tga"
+                                    "png"
+                                        | "jpg"
+                                        | "jpeg"
+                                        | "tif"
+                                        | "tiff"
+                                        | "webp"
+                                        | "exr"
+                                        | "dpx"
+                                        | "bmp"
+                                        | "tga"
+                                        | "sgi"
+                                        | "jxl"
+                                        | "jp2"
+                                        | "j2k"
+                                        | "j2c"
                                 )
                             })
                 }) && let Some(seq) = detect_image_sequence(first_seq_frame)
@@ -4540,7 +4620,10 @@ impl ConverterAppView {
                         .set_title("Select First Frame of Numbered Image Sequence")
                         .add_filter(
                             "Image Sequence Frames",
-                            &["png", "jpg", "jpeg", "tif", "tiff", "webp", "exr", "dpx"],
+                            &[
+                                "png", "jpg", "jpeg", "tif", "tiff", "webp", "exr", "dpx", "bmp",
+                                "tga", "sgi", "jxl", "jp2", "j2k", "j2c",
+                            ],
                         )
                         .pick_file()
                 })
@@ -4752,8 +4835,18 @@ impl ConverterAppView {
             let seq_fps = item
                 .image_sequence
                 .as_ref()
-                .map(|s| f64::from(s.fps))
+                .map(|s| s.effective_fps())
                 .unwrap_or(25.0);
+            let seq_mf_url = item
+                .image_sequence
+                .as_ref()
+                .map(|s| PathBuf::from(s.mpv_mf_url()));
+            let seq_audio = item
+                .image_sequence
+                .as_ref()
+                .and_then(|s| s.associated_audio_path.clone());
+            let dur = dur.or_else(|| item.image_sequence.as_ref().map(|s| s.estimated_duration()));
+            let fps = fps.or_else(|| is_img_seq.then_some(seq_fps));
             let ffmpeg = self.binaries.ffmpeg.clone();
             let ffprobe = self.binaries.ffprobe.clone();
             let gain_db = adjustments.as_ref().map(|a| a.audio_gain_db).unwrap_or(0.0);
@@ -4816,6 +4909,7 @@ impl ConverterAppView {
 
             self.mpv_preview.update(cx, |preview, cx| {
                 preview.set_waveform_log_scale(wave_log_scale, cx);
+                preview.set_sequence_media(seq_mf_url, is_img_seq.then_some(seq_fps), seq_audio);
                 preview.load_item_at(
                     id,
                     &path,
@@ -4895,7 +4989,13 @@ impl ConverterAppView {
             .as_ref()
             .map(|m| m.subtitle_streams.len())
             .unwrap_or(0);
-        let duration = item.metadata.as_ref().and_then(|m| m.duration);
+        let duration = item
+            .metadata
+            .as_ref()
+            .and_then(|m| m.duration)
+            .or_else(|| item.image_sequence.as_ref().map(|s| s.estimated_duration()));
+        let seq_fs = item.image_sequence.clone();
+        let fps = fps.or_else(|| seq_fs.as_ref().map(|s| s.effective_fps()));
         let trim = item.trim.clone();
         let crop_fs = item.crop.clone();
         let adj_fs = item.adjustments.clone();
@@ -5165,6 +5265,14 @@ impl ConverterAppView {
                 )
                 .with_track_labels(audio_track_labels, subtitle_track_labels)
                 .with_initial_position(handoff_pos_secs);
+                if let Some(seq) = seq_fs {
+                    fs = fs.with_sequence_playback(
+                        PathBuf::from(seq.mpv_mf_url()),
+                        seq.effective_fps(),
+                        seq.associated_audio_path,
+                        handoff_pos_secs,
+                    );
+                }
                 fs.set_initial_preferences(
                     tc_pref_fs,
                     vol_pct_fs,
@@ -5946,7 +6054,7 @@ impl ConverterAppView {
                         }
                         let recursive_generations = item
                             .recursive_generations
-                            .filter(|&n| n >= 2 && n <= 100);
+                            .filter(|&n| (2..=100).contains(&n));
                         item.recursive_current_generation = recursive_generations.map(|_| 1);
                         let is_audio_only_item = item
                             .metadata
@@ -6276,7 +6384,7 @@ impl ConverterAppView {
                         width: w,
                         height: h,
                         fps: options.waveform_fps.clamp(15, 60),
-                        band_count: (options.waveform_bands as usize).clamp(8, 128),
+                        band_count: options.waveform_bands.clamp(8, 128),
                         normalize: options.waveform_normalize,
                         foreground: Rgb::new(fg_r, fg_g, fg_b),
                         foreground_gradient_end: options
@@ -6288,7 +6396,6 @@ impl ConverterAppView {
                             .map(|(r, g, b)| Rgb::new(r, g, b)),
                         transparent_background: options.waveform_transparent,
                         opacity: options.waveform_opacity.clamp(0.1, 1.0),
-                        ..Default::default()
                     };
                     let src_clone = source_path.clone();
                     let out_clone = output_path.clone();
@@ -6323,6 +6430,8 @@ impl ConverterAppView {
                     let pkg_dir = output_path.with_extension("");
                     let src_clone = source_path.clone();
                     let trim_clone = trim.clone();
+                    let crop_clone = crop.clone();
+                    let adjustments_clone = adjustments.clone();
                     let opts_clone = options.clone();
                     let pkg_meta = pkg_meta_cfg.clone();
                     let dcp_override = dcp_item_meta.clone();
@@ -6382,7 +6491,7 @@ impl ConverterAppView {
                                     },
                                 )
                             }
-                            _ => run_image_sequence_export_with_options(
+                            _ => run_image_sequence_export_full(
                                 &ffmpeg_for_worker,
                                 &src_clone,
                                 &pkg_dir,
@@ -6390,6 +6499,8 @@ impl ConverterAppView {
                                 opts_clone.image_sequence_jpeg_quality,
                                 opts_clone.image_sequence_padding,
                                 &trim_clone,
+                                crop_clone.as_ref(),
+                                adjustments_clone.as_ref(),
                                 duration,
                                 cancel_for_worker,
                                 |prog| {
@@ -6468,6 +6579,7 @@ impl ConverterAppView {
                                 })
                                 .unwrap_or_default(),
                             source_metadata: source_meta.as_ref(),
+                            waveform_background_image: waveform_bg_image.as_deref(),
                         },
                         dims,
                         duration,
@@ -9250,6 +9362,7 @@ impl ConverterAppView {
                         })
                         .unwrap_or_default(),
                     source_metadata: item.metadata.as_ref(),
+                    waveform_background_image: item.waveform_background_image.as_deref(),
                 },
                 dims,
                 item.metadata.as_ref().and_then(|m| m.duration),
@@ -9458,13 +9571,102 @@ impl ConverterAppView {
                                                         && let Some(s) = it.image_sequence.as_mut()
                                                     {
                                                         s.fps = fps;
+                                                        s.fps_exact = Some(f64::from(fps));
+                                                        this.persist_last_session();
                                                         cx.notify();
                                                     }
                                                 }))
                                             }),
                                         ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .pt_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(match &seq.associated_audio_path {
+                                                        Some(ap) => format!(
+                                                            "Linked Audio: {}",
+                                                            ap.file_name()
+                                                                .and_then(|n| n.to_str())
+                                                                .unwrap_or("audio")
+                                                        ),
+                                                        None => "Linked Audio: None".to_string(),
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("seq-pick-audio")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Pick Audio…")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pick_image_sequence_audio(item_id, cx);
+                                                    })),
+                                            )
+                                            .when(seq.associated_audio_path.is_some(), |row| {
+                                                row.child(
+                                                    Button::new("seq-clear-audio")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Clear")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(it) =
+                                                                    this.find_item_mut(item_id)
+                                                                    && let Some(s) =
+                                                                        it.image_sequence.as_mut()
+                                                                {
+                                                                    s.associated_audio_path = None;
+                                                                    this.persist_last_session();
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     ),
                             )
+                    })
+                    // Waveform background image clear control when set on audio-only item
+                    .when_some(item.waveform_background_image.clone(), |el, bg| {
+                        let bg_name = bg
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        el.child(design::divider_h()).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(format!("Waveform BG: {bg_name}")),
+                                )
+                                .child(
+                                    Button::new("wf-clear-bg-insp")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear BG")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(it) = this.find_item_mut(item_id) {
+                                                it.waveform_background_image = None;
+                                                this.persist_last_session();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
                     })
                     .when_some(audio_routing_ui, |el, section| {
                         el.child(design::divider_h())
@@ -9840,7 +10042,7 @@ impl ConverterAppView {
                                                         {
                                                             s.burn_style.font_size =
                                                                 (s.burn_style.font_size + 2)
-                                                                    .min(60);
+                                                                    .min(96);
                                                             cx.notify();
                                                         }
                                                     })),
@@ -9915,16 +10117,48 @@ impl ConverterAppView {
                                                 } else {
                                                     btn.ghost()
                                                 };
-                                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(it) = this.find_item_mut(item_id)
-                                                        && let Some(s) = it.subtitle.as_mut()
-                                                    {
-                                                        s.burn_style.margin_v = mv;
-                                                        cx.notify();
-                                                    }
+                                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(it) = this.find_item_mut(item_id)
+                                                            && let Some(s) = it.subtitle.as_mut()
+                                                        {
+                                                            s.burn_style.margin_v = mv;
+                                                            cx.notify();
+                                                        }
+                                                    }))
                                                 }))
-                                            })),
-                                    )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .ml_1()
+                                                        .child("Outline:"),
+                                                )
+                                                .children([0u8, 1, 2, 3, 4].into_iter().map(|ow| {
+                                                    let cur_ow = item
+                                                        .subtitle
+                                                        .as_ref()
+                                                        .map(|s| s.burn_style.outline_width)
+                                                        .unwrap_or(2);
+                                                    let btn = Button::new(SharedString::from(format!(
+                                                        "subow-{ow}"
+                                                    )))
+                                                    .xsmall()
+                                                    .label(format!("{ow}px"));
+                                                    let btn = if cur_ow == ow {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    };
+                                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(it) = this.find_item_mut(item_id)
+                                                            && let Some(s) = it.subtitle.as_mut()
+                                                        {
+                                                            s.burn_style.outline_width = ow;
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                })),
+                                        )
                                 })
                             })
                     })
@@ -9934,7 +10168,26 @@ impl ConverterAppView {
                         let adj = item.adjustments.clone().unwrap_or_default();
                         let active = adj.is_active();
                         let eff_preset = item.effective_preset(self.selected_preset);
-                        let preset_warning = adj.validate_for_preset(eff_preset).err();
+                        let in_concat_group = self
+                            .groups
+                            .iter()
+                            .any(|g| g.concat_enabled && g.items.iter().any(|c| c.id == item_id));
+                        let (vid_adj_ok, aud_adj_ok, capability_note) = if in_concat_group {
+                            (
+                                false,
+                                false,
+                                Some(
+                                    "Adjustments are not applied to merged/concatenated Encoding Groups."
+                                        .to_string(),
+                                ),
+                            )
+                        } else {
+                            MediaAdjustments::preset_support(eff_preset)
+                        };
+                        let preset_warning = adj
+                            .validate_for_preset(eff_preset)
+                            .err()
+                            .or(capability_note);
                         let rep_audio_name = adj
                             .replacement_audio_path
                             .as_ref()
@@ -9942,6 +10195,7 @@ impl ConverterAppView {
                             .and_then(|n| n.to_str())
                             .map(str::to_string);
                         let rep_audio_mode = adj.replacement_audio_mode;
+                        let _ = (vid_adj_ok, aud_adj_ok);
                         div()
                             .flex()
                             .flex_col()
@@ -10538,6 +10792,32 @@ impl ConverterAppView {
                                             cx.listener(|this, _, _, cx| {
                                                 this.update_selected_adjustments(
                                                     |a| a.saturation = (a.saturation + 0.1).clamp(0.0, 3.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("adj-eq-g-dec").ghost().xsmall().label("G−").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.gamma = (a.gamma - 0.05).clamp(0.1, 10.0),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("{:.2}", adj.gamma)),
+                                    )
+                                    .child(
+                                        Button::new("adj-eq-g-inc").ghost().xsmall().label("G+").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.update_selected_adjustments(
+                                                    |a| a.gamma = (a.gamma + 0.05).clamp(0.1, 10.0),
                                                     cx,
                                                 );
                                             }),
@@ -11152,11 +11432,14 @@ impl ConverterAppView {
                     .into_any_element()
             })
     }
-    fn request_quit(&mut self, cx: &mut Context<Self>) {
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         if self.is_converting && self.settings.confirm_quit_while_encoding {
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
         } else {
+            if self.is_converting {
+                self.cancel_conversion(cx);
+            }
             cx.quit();
         }
     }
@@ -11629,6 +11912,102 @@ impl ConverterAppView {
                     self.tip_index = (self.tip_index + 1) % WORKFLOW_TIPS.len();
                     cx.notify();
                 }
+                ShortcutCommand::NewEncodingGroup => {
+                    if !self.is_converting {
+                        self.create_group_from_queue_or_picker(window, cx);
+                    }
+                }
+                ShortcutCommand::GroupSelected => {
+                    if self.active_page == ActivePage::Queue && !self.is_converting {
+                        if self.selected_item_ids.len() >= 2 {
+                            self.group_selected_items(window, cx);
+                        } else {
+                            self.create_group_from_queue_or_picker(window, cx);
+                        }
+                    }
+                }
+                ShortcutCommand::ToggleMuteSelected => {
+                    if self.active_page == ActivePage::Queue
+                        && let Some(sel_id) = self.selected_item_id
+                    {
+                        self.toggle_mute_for_item(sel_id, cx);
+                    }
+                }
+                ShortcutCommand::OpenTrimPreview => {
+                    if self.active_page == ActivePage::Queue
+                        && let Some(sel_id) = self.selected_item_id
+                    {
+                        self.preview_item(sel_id, window, cx);
+                    }
+                }
+                ShortcutCommand::OpenFullscreen => {
+                    if self.active_page == ActivePage::Queue
+                        && let Some(sel_id) = self.selected_item_id
+                    {
+                        self.open_fullscreen_player(sel_id, cx);
+                    }
+                }
+                ShortcutCommand::OpenTimecode => {
+                    if self.active_page == ActivePage::Queue
+                        && let Some(sel_id) = self.selected_item_id
+                    {
+                        self.active_sheet = Some(ActiveSheet::Timecode(sel_id));
+                        cx.notify();
+                    }
+                }
+                ShortcutCommand::OpenAudioRouting => {
+                    if self.active_page == ActivePage::Queue
+                        && let Some(sel_id) = self.selected_item_id
+                    {
+                        self.active_sheet = Some(ActiveSheet::AudioRouting(sel_id));
+                        cx.notify();
+                    }
+                }
+                ShortcutCommand::OpenMetadata => {
+                    if let Some(sel_id) = self.selected_item_id {
+                        let all_meta_items: Vec<QueueItem> = self
+                            .items
+                            .iter()
+                            .chain(self.groups.iter().flat_map(|g| g.items.iter()))
+                            .cloned()
+                            .collect();
+                        self.metadata_view.open_for_item(sel_id, &all_meta_items);
+                        self.active_page = ActivePage::Metadata;
+                        cx.notify();
+                    }
+                }
+                ShortcutCommand::OpenCropMode => {
+                    if self.active_page == ActivePage::Queue
+                        && let Some(sel_id) = self.selected_item_id
+                    {
+                        self.preview_item(sel_id, window, cx);
+                        self.mpv_preview.update(cx, |pv, cx| {
+                            pv.enter_crop_mode(cx);
+                        });
+                    }
+                }
+                ShortcutCommand::SelectOutputFolder => {
+                    self.open_output_folder_dialog(cx);
+                }
+                ShortcutCommand::ToggleMerge => {
+                    if self.active_page == ActivePage::Merge {
+                        self.active_page = ActivePage::Queue;
+                    } else {
+                        let bins = self.binaries.clone();
+                        let out_dir = self.settings.output_dir.clone();
+                        let opts = self.settings.preset_options.clone();
+                        let has_clips = self.merge_view.read(cx).has_clips();
+                        self.merge_view.update(cx, |mv, cx| {
+                            mv.sync_config(bins, out_dir, opts, cx);
+                            mv.focus_view(window, cx);
+                        });
+                        if !has_clips && !self.items.is_empty() {
+                            self.sync_merge_clips_from_queue(cx);
+                        }
+                        self.active_page = ActivePage::Merge;
+                    }
+                    cx.notify();
+                }
                 _ => return,
             }
             cx.stop_propagation();
@@ -11699,16 +12078,15 @@ impl ConverterAppView {
             }
         }
 
-        // Queue navigation shortcuts when on the Queue page without modifiers (strictly isolated from modal sheets)
+        // Queue navigation shortcuts when on the Queue page (strictly isolated from modal sheets)
         if self.active_page == ActivePage::Queue
             && self.active_sheet.is_none()
             && !cmd_mod
             && !alt_mod
-            && !shift_mod
             && !self.any_inspector_input_focused(window, cx)
         {
             match event.keystroke.key.as_str() {
-                "down" if !self.items.is_empty() => {
+                "down" => {
                     let visible = self.visible_queue_item_ids();
                     if !visible.is_empty() {
                         let next_idx = self
@@ -11717,13 +12095,15 @@ impl ConverterAppView {
                             .map(|idx| (idx + 1).min(visible.len() - 1))
                             .unwrap_or(0);
                         let next_id = visible[next_idx];
-                        self.selected_item_ids.clear();
+                        if !shift_mod {
+                            self.selected_item_ids.clear();
+                        }
                         self.selected_item_ids.insert(next_id);
                         self.select_item(next_id, window, cx);
                         cx.stop_propagation();
                     }
                 }
-                "up" if !self.items.is_empty() => {
+                "up" => {
                     let visible = self.visible_queue_item_ids();
                     if !visible.is_empty() {
                         let prev_idx = self
@@ -11732,48 +12112,79 @@ impl ConverterAppView {
                             .map(|idx| idx.saturating_sub(1))
                             .unwrap_or(0);
                         let prev_id = visible[prev_idx];
-                        self.selected_item_ids.clear();
+                        if !shift_mod {
+                            self.selected_item_ids.clear();
+                        }
                         self.selected_item_ids.insert(prev_id);
                         self.select_item(prev_id, window, cx);
                         cx.stop_propagation();
                     }
                 }
-                "delete" | "backspace" => {
+                "space" if !shift_mod => {
+                    if let Some(sel_id) = self.selected_item_id {
+                        self.open_fullscreen_player(sel_id, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "enter" if !shift_mod => {
+                    if let Some(sel_id) = self.selected_item_id {
+                        self.preview_item(sel_id, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "delete" | "backspace" if !shift_mod => {
                     if self.selected_item_ids.len() > 1 {
                         self.batch_remove_selected(window, cx);
                         cx.stop_propagation();
-                    } else if let Some(sel_id) = self.selected_item_id
-                        && let Some(pos) = self.items.iter().position(|i| i.id == sel_id)
-                        && self.items[pos].status != ConversionStatus::Converting
-                    {
-                        self.push_queue_undo_snapshot();
-                        self.items.remove(pos);
-                        self.thumbnails.remove(&sel_id);
-                        self.selected_item_ids.remove(&sel_id);
-                        if self.inline_comment_item_id == Some(sel_id) {
-                            self.inline_comment_item_id = None;
-            self.inline_rename_item_id = None;
-            self.inline_rename_group_id = None;
-            self.context_menu = None;
-            self.confirm_action = None;
-            self.tc_sheet_error = None;
-                        }
-                        self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
-                        let next_id = self
-                            .items
-                            .get(pos)
-                            .or_else(|| self.items.last())
-                            .map(|i| i.id);
-                        if let Some(nid) = next_id {
-                            self.selected_item_ids.insert(nid);
-                            self.select_item(nid, window, cx);
-                        } else {
-                            self.selected_item_id = None;
-                            self.clear_inspector_inputs(window, cx);
-                        }
-                        self.persist_last_session();
+                    } else if let Some(gid) = self.selected_group_id {
+                        self.confirm_action = Some(ConfirmAction::DeleteGroup(gid));
                         cx.notify();
                         cx.stop_propagation();
+                    } else if let Some(sel_id) = self.selected_item_id {
+                        if let Some(pos) = self.items.iter().position(|i| i.id == sel_id)
+                            && self.items[pos].status != ConversionStatus::Converting
+                        {
+                            self.push_queue_undo_snapshot();
+                            self.items.remove(pos);
+                            self.thumbnails.remove(&sel_id);
+                            self.selected_item_ids.remove(&sel_id);
+                            if self.inline_comment_item_id == Some(sel_id) {
+                                self.inline_comment_item_id = None;
+                                self.inline_rename_item_id = None;
+                                self.inline_rename_group_id = None;
+                                self.context_menu = None;
+                                self.confirm_action = None;
+                                self.tc_sheet_error = None;
+                            }
+                            self.mpv_preview.update(cx, |pv, cx| pv.clear(cx));
+                            let next_id = self
+                                .items
+                                .get(pos)
+                                .or_else(|| self.items.last())
+                                .map(|i| i.id);
+                            if let Some(nid) = next_id {
+                                self.selected_item_ids.insert(nid);
+                                self.select_item(nid, window, cx);
+                            } else {
+                                self.selected_item_id = None;
+                                self.clear_inspector_inputs(window, cx);
+                            }
+                            self.persist_last_session();
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if let Some(g) = self
+                            .groups
+                            .iter_mut()
+                            .find(|g| g.items.iter().any(|c| c.id == sel_id))
+                            && g.effective_status() != ConversionStatus::Converting
+                        {
+                            g.items.retain(|c| c.id != sel_id);
+                            self.thumbnails.remove(&sel_id);
+                            self.selected_item_id = None;
+                            self.persist_last_session();
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
                     }
                 }
                 _ => {}
@@ -14129,6 +14540,7 @@ impl ConverterAppView {
     fn render_tools_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
+        let lang = self.settings.app_language;
         let has_items = !self.items.is_empty() || !self.groups.is_empty();
         let compact = self.settings.compact_queue_view;
         let active_uploads = self.upload_view.read(cx).active_count();
@@ -14204,7 +14616,7 @@ impl ConverterAppView {
                             "tm-new-group",
                             AmcIcon::Layers,
                             rgb(0x60a5fa),
-                            "New Encoding Group".into(),
+                            tr(lang, UiKey::ActionNewGroup).into(),
                             "",
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -14220,7 +14632,7 @@ impl ConverterAppView {
                             "tm-img-seq",
                             AmcIcon::FilmStack,
                             rgb(0xa5b4fc),
-                            "Import Image Sequence…".into(),
+                            format!("{}…", tr(lang, UiKey::ActionImageSequence)),
                             "",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -14234,7 +14646,7 @@ impl ConverterAppView {
                             "tm-card",
                             AmcIcon::Camera,
                             rgb(0x38bdf8),
-                            "Memory Card Import".into(),
+                            tr(lang, UiKey::HeadingCameraCard).into(),
                             "XAVC / P2",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -14262,7 +14674,7 @@ impl ConverterAppView {
                             "tm-merge",
                             AmcIcon::Timeline,
                             rgb(0x4ade80),
-                            "Timeline / Merge".into(),
+                            tr(lang, UiKey::HeadingMergeTimeline).into(),
                             "",
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -14287,7 +14699,7 @@ impl ConverterAppView {
                             "tm-analytics",
                             AmcIcon::BarChart,
                             rgb(0x38bdf8),
-                            "Audio & Video Analytics".into(),
+                            tr(lang, UiKey::HeadingAnalytics).into(),
                             "LUFS / VMAF",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -14300,7 +14712,7 @@ impl ConverterAppView {
                             "tm-transcribe",
                             AmcIcon::Subtitles,
                             rgb(0xc084fc),
-                            "Transcribe & Subtitle OCR".into(),
+                            tr(lang, UiKey::HeadingTranscription).into(),
                             "Whisper",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -14314,9 +14726,9 @@ impl ConverterAppView {
                             AmcIcon::CloudUpload,
                             rgb(0x22d3ee),
                             if active_uploads > 0 {
-                                format!("Cloud Upload ({active_uploads})")
+                                format!("{} ({active_uploads})", tr(lang, UiKey::HeadingUploader))
                             } else {
-                                "Cloud Upload (rclone)".into()
+                                format!("{} (rclone)", tr(lang, UiKey::HeadingUploader))
                             },
                             "",
                         )
@@ -14331,7 +14743,7 @@ impl ConverterAppView {
                             "tm-metadata",
                             AmcIcon::Info,
                             rgb(0x93c5fd),
-                            "Metadata Viewer & Compare".into(),
+                            tr(lang, UiKey::HeadingMetadataCompare).into(),
                             "",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -14389,7 +14801,7 @@ impl ConverterAppView {
                                 "tm-clear",
                                 AmcIcon::Trash,
                                 rgb(0xf87171),
-                                "Clear Queue".into(),
+                                tr(lang, UiKey::ActionClearQueue).into(),
                                 "",
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -14403,7 +14815,7 @@ impl ConverterAppView {
                             "tm-about",
                             AmcIcon::Sparkles,
                             rgb(0xa1a1aa),
-                            "About Aagedal Media Converter".into(),
+                            format!("{} Aagedal Media Converter", tr(lang, UiKey::ActionAbout)),
                             "",
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -15322,6 +15734,41 @@ impl ConverterAppView {
         self.syncing_output_input = false;
         self.active_sheet = Some(ActiveSheet::MetadataPopover(item_id));
         cx.notify();
+    }
+
+    fn pick_image_sequence_audio(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Choose Linked Audio for Image Sequence")
+                        .add_filter(
+                            "Audio Files",
+                            &["wav", "aif", "aiff", "flac", "mp3", "m4a", "aac", "ogg", "opus"],
+                        )
+                        .pick_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(it) = view.find_item_mut(item_id)
+                        && let Some(seq) = it.image_sequence.as_mut()
+                    {
+                        seq.associated_audio_path = Some(path.clone());
+                        view.persist_last_session();
+                        view.status_notice = Some(format!(
+                            "Linked audio to image sequence: {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("audio")
+                        ));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn pick_waveform_bg_for_item(&mut self, item_id: QueueItemId, cx: &mut Context<Self>) {
@@ -16288,6 +16735,46 @@ impl ConverterAppView {
                             cx.notify();
                         }),
                     ));
+                    let date_tag_on = item.include_date_tag;
+                    rows.push(menu_row(
+                        "ctx-date-tag",
+                        if date_tag_on {
+                            "Date Tag: On (Toggle Off)".into()
+                        } else {
+                            "Date Tag: Off (Toggle On)".into()
+                        },
+                        false,
+                        Box::new(move |this, _, cx| {
+                            if let Some(it) = this.find_item_mut(id) {
+                                it.include_date_tag = !it.include_date_tag;
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                    rows.push(menu_row(
+                        "ctx-copy-settings",
+                        "Copy Clip Settings".into(),
+                        false,
+                        Box::new(move |this, window, cx| {
+                            this.select_item(id, window, cx);
+                            this.copy_selected_clip_settings(cx);
+                        }),
+                    ));
+                    if self.copied_clip_settings.is_some() {
+                        rows.push(menu_row(
+                            "ctx-paste-settings",
+                            "Paste Clip Settings".into(),
+                            false,
+                            Box::new(move |this, window, cx| {
+                                if !this.selected_item_ids.contains(&id) {
+                                    this.selected_item_ids.clear();
+                                    this.selected_item_ids.insert(id);
+                                    this.select_item(id, window, cx);
+                                }
+                                this.paste_clip_settings_to_selected(cx);
+                            }),
+                        ));
+                    }
                     if eff_preset.supports_recursive_encoding() {
                         let cur_gens = self
                             .find_item(id)
@@ -18126,7 +18613,8 @@ impl ConverterAppView {
                                     "Copying…".to_string()
                                 } else {
                                     let elapsed = now.saturating_sub(file.last_changed_utc);
-                                    let remaining = 3u64.saturating_sub(elapsed);
+                                    let settle_target = self.settings.watch_folder_settling_secs.max(1);
+                                    let remaining = settle_target.saturating_sub(elapsed);
                                     if remaining > 0 {
                                         format!("Unchanged, importing in ~{remaining}s")
                                     } else {
@@ -18291,6 +18779,8 @@ impl Render for ConverterAppView {
                 let e_crm = entity.clone();
                 let e_cmv = entity.clone();
                 let e_crev = entity.clone();
+                let e_cctx = entity.clone();
+                let e_greord = entity.clone();
 
                 let e_ctx = entity.clone();
                 let e_ren = entity.clone();
@@ -18705,6 +19195,26 @@ impl Render for ConverterAppView {
                             {
                                 Self::reveal_path_on_disk(path);
                             }
+                        });
+                    }),
+                    on_reorder_group: Box::new(move |src_gid, dst_gid, _, cx| {
+                        e_greord.update(cx, |this, cx| {
+                            if let (Some(si), Some(di)) = (
+                                this.groups.iter().position(|g| g.id == src_gid),
+                                this.groups.iter().position(|g| g.id == dst_gid),
+                            ) && si != di
+                            {
+                                let grp = this.groups.remove(si);
+                                this.groups.insert(di, grp);
+                                this.persist_last_session();
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_child_context_menu: Rc::new(move |cid, position, _, cx| {
+                        e_cctx.update(cx, |this, cx| {
+                            this.context_menu = Some(QueueContextMenu::Item { id: cid, position });
+                            cx.notify();
                         });
                     }),
                 };
@@ -19273,6 +19783,11 @@ impl Render for ConverterAppView {
                                             .ends_with(".json")
                                         {
                                             dialog = dialog.add_filter("JSON Report", &["json"]);
+                                        } else if default_name
+                                            .to_ascii_lowercase()
+                                            .ends_with(".md")
+                                        {
+                                            dialog = dialog.add_filter("Markdown Sidecar", &["md"]);
                                         } else {
                                             dialog = dialog.add_filter("HTML Report", &["html"]);
                                         }
@@ -19300,6 +19815,56 @@ impl Render for ConverterAppView {
                             .detach();
                         });
                     }),
+                    on_extract_attachment: {
+                        let e_att = entity.clone();
+                        Box::new(move |src_path, stream_idx, suggested_name, _, cx| {
+                            e_att.update(cx, |this, cx| {
+                                let Some(ffmpeg) = this.binaries.ffmpeg.clone() else {
+                                    this.status_notice = Some(
+                                        "FFmpeg binary not found for attachment extraction.".into(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                };
+                                cx.spawn(async move |this, cx| {
+                                    let picked = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            rfd::FileDialog::new()
+                                                .set_title("Extract Container Attachment")
+                                                .set_file_name(&suggested_name)
+                                                .save_file()
+                                        })
+                                        .await;
+                                    if let Some(dest) = picked {
+                                        let dest_bg = dest.clone();
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                amc_media::extract_container_attachment(
+                                                    &ffmpeg,
+                                                    &src_path,
+                                                    stream_idx,
+                                                    &dest_bg,
+                                                )
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |view, cx| {
+                                            view.status_notice = Some(match res {
+                                                Ok(()) => format!(
+                                                    "Extracted attachment to {}",
+                                                    dest.display()
+                                                ),
+                                                Err(e) => e,
+                                            });
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            });
+                        })
+                    },
                     on_clear_search: Box::new(move |window, cx| {
                         e_clear.update(cx, |this, cx| {
                             this.metadata_view.search_query.clear();
@@ -20005,10 +20570,46 @@ impl Render for ConverterAppView {
                                                     .gap_1()
                                                     .children(
                                                         [
-                                                            (QueueFilter::All, format!("All ({total_items})")),
-                                                            (QueueFilter::Waiting, format!("Waiting ({waiting_cnt})")),
-                                                            (QueueFilter::Done, format!("Done ({done_cnt})")),
-                                                            (QueueFilter::Failed, format!("Failed ({failed_cnt})")),
+                                                            (
+                                                                QueueFilter::All,
+                                                                format!(
+                                                                    "{} ({total_items})",
+                                                                    tr(
+                                                                        self.settings.app_language,
+                                                                        UiKey::StatusAll
+                                                                    )
+                                                                ),
+                                                            ),
+                                                            (
+                                                                QueueFilter::Waiting,
+                                                                format!(
+                                                                    "{} ({waiting_cnt})",
+                                                                    tr(
+                                                                        self.settings.app_language,
+                                                                        UiKey::StatusWaiting
+                                                                    )
+                                                                ),
+                                                            ),
+                                                            (
+                                                                QueueFilter::Done,
+                                                                format!(
+                                                                    "{} ({done_cnt})",
+                                                                    tr(
+                                                                        self.settings.app_language,
+                                                                        UiKey::StatusDone
+                                                                    )
+                                                                ),
+                                                            ),
+                                                            (
+                                                                QueueFilter::Failed,
+                                                                format!(
+                                                                    "{} ({failed_cnt})",
+                                                                    tr(
+                                                                        self.settings.app_language,
+                                                                        UiKey::StatusFailed
+                                                                    )
+                                                                ),
+                                                            ),
                                                         ]
                                                         .into_iter()
                                                         .map(|(flt, lbl)| {
@@ -20107,7 +20708,13 @@ impl Render for ConverterAppView {
                                                             Button::new("queue-retry-failed")
                                                                 .outline()
                                                                 .xsmall()
-                                                                .label(format!("Retry Failed ({failed_cnt})"))
+                                                                .label(format!(
+                                                                    "{} ({failed_cnt})",
+                                                                    tr(
+                                                                        self.settings.app_language,
+                                                                        UiKey::ActionRetryFailed
+                                                                    )
+                                                                ))
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     for item in &mut this.items {
                                                                         if matches!(
@@ -20137,7 +20744,13 @@ impl Render for ConverterAppView {
                                                             Button::new("queue-clear-done")
                                                                 .ghost()
                                                                 .xsmall()
-                                                                .label(format!("Clear Done ({done_cnt})"))
+                                                                .label(format!(
+                                                                    "{} ({done_cnt})",
+                                                                    tr(
+                                                                        self.settings.app_language,
+                                                                        UiKey::ActionClearDone
+                                                                    )
+                                                                ))
                                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                                     let removed_ids: Vec<QueueItemId> = this
                                                                         .items

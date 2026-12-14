@@ -78,9 +78,11 @@ pub fn launch_app(initial_files: Vec<PathBuf>) {
 }
 
 pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
+    start_single_instance_listener();
     let app_entity: std::rc::Rc<std::cell::RefCell<Option<Entity<ConverterAppView>>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let app_entity_open = app_entity.clone();
+    let app_entity_quit = app_entity.clone();
     let app = gpui_kit::application().with_assets(icons::AmcAssets);
     app.on_open_urls(move |urls| {
         let paths: Vec<PathBuf> = urls.iter().filter_map(|u| decode_file_url(u)).collect();
@@ -97,8 +99,12 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
         Theme::change(ThemeMode::Dark, None, cx);
         design::apply_quiet_theme(cx);
 
-        cx.on_action(|_: &Quit, cx| {
-            cx.quit();
+        cx.on_action(move |_: &Quit, cx| {
+            if let Some(view) = app_entity_quit.borrow().clone() {
+                view.update(cx, |v, cx| v.request_quit(cx));
+            } else {
+                cx.quit();
+            }
         });
         #[cfg(target_os = "macos")]
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
@@ -160,6 +166,83 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
 }
 
 static PENDING_OPEN_URLS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Returns the path to the local Unix domain socket used for single-instance CLI forwarding.
+pub fn single_instance_socket_path() -> PathBuf {
+    amc_core::AppSettings::config_path()
+        .and_then(|p| p.parent().map(|d| d.join("amc-single-instance.sock")))
+        .unwrap_or_else(|| std::env::temp_dir().join("amc-single-instance.sock"))
+}
+
+/// Attempts to forward CLI-opened file paths to an already running GUI instance over Unix IPC.
+/// Returns `true` if the running instance accepted the paths.
+pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        let sock = single_instance_socket_path();
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let paths: Vec<String> = opts
+                .initial_files
+                .iter()
+                .map(|p| {
+                    std::fs::canonicalize(p)
+                        .unwrap_or_else(|_| p.clone())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let payload = serde_json::json!({ "files": paths });
+            if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = opts;
+    false
+}
+
+fn start_single_instance_listener() {
+    #[cfg(unix)]
+    {
+        use std::io::BufRead as _;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let sock = single_instance_socket_path();
+        if let Some(parent) = sock.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // If a stale socket file exists with no active listener, remove it before binding.
+        if sock.exists() && UnixStream::connect(&sock).is_err() {
+            let _ = std::fs::remove_file(&sock);
+        }
+        if let Ok(listener) = UnixListener::bind(&sock) {
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let reader = std::io::BufReader::new(stream);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                            && let Some(arr) = val.get("files").and_then(|v| v.as_array())
+                        {
+                            let paths: Vec<PathBuf> = arr
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(PathBuf::from)
+                                .collect();
+                            if !paths.is_empty()
+                                && let Ok(mut pending) = PENDING_OPEN_URLS.lock()
+                            {
+                                pending.extend(paths);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
 
 fn decode_file_url(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
