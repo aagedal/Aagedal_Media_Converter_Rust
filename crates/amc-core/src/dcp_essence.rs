@@ -311,7 +311,8 @@ fn inspect_mxf_essence_impl(path: &Path, header_only: bool) -> Result<MxfEssence
         && !info.is_encrypted
         && let Some(&(start, end)) = info.frame_ranges.first()
     {
-        let read_len = end.saturating_sub(start).min(8192) as usize;
+        // DCI 24fps maximum JPEG2000 frame is ~1.302 MB; read up to 2 MiB so all SOT tile-parts are walked.
+        let read_len = end.saturating_sub(start).min(2 * 1024 * 1024) as usize;
         if read_len >= 64 {
             file.seek(SeekFrom::Start(start))?;
             let mut frame_head = vec![0u8; read_len];

@@ -759,6 +759,7 @@ impl CaptureRequest {
                 .settings
                 .microphone_device_id
                 .as_deref()
+                .filter(|s| !s.is_empty())
                 .unwrap_or("default");
             args.extend(["-f".into(), "pulse".into(), "-i".into(), src.to_string()]);
             audio_inputs += 1;

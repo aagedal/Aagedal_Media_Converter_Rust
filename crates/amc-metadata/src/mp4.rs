@@ -1096,12 +1096,15 @@ fn parse_audio_stsd(stsd: &[u8], track: &mut NativeAudioTrack) {
 
     let version = u16::from_be_bytes([entry.data[8], entry.data[9]]);
     let child_offset = match version {
-        2 if entry.data.len() >= 72 => {
-            // QuickTime Sound Sample Description v2:
-            // [36..44] f64 sample rate, [44..48] u32 channels, [52..56] u32 const_bits_per_channel
-            let sr = f64::from_be_bytes(entry.data[36..44].try_into().unwrap());
-            let ch = u32::from_be_bytes(entry.data[44..48].try_into().unwrap());
-            let bits = u32::from_be_bytes(entry.data[52..56].try_into().unwrap());
+        2 if entry.data.len() >= 64 => {
+            // QuickTime Sound Sample Description v2 (entry.data begins after the 8-byte box header):
+            // [28..32] u32 sizeOfStructOnly (72 incl. 8-byte header),
+            // [32..40] f64 audioSampleRate, [40..44] u32 numAudioChannels,
+            // [44..48] always7F000000, [48..52] u32 constBitsPerChannel.
+            let struct_size = u32::from_be_bytes(entry.data[28..32].try_into().unwrap()) as usize;
+            let sr = f64::from_be_bytes(entry.data[32..40].try_into().unwrap());
+            let ch = u32::from_be_bytes(entry.data[40..44].try_into().unwrap());
+            let bits = u32::from_be_bytes(entry.data[48..52].try_into().unwrap());
             if sr.is_finite() && sr > 0.0 {
                 track.sample_rate = Some(sr.round() as u32);
             }
@@ -1111,7 +1114,7 @@ fn parse_audio_stsd(stsd: &[u8], track: &mut NativeAudioTrack) {
             if bits > 0 {
                 track.bit_depth = Some(bits);
             }
-            72usize
+            struct_size.saturating_sub(8).max(64)
         }
         1 if entry.data.len() >= 44 => {
             let ch = u16::from_be_bytes([entry.data[16], entry.data[17]]) as u32;
@@ -1904,5 +1907,54 @@ mod tests {
         mdhd_v0[12..16].copy_from_slice(&90_000u32.to_be_bytes());
         mdhd_v0[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(parse_mdhd(&mdhd_v0).map(|(_, d, _)| d), Some(0));
+    }
+
+    #[test]
+    fn parses_quicktime_sound_description_v2_offsets_and_chan_child_box() {
+        // SoundDescriptionV2 payload after the 8-byte sample entry header is 64 bytes
+        // (sizeOfStructOnly = 72 includes the 8-byte box header).
+        let mut v2 = vec![0u8; 64];
+        v2[8..10].copy_from_slice(&2u16.to_be_bytes()); // version = 2
+        v2[16..18].copy_from_slice(&3u16.to_be_bytes()); // always3
+        v2[18..20].copy_from_slice(&16u16.to_be_bytes()); // always16
+        v2[24..28].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // always65536
+        v2[28..32].copy_from_slice(&72u32.to_be_bytes()); // sizeOfStructOnly
+        v2[32..40].copy_from_slice(&48_000.0_f64.to_be_bytes()); // audioSampleRate
+        v2[40..44].copy_from_slice(&6u32.to_be_bytes()); // numAudioChannels
+        v2[44..48].copy_from_slice(&0x7F00_0000u32.to_be_bytes()); // always7F000000
+        v2[48..52].copy_from_slice(&24u32.to_be_bytes()); // constBitsPerChannel
+
+        // Append a CoreAudio `chan` box for MPEG 5.1 A (0x0079_0006)
+        let mut chan_payload = Vec::new();
+        chan_payload.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+        chan_payload.extend_from_slice(&0x0079_0006u32.to_be_bytes()); // layoutTag = 5.1
+        chan_payload.extend_from_slice(&0u32.to_be_bytes()); // bitmap
+        chan_payload.extend_from_slice(&0u32.to_be_bytes()); // numDescriptions
+        let mut chan_box = BinaryWriter::new();
+        chan_box.write_iso_box(b"chan", &chan_payload);
+
+        // Test both without child boxes (exact 64-byte payload) and with `chan` child box
+        for with_chan in [false, true] {
+            let mut payload = v2.clone();
+            if with_chan {
+                payload.extend_from_slice(chan_box.as_slice());
+            }
+            let mut entry_box = BinaryWriter::new();
+            entry_box.write_iso_box(b"lpcm", &payload);
+            let mut stsd_payload = Vec::new();
+            stsd_payload.extend_from_slice(&[0, 0, 0, 0]);
+            stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+            stsd_payload.extend_from_slice(entry_box.as_slice());
+
+            let mut track = NativeAudioTrack::default();
+            parse_audio_stsd(&stsd_payload, &mut track);
+            assert_eq!(track.codec, "lpcm");
+            assert_eq!(track.sample_rate, Some(48_000));
+            assert_eq!(track.channels, Some(6));
+            assert_eq!(track.bit_depth, Some(24));
+            if with_chan {
+                assert_eq!(track.channel_layout.as_deref(), Some("5.1"));
+            }
+        }
     }
 }
