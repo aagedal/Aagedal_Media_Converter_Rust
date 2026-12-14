@@ -251,7 +251,9 @@ fn export_stitch_markers_after_merge(
                 && status.success()
                 && staged.is_file()
             {
-                let _ = std::fs::rename(&staged, &plan.output_path);
+                if std::fs::rename(&staged, &plan.output_path).is_err() {
+                    let _ = std::fs::remove_file(&staged);
+                }
             } else {
                 let _ = std::fs::remove_file(&staged);
             }
@@ -467,12 +469,13 @@ pub fn is_mxf_intra_coded_for_trim(mxf2raw_path: Option<&Path>, mxf_path: &Path)
 /// merged frame count and strips stale `<BodyUmid*ChangeTable>` blocks (Swift `NativeMXFMerge`).
 pub fn update_sony_nrt_xml_for_merge(xml: &str, total_frames: u64) -> String {
     let mut result = xml.to_string();
-    // Replace `<Duration value="1234"/>` with merged frame count
+    // Replace `<Duration value="1234"/>` with merged frame count (bounded to the `<Duration ...>` tag)
     if let Some(dur_pos) = result.find("<Duration ")
-        && let Some(val_rel) = result[dur_pos..].find("value=\"")
+        && let Some(tag_end_rel) = result[dur_pos..].find('>')
+        && let Some(val_rel) = result[dur_pos..dur_pos + tag_end_rel].find("value=\"")
     {
         let val_start = dur_pos + val_rel + "value=\"".len();
-        if let Some(val_end_rel) = result[val_start..].find('"') {
+        if let Some(val_end_rel) = result[val_start..dur_pos + tag_end_rel].find('"') {
             result.replace_range(val_start..val_start + val_end_rel, &total_frames.to_string());
         }
     }
@@ -601,8 +604,6 @@ where
         .arg("--no-reorder")
         .arg("--no-precharge")
         .arg("--no-rollout")
-        .arg("--product")
-        .arg("Aagedal Media Converter")
         .arg("-o")
         .arg(&plan.output_path);
     if let Some(first_clip) = plan.clips.first()
@@ -658,14 +659,20 @@ where
     let progress_offset = if plan.has_any_trims() { 0.5 } else { 0.0 };
     let progress_span = if plan.has_any_trims() { 0.5 } else { 1.0 };
 
-    let ok = run_bmx_child_with_progress(cmd, cancel, |frac| {
+    let ok = match run_bmx_child_with_progress(cmd, cancel, |frac| {
         let overall = (progress_offset + frac * progress_span).clamp(0.0, 0.99);
         on_progress(FfmpegProgress {
             out_time_secs: overall * total_dur,
             fraction: overall,
             ..Default::default()
         });
-    })?;
+    }) {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = std::fs::remove_file(&plan.output_path);
+            return Err(err);
+        }
+    };
 
     if ok && plan.output_path.exists() {
         // Write companion `<stem>M01.XML` sidecar next to merged MXF with updated merged `<Duration>`

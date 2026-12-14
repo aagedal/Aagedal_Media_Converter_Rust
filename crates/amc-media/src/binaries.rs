@@ -182,6 +182,9 @@ pub fn probe_tool_version(binary: &Path, flag: &str) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     if let Some(line) = stdout
         .lines()

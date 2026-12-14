@@ -64,7 +64,11 @@ pub fn capture_frame_screenshot(
         let out_path = generate_frame_screenshot_path(output_dir, input, timestamp_secs, fmt);
         let mut cmd = Command::new(ffmpeg_path);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-        let ts = timestamp_secs.max(0.0);
+        let ts = if timestamp_secs.is_finite() {
+            timestamp_secs.max(0.0)
+        } else {
+            0.0
+        };
         if ts > 0.001 {
             cmd.args(["-ss", &format!("{ts:.3}")]);
         }
@@ -79,6 +83,7 @@ pub fn capture_frame_screenshot(
 
         let out = cmd.output()?;
         if !out.status.success() || !out_path.is_file() {
+            let _ = std::fs::remove_file(&out_path);
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(ScreenshotError::CaptureFailed(if err.is_empty() {
                 format!("ffmpeg exited with {}", out.status)

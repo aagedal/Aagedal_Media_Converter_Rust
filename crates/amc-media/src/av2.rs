@@ -957,8 +957,18 @@ where
                 cb(cur);
             }
         }
-        if let Some(status) = avm_child.try_wait()? {
-            break status;
+        match avm_child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => {
+                let _ = avm_child.kill();
+                let _ = avm_child.wait();
+                let _ = ff_child.kill();
+                let _ = ff_child.wait();
+                let _ = avm_err_handle.join();
+                let _ = ff_err_handle.join();
+                return Err(Av2RunError::Io(err));
+            }
         }
         thread::sleep(std::time::Duration::from_millis(40));
     };
@@ -1190,7 +1200,15 @@ where
             }
         }
 
-        let concat = concatenate_ivf_segments(&seg_paths, &target_ivf)?;
+        let concat = match concatenate_ivf_segments(&seg_paths, &target_ivf) {
+            Ok(c) => c,
+            Err(err) => {
+                if settings.container == Av2Container::Ivf {
+                    let _ = std::fs::remove_file(output);
+                }
+                return Err(err.into());
+            }
+        };
         active_recovery_store = recovery_mutex.into_inner().ok().flatten();
         (
             concat.width as u32,

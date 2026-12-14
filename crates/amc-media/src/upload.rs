@@ -503,7 +503,10 @@ pub fn import_filezilla_server_to_rclone(
     // If a plaintext `pass=<secret>` argument is present, obscure it via stdin first so no
     // plaintext credential ever appears in process argv.
     if let Some(pos) = args.iter().position(|a| a.starts_with("pass=")) {
-        let raw_pass = args[pos].trim_start_matches("pass=").to_string();
+        let raw_pass = args[pos]
+            .strip_prefix("pass=")
+            .unwrap_or_default()
+            .to_string();
         if !raw_pass.is_empty() {
             let mut obs_child = Command::new(rclone_path)
                 .args(["obscure", "-"])

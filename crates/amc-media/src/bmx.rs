@@ -343,6 +343,13 @@ where
     }
 
     if !status.success() {
+        if clip_type == "avid" {
+            if avid_dir_created && let Some(dir) = effective_output.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        } else {
+            let _ = std::fs::remove_file(&effective_output);
+        }
         return Err(BmxError::ToolFailed {
             tool: "bmxtranswrap",
             code: status.code(),

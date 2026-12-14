@@ -119,12 +119,13 @@ pub struct MpvFrame {
 #[repr(C)]
 struct MpvEvent {
     event_id: c_int,
-    _error: c_int,
+    error: c_int,
     _reply_userdata: u64,
     _data: *mut c_void,
 }
 
 const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_SEEK: c_int = 20;
@@ -1274,10 +1275,15 @@ impl MpvPlayer {
                 break;
             }
             let event_id = unsafe { (*ev).event_id };
+            let event_error = unsafe { (*ev).error };
             if event_id == MPV_EVENT_NONE {
                 break;
             }
             match event_id {
+                MPV_EVENT_COMMAND_REPLY if event_error < 0 => {
+                    self.seeking
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
                 MPV_EVENT_FILE_LOADED => {
                     self.file_loaded
                         .store(true, std::sync::atomic::Ordering::Release);
@@ -1541,6 +1547,9 @@ impl MpvPlayer {
     }
 
     pub fn seek_relative(&self, seconds: f64) -> Result<(), MpvError> {
+        if !seconds.is_finite() {
+            return Ok(());
+        }
         let arg = format!("{seconds:.3}");
         self.seeking
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1887,6 +1896,10 @@ impl Drop for MpvPlayer {
                         self.render_ctx = ptr::null_mut();
                     }
                     gl.destroy_fbo_current();
+                } else if !self.render_ctx.is_null() {
+                    // Always free render_ctx BEFORE dropping `gl` (which dlcloses OpenGL)
+                    (self.vt.mpv_render_context_free)(self.render_ctx);
+                    self.render_ctx = ptr::null_mut();
                 }
                 drop(gl);
             }

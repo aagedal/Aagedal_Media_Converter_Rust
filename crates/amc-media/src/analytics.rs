@@ -482,14 +482,14 @@ pub fn measure_video_quality_with_selection(
         let count = branches.len();
         let (scale_stage, d_in, r_in) = if selection.compare_at_source_res {
             (
-                "[dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s]",
+                "[ref_raw]split=2[ref_scale][ref_cmp];[dist_raw][ref_scale]scale=rw:rh:flags=bicubic[dist_s]",
                 "[dist_s]",
-                "[ref_raw]",
+                "[ref_cmp]",
             )
         } else {
             (
-                "[ref_raw][dist_raw]scale=rw:rh:flags=bicubic[ref_s]",
-                "[dist_raw]",
+                "[dist_raw]split=2[dist_scale][dist_cmp];[ref_raw][dist_scale]scale=rw:rh:flags=bicubic[ref_s]",
+                "[dist_cmp]",
                 "[ref_s]",
             )
         };
@@ -705,8 +705,8 @@ pub fn measure_ssimulacra2_frames(
         .unwrap_or_else(|| "1".to_string());
     let graph = format!(
         "[0:v]setpts=PTS-STARTPTS,fps={sample_fps_expr}[dist_raw];\
-         [1:v]setpts=PTS-STARTPTS,fps={sample_fps_expr}[ref_raw];\
-         [dist_raw][ref_raw]scale=rw:rh:flags=bicubic[dist_s]"
+         [1:v]setpts=PTS-STARTPTS,fps={sample_fps_expr},split=2[ref_scale][ref_out];\
+         [dist_raw][ref_scale]scale=rw:rh:flags=bicubic[dist_s]"
     );
     let args = vec![
         "-hide_banner".into(),
@@ -721,7 +721,7 @@ pub fn measure_ssimulacra2_frames(
         "-filter_complex".into(),
         graph,
         "-map".into(),
-        "[ref_raw]".into(),
+        "[ref_out]".into(),
         "-frames:v".into(),
         max_frames.to_string(),
         ref_pattern.to_string_lossy().into_owned(),
@@ -914,6 +914,7 @@ pub fn analyze_bitrate_stream(
         let reader = BufReader::new(out);
         for line in reader.lines() {
             if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
                 break;
             }
             let Ok(line) = line else { break };
@@ -950,6 +951,9 @@ pub fn analyze_bitrate_stream(
 
     finished_flag.store(true, Ordering::Release);
     let _ = watchdog.join();
+    if cancel.load(Ordering::Relaxed) {
+        let _ = child.kill();
+    }
     let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
@@ -1320,6 +1324,40 @@ mod tests {
         if ffmpeg_supports_filter(&ffmpeg, "xpsnr") {
             assert!(quality.xpsnr.unwrap_or(0.0) > 25.0);
         }
+
+        // Regression test: scale=rw:rh must compare distorted vs reference, NOT distorted vs itself!
+        let red_clip = dir.path().join("red.mp4");
+        let blue_clip = dir.path().join("blue.mp4");
+        for (color, dst) in [("red", &red_clip), ("blue", &blue_clip)] {
+            let st = Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:s=64x64:d=0.5:r=12"),
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(dst)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let diff_q = measure_video_quality(&ffmpeg, &red_clip, &blue_clip, false, cancel.clone())
+            .unwrap();
+        let diff_psnr = diff_q.psnr_avg.expect("expected finite PSNR for red vs blue");
+        let diff_ssim = diff_q.ssim_all.expect("expected finite SSIM for red vs blue");
+        assert!(
+            diff_psnr.is_finite() && diff_psnr < 20.0,
+            "red vs blue PSNR must be finite and low (not inf self-compare), got {diff_psnr}"
+        );
+        assert!(
+            diff_ssim < 0.85,
+            "red vs blue SSIM must be low (not 1.0 self-compare), got {diff_ssim}"
+        );
 
         // 5. Bitrate, audio peak, stereo phase, and video event analysis
         if let Some(ffprobe) = bins.ffprobe {

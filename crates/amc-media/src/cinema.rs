@@ -337,6 +337,28 @@ fn write_imf_smpte_manifests(
 }
 
 /// Encodes audio from `input` into a SMPTE DCP/IMF PCM 48 kHz 24-bit MXF file.
+fn raw2bmx_frame_rate_flag(fps: f64) -> Option<&'static str> {
+    if (fps - 24000.0 / 1001.0).abs() < 0.05 {
+        Some("23976")
+    } else if (fps - 24.0).abs() < 0.05 {
+        Some("24")
+    } else if (fps - 25.0).abs() < 0.05 {
+        Some("25")
+    } else if (fps - 30000.0 / 1001.0).abs() < 0.05 {
+        Some("2997")
+    } else if (fps - 30.0).abs() < 0.05 {
+        Some("30")
+    } else if (fps - 50.0).abs() < 0.05 {
+        Some("50")
+    } else if (fps - 60000.0 / 1001.0).abs() < 0.05 {
+        Some("5994")
+    } else if (fps - 60.0).abs() < 0.05 {
+        Some("60")
+    } else {
+        None
+    }
+}
+
 /// Uses `raw2bmx` when available to preserve multi-channel (stereo / 5.1 / 7.1) PCM in true
 /// SMPTE OPAtom MXF; otherwise falls back to FFmpeg's mono `mxf_opatom` muxer.
 #[allow(clippy::too_many_arguments)]
@@ -346,7 +368,7 @@ fn encode_cinema_audio_mxf<F>(
     a_mxf: &Path,
     trim: &TrimPlan,
     eff_dur: f64,
-    fps: u32,
+    fps: f64,
     is_imf: bool,
     keep_intermediate_files: bool,
     cancel: CancelFlag,
@@ -359,7 +381,8 @@ where
         ffmpeg_path.parent(),
         "raw2bmx",
         "AMC_RAW2BMX_PATH",
-    ) {
+    ) && let Some(fps_str) = raw2bmx_frame_rate_flag(fps)
+    {
         let scratch = tempfile::tempdir()?;
         let wav_path = if keep_intermediate_files
             && let Some(pkg_dir) = a_mxf.parent()
@@ -401,16 +424,23 @@ where
             p.finished = false;
             on_progress(p);
         })?;
-        let bmx_type = if is_imf { "imf" } else { "dcp" };
-        let fps_str = fps.clamp(24, 60).to_string();
-        let out = std::process::Command::new(raw2bmx)
-            .args(["-t", bmx_type, "-f", &fps_str, "-o"])
+        // `raw2bmx` does not support `-t dcp`; use `imf` for IMF and `op1a` for DCP PCM audio.
+        let bmx_type = if is_imf { "imf" } else { "op1a" };
+        let mut child = std::process::Command::new(raw2bmx)
+            .args(["-t", bmx_type, "-f", fps_str, "-o"])
             .arg(a_mxf)
             .args(["--wave"])
             .arg(&wav_path)
             .stdin(std::process::Stdio::null())
-            .output()?;
-        if out.status.success() && a_mxf.is_file() {
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::fs::remove_file(a_mxf);
+            return Err(ConversionError::Cancelled);
+        }
+        if status.success() && a_mxf.is_file() {
             return Ok(());
         }
         let _ = std::fs::remove_file(a_mxf);
@@ -557,7 +587,7 @@ where
             &a_mxf,
             trim,
             eff_dur,
-            fps,
+            fps as f64,
             false,
             config.keep_intermediate_files,
             cancel,
@@ -694,8 +724,7 @@ where
                     .and_then(|v| v.frame_rate.as_ref().map(|f| f.as_f64()))
             })
             .filter(|f| f.is_finite() && *f > 0.0)
-            .map(|f| f.round().clamp(24.0, 60.0) as u32)
-            .unwrap_or(24);
+            .unwrap_or(24.0);
         if let Err(err) = encode_cinema_audio_mxf(
             ffmpeg_path,
             input,
