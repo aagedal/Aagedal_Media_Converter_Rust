@@ -541,16 +541,49 @@ impl SubtitleSrtOwnershipLedger {
         source_file: &Path,
         method: SubtitleSrtMethod,
     ) -> PathBuf {
-        let base_stem = source_file
-            .file_stem()
-            .and_then(|s| s.to_str())
+        self.plan_destination_with_suffix(directory, source_file, method, None, None)
+    }
+
+    /// Selects a collision-safe destination `.srt` path with an optional custom output stem and
+    /// language/track suffix (e.g. `suffix = Some("nor")` → `<stem>.nor.srt`).
+    pub fn plan_destination_with_suffix(
+        &self,
+        directory: &Path,
+        source_file: &Path,
+        method: SubtitleSrtMethod,
+        stem_override: Option<&str>,
+        suffix: Option<&str>,
+    ) -> PathBuf {
+        let base_stem = stem_override
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                source_file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("subtitles");
-        let source_digest = Self::source_digest(source_file);
+        let clean_suffix: Option<String> = suffix
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        let stem_with_suffix = match &clean_suffix {
+            Some(suf) => format!("{base_stem}.{suf}"),
+            None => base_stem.to_string(),
+        };
+        let source_digest = match &clean_suffix {
+            Some(suf) => sha256_hex(format!("{}::{suf}", Self::path_key(source_file)).as_bytes()),
+            None => Self::source_digest(source_file),
+        };
         let tag = method.suffix_tag();
 
-        let bare = directory.join(format!("{base_stem}.srt"));
-        let suffixed = directory.join(format!("{base_stem}.{tag}.srt"));
+        let bare = directory.join(format!("{stem_with_suffix}.srt"));
+        let suffixed = directory.join(format!("{stem_with_suffix}.{tag}.srt"));
 
         let mut reusable_candidates = vec![bare.clone(), suffixed.clone()];
         if let Ok(read_dir) = fs::read_dir(directory) {
@@ -579,7 +612,7 @@ impl SubtitleSrtOwnershipLedger {
             let candidate = match index {
                 0 => bare.clone(),
                 1 => suffixed.clone(),
-                n => directory.join(format!("{base_stem}.{tag}-{n}.srt")),
+                n => directory.join(format!("{stem_with_suffix}.{tag}-{n}.srt")),
             };
             // symlink_metadata also detects dangling symlinks
             if fs::symlink_metadata(&candidate).is_err() {
@@ -587,7 +620,10 @@ impl SubtitleSrtOwnershipLedger {
             }
         }
 
-        directory.join(format!("{base_stem}.{tag}-{}.srt", uuid::Uuid::new_v4()))
+        directory.join(format!(
+            "{stem_with_suffix}.{tag}-{}.srt",
+            uuid::Uuid::new_v4()
+        ))
     }
 
     /// Atomically publishes `content` to a collision-safe SRT path in `directory`
@@ -599,8 +635,28 @@ impl SubtitleSrtOwnershipLedger {
         method: SubtitleSrtMethod,
         content: &str,
     ) -> std::io::Result<PathBuf> {
+        self.publish_srt_with_suffix(directory, source_file, method, None, None, content)
+    }
+
+    /// Atomically publishes `content` to a collision-safe SRT path using an optional custom stem
+    /// and language/track suffix (e.g. `interview.nor.srt`).
+    pub fn publish_srt_with_suffix(
+        &mut self,
+        directory: &Path,
+        source_file: &Path,
+        method: SubtitleSrtMethod,
+        stem_override: Option<&str>,
+        suffix: Option<&str>,
+        content: &str,
+    ) -> std::io::Result<PathBuf> {
         fs::create_dir_all(directory)?;
-        let dest = self.plan_destination(directory, source_file, method);
+        let dest = self.plan_destination_with_suffix(
+            directory,
+            source_file,
+            method,
+            stem_override,
+            suffix,
+        );
         let tmp = directory.join(format!(".amc_srt_{}.tmp", uuid::Uuid::new_v4()));
         fs::write(&tmp, content.as_bytes())?;
         if let Err(e) = fs::rename(&tmp, &dest) {
@@ -613,10 +669,22 @@ impl SubtitleSrtOwnershipLedger {
             .and_then(|n| n.to_str())
             .unwrap_or("subtitles.srt")
             .to_string();
+        let clean_suffix: Option<String> = suffix
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        let source_identity_digest = match &clean_suffix {
+            Some(suf) => sha256_hex(format!("{}::{suf}", Self::path_key(source_file)).as_bytes()),
+            None => Self::source_digest(source_file),
+        };
         self.entries.insert(
             key,
             SubtitleSrtOwnershipEntry {
-                source_identity_digest: Self::source_digest(source_file),
+                source_identity_digest,
                 method,
                 destination_name,
                 content_sha256: sha256_hex(content.as_bytes()),

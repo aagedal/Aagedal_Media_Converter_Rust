@@ -2384,6 +2384,7 @@ fn dispatch_tool(
                     crop: crop.as_ref(),
                     adjustments: adjustments_opt.as_ref(),
                     audio_routing: None,
+                    subtitle_routing: None,
                     loudness: Some(&loudness),
                     loudness_measurement: measured.as_ref(),
                     metadata_edits: meta_edits_opt.as_ref(),

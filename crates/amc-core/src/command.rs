@@ -15,6 +15,7 @@ use crate::preset::{
     AnimatedStillFormat, AudioOnlyFormat, CodecAudioFormat, CodecContainer, DnxHrContainer,
     ExportPreset, HardwareAccel, PresetOptions, ProxyCodec, TvFramerateMode, parse_shell_args,
 };
+use crate::subtitle_routing::{SubtitleRoutingConfig, SubtitleTrackRoute, SubtitleTrackSource};
 use crate::subtitles::{
     SubtitleAttachment, SubtitleAttachmentPlan, SubtitleMappingPlan, SubtitleMode,
 };
@@ -95,6 +96,7 @@ pub struct CommandExtras<'a> {
     pub crop: Option<&'a CropRect>,
     pub adjustments: Option<&'a MediaAdjustments>,
     pub audio_routing: Option<&'a AudioRoutingConfig>,
+    pub subtitle_routing: Option<&'a SubtitleRoutingConfig>,
     pub loudness: Option<&'a LoudnessConfig>,
     pub loudness_measurement: Option<&'a LoudnessMeasurement>,
     pub metadata_edits: Option<&'a MetadataEdits>,
@@ -224,6 +226,7 @@ impl FfmpegCommandBuilder {
                 crop,
                 adjustments: None,
                 audio_routing,
+                subtitle_routing: None,
                 loudness,
                 loudness_measurement,
                 metadata_edits: None,
@@ -317,6 +320,7 @@ impl FfmpegCommandBuilder {
         let loudness_measurement = extras.loudness_measurement;
         let metadata_edits = extras.metadata_edits;
         let subtitle = extras.subtitle;
+        let subtitle_routing = extras.subtitle_routing;
 
         let has_speed_change = adjustments.is_some_and(|a| a.has_speed_change())
             && !matches!(
@@ -341,13 +345,42 @@ impl FfmpegCommandBuilder {
                 | ExportPreset::Imf
         ) && !(preset == ExportPreset::DnxHr && options.dnxhr_container == DnxHrContainer::Mxf);
 
+        let output_ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let container_supports_soft_subtitles = matches!(
+            output_ext.to_ascii_lowercase().as_str(),
+            "mkv" | "mks" | "mp4" | "m4v" | "mov" | "webm"
+        );
+
         // Speed changes invalidate subtitle & chapter timestamps (Swift 4.8).
-        let soft_mux_sub = subtitle.filter(|s| {
-            s.mode == SubtitleMode::SoftMux
-                && !s.is_embedded()
-                && preset_supports_soft_subtitles
+        let soft_mux_sub = if subtitle_routing.is_some() {
+            None
+        } else {
+            subtitle.filter(|s| {
+                s.mode == SubtitleMode::SoftMux
+                    && !s.is_embedded()
+                    && preset_supports_soft_subtitles
+                    && !has_speed_change
+            })
+        };
+        let routed_soft_tracks: Vec<&SubtitleTrackRoute> = if let Some(sr) = subtitle_routing {
+            if preset_supports_soft_subtitles
+                && container_supports_soft_subtitles
                 && !has_speed_change
-        });
+                && !sr.strip_all
+            {
+                sr.direct_mux_tracks()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let routed_burn_sub: Option<SubtitleAttachment> = subtitle_routing
+            .and_then(|sr| sr.burn_in_track())
+            .and_then(SubtitleTrackRoute::to_burn_attachment);
         let replacement_audio = adjustments
             .and_then(|a| {
                 a.replacement_audio_path
@@ -456,6 +489,22 @@ impl FfmpegCommandBuilder {
             args.push(sub.path.to_string_lossy().into_owned());
             soft_mux_input_idx = Some(next_input_idx);
             next_input_idx += 1;
+        }
+        // Optional multiple external subtitle inputs from SubtitleRoutingConfig
+        let mut routed_ext_inputs: Vec<Option<usize>> = Vec::with_capacity(routed_soft_tracks.len());
+        for track in &routed_soft_tracks {
+            if let SubtitleTrackSource::ExternalFile { path } = &track.source {
+                if let Some(start) = trim.start {
+                    args.push("-ss".into());
+                    args.push(format!("{start:.3}"));
+                }
+                args.push("-i".into());
+                args.push(path.to_string_lossy().into_owned());
+                routed_ext_inputs.push(Some(next_input_idx));
+                next_input_idx += 1;
+            } else {
+                routed_ext_inputs.push(None);
+            }
         }
 
         // Optional external replacement audio input (seeked by trim.start to stay aligned)
@@ -573,8 +622,13 @@ impl FfmpegCommandBuilder {
         // Inject hard subtitle burn-in filter into `-vf` on the upright source timeline.
         // Input-side `-ss` resets PTS to 0 while SRT/ASS/VTT cues keep source times, so shift PTS
         // into source time around the `subtitles=` filter when trimmed (Swift 4.8).
+        let active_burn_sub: Option<&SubtitleAttachment> = if subtitle_routing.is_some() {
+            routed_burn_sub.as_ref()
+        } else {
+            subtitle.filter(|s| s.mode == SubtitleMode::BurnIn)
+        };
         if preset.supports_video_filters()
-            && let Some(sub) = subtitle.filter(|s| s.mode == SubtitleMode::BurnIn)
+            && let Some(sub) = active_burn_sub
         {
             let burn = sub.ffmpeg_burn_filter_for_input(Some(input));
             if let Some(start) = trim.start
@@ -897,8 +951,124 @@ impl FfmpegCommandBuilder {
             args.push("-1".into());
         }
 
-        // Preserve source subtitle streams & Matroska font attachments when enabled
-        if soft_mux_sub.is_none()
+        // Map routed subtitle streams (embedded + multiple external files with language/title/disposition metadata)
+        if subtitle_routing.is_some() && !routed_soft_tracks.is_empty() {
+            let ext_lower = output_ext.to_ascii_lowercase();
+            let is_mkv = matches!(ext_lower.as_str(), "mkv" | "mks");
+            if preset == ExportPreset::StreamCopy {
+                // Remove StreamCopy's default `-map -0:s?` exclusion before applying explicit subtitle maps.
+                if let Some(pos) = args
+                    .windows(2)
+                    .position(|w| w[0] == "-map" && w[1] == "-0:s?")
+                {
+                    args.drain(pos..pos + 2);
+                }
+                // When `-map 0` is active, exclude all source subtitle streams first so only
+                // the routed tracks appear in the user's chosen order.
+                if args.windows(2).any(|w| w[0] == "-map" && w[1] == "0") {
+                    args.extend(["-map".into(), "-0:s?".into()]);
+                }
+            }
+            let mut out_sub_idx: usize = 0;
+            let mut copied_embedded_to_mkv = false;
+            for (track, ext_in_opt) in routed_soft_tracks.iter().zip(routed_ext_inputs.iter()) {
+                match (&track.source, ext_in_opt) {
+                    (SubtitleTrackSource::Embedded { stream_index }, _) => {
+                        let source_codec = extras
+                            .source_subtitle_codecs
+                            .get(*stream_index)
+                            .map(String::as_str)
+                            .or_else(|| {
+                                extras
+                                    .source_metadata
+                                    .and_then(|m| m.subtitle_streams.get(*stream_index))
+                                    .and_then(|s| s.codec.as_deref())
+                            });
+                        let is_bitmap =
+                            source_codec.is_some_and(crate::subtitles::is_bitmap_subtitle_codec);
+                        if !is_mkv && is_bitmap {
+                            continue;
+                        }
+                        let codec = if is_mkv {
+                            copied_embedded_to_mkv = true;
+                            "copy"
+                        } else if ext_lower == "webm" {
+                            "webvtt"
+                        } else {
+                            "mov_text"
+                        };
+                        args.extend([
+                            "-map".into(),
+                            format!("0:s:{stream_index}?"),
+                            format!("-c:s:{out_sub_idx}"),
+                            codec.into(),
+                        ]);
+                    }
+                    (SubtitleTrackSource::ExternalFile { path }, Some(ext_in)) => {
+                        let codec = if is_mkv {
+                            match path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .as_deref()
+                            {
+                                Some("ass" | "ssa") => "ass",
+                                Some("vtt") => "webvtt",
+                                _ => "srt",
+                            }
+                        } else {
+                            SubtitleAttachment::soft_codec_for_extension(&ext_lower)
+                        };
+                        args.extend([
+                            "-map".into(),
+                            format!("{ext_in}:0"),
+                            format!("-c:s:{out_sub_idx}"),
+                            codec.into(),
+                        ]);
+                    }
+                    _ => continue,
+                }
+                let lang = track.normalized_language();
+                if !lang.is_empty() {
+                    args.extend([
+                        format!("-metadata:s:s:{out_sub_idx}"),
+                        format!("language={lang}"),
+                    ]);
+                }
+                if let Some(title) = track
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    args.extend([
+                        format!("-metadata:s:s:{out_sub_idx}"),
+                        format!("title={title}"),
+                    ]);
+                }
+                args.extend([
+                    format!("-disposition:s:{out_sub_idx}"),
+                    track.ffmpeg_disposition().into(),
+                ]);
+                out_sub_idx += 1;
+            }
+            if copied_embedded_to_mkv {
+                let attach_plan = SubtitleAttachmentPlan::new(
+                    SubtitleMappingPlan::Copy,
+                    SubtitleAttachmentPlan::strips_stream_metadata(&args),
+                    extras.source_attachment_count,
+                );
+                if preset != ExportPreset::StreamCopy
+                    || matches!(attach_plan, SubtitleAttachmentPlan::CopyRestoringTags { .. })
+                {
+                    args.extend(attach_plan.arguments());
+                }
+            }
+        }
+
+        // Preserve source subtitle streams & Matroska font attachments when enabled (legacy path when subtitle_routing is None)
+        if subtitle_routing.is_none()
+            && soft_mux_sub.is_none()
             && !has_speed_change
             && extras.keep_subtitles
             && preset_supports_soft_subtitles
@@ -4360,5 +4530,98 @@ mod tests {
         let gvf_idx = gif_cmd.args.iter().position(|a| a == "-vf").unwrap();
         assert!(gif_cmd.args[gvf_idx + 1].contains("900"));
         assert!(!gif_cmd.args[gvf_idx + 1].contains("scale=480:-1"));
+    }
+
+    #[test]
+    fn subtitle_routing_muxes_multiple_embedded_and_external_tracks_with_language_metadata_and_burn_in() {
+        use crate::metadata::SubtitleStream;
+        use crate::subtitle_routing::SubtitleRoutingConfig;
+
+        let streams = vec![
+            SubtitleStream {
+                codec: Some("hdmv_pgs_subtitle".into()),
+                language: Some("eng".into()),
+                ..Default::default()
+            },
+            SubtitleStream {
+                codec: Some("subrip".into()),
+                language: Some("nor".into()),
+                title: Some("Norwegian".into()),
+                is_default: true,
+                ..Default::default()
+            },
+        ];
+        let mut routing = SubtitleRoutingConfig::from_streams(&streams, true);
+        routing.add_external_file(
+            PathBuf::from("/tmp/movie.eng.srt"),
+            Some("eng"),
+            Some("English CC".into()),
+        );
+        routing.add_external_file(
+            PathBuf::from("/tmp/movie.deu.srt"),
+            Some("deu"),
+            Some("German".into()),
+        );
+        // Mark German external file as Burn-In
+        routing.toggle_burn_in(3);
+        // Make English external track default + forced
+        routing.toggle_default(2);
+        routing.toggle_forced(2);
+
+        // MP4 output should skip bitmap PGS (#0), mux embedded text (#1) + external eng (#2), and burn in deu (#3)
+        let cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/movie.mkv"),
+            Path::new("/out/movie.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                subtitle_routing: Some(&routing),
+                source_subtitle_codecs: vec!["hdmv_pgs_subtitle".into(), "subrip".into()],
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(60.0),
+        )
+        .unwrap();
+
+        let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
+        assert!(
+            cmd.args[vf_idx + 1].contains("subtitles='/tmp/movie.deu.srt'"),
+            "Burn-in track must be injected into -vf, got: {}",
+            cmd.args[vf_idx + 1]
+        );
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:s:1?"));
+        assert!(!cmd.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:s:0?"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-map" && w[1] == "1:0"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-c:s:0" && w[1] == "mov_text"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-c:s:1" && w[1] == "mov_text"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-metadata:s:s:0" && w[1] == "language=nor"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-metadata:s:s:0" && w[1] == "title=Norwegian"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-disposition:s:0" && w[1] == "0"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-metadata:s:s:1" && w[1] == "language=eng"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-metadata:s:s:1" && w[1] == "title=English CC"));
+        assert!(cmd.args.windows(2).any(|w| w[0] == "-disposition:s:1" && w[1] == "default+forced"));
+
+        // Strip all omits everything
+        let mut stripped = routing.clone();
+        stripped.strip_all = true;
+        let strip_cmd = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/movie.mkv"),
+            Path::new("/out/movie.mp4"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                subtitle_routing: Some(&stripped),
+                keep_subtitles: true,
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(60.0),
+        )
+        .unwrap();
+        assert!(!strip_cmd.args.iter().any(|a| a.starts_with("-c:s")));
+        assert!(!strip_cmd.args.iter().any(|a| a.contains("subtitles=")));
     }
 }

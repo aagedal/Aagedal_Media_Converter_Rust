@@ -484,7 +484,16 @@ pub fn render_queue_card(
     let loudness_badge = item
         .effective_loudness(&options.loudness)
         .short_badge();
-    let sub_badge = item.subtitle.as_ref().map(|s| s.short_badge());
+    let sub_badge = item
+        .subtitle_routing
+        .as_ref()
+        .and_then(|r| r.short_badge())
+        .or_else(|| item.subtitle.as_ref().map(|s| s.short_badge()));
+    let routed_gen_sub_count = item
+        .subtitle_routing
+        .as_ref()
+        .map(|r| r.generated_tracks().len())
+        .unwrap_or(0);
     let meta_badge = item.metadata_edits.as_ref().and_then(|m| m.short_badge());
     let effective_preset = item.effective_preset(global_preset);
     let effective_preset_name = effective_preset.resolved_display_name(options);
@@ -510,6 +519,14 @@ pub fn render_queue_card(
         FollowUpStatus::Running(s) => Some((design::chip::PURPLE, s.clone())),
         FollowUpStatus::Done(s) => Some((design::chip::GREEN, format!("✓ {s}"))),
         FollowUpStatus::Failed(s) => Some((design::chip::RED, format!("SRT: {s}"))),
+        FollowUpStatus::Idle if routed_gen_sub_count > 0 => {
+            let lbl = if routed_gen_sub_count == 1 {
+                "Auto: 1 Sub Track".to_string()
+            } else {
+                format!("Auto: {routed_gen_sub_count} Sub Tracks")
+            };
+            Some((design::chip::PURPLE, lbl))
+        }
         FollowUpStatus::Idle if item.auto_transcribe => {
             let lbl = if item.embed_subtitles {
                 "Auto SRT+Embed"
@@ -2142,12 +2159,12 @@ pub fn render_queue_card(
                                             on_transcribe(id, ev.modifiers(), window, cx);
                                         })
                                         .tooltip(design::tooltip(
-                                            "Subtitles & Whisper (Alt+Click: run SRT now • Shift+Cmd/Ctrl+Click: Settings)",
+                                            "Subtitle track routing (Shift+Click: Transcript Editor • Alt+Click: run SRT now • Shift+Cmd/Ctrl+Click: Settings)",
                                         ))
                                         .child(icon(
                                             AmcIcon::Subtitles,
                                             15.0,
-                                            if has_sub_badge || item.auto_transcribe {
+                                            if has_sub_badge || item.auto_transcribe || routed_gen_sub_count > 0 {
                                                 rgb(0xc084fc)
                                             } else {
                                                 rgb(0xa1a1aa)
