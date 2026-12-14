@@ -32,22 +32,24 @@ use amc_core::{
     MergeClip, MergeCompatibility, MetadataEdits, MxfWrapperMode, NativeWaveformRenderConfig,
     ProResProfile, ProxyCodec, ProxyResolutionLimit, QueueDownloadState, QueueItem, QueueItemId,
     QueueState,
-    ReplacementAudioMode, Rgb, SavedQueueItem, ShortcutCommand, ShortcutScope,
+    ReplacementAudioMode, Rgb, SUBTITLE_LANGUAGES, SavedQueueItem, ShortcutCommand, ShortcutScope,
     StreamCopyContainer, SubtitleAttachment, SubtitleBurnPosition, SubtitleConversionMethod,
-    SubtitleMode, SubtitleOcrConfig, TargetFrameRate, TimecodeMode, TrimPlan, TvFramerateMode,
+    SubtitleMode, SubtitleOcrConfig, SubtitleRoutingConfig, SubtitleTrackRoute,
+    SubtitleTrackSource, TargetFrameRate, TimecodeMode, TrimPlan, TvFramerateMode,
     TvResolutionLimit, UiKey, VideoRotation,
     Vp9BitDepth, Vp9Container, Vp9Speed, WaveformColor, WaveformResolution, WaveformStyle,
     WhisperConfig, XdcamAudioChannels, XdcamFormat, detect_image_sequence, format_bytes,
     format_duration, is_bitmap_subtitle_codec, is_camera_card_directory,
-    local_history_device_identity, now_utc_secs, render_metadata_sidecar, sidecar_path_for,
-    step_timecode, tr, validate_timecode, validate_timecode_with_fps,
+    language_display_name, local_history_device_identity,
+    now_utc_secs, render_metadata_sidecar, sidecar_path_for, step_timecode, tr, validate_timecode,
+    validate_timecode_with_fps,
 };
 use amc_media::{
     CancelFlag, ConversionError, GrowingRecordingRegistry, MediaBinaries, MergeRunOptions,
-    PowerAssertionGuard, QualityMetricsSelection, WatchFolderScanner, WatchPollOptions,
-    analyze_loudness, apply_post_encode_mxf_processing_with_mca_defaults, apply_preview_cache_policy,
-    capture_frame_screenshot,
-    check_conversion_preflight, embed_subtitle_into_video,
+    PowerAssertionGuard, QualityMetricsSelection, SubtitleEmbedTrack, WatchFolderScanner,
+    WatchPollOptions, analyze_loudness, apply_post_encode_mxf_processing_with_mca_defaults,
+    apply_preview_cache_policy, capture_frame_screenshot, check_conversion_preflight,
+    embed_subtitle_into_video, embed_subtitles_into_video,
     extract_thumbnail_png, is_supported_media_file, measure_video_quality_with_selection,
     play_completion_sound, probe_file, probe_file_native, probe_file_with_bmx,
     probe_stream_copy_clean_end_cut, render_native_waveform_video_with_background,
@@ -152,6 +154,7 @@ impl MetadataPopoverTab {
 enum ActiveSheet {
     Preview(QueueItemId),
     AudioRouting(QueueItemId),
+    SubtitleRouting(QueueItemId),
     Inspector,
     DcpMetadata(QueueItemId),
     ImfMetadata(QueueItemId),
@@ -264,6 +267,7 @@ struct CopiedClipSettings {
     adjustments: Option<MediaAdjustments>,
     crop: Option<amc_core::CropRect>,
     loudness_override: Option<LoudnessConfig>,
+    subtitle_routing: Option<SubtitleRoutingConfig>,
     auto_analytics: bool,
     auto_transcribe: bool,
     embed_subtitles: bool,
@@ -341,6 +345,11 @@ pub struct ConverterAppView {
     update_banner_dismissed: bool,
     audio_routing_selected_tracks: HashSet<usize>,
     audio_routing_last_clicked_track: Option<usize>,
+    subtitle_routing_selected_tracks: HashSet<usize>,
+    subtitle_routing_last_clicked_track: Option<usize>,
+    subtitle_routing_expanded_lang_track: Option<usize>,
+    subtitle_routing_show_all_langs: bool,
+    subtitle_routing_editing_title: Option<(QueueItemId, usize)>,
     show_watch_drawer: bool,
     show_all_item_overrides: bool,
     metadata_view: MetadataViewState,
@@ -391,6 +400,7 @@ pub struct ConverterAppView {
     pkg_annotation_input: Entity<InputState>,
     pkg_rating_input: Entity<InputState>,
     pkg_lang_input: Entity<InputState>,
+    subtitle_title_input: Entity<InputState>,
     syncing_output_input: bool,
     tip_index: usize,
     _subscriptions: Vec<Subscription>,
@@ -491,6 +501,8 @@ impl ConverterAppView {
             faster_transcription: self.settings.whisper_faster_transcription,
             trim_start: None,
             trim_end: None,
+            output_stem_override: None,
+            output_suffix: None,
         }
     }
 
@@ -645,6 +657,7 @@ impl ConverterAppView {
             || self.pkg_annotation_input.focus_handle(cx).is_focused(window)
             || self.pkg_rating_input.focus_handle(cx).is_focused(window)
             || self.pkg_lang_input.focus_handle(cx).is_focused(window)
+            || self.subtitle_title_input.focus_handle(cx).is_focused(window)
     }
 
     fn item_matches_queue_search(&self, item: &QueueItem) -> bool {
@@ -1056,6 +1069,7 @@ impl ConverterAppView {
                     adjustments: item.adjustments.clone(),
                     crop: item.crop.clone(),
                     loudness_override: item.loudness_override.clone(),
+                    subtitle_routing: item.subtitle_routing.clone(),
                     auto_analytics: item.auto_analytics,
                     auto_transcribe: item.auto_transcribe,
                     embed_subtitles: item.embed_subtitles,
@@ -1093,6 +1107,7 @@ impl ConverterAppView {
                 item.adjustments = copied.adjustments.clone();
                 item.crop = copied.crop.clone();
                 item.loudness_override = copied.loudness_override.clone();
+                item.subtitle_routing = copied.subtitle_routing.clone();
                 item.auto_analytics = copied.auto_analytics;
                 item.auto_transcribe = copied.auto_transcribe;
                 item.embed_subtitles = copied.embed_subtitles;
@@ -1300,6 +1315,8 @@ impl ConverterAppView {
             faster_transcription: settings.whisper_faster_transcription,
             trim_start: None,
             trim_end: None,
+            output_stem_override: None,
+            output_suffix: None,
         };
         let transcription_view = cx.new(|cx| {
             let mut tv = TranscriptionView::new(
@@ -1395,6 +1412,14 @@ impl ConverterAppView {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. PG-13"));
         let pkg_lang_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. en, fr, nb"));
+        let subtitle_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Track title (e.g. English SDH)"));
+        let subtitle_title_sub =
+            cx.subscribe_in(&subtitle_title_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_subtitle_track_title(cx);
+                }
+            });
         let url_overlay_sub =
             cx.subscribe_in(&url_overlay_input, window, |this, _, event, window, cx| {
                 match event {
@@ -2036,9 +2061,44 @@ impl ConverterAppView {
             window,
             |this, _, event: &TranscriptionEvent, window, cx| match event {
                 TranscriptionEvent::AttachSubtitle { item_id, srt_path } => {
+                    let keep_subs = this.settings.keep_subtitles;
                     if let Some(item) = this.find_item_mut(*item_id) {
                         item.subtitle = Some(SubtitleAttachment::new(srt_path.clone()));
+                        let routing = Self::ensure_subtitle_routing_mut(item, keep_subs);
+                        routing.add_external_file(srt_path.clone(), None, None);
+                        this.persist_last_session();
                         this.status_notice = Some("Attached Whisper SRT subtitles to clip.".into());
+                        cx.notify();
+                    }
+                }
+                TranscriptionEvent::AttachSubtitles { item_id, tracks } => {
+                    let keep_subs = this.settings.keep_subtitles;
+                    if let Some(item) = this.find_item_mut(*item_id) {
+                        let routing = Self::ensure_subtitle_routing_mut(item, keep_subs);
+                        let mut first_att: Option<SubtitleAttachment> = None;
+                        for tr in tracks {
+                            let lang_opt = (tr.language != "und").then_some(tr.language.as_str());
+                            routing.add_external_file(
+                                tr.srt_path.clone(),
+                                lang_opt,
+                                tr.title.clone(),
+                            );
+                            if first_att.is_none() {
+                                let mut att = SubtitleAttachment::new(tr.srt_path.clone());
+                                att.language = tr.language.clone();
+                                first_att = Some(att);
+                            }
+                        }
+                        if item.subtitle.is_none() {
+                            item.subtitle = first_att;
+                        }
+                        let n = tracks.len();
+                        this.persist_last_session();
+                        this.status_notice = Some(if n > 1 {
+                            format!("Attached {n} language-tagged subtitle tracks to clip's Subtitle Routing.")
+                        } else {
+                            "Attached SRT subtitle track with language metadata to clip.".into()
+                        });
                         cx.notify();
                     }
                 }
@@ -2736,6 +2796,11 @@ impl ConverterAppView {
             update_banner_dismissed: false,
             audio_routing_selected_tracks: HashSet::new(),
             audio_routing_last_clicked_track: None,
+            subtitle_routing_selected_tracks: HashSet::new(),
+            subtitle_routing_last_clicked_track: None,
+            subtitle_routing_expanded_lang_track: None,
+            subtitle_routing_show_all_langs: false,
+            subtitle_routing_editing_title: None,
             show_watch_drawer: false,
             show_all_item_overrides: false,
             metadata_view: MetadataViewState {
@@ -2793,6 +2858,7 @@ impl ConverterAppView {
             pkg_annotation_input,
             pkg_rating_input,
             pkg_lang_input,
+            subtitle_title_input,
             syncing_output_input: false,
             tip_index: (now_utc_secs() as usize) % WORKFLOW_TIPS.len(),
             _subscriptions: vec![
@@ -2803,6 +2869,7 @@ impl ConverterAppView {
                 camera_card_sub,
                 capture_sub,
                 transcription_sub,
+                subtitle_title_sub,
                 upload_sub,
                 download_sub,
                 history_sub,
@@ -3145,6 +3212,125 @@ impl ConverterAppView {
             }
             cx.notify();
         }
+    }
+
+    fn ensure_subtitle_routing_mut(
+        item: &mut QueueItem,
+        keep_subtitles_default: bool,
+    ) -> &mut SubtitleRoutingConfig {
+        if item.subtitle_routing.is_none() {
+            let mut cfg = item
+                .metadata
+                .as_ref()
+                .map(|m| SubtitleRoutingConfig::from_streams(&m.subtitle_streams, keep_subtitles_default))
+                .unwrap_or_default();
+            if let Some(att) = &item.subtitle {
+                let route = SubtitleTrackRoute::from_legacy_attachment(att);
+                if let SubtitleTrackSource::Embedded { stream_index } = route.source {
+                    if let Some(existing) = cfg.tracks.iter_mut().find(|t| {
+                        matches!(t.source, SubtitleTrackSource::Embedded { stream_index: idx } if idx == stream_index)
+                    }) {
+                        existing.enabled = true;
+                        existing.mode = route.mode;
+                        existing.burn_style = route.burn_style;
+                        existing.language = route.language;
+                    } else {
+                        cfg.tracks.push(route);
+                    }
+                } else {
+                    cfg.tracks.push(route);
+                }
+            }
+            item.subtitle_routing = Some(cfg);
+        }
+        item.subtitle_routing.as_mut().unwrap()
+    }
+
+    fn mutate_subtitle_routing(
+        &mut self,
+        item_id: QueueItemId,
+        f: impl FnOnce(&mut SubtitleRoutingConfig),
+        cx: &mut Context<Self>,
+    ) {
+        let keep_subs = self.settings.keep_subtitles;
+        if let Some(item) = self.find_item_mut(item_id) {
+            let routing = Self::ensure_subtitle_routing_mut(item, keep_subs);
+            f(routing);
+            self.persist_last_session();
+            cx.notify();
+        }
+    }
+
+    fn start_editing_subtitle_track_title(
+        &mut self,
+        item_id: QueueItemId,
+        raw_pos: usize,
+        current_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.subtitle_routing_editing_title = Some((item_id, raw_pos));
+        self.subtitle_title_input.update(cx, |inp, cx| {
+            inp.set_value(current_title, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_subtitle_track_title(&mut self, cx: &mut Context<Self>) {
+        let Some((item_id, raw_pos)) = self.subtitle_routing_editing_title.take() else {
+            return;
+        };
+        let raw = self.subtitle_title_input.read(cx).value().trim().to_string();
+        let next_title = if raw.is_empty() { None } else { Some(raw) };
+        self.mutate_subtitle_routing(
+            item_id,
+            move |r| {
+                if let Some(track) = r.tracks.get_mut(raw_pos) {
+                    track.title = next_title;
+                }
+            },
+            cx,
+        );
+    }
+
+    fn pick_external_subtitles_for_routing(
+        &mut self,
+        item_id: QueueItemId,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title("Add Subtitle File(s)")
+                        .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa", "sub"])
+                        .pick_files()
+                })
+                .await;
+            if let Some(paths) = picked
+                && !paths.is_empty()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    let count = paths.len();
+                    view.mutate_subtitle_routing(
+                        item_id,
+                        |r| {
+                            for path in paths {
+                                r.add_external_file(path, None, None);
+                            }
+                        },
+                        cx,
+                    );
+                    view.status_notice = Some(format!(
+                        "Added {count} external subtitle file(s) to Subtitle Routing."
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn sync_all_child_views(&mut self, cx: &mut Context<Self>) {
@@ -3514,17 +3700,23 @@ impl ConverterAppView {
         let tesseract_bin = self.binaries.tesseract.clone();
         let ocr_lang = self.settings.ocr_language.clone();
         let mut whisper_cfg = self.build_whisper_config();
-        let (sub_method, source_for_ocr, bitmap_track_idx, trim_for_ocr) = self
+        let (sub_method, source_for_sub, bitmap_track_idx, trim_for_sub, routed_gen_tracks) = self
             .find_item(item_id)
             .map(|i| {
                 if let Some(track_idx) = i.selected_audio_stream_index {
                     whisper_cfg.audio_stream_index = Some(track_idx);
                 }
+                let gen_tracks: Vec<SubtitleTrackRoute> = i
+                    .subtitle_routing
+                    .as_ref()
+                    .map(|r| r.generated_tracks().into_iter().cloned().collect())
+                    .unwrap_or_default();
                 (
                     i.subtitle_method,
                     i.source_path.clone(),
                     i.selected_bitmap_subtitle_stream_index,
                     i.trim.clone(),
+                    gen_tracks,
                 )
             })
             .unwrap_or((
@@ -3532,16 +3724,17 @@ impl ConverterAppView {
                 output_path.clone(),
                 None,
                 TrimPlan::default(),
+                Vec::new(),
             ));
 
         if let Some(item) = self.find_item_mut(item_id) {
-            item.subtitle_status = FollowUpStatus::Running(
-                if sub_method == SubtitleConversionMethod::BitmapOcr {
-                    "Running OCR...".into()
-                } else {
-                    "Transcribing...".into()
-                },
-            );
+            item.subtitle_status = FollowUpStatus::Running(if !routed_gen_tracks.is_empty() {
+                format!("Generating {} sub track(s)...", routed_gen_tracks.len())
+            } else if sub_method == SubtitleConversionMethod::BitmapOcr {
+                "Running OCR...".into()
+            } else {
+                "Transcribing...".into()
+            });
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_followups += 1;
@@ -3562,6 +3755,229 @@ impl ConverterAppView {
                 .parent()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
+            let out_stem = output_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("subtitles")
+                .to_string();
+
+            // Multi-track Subtitle Routing path: generate every scheduled Whisper/OCR track
+            // with per-track language metadata, then atomically embed all embed-enabled tracks in one pass.
+            if !routed_gen_tracks.is_empty() {
+                let total = routed_gen_tracks.len();
+                let mut embed_tracks: Vec<SubtitleEmbedTrack> = Vec::new();
+                let mut cleanup_paths: Vec<PathBuf> = Vec::new();
+                let mut completed_tags: Vec<String> = Vec::new();
+                let mut used_suffixes: Vec<String> = Vec::new();
+
+                for (idx, track) in routed_gen_tracks.into_iter().enumerate() {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(SubtitleFollowupMsg::Finished(Err("Cancelled".into())));
+                        return;
+                    }
+                    let iso = track.normalized_language();
+                    let tag_label = if iso != "und" {
+                        iso.to_uppercase()
+                    } else {
+                        format!("T{}", idx + 1)
+                    };
+                    let prefix = if total > 1 {
+                        format!("[{}/{total} {tag_label}] ", idx + 1)
+                    } else {
+                        String::new()
+                    };
+
+                    // Pick collision-free language/track suffix for sidecar SRT naming
+                    let suffix = if total > 1 || iso != "und" {
+                        let base_suf = if iso != "und" {
+                            iso.clone()
+                        } else {
+                            format!("t{}", idx + 1)
+                        };
+                        let unique = if used_suffixes.contains(&base_suf) {
+                            format!("t{}.{base_suf}", idx + 1)
+                        } else {
+                            base_suf
+                        };
+                        used_suffixes.push(unique.clone());
+                        Some(unique)
+                    } else {
+                        None
+                    };
+
+                    match &track.source {
+                        SubtitleTrackSource::TranscribeAudio {
+                            audio_stream_index,
+                            whisper_language,
+                            translate_to_english,
+                        } => {
+                            let mut cfg = whisper_cfg.clone();
+                            cfg.audio_stream_index = Some(*audio_stream_index);
+                            cfg.language = whisper_language.clone();
+                            cfg.translate_to_english = *translate_to_english;
+                            cfg.trim_start = trim_for_sub.start;
+                            cfg.trim_end = trim_for_sub.end;
+                            cfg.output_stem_override = Some(out_stem.clone());
+                            cfg.output_suffix = suffix.clone();
+
+                            let tx_prog = tx.clone();
+                            let pref = prefix.clone();
+                            match run_transcription(
+                                &ffmpeg,
+                                whisper_bin.as_deref(),
+                                &source_for_sub,
+                                &out_dir,
+                                &cfg,
+                                worker_cancel.clone(),
+                                move |p| {
+                                    let pct = (p.fraction * 100.0).clamp(0.0, 100.0);
+                                    let label = if pct > 1.0 && pct < 99.5 {
+                                        format!("{pref}SRT {:.0}%", pct)
+                                    } else {
+                                        format!("{pref}{}", p.stage)
+                                    };
+                                    let _ = tx_prog.send(SubtitleFollowupMsg::Progress(label));
+                                },
+                            ) {
+                                Ok(tr) => {
+                                    let effective_lang = if *translate_to_english {
+                                        Some("eng".to_string())
+                                    } else if iso != "und" {
+                                        Some(iso.clone())
+                                    } else {
+                                        None
+                                    };
+                                    if track.embed_in_output {
+                                        embed_tracks.push(SubtitleEmbedTrack {
+                                            srt_path: tr.srt_path.clone(),
+                                            language: effective_lang,
+                                            title: track.title.clone(),
+                                            is_default: track.is_default,
+                                            is_forced: track.is_forced,
+                                        });
+                                        if !track.keep_sidecar {
+                                            cleanup_paths.push(tr.srt_path);
+                                        }
+                                    }
+                                    completed_tags.push(tag_label);
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(SubtitleFollowupMsg::Finished(Err(format!(
+                                        "{prefix}{err}"
+                                    ))));
+                                    return;
+                                }
+                            }
+                        }
+                        SubtitleTrackSource::BitmapOcr {
+                            subtitle_stream_index,
+                            ocr_language,
+                        } => {
+                            let Some(tess) = tesseract_bin.as_deref() else {
+                                let _ = tx.send(SubtitleFollowupMsg::Finished(Err(
+                                    "Tesseract binary not found for bitmap OCR".into(),
+                                )));
+                                return;
+                            };
+                            let ocr_cfg = SubtitleOcrConfig {
+                                language: ocr_language.clone(),
+                                trim_start: trim_for_sub.start,
+                                trim_end: trim_for_sub.end,
+                            };
+                            let target_srt = match &suffix {
+                                Some(suf) => out_dir.join(format!("{out_stem}.{suf}.srt")),
+                                None => out_dir.join(format!("{out_stem}.srt")),
+                            };
+                            let tx_prog = tx.clone();
+                            let pref = prefix.clone();
+                            match run_bitmap_subtitle_ocr(
+                                Some(&ffmpeg),
+                                ffprobe_bin.as_deref(),
+                                tess,
+                                &source_for_sub,
+                                Some(*subtitle_stream_index),
+                                &ocr_cfg,
+                                &target_srt,
+                                worker_cancel.clone(),
+                                move |p| {
+                                    let label = if p.total_frames > 0 {
+                                        format!(
+                                            "{pref}OCR {}/{} ({:.0}%)",
+                                            p.completed_frames,
+                                            p.total_frames,
+                                            (p.fraction * 100.0).clamp(0.0, 100.0)
+                                        )
+                                    } else {
+                                        format!("{pref}{}", p.stage)
+                                    };
+                                    let _ = tx_prog.send(SubtitleFollowupMsg::Progress(label));
+                                },
+                            ) {
+                                Ok(res) => {
+                                    if track.embed_in_output {
+                                        embed_tracks.push(SubtitleEmbedTrack {
+                                            srt_path: res.srt_path.clone(),
+                                            language: (iso != "und").then(|| iso.clone()),
+                                            title: track.title.clone(),
+                                            is_default: track.is_default,
+                                            is_forced: track.is_forced,
+                                        });
+                                        if !track.keep_sidecar {
+                                            cleanup_paths.push(res.srt_path);
+                                        }
+                                    }
+                                    completed_tags.push(tag_label);
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(SubtitleFollowupMsg::Finished(Err(format!(
+                                        "{prefix}{err}"
+                                    ))));
+                                    return;
+                                }
+                            }
+                        }
+                        SubtitleTrackSource::Embedded { .. }
+                        | SubtitleTrackSource::ExternalFile { .. } => {}
+                    }
+                }
+
+                let tags_summary = completed_tags.join(", ");
+                let outcome = if !embed_tracks.is_empty() && output_path != source_for_sub {
+                    let _ = tx.send(SubtitleFollowupMsg::Progress(format!(
+                        "Embedding {} subtitle track(s)...",
+                        embed_tracks.len()
+                    )));
+                    match embed_subtitles_into_video(
+                        &ffmpeg,
+                        &output_path,
+                        &embed_tracks,
+                        worker_cancel,
+                    ) {
+                        Ok(codec) => {
+                            for p in cleanup_paths {
+                                let _ = std::fs::remove_file(p);
+                            }
+                            Ok(format!(
+                                "{} track{} ({tags_summary}) + {codec}",
+                                completed_tags.len(),
+                                if completed_tags.len() == 1 { "" } else { "s" }
+                            ))
+                        }
+                        Err(err) => Err(format!("SRTs saved ({tags_summary}); embed failed: {err}")),
+                    }
+                } else {
+                    Ok(format!(
+                        "{} SRT{} ({tags_summary})",
+                        completed_tags.len(),
+                        if completed_tags.len() == 1 { "" } else { "s" }
+                    ))
+                };
+                let _ = tx.send(SubtitleFollowupMsg::Finished(outcome));
+                return;
+            }
+
+            let source_for_ocr = source_for_sub;
+            let trim_for_ocr = trim_for_sub;
             let outcome = match sub_method {
                 SubtitleConversionMethod::BitmapOcr => {
                     let Some(tess) = tesseract_bin.as_deref() else {
@@ -6081,6 +6497,7 @@ impl ConverterAppView {
                         let crop = item.crop.clone();
                         let adjustments = item.adjustments.clone();
                         let audio_routing = item.audio_routing.clone();
+                        let subtitle_routing = item.subtitle_routing.clone();
                         let loudness = item.effective_loudness(&opts.loudness).clone();
                         let mut metadata_edits = item.metadata_edits.clone();
                         let raw_comment = item.comment.clone();
@@ -6173,6 +6590,7 @@ impl ConverterAppView {
                             crop,
                             adjustments,
                             audio_routing,
+                            subtitle_routing,
                             loudness,
                             metadata_edits,
                             comment,
@@ -6207,6 +6625,7 @@ impl ConverterAppView {
                     crop,
                     adjustments,
                     audio_routing,
+                    subtitle_routing,
                     loudness,
                     metadata_edits,
                     comment,
@@ -6552,6 +6971,7 @@ impl ConverterAppView {
                             crop: crop.as_ref(),
                             adjustments: adjustments.as_ref(),
                             audio_routing: audio_routing.as_ref(),
+                            subtitle_routing: subtitle_routing.as_ref(),
                             loudness: Some(&loudness),
                             loudness_measurement: measured_loudness.as_ref(),
                             metadata_edits: metadata_edits.as_ref(),
@@ -6953,24 +7373,38 @@ impl ConverterAppView {
                             item_auto_analytics,
                             item_auto_transcribe,
                             item_embed_sub,
+                            item_routed_gen_subs,
+                            item_routed_embed_subs,
                             item_auto_upload,
                             item_upload_source,
                         ) = view
                             .find_item(item_id)
                             .map(|i| {
+                                let routed_gen = i
+                                    .subtitle_routing
+                                    .as_ref()
+                                    .is_some_and(SubtitleRoutingConfig::has_generated_tracks);
+                                let routed_embed = i
+                                    .subtitle_routing
+                                    .as_ref()
+                                    .is_some_and(SubtitleRoutingConfig::has_embedded_generated_tracks);
                                 (
                                     i.auto_analytics,
                                     i.auto_transcribe,
                                     i.embed_subtitles,
+                                    routed_gen,
+                                    routed_embed,
                                     i.auto_upload,
                                     i.upload_source_file,
                                 )
                             })
-                            .unwrap_or((false, false, false, false, false));
+                            .unwrap_or((false, false, false, false, false, false, false));
 
                         let eff_auto_analytics = item_auto_analytics || force_analytics;
-                        let eff_auto_transcribe = item_auto_transcribe || force_transcribe;
+                        let eff_auto_transcribe =
+                            item_auto_transcribe || force_transcribe || item_routed_gen_subs;
                         let eff_embed_sub = item_embed_sub
+                            || item_routed_embed_subs
                             || (force_transcribe && view.settings.post_conversion.embed_generated_subtitles);
                         let wants_upload = (item_auto_upload
                             || force_upload
@@ -9332,6 +9766,7 @@ impl ConverterAppView {
                     crop: item.crop.as_ref(),
                     adjustments: item.adjustments.as_ref(),
                     audio_routing: item.audio_routing.as_ref(),
+                    subtitle_routing: item.subtitle_routing.as_ref(),
                     loudness: Some(item.effective_loudness(&self.settings.preset_options.loudness)),
                     loudness_measurement: None,
                     metadata_edits: preview_meta.as_ref(),
@@ -9804,6 +10239,19 @@ impl ConverterAppView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
+                                            .child(
+                                                Button::new("insp-sub-routing")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Subtitle Routing…")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_subtitle_routing_sheet(
+                                                                item_id, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
                                             .child(
                                                 Button::new("insp-attach-sub")
                                                     .outline()
@@ -12227,6 +12675,23 @@ impl ConverterAppView {
         cx.notify();
     }
 
+    fn open_subtitle_routing_sheet(
+        &mut self,
+        id: QueueItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_item(id, window, cx);
+        self.show_tools_menu = false;
+        self.subtitle_routing_selected_tracks.clear();
+        self.subtitle_routing_last_clicked_track = None;
+        self.subtitle_routing_expanded_lang_track = None;
+        self.subtitle_routing_show_all_langs = false;
+        self.subtitle_routing_editing_title = None;
+        self.active_sheet = Some(ActiveSheet::SubtitleRouting(id));
+        cx.notify();
+    }
+
     fn start_inline_rename_item(
         &mut self,
         id: QueueItemId,
@@ -14448,6 +14913,1595 @@ impl ConverterAppView {
                                         cx.notify();
                                     }))
                                     .child(icon(AmcIcon::Close, 14.0, fg)),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_subtitle_routing_sheet(
+        &self,
+        item_id: QueueItemId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let item = self.find_item(item_id);
+        let file_name = item
+            .map(|i| i.file_name())
+            .unwrap_or_else(|| "Selected Clip".to_string());
+        let thumb = self.thumbnails.get(&item_id).cloned();
+        let sub_streams = item
+            .and_then(|i| i.metadata.as_ref())
+            .map(|m| m.subtitle_streams.clone())
+            .unwrap_or_default();
+        let audio_streams = item
+            .and_then(|i| i.metadata.as_ref())
+            .map(|m| m.audio_streams.clone())
+            .unwrap_or_default();
+        let decodable_audio: Vec<(usize, amc_core::AudioStream)> = audio_streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_decodable())
+            .map(|(idx, s)| (idx, s.clone()))
+            .collect();
+        let keep_subs_default = self.settings.keep_subtitles;
+        let routing = item
+            .and_then(|i| i.subtitle_routing.clone())
+            .unwrap_or_else(|| {
+                let mut cfg = SubtitleRoutingConfig::from_streams(&sub_streams, keep_subs_default);
+                if let Some(att) = item.and_then(|i| i.subtitle.as_ref()) {
+                    cfg.tracks.push(SubtitleTrackRoute::from_legacy_attachment(att));
+                }
+                cfg
+            });
+        let eff_preset = item
+            .map(|i| i.effective_preset(self.selected_preset))
+            .unwrap_or(self.selected_preset);
+        let out_ext = eff_preset.output_extension(
+            &self.settings.preset_options,
+            item.map(|i| i.source_path.as_path()),
+        );
+        let has_speed_change = item
+            .and_then(|i| i.adjustments.as_ref())
+            .is_some_and(|a| a.has_speed_change());
+        let strip_all = routing.strip_all;
+        let validation_messages =
+            routing.validate_for_preset(eff_preset, &out_ext, &sub_streams, has_speed_change);
+        let enabled_routes: Vec<(usize, SubtitleTrackRoute)> = routing
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.enabled)
+            .map(|(idx, t)| (idx, t.clone()))
+            .collect();
+        let enabled_count = enabled_routes.len();
+        let total_tracks = routing.tracks.len();
+        let fallback_whisper_lang = self.settings.whisper_language.clone();
+        let fallback_ocr_lang = self.settings.ocr_language.clone();
+
+        div()
+            .id("subtitle-routing-sheet-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(design::surface::SCRIM)
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_subtitle_track_title(cx);
+                    this.active_sheet = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(960.0))
+                    .max_h(px(680.0))
+                    .rounded(px(14.0))
+                    .bg(design::surface::POPOVER)
+                    .border(design::HAIRLINE)
+                    .border_color(design::ring::STRONG)
+                    .shadow(design::shadow::modal())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // Header: Title + Filename + Description on left, Transcript Editor + Thumbnail on right
+                    .child(
+                        div()
+                            .w_full()
+                            .px_5()
+                            .py_4()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child("Subtitle Track Routing"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .truncate()
+                                            .child(file_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Route embedded & external subtitles, transcribe multiple audio languages, and set language metadata"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("sr-open-transcript-editor")
+                                            .outline()
+                                            .small()
+                                            .label("Transcript Editor…")
+                                            .tooltip("Open interactive Whisper & OCR Transcript Editor for this clip")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.commit_subtitle_track_title(cx);
+                                                this.active_sheet = None;
+                                                this.open_transcription_for_item(Some(item_id), cx);
+                                            })),
+                                    )
+                                    .when_some(thumb, |el, t| {
+                                        el.child(
+                                            div()
+                                                .w(px(108.0))
+                                                .h(px(62.0))
+                                                .flex_shrink_0()
+                                                .rounded(design::radius::MD)
+                                                .overflow_hidden()
+                                                .bg(design::surface::WELL)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::ring::DEFAULT)
+                                                .child(img(t).size_full().object_fit(ObjectFit::Cover)),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(design::divider_h())
+                    // Strip Subtitles toggle + Quick Actions bar (mirrors Mute Audio + Mixdown bar)
+                    .child(
+                        div()
+                            .w_full()
+                            .px_5()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(icon(
+                                        AmcIcon::Subtitles,
+                                        18.0,
+                                        if strip_all {
+                                            rgb(0xf87171)
+                                        } else {
+                                            rgb(0xc084fc)
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child("Strip Subtitles"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(if strip_all {
+                                                        "All subtitle tracks will be omitted from output"
+                                                    } else {
+                                                        "Configured subtitle tracks will be included in output"
+                                                    }),
+                                            ),
+                                    )
+                                    // macOS-style sliding toggle pill
+                                    .child(
+                                        div()
+                                            .id("sr-sheet-strip-toggle")
+                                            .w(px(40.0))
+                                            .h(px(22.0))
+                                            .px(px(2.0))
+                                            .rounded(design::radius::PILL)
+                                            .bg(if strip_all {
+                                                rgb(0xef4444)
+                                            } else {
+                                                design::surface::PILL_NEUTRAL
+                                            })
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::DEFAULT)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .when(strip_all, |el| el.justify_end())
+                                            .when(!strip_all, |el| el.justify_start())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.mutate_subtitle_routing(
+                                                    item_id,
+                                                    |r| r.strip_all = !r.strip_all,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(17.0))
+                                                    .h(px(17.0))
+                                                    .rounded(design::radius::PILL)
+                                                    .bg(rgb(0xffffff)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("sr-add-ext-file")
+                                            .outline()
+                                            .xsmall()
+                                            .label("+ Add Subtitle File…")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pick_external_subtitles_for_routing(item_id, cx);
+                                            })),
+                                    )
+                                    .when(!decodable_audio.is_empty(), |el| {
+                                        let streams_all = audio_streams.clone();
+                                        let fallback_lang = fallback_whisper_lang.clone();
+                                        let lbl = if decodable_audio.len() > 1 {
+                                            format!(
+                                                "+ Transcribe All {} Audio Tracks",
+                                                decodable_audio.len()
+                                            )
+                                        } else {
+                                            "+ Transcribe Audio (Whisper)".to_string()
+                                        };
+                                        el.child(
+                                            Button::new("sr-transcribe-all-audio")
+                                                .outline()
+                                                .xsmall()
+                                                .label(lbl)
+                                                .tooltip("Add a Whisper subtitle track for every audio track, inheriting each track's language metadata")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let st = streams_all.clone();
+                                                    let fl = fallback_lang.clone();
+                                                    this.mutate_subtitle_routing(
+                                                        item_id,
+                                                        move |r| {
+                                                            r.add_all_audio_transcriptions(&st, &fl);
+                                                        },
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(design::divider_h())
+                    // 2-Column Split: Sources (left) | Output Subtitle Tracks (right)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            // Left Column: Sources (Embedded Subtitles + Audio Tracks for Whisper + External File)
+                            .child(
+                                div()
+                                    .id("sr-sheet-inputs")
+                                    .w(px(360.0))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .p_4()
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    // Section 1: Embedded Subtitle Streams
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child("Embedded Subtitle Tracks"),
+                                            )
+                                            .when(sub_streams.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child("No embedded subtitle streams detected."),
+                                                )
+                                            })
+                                            .children(sub_streams.iter().enumerate().map(|(s_idx, stream)| {
+                                                let label = stream.display_label(s_idx + 1);
+                                                let details = stream.technical_details();
+                                                let is_bmp = stream.is_bitmap();
+                                                let stream_clone = stream.clone();
+                                                let stream_for_ocr = stream.clone();
+                                                let ocr_fallback = fallback_ocr_lang.clone();
+                                                div()
+                                                    .w_full()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(design::radius::LG)
+                                                    .bg(design::surface::SUBSURFACE)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::DEFAULT)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(icon(
+                                                                AmcIcon::Subtitles,
+                                                                14.0,
+                                                                rgb(0xc084fc),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(1.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .text_color(fg)
+                                                                            .truncate()
+                                                                            .child(label),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(muted)
+                                                                            .truncate()
+                                                                            .child(details),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .flex_shrink_0()
+                                                            .when(is_bmp, |row| {
+                                                                row.child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "sr-add-ocr-{s_idx}"
+                                                                    )))
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label("+ OCR")
+                                                                    .tooltip("Convert bitmap subtitle to text SRT via Tesseract OCR")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            let st = stream_for_ocr.clone();
+                                                                            let fl = ocr_fallback.clone();
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                move |r| {
+                                                                                    r.add_bitmap_ocr(
+                                                                                        s_idx,
+                                                                                        Some(&st),
+                                                                                        &fl,
+                                                                                    );
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "sr-add-emb-{s_idx}"
+                                                                    )))
+                                                                    .w(px(24.0))
+                                                                    .h(px(24.0))
+                                                                    .rounded(design::radius::PILL)
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .hover(|s| s.bg(design::chip::BLUE.bg))
+                                                                    .tooltip(design::tooltip("Add embedded subtitle track to output"))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            let st = stream_clone.clone();
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                move |r| {
+                                                                                    r.add_embedded_stream(
+                                                                                        s_idx,
+                                                                                        &st,
+                                                                                    );
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(icon(
+                                                                        AmcIcon::PlusFilled,
+                                                                        17.0,
+                                                                        rgb(0x3b82f6),
+                                                                    )),
+                                                            ),
+                                                    )
+                                            })),
+                                    )
+                                    // Section 2: Audio Tracks → Whisper Transcription
+                                    .child(design::divider_h())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child("Audio Tracks (Whisper Transcribe)"),
+                                            )
+                                            .when(decodable_audio.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child("No audio streams available to transcribe."),
+                                                )
+                                            })
+                                            .children(decodable_audio.iter().map(|(a_idx, stream)| {
+                                                let idx = *a_idx;
+                                                let label = stream.display_label(idx + 1);
+                                                let details = stream.technical_details();
+                                                let stream_clone = stream.clone();
+                                                let fallback_lang = fallback_whisper_lang.clone();
+                                                div()
+                                                    .w_full()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(design::radius::LG)
+                                                    .bg(design::surface::SUBSURFACE)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::ring::DEFAULT)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(icon(
+                                                                AmcIcon::Waveform,
+                                                                14.0,
+                                                                rgb(0x3b82f6),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(1.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .text_color(fg)
+                                                                            .truncate()
+                                                                            .child(label),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(muted)
+                                                                            .truncate()
+                                                                            .child(details),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "sr-add-whisper-{idx}"
+                                                            )))
+                                                            .w(px(24.0))
+                                                            .h(px(24.0))
+                                                            .rounded(design::radius::PILL)
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .hover(|s| s.bg(design::chip::PURPLE.bg))
+                                                            .tooltip(design::tooltip(
+                                                                "Add Whisper transcription subtitle track from this audio stream",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let st = stream_clone.clone();
+                                                                    let fl = fallback_lang.clone();
+                                                                    this.mutate_subtitle_routing(
+                                                                        item_id,
+                                                                        move |r| {
+                                                                            r.add_audio_transcription(
+                                                                                idx,
+                                                                                Some(&st),
+                                                                                &fl,
+                                                                            );
+                                                                        },
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(icon(
+                                                                AmcIcon::PlusFilled,
+                                                                17.0,
+                                                                rgb(0xc084fc),
+                                                            )),
+                                                    )
+                                            })),
+                                    ),
+                            )
+                            // Vertical 0.5px divider
+                            .child(div().w(design::HAIRLINE).h_full().bg(design::ring::SUBTLE))
+                            // Right Column: Output Subtitle Tracks
+                            .child(
+                                div()
+                                    .id("sr-sheet-outputs")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .p_4()
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .mb_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child("Output Subtitle Tracks"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!(
+                                                        "{} track{}",
+                                                        if strip_all { 0 } else { enabled_count },
+                                                        if enabled_count == 1 { "" } else { "s" }
+                                                    )),
+                                            ),
+                                    )
+                                    // Multi-select bulk toolbar (mirrors Audio Routing)
+                                    .when(
+                                        !strip_all && !self.subtitle_routing_selected_tracks.is_empty(),
+                                        |el| {
+                                            let sel_count =
+                                                self.subtitle_routing_selected_tracks.len();
+                                            let sel_vec: Vec<usize> = {
+                                                let mut v: Vec<usize> = self
+                                                    .subtitle_routing_selected_tracks
+                                                    .iter()
+                                                    .copied()
+                                                    .collect();
+                                                v.sort_unstable();
+                                                v
+                                            };
+                                            let sel_up = sel_vec.clone();
+                                            let sel_dn = sel_vec.clone();
+                                            let sel_rm = sel_vec.clone();
+                                            el.child(
+                                                div()
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .mb_1()
+                                                    .rounded(design::radius::MD)
+                                                    .bg(design::chip::PURPLE.bg)
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(design::chip::PURPLE.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(design::chip::PURPLE.fg)
+                                                            .child(format!("{sel_count} selected")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_1()
+                                                            .child(
+                                                                Button::new("sr-bulk-up")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("↑")
+                                                                    .tooltip("Move selected tracks up")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            let mut next_sel =
+                                                                                HashSet::new();
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                |r| {
+                                                                                    for &pos in &sel_up {
+                                                                                        if pos > 0 {
+                                                                                            r.move_up(pos);
+                                                                                            next_sel.insert(pos - 1);
+                                                                                        } else {
+                                                                                            next_sel.insert(pos);
+                                                                                        }
+                                                                                    }
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                            this.subtitle_routing_selected_tracks =
+                                                                                next_sel;
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("sr-bulk-dn")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("↓")
+                                                                    .tooltip("Move selected tracks down")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            let mut next_sel =
+                                                                                HashSet::new();
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                |r| {
+                                                                                    let len = r.tracks.len();
+                                                                                    for &pos in sel_dn.iter().rev() {
+                                                                                        if pos + 1 < len {
+                                                                                            r.move_down(pos);
+                                                                                            next_sel.insert(pos + 1);
+                                                                                        } else {
+                                                                                            next_sel.insert(pos);
+                                                                                        }
+                                                                                    }
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                            this.subtitle_routing_selected_tracks =
+                                                                                next_sel;
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .children(
+                                                                ["eng", "nor", "swe", "deu", "fra", "spa"]
+                                                                    .into_iter()
+                                                                    .map(|code| {
+                                                                        let sel_l = sel_vec.clone();
+                                                                        Button::new(SharedString::from(
+                                                                            format!("sr-bulk-lang-{code}"),
+                                                                        ))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label(code.to_uppercase())
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                let sl = sel_l.clone();
+                                                                                this.mutate_subtitle_routing(
+                                                                                    item_id,
+                                                                                    move |r| {
+                                                                                        for pos in sl {
+                                                                                            if let Some(t) = r.tracks.get_mut(pos) {
+                                                                                                t.set_language_iso(code);
+                                                                                            }
+                                                                                        }
+                                                                                    },
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                Button::new("sr-bulk-rm")
+                                                                    .danger()
+                                                                    .xsmall()
+                                                                    .label("Remove")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.subtitle_routing_selected_tracks
+                                                                                .clear();
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                |r| {
+                                                                                    for &pos in sel_rm.iter().rev() {
+                                                                                        r.remove_track(pos);
+                                                                                    }
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                        },
+                                    )
+                                    .when(strip_all || enabled_routes.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p_4()
+                                                .rounded(design::radius::MD)
+                                                .bg(design::surface::SUBSURFACE)
+                                                .border(design::HAIRLINE)
+                                                .border_color(design::ring::SUBTLE)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(if strip_all {
+                                                    "Subtitles are stripped. Toggle Strip Subtitles off to include output tracks."
+                                                } else {
+                                                    "No output subtitle tracks active. Click + on an embedded track, an audio track (Whisper), or '+ Add Subtitle File…'."
+                                                }),
+                                        )
+                                    })
+                                    .when(!strip_all, |el| {
+                                        el.children(enabled_routes.into_iter().enumerate().map(
+                                            |(display_idx, (raw_pos, route))| {
+                                                let display_title =
+                                                    route.display_title(&sub_streams, &audio_streams);
+                                                let current_title_for_edit = route
+                                                    .title
+                                                    .clone()
+                                                    .unwrap_or_else(|| display_title.clone());
+                                                let details = route.source_summary(&sub_streams);
+                                                let iso = route.normalized_language();
+                                                let lang_label = if iso == "und" {
+                                                    "Lang: UND ▾".to_string()
+                                                } else {
+                                                    format!(
+                                                        "Lang: {} ({}) ▾",
+                                                        language_display_name(&iso),
+                                                        iso.to_uppercase()
+                                                    )
+                                                };
+                                                let is_generated = route.source.is_generated();
+                                                let is_burn = route.mode == SubtitleMode::BurnIn;
+                                                let is_default = route.is_default;
+                                                let is_forced = route.is_forced;
+                                                let is_row_selected = self
+                                                    .subtitle_routing_selected_tracks
+                                                    .contains(&raw_pos);
+                                                let is_lang_open = self
+                                                    .subtitle_routing_expanded_lang_track
+                                                    == Some(raw_pos);
+                                                let is_editing_title = self
+                                                    .subtitle_routing_editing_title
+                                                    == Some((item_id, raw_pos));
+                                                let whisper_translate = match &route.source {
+                                                    SubtitleTrackSource::TranscribeAudio {
+                                                        translate_to_english,
+                                                        ..
+                                                    } => Some(*translate_to_english),
+                                                    _ => None,
+                                                };
+                                                let delivery_label = match (
+                                                    route.embed_in_output,
+                                                    route.keep_sidecar,
+                                                ) {
+                                                    (true, true) => "Embed + SRT",
+                                                    (true, false) => "Embed Only",
+                                                    (false, _) => "SRT Sidecar",
+                                                };
+                                                let burn_style = route.burn_style.clone();
+
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "sr-out-row-{raw_pos}"
+                                                    )))
+                                                    .w_full()
+                                                    .px_3()
+                                                    .py_2p5()
+                                                    .rounded(design::radius::LG)
+                                                    .bg(if is_row_selected {
+                                                        design::surface::CARD_SELECTED
+                                                    } else {
+                                                        design::surface::CARD
+                                                    })
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(if is_row_selected {
+                                                        design::ring::SELECTED
+                                                    } else {
+                                                        design::ring::DEFAULT
+                                                    })
+                                                    .shadow(design::shadow::card())
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                                        let mods = ev.modifiers();
+                                                        if mods.shift
+                                                            && let Some(anchor) = this.subtitle_routing_last_clicked_track
+                                                        {
+                                                            let (lo, hi) = if anchor <= raw_pos {
+                                                                (anchor, raw_pos)
+                                                            } else {
+                                                                (raw_pos, anchor)
+                                                            };
+                                                            for idx in lo..=hi {
+                                                                this.subtitle_routing_selected_tracks.insert(idx);
+                                                            }
+                                                        } else if mods.platform || mods.control {
+                                                            if !this.subtitle_routing_selected_tracks.remove(&raw_pos) {
+                                                                this.subtitle_routing_selected_tracks.insert(raw_pos);
+                                                            }
+                                                            this.subtitle_routing_last_clicked_track = Some(raw_pos);
+                                                        } else if this.subtitle_routing_selected_tracks.len() == 1
+                                                            && this.subtitle_routing_selected_tracks.contains(&raw_pos)
+                                                        {
+                                                            this.subtitle_routing_selected_tracks.clear();
+                                                            this.subtitle_routing_last_clicked_track = None;
+                                                        } else {
+                                                            this.subtitle_routing_selected_tracks.clear();
+                                                            this.subtitle_routing_selected_tracks.insert(raw_pos);
+                                                            this.subtitle_routing_last_clicked_track = Some(raw_pos);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    // Row 1: Output badge, icon, title + source details, reorder & remove
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(22.0))
+                                                                            .h(px(22.0))
+                                                                            .flex_shrink_0()
+                                                                            .rounded(design::radius::PILL)
+                                                                            .bg(if is_burn {
+                                                                                rgb(0xd97706)
+                                                                            } else if is_generated {
+                                                                                rgb(0x9333ea)
+                                                                            } else {
+                                                                                rgb(0x2563eb)
+                                                                            })
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::BOLD)
+                                                                            .text_color(rgb(0xffffff))
+                                                                            .child(if is_burn {
+                                                                                "B".to_string()
+                                                                            } else {
+                                                                                format!("{}", display_idx + 1)
+                                                                            }),
+                                                                    )
+                                                                    .child(icon(
+                                                                        if is_generated {
+                                                                            AmcIcon::Sparkles
+                                                                        } else {
+                                                                            AmcIcon::Subtitles
+                                                                        },
+                                                                        14.0,
+                                                                        if is_generated {
+                                                                            rgb(0xc084fc)
+                                                                        } else {
+                                                                            rgb(0xa1a1aa)
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .flex()
+                                                                            .flex_col()
+                                                                            .gap(px(1.0))
+                                                                            .child(if is_editing_title {
+                                                                                div()
+                                                                                    .on_mouse_down(
+                                                                                        MouseButton::Left,
+                                                                                        |_, _, cx| cx.stop_propagation(),
+                                                                                    )
+                                                                                    .child(
+                                                                                        Input::new(
+                                                                                            &self.subtitle_title_input,
+                                                                                        )
+                                                                                        .xsmall(),
+                                                                                    )
+                                                                                    .into_any_element()
+                                                                            } else {
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                                    .text_color(fg)
+                                                                                    .truncate()
+                                                                                    .child(display_title)
+                                                                                    .into_any_element()
+                                                                            })
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .text_color(muted)
+                                                                                    .truncate()
+                                                                                    .child(details),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .flex_shrink_0()
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| cx.stop_propagation(),
+                                                                    )
+                                                                    .when(total_tracks > 1, |row| {
+                                                                        row.child(
+                                                                            Button::new(SharedString::from(format!(
+                                                                                "sr-s-up-{raw_pos}"
+                                                                            )))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .disabled(raw_pos == 0)
+                                                                            .label("↑")
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.mutate_subtitle_routing(
+                                                                                        item_id,
+                                                                                        |r| r.move_up(raw_pos),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            )),
+                                                                        )
+                                                                        .child(
+                                                                            Button::new(SharedString::from(format!(
+                                                                                "sr-s-dn-{raw_pos}"
+                                                                            )))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .disabled(
+                                                                                raw_pos + 1 >= total_tracks,
+                                                                            )
+                                                                            .label("↓")
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.mutate_subtitle_routing(
+                                                                                        item_id,
+                                                                                        |r| r.move_down(raw_pos),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            )),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!(
+                                                                                "sr-s-rm-{raw_pos}"
+                                                                            )))
+                                                                            .w(px(24.0))
+                                                                            .h(px(24.0))
+                                                                            .rounded(design::radius::PILL)
+                                                                            .cursor_pointer()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .hover(|s| s.bg(design::chip::RED.bg))
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.subtitle_routing_selected_tracks
+                                                                                        .remove(&raw_pos);
+                                                                                    if this.subtitle_routing_expanded_lang_track
+                                                                                        == Some(raw_pos)
+                                                                                    {
+                                                                                        this.subtitle_routing_expanded_lang_track =
+                                                                                            None;
+                                                                                    }
+                                                                                    this.mutate_subtitle_routing(
+                                                                                        item_id,
+                                                                                        |r| r.remove_track(raw_pos),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(icon(
+                                                                                AmcIcon::MinusFilled,
+                                                                                17.0,
+                                                                                rgb(0xef4444),
+                                                                            )),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    // Row 2: Per-track metadata & controls strip
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_1()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            // Language tag selector button
+                                                            .child({
+                                                                let b = Button::new(SharedString::from(format!(
+                                                                    "sr-lang-{raw_pos}"
+                                                                )))
+                                                                .xsmall()
+                                                                .label(lang_label)
+                                                                .tooltip("Set ISO 639-2 language metadata & Whisper/OCR language");
+                                                                let b = if is_lang_open {
+                                                                    b.primary()
+                                                                } else {
+                                                                    b.outline()
+                                                                };
+                                                                b.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.subtitle_routing_expanded_lang_track =
+                                                                            if this.subtitle_routing_expanded_lang_track
+                                                                                == Some(raw_pos)
+                                                                            {
+                                                                                None
+                                                                            } else {
+                                                                                Some(raw_pos)
+                                                                            };
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                            })
+                                                            // Edit track title metadata button
+                                                            .child(
+                                                                Button::new(SharedString::from(format!(
+                                                                    "sr-title-{raw_pos}"
+                                                                )))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(if is_editing_title {
+                                                                    "Save Title"
+                                                                } else {
+                                                                    "Title…"
+                                                                })
+                                                                .tooltip("Edit stream title metadata (-metadata:s:s:N title=...)")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        if is_editing_title {
+                                                                            this.commit_subtitle_track_title(cx);
+                                                                        } else {
+                                                                            this.start_editing_subtitle_track_title(
+                                                                                item_id,
+                                                                                raw_pos,
+                                                                                current_title_for_edit.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            )
+                                                            // Translate → EN toggle for Whisper tracks
+                                                            .when_some(whisper_translate, |row, tr_en| {
+                                                                let b = Button::new(SharedString::from(format!(
+                                                                    "sr-tr-en-{raw_pos}"
+                                                                )))
+                                                                .xsmall()
+                                                                .label("→ EN")
+                                                                .tooltip("Translate spoken audio into English subtitles");
+                                                                let b = if tr_en { b.primary() } else { b.ghost() };
+                                                                row.child(b.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.mutate_subtitle_routing(
+                                                                            item_id,
+                                                                            |r| {
+                                                                                if let Some(t) = r.tracks.get_mut(raw_pos)
+                                                                                    && let SubtitleTrackSource::TranscribeAudio {
+                                                                                        translate_to_english,
+                                                                                        ..
+                                                                                    } = &mut t.source
+                                                                                {
+                                                                                    *translate_to_english =
+                                                                                        !*translate_to_english;
+                                                                                    if *translate_to_english {
+                                                                                        t.language = "eng".into();
+                                                                                    }
+                                                                                }
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )))
+                                                            })
+                                                            // Delivery mode cycle for generated tracks (Embed+SRT / Embed / SRT)
+                                                            .when(is_generated, |row| {
+                                                                row.child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "sr-deliv-{raw_pos}"
+                                                                    )))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label(delivery_label)
+                                                                    .tooltip("Cycle delivery: Embed + SRT Sidecar / Embed Only / SRT Sidecar Only")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                |r| {
+                                                                                    if let Some(t) = r.tracks.get_mut(raw_pos) {
+                                                                                        let (next_emb, next_sc) = match (
+                                                                                            t.embed_in_output,
+                                                                                            t.keep_sidecar,
+                                                                                        ) {
+                                                                                            (true, true) => (true, false),
+                                                                                            (true, false) => (false, true),
+                                                                                            (false, _) => (true, true),
+                                                                                        };
+                                                                                        t.embed_in_output = next_emb;
+                                                                                        t.keep_sidecar = next_sc;
+                                                                                    }
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            })
+                                                            // Mux vs Burn-In toggle for direct tracks
+                                                            .when(!is_generated, |row| {
+                                                                let b = Button::new(SharedString::from(format!(
+                                                                    "sr-mode-{raw_pos}"
+                                                                )))
+                                                                .xsmall()
+                                                                .label(if is_burn { "Burn-In" } else { "Soft Mux" })
+                                                                .tooltip("Switch between soft container subtitle track and hard video burn-in");
+                                                                let b = if is_burn { b.primary() } else { b.ghost() };
+                                                                row.child(b.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.mutate_subtitle_routing(
+                                                                            item_id,
+                                                                            |r| r.toggle_burn_in(raw_pos),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )))
+                                                            })
+                                                            // Default & Forced disposition flags (when SoftMux)
+                                                            .when(!is_burn, |row| {
+                                                                let b_def = Button::new(SharedString::from(format!(
+                                                                    "sr-def-{raw_pos}"
+                                                                )))
+                                                                .xsmall()
+                                                                .label("Default")
+                                                                .tooltip("Mark this subtitle stream as Default (-disposition:s:N default)");
+                                                                let b_def = if is_default {
+                                                                    b_def.primary()
+                                                                } else {
+                                                                    b_def.ghost()
+                                                                };
+                                                                let b_frc = Button::new(SharedString::from(format!(
+                                                                    "sr-frc-{raw_pos}"
+                                                                )))
+                                                                .xsmall()
+                                                                .label("Forced")
+                                                                .tooltip("Mark this subtitle stream as Forced (-disposition:s:N forced)");
+                                                                let b_frc = if is_forced {
+                                                                    b_frc.primary()
+                                                                } else {
+                                                                    b_frc.ghost()
+                                                                };
+                                                                row.child(b_def.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.mutate_subtitle_routing(
+                                                                            item_id,
+                                                                            |r| r.toggle_default(raw_pos),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )))
+                                                                .child(b_frc.on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.mutate_subtitle_routing(
+                                                                            item_id,
+                                                                            |r| r.toggle_forced(raw_pos),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )))
+                                                            }),
+                                                    )
+                                                    // Inline Language Metadata Picker (when expanded for this track)
+                                                    .when(is_lang_open, |card| {
+                                                        let show_all = self.subtitle_routing_show_all_langs;
+                                                        card.child(
+                                                            div()
+                                                                .pt_1p5()
+                                                                .border_t(design::HAIRLINE)
+                                                                .border_color(design::ring::SUBTLE)
+                                                                .flex()
+                                                                .items_center()
+                                                                .flex_wrap()
+                                                                .gap_1()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .children(
+                                                                    SUBTITLE_LANGUAGES
+                                                                        .iter()
+                                                                        .enumerate()
+                                                                        .filter(|(idx, (code, _, _))| {
+                                                                            show_all
+                                                                                || *idx < 10
+                                                                                || *code == "und"
+                                                                                || *code == iso
+                                                                        })
+                                                                        .map(|(_, (code, _, name))| {
+                                                                            let active = *code == iso;
+                                                                            let c = *code;
+                                                                            let b = Button::new(SharedString::from(
+                                                                                format!("sr-lp-{raw_pos}-{c}"),
+                                                                            ))
+                                                                            .xsmall()
+                                                                            .label(if c == "und" {
+                                                                                "Auto / UND".to_string()
+                                                                            } else {
+                                                                                format!("{name} ({})", c.to_uppercase())
+                                                                            });
+                                                                            let b = if active {
+                                                                                b.primary()
+                                                                            } else {
+                                                                                b.ghost()
+                                                                            };
+                                                                            b.on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.mutate_subtitle_routing(
+                                                                                        item_id,
+                                                                                        |r| {
+                                                                                            if let Some(t) = r.tracks.get_mut(raw_pos) {
+                                                                                                t.set_language_iso(c);
+                                                                                            }
+                                                                                        },
+                                                                                        cx,
+                                                                                    );
+                                                                                    this.subtitle_routing_expanded_lang_track =
+                                                                                        None;
+                                                                                },
+                                                                            ))
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "sr-lp-more-{raw_pos}"
+                                                                    )))
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label(if show_all {
+                                                                        "Fewer…"
+                                                                    } else {
+                                                                        "All 30…"
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.subtitle_routing_show_all_langs =
+                                                                            !this.subtitle_routing_show_all_langs;
+                                                                        cx.notify();
+                                                                    })),
+                                                                ),
+                                                        )
+                                                    })
+                                                    // Inline Burn-In Style bar (when this track is set to Burn-In)
+                                                    .when(is_burn, |card| {
+                                                        let fs = burn_style.font_size;
+                                                        let bg_box = burn_style.background_box;
+                                                        let pos_cur = burn_style.position;
+                                                        card.child(
+                                                            div()
+                                                                .pt_1p5()
+                                                                .border_t(design::HAIRLINE)
+                                                                .border_color(design::ring::SUBTLE)
+                                                                .flex()
+                                                                .items_center()
+                                                                .flex_wrap()
+                                                                .gap_1()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(muted)
+                                                                        .child("Burn Style:"),
+                                                                )
+                                                                .child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "sr-bf-dec-{raw_pos}"
+                                                                    )))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("−")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                |r| {
+                                                                                    if let Some(t) = r.tracks.get_mut(raw_pos) {
+                                                                                        t.burn_style.font_size = t
+                                                                                            .burn_style
+                                                                                            .font_size
+                                                                                            .saturating_sub(2)
+                                                                                            .max(10);
+                                                                                    }
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(fg)
+                                                                        .child(format!("{fs}px")),
+                                                                )
+                                                                .child(
+                                                                    Button::new(SharedString::from(format!(
+                                                                        "sr-bf-inc-{raw_pos}"
+                                                                    )))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("+")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                |r| {
+                                                                                    if let Some(t) = r.tracks.get_mut(raw_pos) {
+                                                                                        t.burn_style.font_size =
+                                                                                            (t.burn_style.font_size + 2)
+                                                                                                .min(96);
+                                                                                    }
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                )
+                                                                .child({
+                                                                    let b = Button::new(SharedString::from(
+                                                                        format!("sr-bf-box-{raw_pos}"),
+                                                                    ))
+                                                                    .xsmall()
+                                                                    .label("Bg Box");
+                                                                    let b = if bg_box { b.primary() } else { b.ghost() };
+                                                                    b.on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.mutate_subtitle_routing(
+                                                                                item_id,
+                                                                                |r| {
+                                                                                    if let Some(t) = r.tracks.get_mut(raw_pos) {
+                                                                                        t.burn_style.background_box =
+                                                                                            !t.burn_style.background_box;
+                                                                                    }
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                })
+                                                                .children(
+                                                                    SubtitleBurnPosition::ALL.iter().copied().map(|p| {
+                                                                        let b = Button::new(SharedString::from(
+                                                                            format!("sr-bf-pos-{raw_pos}-{p:?}"),
+                                                                        ))
+                                                                        .xsmall()
+                                                                        .label(p.label());
+                                                                        let b = if pos_cur == p {
+                                                                            b.primary()
+                                                                        } else {
+                                                                            b.ghost()
+                                                                        };
+                                                                        b.on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.mutate_subtitle_routing(
+                                                                                    item_id,
+                                                                                    |r| {
+                                                                                        if let Some(t) = r.tracks.get_mut(raw_pos) {
+                                                                                            t.burn_style.position = p;
+                                                                                        }
+                                                                                    },
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                    }),
+                                                                ),
+                                                        )
+                                                    })
+                                            },
+                                        ))
+                                    }),
+                            ),
+                    )
+                    .when(!validation_messages.is_empty(), |el| {
+                        el.child(design::divider_h()).child(
+                            div()
+                                .w_full()
+                                .px_5()
+                                .py_2()
+                                .bg(design::surface::SUBSURFACE)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(validation_messages.into_iter().map(|msg| {
+                                    let is_warn = msg.starts_with("Warning:");
+                                    div()
+                                        .text_xs()
+                                        .text_color(if is_warn {
+                                            design::banner::WARNING.fg
+                                        } else {
+                                            design::banner::INFO.fg
+                                        })
+                                        .child(msg)
+                                })),
+                        )
+                    })
+                    .child(design::divider_h())
+                    // Bottom bar: hint on left, Reset circle + Close circle on right (matching Audio Routing)
+                    .child(
+                        div()
+                            .w_full()
+                            .px_5()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("ISO 639-2 language tags, titles & dispositions are written as stream metadata."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("sr-sheet-reset")
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(design::radius::PILL)
+                                            .bg(design::surface::CAPSULE)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::DEFAULT)
+                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(design::tooltip("Reset subtitle routing"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.subtitle_routing_selected_tracks.clear();
+                                                this.subtitle_routing_expanded_lang_track = None;
+                                                this.subtitle_routing_editing_title = None;
+                                                if let Some(it) = this.find_item_mut(item_id) {
+                                                    it.subtitle_routing = None;
+                                                    it.subtitle = None;
+                                                }
+                                                this.persist_last_session();
+                                                cx.notify();
+                                            }))
+                                            .child(icon(AmcIcon::ResetCircle, 14.0, fg)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sr-sheet-close")
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(design::radius::PILL)
+                                            .bg(design::surface::CAPSULE)
+                                            .border(design::HAIRLINE)
+                                            .border_color(design::ring::DEFAULT)
+                                            .hover(|s| s.bg(design::surface::CAPSULE_HOVER))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.commit_subtitle_track_title(cx);
+                                                this.active_sheet = None;
+                                                cx.notify();
+                                            }))
+                                            .child(icon(AmcIcon::Close, 14.0, fg)),
+                                    ),
                             ),
                     ),
             )
@@ -16822,6 +18876,22 @@ impl ConverterAppView {
                         false,
                         Box::new(move |this, window, cx| {
                             this.open_audio_routing_sheet(id, window, cx);
+                        }),
+                    ));
+                    rows.push(menu_row(
+                        "ctx-sub-routing",
+                        "Subtitle Track Routing…".into(),
+                        false,
+                        Box::new(move |this, window, cx| {
+                            this.open_subtitle_routing_sheet(id, window, cx);
+                        }),
+                    ));
+                    rows.push(menu_row(
+                        "ctx-transcribe-editor",
+                        "Transcribe & Edit Subtitles…".into(),
+                        false,
+                        Box::new(move |this, _, cx| {
+                            this.open_transcription_for_item(Some(id), cx);
                         }),
                     ));
                     rows.push(menu_row(
@@ -19441,8 +21511,10 @@ impl Render for ConverterAppView {
                                     );
                                     this.status_notice = Some("Started standalone Whisper SRT generation.".into());
                                 }
-                            } else {
+                            } else if mods.shift {
                                 this.open_transcription_for_item(Some(id), cx);
+                            } else {
+                                this.open_subtitle_routing_sheet(id, window, cx);
                             }
                         });
                     }),
@@ -21217,6 +23289,9 @@ impl Render for ConverterAppView {
             .when_some(self.active_sheet, |el, sheet| match sheet {
                 ActiveSheet::Preview(id) => el.child(self.render_preview_sheet(id, cx)),
                 ActiveSheet::AudioRouting(id) => el.child(self.render_audio_routing_sheet(id, cx)),
+                ActiveSheet::SubtitleRouting(id) => {
+                    el.child(self.render_subtitle_routing_sheet(id, cx))
+                }
                 ActiveSheet::Inspector => el.child(self.render_inspector_sheet(cx)),
                 ActiveSheet::DcpMetadata(id) => el.child(self.render_dcp_metadata_sheet(id, cx)),
                 ActiveSheet::ImfMetadata(id) => el.child(self.render_imf_metadata_sheet(id, cx)),

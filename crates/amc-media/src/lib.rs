@@ -104,13 +104,13 @@ pub use system::{
 };
 pub use thumbnail::{ThumbnailError, extract_frame_png_at, extract_thumbnail_png};
 pub use transcription::{
-    TranscriptionError, TranscriptionResult, WhisperModelStatus, WhisperProgress,
-    delete_all_whisper_models, delete_whisper_model, download_whisper_model,
-    embed_subtitle_into_video, extract_whisper_wav, extract_whisper_wav_track,
-    ffmpeg_supports_whisper, find_local_whisper_model, find_local_whisper_model_by_variant,
-    list_installed_whisper_models, parse_ffmpeg_time_secs, parse_whisper_progress_line,
-    run_transcription, subtitle_embed_codec_for_video, total_whisper_models_bytes,
-    whisper_models_dir,
+    SubtitleEmbedTrack, TranscriptionError, TranscriptionResult, WhisperModelStatus,
+    WhisperProgress, delete_all_whisper_models, delete_whisper_model, download_whisper_model,
+    embed_subtitle_into_video, embed_subtitles_into_video, extract_whisper_wav,
+    extract_whisper_wav_track, ffmpeg_supports_whisper, find_local_whisper_model,
+    find_local_whisper_model_by_variant, list_installed_whisper_models, parse_ffmpeg_time_secs,
+    parse_whisper_progress_line, run_transcription, subtitle_embed_codec_for_video,
+    total_whisper_models_bytes, whisper_models_dir,
 };
 pub use upload::{
     RcloneProgress, UploadError, build_profile_rclone_env, import_filezilla_server_to_rclone,

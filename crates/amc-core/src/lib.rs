@@ -33,6 +33,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod spectrum;
 pub mod subtitle_ocr;
+pub mod subtitle_routing;
 pub mod subtitles;
 pub mod transcription;
 pub mod upload;
@@ -174,6 +175,11 @@ pub use mxf_broadcast::{
     build_mca_labels_file_with_defaults, compute_mxf_temporal_offsets,
     find_clean_stream_copy_end_cut, parse_framecrc_packets, renumber_mxf_mpeg2_first_gop,
     write_mxf_index_temporal_offsets,
+};
+pub use subtitle_routing::{
+    SUBTITLE_LANGUAGES, SubtitleRoutingConfig, SubtitleTrackRoute, SubtitleTrackSource,
+    infer_language_from_subtitle_filename, iso_to_whisper_language, language_display_name,
+    next_subtitle_language_iso639_2, normalize_subtitle_language_iso639_2, whisper_to_iso639_2,
 };
 pub use subtitles::{
     SubtitleAttachment, SubtitleAttachmentPlan, SubtitleBurnPosition, SubtitleBurnStyle,

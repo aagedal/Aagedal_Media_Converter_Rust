@@ -752,23 +752,46 @@ where
         )
     };
     let mut srt_ledger = SubtitleSrtOwnershipLedger::load_default();
-    let srt_path = srt_ledger.publish_srt(
+    let srt_path = srt_ledger.publish_srt_with_suffix(
         output_dir,
         input,
         SubtitleSrtMethod::Whisper,
+        config.output_stem_override.as_deref(),
+        config.output_suffix.as_deref(),
         &srt_content,
     )?;
     let _ = srt_ledger.save_default();
 
+    let effective_stem = config
+        .output_stem_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&stem);
+    let clean_suffix: Option<String> = config
+        .output_suffix
+        .as_deref()
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    let output_stem_with_suffix = match &clean_suffix {
+        Some(suf) => format!("{effective_stem}.{suf}"),
+        None => effective_stem.to_string(),
+    };
+
     let output_path = match config.format {
         TranscriptFormat::Srt => srt_path.clone(),
         TranscriptFormat::Vtt => {
-            let p = output_dir.join(format!("{stem}.vtt"));
+            let p = output_dir.join(format!("{output_stem_with_suffix}.vtt"));
             amc_core::atomic_write_string(&p, &vtt_content)?;
             p
         }
         TranscriptFormat::Txt => {
-            let p = output_dir.join(format!("{stem}.txt"));
+            let p = output_dir.join(format!("{output_stem_with_suffix}.txt"));
             amc_core::atomic_write_string(&p, &format_txt(&segments))?;
             p
         }
@@ -854,6 +877,18 @@ pub fn subtitle_embed_codec_for_video(video_path: &Path) -> Option<&'static str>
     }
 }
 
+/// Specification for one external `.srt` subtitle track to embed atomically into a video container.
+#[derive(Debug, Clone)]
+pub struct SubtitleEmbedTrack {
+    pub srt_path: PathBuf,
+    /// Optional ISO 639-1/639-2/Whisper language code (normalized to ISO 639-2 when tagging FFmpeg).
+    pub language: Option<String>,
+    /// Optional stream title metadata (`-metadata:s:s:N title=...`).
+    pub title: Option<String>,
+    pub is_default: bool,
+    pub is_forced: bool,
+}
+
 /// Atomically muxes an external `.srt` subtitle track into `video_path` without re-encoding
 /// video or audio (Swift 4.8 `ConversionManager+SubtitleEmbedding.swift`).
 ///
@@ -864,6 +899,29 @@ pub fn embed_subtitle_into_video(
     video_path: &Path,
     srt_path: &Path,
     language: Option<&str>,
+    cancel: CancelFlag,
+) -> Result<&'static str, TranscriptionError> {
+    embed_subtitles_into_video(
+        ffmpeg_path,
+        video_path,
+        &[SubtitleEmbedTrack {
+            srt_path: srt_path.to_path_buf(),
+            language: language.map(ToOwned::to_owned),
+            title: None,
+            is_default: false,
+            is_forced: false,
+        }],
+        cancel,
+    )
+}
+
+/// Atomically muxes one or more external `.srt` subtitle tracks into `video_path` in a single
+/// FFmpeg remux pass without re-encoding video or audio, preserving pre-existing subtitle tracks
+/// and tagging each appended track with ISO 639-2 language, title, and disposition metadata.
+pub fn embed_subtitles_into_video(
+    ffmpeg_path: &Path,
+    video_path: &Path,
+    tracks: &[SubtitleEmbedTrack],
     cancel: CancelFlag,
 ) -> Result<&'static str, TranscriptionError> {
     if cancel.load(Ordering::Relaxed) {
@@ -881,7 +939,10 @@ pub fn embed_subtitle_into_video(
             ),
         });
     };
-    if !video_path.is_file() || !srt_path.is_file() {
+    if tracks.is_empty() {
+        return Ok(sub_codec);
+    }
+    if !video_path.is_file() || tracks.iter().any(|t| !t.srt_path.is_file()) {
         return Err(TranscriptionError::WhisperFailed {
             code: None,
             stderr: "Video or SRT subtitle file does not exist.".to_string(),
@@ -904,10 +965,9 @@ pub fn embed_subtitle_into_video(
         uuid::Uuid::new_v4().simple()
     ));
 
-    // Count existing subtitle streams in `video_path` so we only encode & tag the newly appended track
+    // Count existing subtitle streams in `video_path` so we only encode & tag the newly appended tracks
     // without breaking pre-existing bitmap (PGS/VOBSUB) subtitle tracks.
     let existing_sub_count = count_existing_subtitle_streams(ffmpeg_path, video_path);
-    let sub_codec_flag = format!("-c:s:{existing_sub_count}");
 
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args([
@@ -918,31 +978,60 @@ pub fn embed_subtitle_into_video(
         "-nostdin",
         "-i",
     ])
-    .arg(video_path)
-    .arg("-i")
-    .arg(srt_path)
-    .args([
-        "-map",
-        "0",
-        "-map",
-        "1:0",
-        "-c",
-        "copy",
-        &sub_codec_flag,
-        sub_codec,
-    ]);
+    .arg(video_path);
+
+    for track in tracks {
+        cmd.arg("-i").arg(&track.srt_path);
+    }
+
+    cmd.args(["-map", "0"]);
+    for idx in 0..tracks.len() {
+        cmd.args(["-map", &format!("{}:0", idx + 1)]);
+    }
+    cmd.args(["-c", "copy"]);
+
+    for (idx, track) in tracks.iter().enumerate() {
+        let out_sub_idx = existing_sub_count + idx;
+        cmd.args([&format!("-c:s:{out_sub_idx}"), sub_codec]);
+
+        if let Some(raw_lang) = track
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            let iso_lang = amc_core::normalize_subtitle_language_iso639_2(raw_lang);
+            if !iso_lang.is_empty() {
+                cmd.args([
+                    &format!("-metadata:s:s:{out_sub_idx}"),
+                    &format!("language={iso_lang}"),
+                ]);
+            }
+        }
+        if let Some(title) = track
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.args([
+                &format!("-metadata:s:s:{out_sub_idx}"),
+                &format!("title={title}"),
+            ]);
+        }
+        let disp = match (track.is_default, track.is_forced) {
+            (true, true) => Some("default+forced"),
+            (true, false) => Some("default"),
+            (false, true) => Some("forced"),
+            (false, false) => None,
+        };
+        if let Some(d) = disp {
+            cmd.args([&format!("-disposition:s:{out_sub_idx}"), d]);
+        }
+    }
 
     if matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov") {
         cmd.args(["-movflags", "+faststart"]);
-    }
-    if let Some(lang) = language
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-    {
-        cmd.args([
-            &format!("-metadata:s:s:{existing_sub_count}"),
-            &format!("language={lang}"),
-        ]);
     }
     cmd.arg(&staged)
         .stdin(Stdio::null())
@@ -1089,5 +1178,75 @@ mod tests {
         assert_eq!(meta.video_streams.len(), 1);
         assert_eq!(meta.subtitle_streams.len(), 1);
         assert_eq!(meta.subtitle_streams[0].codec.as_deref(), Some("mov_text"));
+    }
+
+    #[test]
+    fn embeds_multiple_srt_tracks_with_language_title_and_disposition_into_mkv() {
+        let binaries = MediaBinaries::discover();
+        let (Some(ffmpeg), Some(ffprobe)) = (binaries.ffmpeg, binaries.ffprobe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("multi.mkv");
+        let srt_en = dir.path().join("multi.eng.srt");
+        let srt_no = dir.path().join("multi.nor.srt");
+
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=160x90:r=25:d=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        std::fs::write(&srt_en, "1\n00:00:00,000 --> 00:00:00,800\nHello world\n").unwrap();
+        std::fs::write(&srt_no, "1\n00:00:00,000 --> 00:00:00,800\nHei verden\n").unwrap();
+
+        let codec = embed_subtitles_into_video(
+            &ffmpeg,
+            &video,
+            &[
+                SubtitleEmbedTrack {
+                    srt_path: srt_en,
+                    language: Some("en".into()),
+                    title: Some("English".into()),
+                    is_default: true,
+                    is_forced: false,
+                },
+                SubtitleEmbedTrack {
+                    srt_path: srt_no,
+                    language: Some("nb".into()),
+                    title: Some("Norwegian".into()),
+                    is_default: false,
+                    is_forced: true,
+                },
+            ],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(codec, "subrip");
+
+        let meta = probe_file(&ffprobe, &video).unwrap();
+        assert_eq!(meta.subtitle_streams.len(), 2);
+        assert_eq!(meta.subtitle_streams[0].language.as_deref(), Some("eng"));
+        assert_eq!(meta.subtitle_streams[0].title.as_deref(), Some("English"));
+        assert!(meta.subtitle_streams[0].is_default);
+        assert!(!meta.subtitle_streams[0].is_forced);
+        assert_eq!(meta.subtitle_streams[1].language.as_deref(), Some("nor"));
+        assert_eq!(meta.subtitle_streams[1].title.as_deref(), Some("Norwegian"));
+        assert!(!meta.subtitle_streams[1].is_default);
+        assert!(meta.subtitle_streams[1].is_forced);
     }
 }

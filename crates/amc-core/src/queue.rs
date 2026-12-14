@@ -12,6 +12,7 @@ use crate::loudness::LoudnessConfig;
 use crate::metadata::MediaMetadata;
 use crate::metadata_edit::MetadataEdits;
 use crate::preset::{ExportPreset, PresetOptions};
+use crate::subtitle_routing::SubtitleRoutingConfig;
 use crate::subtitles::{SubtitleAttachment, SubtitleConversionMethod};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -130,6 +131,7 @@ pub struct QueueItem {
     pub crop: Option<CropRect>,
     pub adjustments: Option<MediaAdjustments>,
     pub audio_routing: Option<AudioRoutingConfig>,
+    pub subtitle_routing: Option<SubtitleRoutingConfig>,
     pub loudness_override: Option<LoudnessConfig>,
     pub metadata_edits: Option<MetadataEdits>,
     /// Per-item SMPTE DCP metadata overrides (title, kind, rating, language, annotation).
@@ -193,6 +195,7 @@ impl QueueItem {
             crop: None,
             adjustments: None,
             audio_routing: None,
+            subtitle_routing: None,
             loudness_override: None,
             metadata_edits: None,
             dcp_metadata: None,

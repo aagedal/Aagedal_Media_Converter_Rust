@@ -289,6 +289,57 @@ pub struct SubtitleStream {
     pub language: Option<String>,
     pub title: Option<String>,
     pub codec: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
+}
+
+impl SubtitleStream {
+    pub fn is_bitmap(&self) -> bool {
+        self.codec
+            .as_deref()
+            .is_some_and(crate::subtitles::is_bitmap_subtitle_codec)
+    }
+
+    pub fn display_label(&self, track_number: usize) -> String {
+        let mut parts = vec![format!("Track {track_number}")];
+        if let Some(title) = self.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            parts.push(title.trim().to_string());
+        } else if let Some(lang) = self
+            .language
+            .as_deref()
+            .filter(|l| !l.trim().is_empty() && !l.eq_ignore_ascii_case("und"))
+        {
+            parts.push(crate::subtitle_routing::language_display_name(lang).to_string());
+        }
+        if self.is_forced {
+            parts.push("Forced".to_string());
+        }
+        if self.is_default {
+            parts.push("Default".to_string());
+        }
+        parts.join(" • ")
+    }
+
+    pub fn technical_details(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(codec) = self.codec.as_deref().filter(|c| !c.trim().is_empty()) {
+            if self.is_bitmap() {
+                parts.push(format!("{} (Bitmap)", codec.to_uppercase()));
+            } else {
+                parts.push(codec.to_uppercase());
+            }
+        }
+        if let Some(lang) = self
+            .language
+            .as_deref()
+            .filter(|l| !l.trim().is_empty() && !l.eq_ignore_ascii_case("und"))
+        {
+            parts.push(lang.to_uppercase());
+        }
+        parts.join(" • ")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

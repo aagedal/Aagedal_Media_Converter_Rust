@@ -1,16 +1,18 @@
 use crate::design;
 use amc_core::{
-    BitmapSubtitleTrack, QueueItemId, SpeakerSegment, SubtitleCueBuilder, SubtitleOcrConfig,
-    SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript, TranscriptSegment, TrimPlan,
-    WHISPER_LANGUAGES, WhisperConfig, WhisperModel, assign_speaker_segments_to_words,
-    format_duration, format_txt, format_vtt, is_non_text_tesseract_model, parse_diarization_auto,
-    tesseract_language_display_name, words_from_segments,
+    BitmapSubtitleTrack, QueueItemId, SUBTITLE_LANGUAGES, SpeakerSegment, SubtitleCueBuilder,
+    SubtitleOcrConfig, SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript, TranscriptSegment,
+    TrimPlan, WHISPER_LANGUAGES, WhisperConfig, WhisperModel, assign_speaker_segments_to_words,
+    format_duration, format_txt, format_vtt, is_non_text_tesseract_model, iso_to_whisper_language,
+    language_display_name, normalize_subtitle_language_iso639_2, parse_diarization_auto,
+    tesseract_language_display_name, whisper_to_iso639_2, words_from_segments,
 };
 use amc_media::{
-    CancelFlag, MediaBinaries, SubtitleOcrError, TranscriptionError,
-    align_segments_with_wav2vec2_track, ffmpeg_supports_whisper, find_local_wav2vec2_model,
-    find_local_whisper_model, list_bitmap_subtitle_tracks, list_tesseract_languages, probe_file,
-    resolve_silero_vad_model, run_bitmap_subtitle_ocr, run_transcription,
+    CancelFlag, MediaBinaries, SubtitleEmbedTrack, SubtitleOcrError, TranscriptionError,
+    align_segments_with_wav2vec2_track, embed_subtitles_into_video, ffmpeg_supports_whisper,
+    find_local_wav2vec2_model, find_local_whisper_model, list_bitmap_subtitle_tracks,
+    list_tesseract_languages, probe_file, resolve_silero_vad_model, run_bitmap_subtitle_ocr,
+    run_transcription,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -33,10 +35,24 @@ pub struct TranscribeItemOption {
 }
 
 #[derive(Debug, Clone)]
+pub struct TranscribedSubtitleAttachment {
+    pub srt_path: PathBuf,
+    /// Normalized ISO 639-2 language code (e.g. `"eng"`, `"nor"`, `"und"`).
+    pub language: String,
+    /// Optional human-readable subtitle track title (e.g. `"English"`, `"Norwegian"`).
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum TranscriptionEvent {
     AttachSubtitle {
         item_id: QueueItemId,
         srt_path: PathBuf,
+    },
+    /// Attach one or more language-tagged generated subtitle tracks into the clip's Subtitle Routing.
+    AttachSubtitles {
+        item_id: QueueItemId,
+        tracks: Vec<TranscribedSubtitleAttachment>,
     },
     SeekPreview {
         item_id: QueueItemId,
@@ -65,6 +81,29 @@ enum SubtitleToolMode {
     BitmapOcr,
 }
 
+#[derive(Debug, Clone)]
+struct AudioTrackTarget {
+    stream_index: usize,
+    label: String,
+    selected: bool,
+    whisper_language: String,
+    iso_language: String,
+    title: String,
+    translate_to_english: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MultiTrackTranscriptResult {
+    audio_stream_index: Option<usize>,
+    label: String,
+    iso_language: String,
+    title: Option<String>,
+    srt_path: PathBuf,
+    output_path: PathBuf,
+    raw_segments: Vec<TranscriptSegment>,
+    segments: Vec<TranscriptSegment>,
+}
+
 pub struct TranscriptionView {
     mode: SubtitleToolMode,
     binaries: MediaBinaries,
@@ -84,6 +123,10 @@ pub struct TranscriptionView {
     bitmap_tracks: Vec<BitmapSubtitleTrack>,
     selected_bitmap_track: Option<usize>,
     audio_tracks: Vec<(usize, String)>,
+    audio_track_targets: Vec<AudioTrackTarget>,
+    expanded_track_lang_idx: Option<usize>,
+    track_results: Vec<MultiTrackTranscriptResult>,
+    active_result_idx: usize,
     diarization_segments: Vec<SpeakerSegment>,
     cached_model_path: Option<PathBuf>,
     cached_vad_path: Option<PathBuf>,
@@ -182,6 +225,10 @@ impl TranscriptionView {
             bitmap_tracks: Vec::new(),
             selected_bitmap_track: None,
             audio_tracks: Vec::new(),
+            audio_track_targets: Vec::new(),
+            expanded_track_lang_idx: None,
+            track_results: Vec::new(),
+            active_result_idx: 0,
             diarization_segments: Vec::new(),
             cached_model_path,
             cached_vad_path,
@@ -218,18 +265,42 @@ impl TranscriptionView {
     }
 
     fn clear_transcript_results(&mut self) {
+        self.raw_segments.clear();
         self.segments.clear();
+        self.track_results.clear();
+        self.active_result_idx = 0;
         self.diarization_segments.clear();
         self.last_srt_path = None;
         self.last_output_path = None;
         self.result_source_path = None;
+        self.editing_cue_idx = None;
         self.notice = None;
+    }
+
+    fn select_track_result(&mut self, idx: usize) {
+        if let Some(res) = self.track_results.get(idx) {
+            self.active_result_idx = idx;
+            self.raw_segments = res.raw_segments.clone();
+            self.segments = res.segments.clone();
+            self.last_srt_path = Some(res.srt_path.clone());
+            self.last_output_path = Some(res.output_path.clone());
+            self.editing_cue_idx = None;
+        }
+    }
+
+    fn sync_active_result_segments(&mut self) {
+        if let Some(res) = self.track_results.get_mut(self.active_result_idx) {
+            res.segments = self.segments.clone();
+            res.raw_segments = self.raw_segments.clone();
+        }
     }
 
     fn scan_bitmap_tracks(&mut self, cx: &mut Context<Self>) {
         self.bitmap_tracks.clear();
         self.selected_bitmap_track = None;
         self.audio_tracks.clear();
+        self.audio_track_targets.clear();
+        self.expanded_track_lang_idx = None;
         let Some(input) = self.active_file() else {
             return;
         };
@@ -244,13 +315,17 @@ impl TranscriptionView {
         let Some(ffprobe) = self.binaries.ffprobe.clone() else {
             return;
         };
+        let fallback_whisper_lang = self.config.language.clone();
+        let fallback_translate = self.config.translate_to_english;
         let scan_gen = self.generation;
         cx.spawn(async move |this, cx| {
-            let (tracks, audio_tracks) = cx
+            let (tracks, audio_tracks, audio_targets) = cx
                 .background_executor()
                 .spawn(async move {
                     let tracks = list_bitmap_subtitle_tracks(&ffprobe, &input).unwrap_or_default();
-                    let audio = probe_file(&ffprobe, &input)
+                    let probed = probe_file(&ffprobe, &input).ok();
+                    let audio: Vec<(usize, String)> = probed
+                        .as_ref()
                         .map(|meta| {
                             meta.audio_streams
                                 .iter()
@@ -260,7 +335,7 @@ impl TranscriptionView {
                                     if let Some(lang) = &s.language
                                         && !lang.trim().is_empty()
                                     {
-                                        parts.push(lang.clone());
+                                        parts.push(lang.to_uppercase());
                                     }
                                     if let Some(title) = &s.title
                                         && !title.trim().is_empty()
@@ -275,10 +350,57 @@ impl TranscriptionView {
                                     }
                                     (idx, parts.join(" · "))
                                 })
-                                .collect::<Vec<_>>()
+                                .collect()
                         })
                         .unwrap_or_default();
-                    (tracks, audio)
+                    let targets: Vec<AudioTrackTarget> = probed
+                        .as_ref()
+                        .map(|meta| {
+                            meta.audio_streams
+                                .iter()
+                                .enumerate()
+                                .zip(audio.iter())
+                                .map(|((idx, s), (_, label))| {
+                                    let stream_iso = s
+                                        .language
+                                        .as_deref()
+                                        .map(normalize_subtitle_language_iso639_2)
+                                        .filter(|l| l != "und");
+                                    let whisper_language = if let Some(iso) = &stream_iso {
+                                        iso_to_whisper_language(iso).to_string()
+                                    } else {
+                                        fallback_whisper_lang.clone()
+                                    };
+                                    let iso_language = stream_iso.unwrap_or_else(|| {
+                                        whisper_to_iso639_2(&whisper_language).to_string()
+                                    });
+                                    let title = s
+                                        .title
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty())
+                                        .map(ToOwned::to_owned)
+                                        .unwrap_or_else(|| {
+                                            if iso_language != "und" {
+                                                language_display_name(&iso_language).to_string()
+                                            } else {
+                                                format!("Track {}", idx + 1)
+                                            }
+                                        });
+                                    AudioTrackTarget {
+                                        stream_index: idx,
+                                        label: label.clone(),
+                                        selected: idx == 0,
+                                        whisper_language,
+                                        iso_language,
+                                        title,
+                                        translate_to_english: fallback_translate,
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (tracks, audio, targets)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -291,6 +413,7 @@ impl TranscriptionView {
                         view.config.audio_stream_index = None;
                     }
                     view.audio_tracks = audio_tracks;
+                    view.audio_track_targets = audio_targets;
                     cx.notify();
                 }
             });
@@ -551,10 +674,23 @@ impl TranscriptionView {
                             res.format.label()
                         );
                         view.raw_segments = res.segments.clone();
-                        view.segments = res.segments;
+                        view.segments = res.segments.clone();
                         view.last_srt_path = Some(res.srt_path.clone());
-                        view.last_output_path = Some(res.srt_path);
+                        view.last_output_path = Some(res.srt_path.clone());
                         view.result_source_path = Some(source_for_result);
+                        let iso = normalize_subtitle_language_iso639_2(&view.ocr_language);
+                        let title = (iso != "und").then(|| language_display_name(&iso).to_string());
+                        view.track_results = vec![MultiTrackTranscriptResult {
+                            audio_stream_index: None,
+                            label: format!("OCR ({})", iso.to_uppercase()),
+                            iso_language: iso,
+                            title,
+                            srt_path: res.srt_path.clone(),
+                            output_path: res.srt_path,
+                            raw_segments: res.segments.clone(),
+                            segments: res.segments,
+                        }];
+                        view.active_result_idx = 0;
                     }
                     Err(SubtitleOcrError::Cancelled) => {
                         view.notice = Some("Bitmap subtitle OCR cancelled.".into());
@@ -792,9 +928,16 @@ impl TranscriptionView {
         let srt_path = self.last_srt_path.clone();
         let output_path = self.last_output_path.clone();
         let format = self.config.format;
-        let audio_track_idx = self.config.audio_stream_index;
+        let active_track = self.track_results.get(self.active_result_idx);
+        let audio_track_idx = active_track
+            .and_then(|t| t.audio_stream_index)
+            .or(self.config.audio_stream_index);
         let max_line_len = self.config.max_line_length;
-        let lang_opt = (self.config.language != "auto").then(|| self.config.language.clone());
+        let lang_opt = active_track
+            .map(|t| t.iso_language.as_str())
+            .filter(|l| *l != "und")
+            .map(ToOwned::to_owned)
+            .or_else(|| (self.config.language != "auto").then(|| self.config.language.clone()));
         let speaker_style = self.config.speaker_style;
         let diarization = self.diarization_segments.clone();
         let run_gen = self.generation;
@@ -893,6 +1036,7 @@ impl TranscriptionView {
                         view.progress = 1.0;
                         view.raw_segments = aligned_segs.clone();
                         view.segments = aligned_segs;
+                        view.sync_active_result_segments();
                         view.notice = Some(format!(
                             "wav2vec2 CTC alignment complete ({word_count} words aligned)."
                         ));
@@ -935,15 +1079,78 @@ impl TranscriptionView {
         };
 
         let out_dir = self.output_dir.clone();
-        let mut config = self.config.clone();
+        let mut base_config = self.config.clone();
         if let Some(active_trim) = self
             .selected_item_id
             .and_then(|id| self.items.iter().find(|i| i.id == id))
             .map(|i| i.trim.clone())
         {
-            config.trim_start = active_trim.start;
-            config.trim_end = active_trim.end;
+            base_config.trim_start = active_trim.start;
+            base_config.trim_end = active_trim.end;
         }
+
+        // Build list of transcription jobs: either all selected multi-track audio targets
+        // (each with its own language & ISO metadata) or a single default job.
+        let selected_targets: Vec<AudioTrackTarget> = self
+            .audio_track_targets
+            .iter()
+            .filter(|t| t.selected)
+            .cloned()
+            .collect();
+        let multi_mode = selected_targets.len() > 1;
+        let mut jobs: Vec<(Option<usize>, String, String, Option<String>, WhisperConfig)> = Vec::new();
+        if selected_targets.is_empty() {
+            let iso = if base_config.translate_to_english {
+                "eng".to_string()
+            } else {
+                whisper_to_iso639_2(&base_config.language).to_string()
+            };
+            let title = (iso != "und").then(|| language_display_name(&iso).to_string());
+            let label = if iso != "und" {
+                format!("Default ({})", iso.to_uppercase())
+            } else {
+                "Default Audio".to_string()
+            };
+            jobs.push((base_config.audio_stream_index, label, iso, title, base_config));
+        } else {
+            let mut used_suffixes: Vec<String> = Vec::new();
+            for target in &selected_targets {
+                let mut cfg = base_config.clone();
+                cfg.audio_stream_index = Some(target.stream_index);
+                cfg.language = target.whisper_language.clone();
+                cfg.translate_to_english = target.translate_to_english;
+                let out_iso = if target.translate_to_english {
+                    "eng".to_string()
+                } else {
+                    normalize_subtitle_language_iso639_2(&target.iso_language)
+                };
+                if multi_mode {
+                    let base_suf = if out_iso != "und" {
+                        out_iso.clone()
+                    } else {
+                        format!("t{}", target.stream_index + 1)
+                    };
+                    let suffix = if used_suffixes.contains(&base_suf) {
+                        format!("t{}.{base_suf}", target.stream_index + 1)
+                    } else {
+                        base_suf
+                    };
+                    used_suffixes.push(suffix.clone());
+                    cfg.output_suffix = Some(suffix);
+                } else if out_iso != "und" && self.audio_track_targets.len() > 1 {
+                    cfg.output_suffix = Some(out_iso.clone());
+                }
+                let title = (!target.title.trim().is_empty()).then(|| target.title.trim().to_string());
+                let lbl = format!(
+                    "Track {} · {}",
+                    target.stream_index + 1,
+                    out_iso.to_uppercase()
+                );
+                jobs.push((Some(target.stream_index), lbl, out_iso, title, cfg));
+            }
+        }
+
+        let total_jobs = jobs.len();
         let cancel = Arc::new(AtomicBool::new(false));
         self.generation = self.generation.wrapping_add(1);
         let run_gen = self.generation;
@@ -951,7 +1158,11 @@ impl TranscriptionView {
 
         self.is_running = true;
         self.progress = 0.0;
-        self.stage = "Starting Whisper…".to_string();
+        self.stage = if total_jobs > 1 {
+            format!("Starting Whisper ({total_jobs} audio tracks)…")
+        } else {
+            "Starting Whisper…".to_string()
+        };
         self.cancel_flag = Some(cancel.clone());
         self.notice = None;
         cx.notify();
@@ -961,17 +1172,47 @@ impl TranscriptionView {
             let worker_cancel = cancel.clone();
 
             let worker = cx.background_executor().spawn(async move {
-                run_transcription(
-                    &ffmpeg,
-                    whisper.as_deref(),
-                    &input,
-                    &out_dir,
-                    &config,
-                    worker_cancel,
-                    |p| {
-                        let _ = tx.send(p);
-                    },
-                )
+                let mut results: Vec<MultiTrackTranscriptResult> = Vec::with_capacity(total_jobs);
+                for (job_idx, (stream_idx, label, iso_language, title, cfg)) in
+                    jobs.into_iter().enumerate()
+                {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err(TranscriptionError::Cancelled);
+                    }
+                    let tx_job = tx.clone();
+                    let prefix = if total_jobs > 1 {
+                        format!("[{}/{} · {label}] ", job_idx + 1, total_jobs)
+                    } else {
+                        String::new()
+                    };
+                    let res = run_transcription(
+                        &ffmpeg,
+                        whisper.as_deref(),
+                        &input,
+                        &out_dir,
+                        &cfg,
+                        worker_cancel.clone(),
+                        move |p| {
+                            let overall = ((job_idx as f64) + p.fraction.clamp(0.0, 1.0))
+                                / (total_jobs.max(1) as f64);
+                            let _ = tx_job.send(amc_media::WhisperProgress {
+                                fraction: overall,
+                                stage: format!("{prefix}{}", p.stage),
+                            });
+                        },
+                    )?;
+                    results.push(MultiTrackTranscriptResult {
+                        audio_stream_index: stream_idx,
+                        label,
+                        iso_language,
+                        title,
+                        srt_path: res.srt_path,
+                        output_path: res.output_path,
+                        raw_segments: res.segments.clone(),
+                        segments: res.segments,
+                    });
+                }
+                Ok::<Vec<MultiTrackTranscriptResult>, TranscriptionError>(results)
             });
 
             let poll_this = this.clone();
@@ -1007,14 +1248,24 @@ impl TranscriptionView {
                 view.is_running = false;
                 view.cancel_flag = None;
                 match result {
-                    Ok(res) => {
+                    Ok(results) => {
                         view.progress = 1.0;
-                        view.raw_segments = res.segments.clone();
-                        view.segments = res.segments;
-                        view.last_srt_path = Some(res.srt_path);
-                        view.last_output_path = Some(res.output_path);
+                        let count = results.len();
+                        let langs: Vec<String> = results
+                            .iter()
+                            .map(|r| r.iso_language.to_uppercase())
+                            .collect();
+                        view.track_results = results;
+                        view.select_track_result(0);
                         view.result_source_path = Some(input_for_result);
-                        view.notice = None;
+                        view.notice = if count > 1 {
+                            Some(format!(
+                                "Transcribed {count} audio tracks into separate subtitle files ({}).",
+                                langs.join(", ")
+                            ))
+                        } else {
+                            None
+                        };
                     }
                     Err(TranscriptionError::Cancelled) => {
                         view.notice = Some("Transcription cancelled.".into());
@@ -1293,6 +1544,49 @@ impl Render for TranscriptionView {
                                 .flex()
                                 .flex_col()
                                 .gap_3()
+                                // Track result tabs when multiple audio tracks were transcribed
+                                .when(self.track_results.len() > 1, |card| {
+                                    card.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .pb_2()
+                                            .border_b(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .mr_1()
+                                                    .child("Generated Tracks:"),
+                                            )
+                                            .children(self.track_results.iter().enumerate().map(
+                                                |(r_idx, res)| {
+                                                    let active = r_idx == self.active_result_idx;
+                                                    let b = Button::new(SharedString::from(
+                                                        format!("tr-res-tab-{r_idx}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .label(format!(
+                                                        "{} ({} cues)",
+                                                        res.label,
+                                                        res.segments.len()
+                                                    ));
+                                                    let b =
+                                                        if active { b.primary() } else { b.outline() };
+                                                    b.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.sync_active_result_segments();
+                                                            this.select_track_result(r_idx);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                },
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -1463,49 +1757,332 @@ impl Render for TranscriptionView {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            // Audio track selector when source has multiple audio streams
-                            .when(self.audio_tracks.len() > 1, |card| {
+                            // Multi-track Audio selector with per-track Whisper & ISO language metadata
+                            .when(!self.audio_track_targets.is_empty(), |card| {
+                                let selected_count = self
+                                    .audio_track_targets
+                                    .iter()
+                                    .filter(|t| t.selected)
+                                    .count();
+                                let multi_streams = self.audio_track_targets.len() > 1;
                                 card.child(
                                     div()
+                                        .w_full()
+                                        .p_2p5()
+                                        .rounded(design::radius::LG)
+                                        .bg(design::surface::SUBSURFACE)
+                                        .border(design::HAIRLINE)
+                                        .border_color(design::ring::SUBTLE)
                                         .flex()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap_1()
+                                        .flex_col()
+                                        .gap_2()
                                         .child(
                                             div()
-                                                .w(px(90.0))
-                                                .text_xs()
-                                                .text_color(theme_muted)
-                                                .child("Audio Track:"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme_fg)
+                                                        .child(if multi_streams {
+                                                            format!(
+                                                                "Audio Tracks to Transcribe ({selected_count}/{} selected — each creates a subtitle track with language metadata)",
+                                                                self.audio_track_targets.len()
+                                                            )
+                                                        } else {
+                                                            "Audio Track & Output Subtitle Language Metadata".to_string()
+                                                        }),
+                                                )
+                                                .when(multi_streams, |hdr| {
+                                                    hdr.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(
+                                                                Button::new("wa-select-all")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .disabled(self.is_running)
+                                                                    .label("Select All")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            for t in &mut this
+                                                                                .audio_track_targets
+                                                                            {
+                                                                                t.selected = true;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("wa-select-first")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .disabled(self.is_running)
+                                                                    .label("Only #1")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            for (i, t) in this
+                                                                                .audio_track_targets
+                                                                                .iter_mut()
+                                                                                .enumerate()
+                                                                            {
+                                                                                t.selected = i == 0;
+                                                                            }
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                                }),
                                         )
-                                        .child({
-                                            let active = self.config.audio_stream_index.is_none();
-                                            let b = Button::new("wa-trk-auto")
-                                                .xsmall()
-                                                .disabled(self.is_running)
-                                                .label("Default");
-                                            let b = if active { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(|this, _, _, cx| {
-                                                this.config.audio_stream_index = None;
-                                                cx.notify();
-                                            }))
-                                        })
-                                        .children(self.audio_tracks.iter().map(|(idx, lbl)| {
-                                            let track_idx = *idx;
-                                            let active =
-                                                self.config.audio_stream_index == Some(track_idx);
-                                            let b = Button::new(SharedString::from(format!(
-                                                "wa-trk-{track_idx}"
-                                            )))
-                                            .xsmall()
-                                            .disabled(self.is_running)
-                                            .label(lbl.clone());
-                                            let b = if active { b.primary() } else { b.ghost() };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.config.audio_stream_index = Some(track_idx);
-                                                cx.notify();
-                                            }))
-                                        })),
+                                        .children(self.audio_track_targets.iter().enumerate().map(
+                                            |(t_idx, target)| {
+                                                let is_sel = target.selected;
+                                                let is_lang_open =
+                                                    self.expanded_track_lang_idx == Some(t_idx);
+                                                let lang_name =
+                                                    if target.whisper_language == "auto" {
+                                                        "Auto".to_string()
+                                                    } else {
+                                                        format!(
+                                                            "{} ({})",
+                                                            language_display_name(
+                                                                &target.iso_language
+                                                            ),
+                                                            target.iso_language.to_uppercase()
+                                                        )
+                                                    };
+                                                let tr_en = target.translate_to_english;
+                                                let cur_wlang = target.whisper_language.clone();
+                                                div()
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded(design::radius::MD)
+                                                    .bg(if is_sel {
+                                                        design::surface::CARD_SELECTED
+                                                    } else {
+                                                        design::surface::CARD
+                                                    })
+                                                    .border(design::HAIRLINE)
+                                                    .border_color(if is_sel {
+                                                        design::ring::SELECTED
+                                                    } else {
+                                                        design::ring::SUBTLE
+                                                    })
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .min_w_0()
+                                                                    .child({
+                                                                        let b = Button::new(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "wa-sel-{t_idx}"
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .xsmall()
+                                                                        .disabled(self.is_running)
+                                                                        .label(if is_sel {
+                                                                            "✓"
+                                                                        } else {
+                                                                            "○"
+                                                                        });
+                                                                        let b = if is_sel {
+                                                                            b.primary()
+                                                                        } else {
+                                                                            b.ghost()
+                                                                        };
+                                                                        b.on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if let Some(t) = this
+                                                                                    .audio_track_targets
+                                                                                    .get_mut(t_idx)
+                                                                                {
+                                                                                    t.selected =
+                                                                                        !t.selected;
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(theme_fg)
+                                                                            .truncate()
+                                                                            .child(
+                                                                                target.label.clone(),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .flex_shrink_0()
+                                                                    .child({
+                                                                        let b = Button::new(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "wa-lang-btn-{t_idx}"
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .xsmall()
+                                                                        .disabled(self.is_running)
+                                                                        .label(format!(
+                                                                            "Lang: {lang_name} ▾"
+                                                                        ));
+                                                                        let b = if is_lang_open {
+                                                                            b.primary()
+                                                                        } else {
+                                                                            b.outline()
+                                                                        };
+                                                                        b.on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.expanded_track_lang_idx =
+                                                                                    if this.expanded_track_lang_idx == Some(t_idx) {
+                                                                                        None
+                                                                                    } else {
+                                                                                        Some(t_idx)
+                                                                                    };
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                    })
+                                                                    .child({
+                                                                        let b = Button::new(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "wa-tr-en-{t_idx}"
+                                                                                ),
+                                                                            ),
+                                                                        )
+                                                                        .xsmall()
+                                                                        .disabled(self.is_running)
+                                                                        .label("→ EN");
+                                                                        let b = if tr_en {
+                                                                            b.primary()
+                                                                        } else {
+                                                                            b.ghost()
+                                                                        };
+                                                                        b.on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if let Some(t) = this
+                                                                                    .audio_track_targets
+                                                                                    .get_mut(t_idx)
+                                                                                {
+                                                                                    t.translate_to_english =
+                                                                                        !t.translate_to_english;
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .when(is_lang_open, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .pt_1()
+                                                                .border_t(design::HAIRLINE)
+                                                                .border_color(design::ring::SUBTLE)
+                                                                .flex()
+                                                                .items_center()
+                                                                .flex_wrap()
+                                                                .gap_1()
+                                                                .children(
+                                                                    SUBTITLE_LANGUAGES.iter().map(
+                                                                        |(iso, wcode, name)| {
+                                                                            let active =
+                                                                                cur_wlang == *wcode;
+                                                                            let iso_s =
+                                                                                (*iso).to_string();
+                                                                            let w_s = (*wcode)
+                                                                                .to_string();
+                                                                            let name_s =
+                                                                                (*name).to_string();
+                                                                            let b = Button::new(
+                                                                                SharedString::from(
+                                                                                    format!(
+                                                                                        "wa-lp-{t_idx}-{iso}"
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .xsmall()
+                                                                            .label(if *iso == "und" {
+                                                                                "Auto".to_string()
+                                                                            } else {
+                                                                                format!(
+                                                                                    "{name} ({})",
+                                                                                    iso.to_uppercase()
+                                                                                )
+                                                                            });
+                                                                            let b = if active {
+                                                                                b.primary()
+                                                                            } else {
+                                                                                b.ghost()
+                                                                            };
+                                                                            b.on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    if let Some(t) = this
+                                                                                        .audio_track_targets
+                                                                                        .get_mut(t_idx)
+                                                                                    {
+                                                                                        let prev_auto =
+                                                                                            language_display_name(
+                                                                                                &t.iso_language,
+                                                                                            );
+                                                                                        t.whisper_language =
+                                                                                            w_s.clone();
+                                                                                        t.iso_language =
+                                                                                            iso_s.clone();
+                                                                                        if t.title.is_empty()
+                                                                                            || t.title.eq_ignore_ascii_case(prev_auto)
+                                                                                            || t.title.starts_with("Track ")
+                                                                                        {
+                                                                                            t.title = if iso_s == "und" {
+                                                                                                format!("Track {}", t.stream_index + 1)
+                                                                                            } else {
+                                                                                                name_s.clone()
+                                                                                            };
+                                                                                        }
+                                                                                        t.selected = true;
+                                                                                    }
+                                                                                    this.expanded_track_lang_idx = None;
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    })
+                                            },
+                                        )),
                                 )
                             })
                             // Model pills
@@ -1952,11 +2529,21 @@ impl Render for TranscriptionView {
                                                 this.cancel_transcription(cx);
                                             }))
                                     } else {
+                                        let sel_n = self
+                                            .audio_track_targets
+                                            .iter()
+                                            .filter(|t| t.selected)
+                                            .count();
+                                        let start_label = if sel_n > 1 {
+                                            format!("Transcribe {sel_n} Tracks")
+                                        } else {
+                                            "Transcribe Clip".to_string()
+                                        };
                                         Button::new("tr-start")
                                             .primary()
                                             .small()
                                             .disabled(active_path.is_none())
-                                            .label("Transcribe Clip")
+                                            .label(start_label)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.start_transcription(cx);
                                             }))
@@ -2004,6 +2591,49 @@ impl Render for TranscriptionView {
                                 .flex()
                                 .flex_col()
                                 .gap_3()
+                                // Track result tabs when multiple audio tracks were transcribed
+                                .when(self.track_results.len() > 1, |card| {
+                                    card.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .pb_2()
+                                            .border_b(design::HAIRLINE)
+                                            .border_color(design::ring::SUBTLE)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme_muted)
+                                                    .mr_1()
+                                                    .child("Generated Tracks:"),
+                                            )
+                                            .children(self.track_results.iter().enumerate().map(
+                                                |(r_idx, res)| {
+                                                    let active = r_idx == self.active_result_idx;
+                                                    let b = Button::new(SharedString::from(
+                                                        format!("tr-res-tab-{r_idx}"),
+                                                    ))
+                                                    .xsmall()
+                                                    .label(format!(
+                                                        "{} ({} cues)",
+                                                        res.label,
+                                                        res.segments.len()
+                                                    ));
+                                                    let b =
+                                                        if active { b.primary() } else { b.outline() };
+                                                    b.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.sync_active_result_segments();
+                                                            this.select_track_result(r_idx);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                },
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -2098,7 +2728,14 @@ impl Render for TranscriptionView {
                                                         .outline()
                                                         .xsmall()
                                                         .disabled(self.is_running || self.result_source_path.is_none())
-                                                        .label("Embed SRT into Video")
+                                                        .label(if self.track_results.len() > 1 {
+                                                            format!(
+                                                                "Embed All {} Tracks",
+                                                                self.track_results.len()
+                                                            )
+                                                        } else {
+                                                            "Embed SRT into Video".to_string()
+                                                        })
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             let Some(ffmpeg) = this.binaries.ffmpeg.clone() else {
                                                                 this.notice = Some("FFmpeg binary not found.".into());
@@ -2108,34 +2745,69 @@ impl Render for TranscriptionView {
                                                             let Some(video_path) = this.result_source_path.clone() else {
                                                                 return;
                                                             };
-                                                            let srt_content = amc_core::format_srt(&this.segments);
-                                                            let srt_path = this.last_srt_path.clone().unwrap_or_else(|| video_path.with_extension("srt"));
-                                                            if let Err(e) = std::fs::write(&srt_path, &srt_content) {
-                                                                this.notice = Some(format!("Failed to write SRT: {e}"));
-                                                                cx.notify();
-                                                                return;
+                                                            this.sync_active_result_segments();
+                                                            let mut embed_tracks: Vec<SubtitleEmbedTrack> = Vec::new();
+                                                            if !this.track_results.is_empty() {
+                                                                for (idx, tr) in this.track_results.iter().enumerate() {
+                                                                    let srt_content = amc_core::format_srt(&tr.segments);
+                                                                    if let Err(e) = std::fs::write(&tr.srt_path, &srt_content) {
+                                                                        this.notice = Some(format!("Failed to write SRT: {e}"));
+                                                                        cx.notify();
+                                                                        return;
+                                                                    }
+                                                                    embed_tracks.push(SubtitleEmbedTrack {
+                                                                        srt_path: tr.srt_path.clone(),
+                                                                        language: (tr.iso_language != "und")
+                                                                            .then(|| tr.iso_language.clone()),
+                                                                        title: tr.title.clone(),
+                                                                        is_default: idx == 0,
+                                                                        is_forced: false,
+                                                                    });
+                                                                }
+                                                            } else {
+                                                                let srt_content = amc_core::format_srt(&this.segments);
+                                                                let srt_path = this
+                                                                    .last_srt_path
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| video_path.with_extension("srt"));
+                                                                if let Err(e) = std::fs::write(&srt_path, &srt_content) {
+                                                                    this.notice = Some(format!("Failed to write SRT: {e}"));
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                let lang = (this.config.language != "auto")
+                                                                    .then(|| this.config.language.clone());
+                                                                embed_tracks.push(SubtitleEmbedTrack {
+                                                                    srt_path,
+                                                                    language: lang,
+                                                                    title: None,
+                                                                    is_default: false,
+                                                                    is_forced: false,
+                                                                });
                                                             }
-                                                            let lang = (this.config.language != "auto")
-                                                                .then(|| this.config.language.clone());
+                                                            let track_count = embed_tracks.len();
                                                             let cancel = Arc::new(AtomicBool::new(false));
-                                                            this.notice = Some("Embedding SRT track into video…".into());
+                                                            this.notice = Some(format!(
+                                                                "Embedding {track_count} subtitle track(s) with language metadata…"
+                                                            ));
                                                             cx.notify();
                                                             cx.spawn(async move |this, cx| {
                                                                 let res = cx
                                                                     .background_executor()
                                                                     .spawn(async move {
-                                                                        amc_media::embed_subtitle_into_video(
+                                                                        embed_subtitles_into_video(
                                                                             &ffmpeg,
                                                                             &video_path,
-                                                                            &srt_path,
-                                                                            lang.as_deref(),
+                                                                            &embed_tracks,
                                                                             cancel,
                                                                         )
                                                                     })
                                                                     .await;
                                                                 let _ = this.update(cx, |v, cx| {
                                                                     v.notice = Some(match res {
-                                                                        Ok(codec) => format!("Embedded SRT subtitle track ({codec}) into video container."),
+                                                                        Ok(codec) => format!(
+                                                                            "Embedded {track_count} subtitle track(s) ({codec}) with language metadata into video container."
+                                                                        ),
                                                                         Err(e) => format!("Subtitle embed failed: {e}"),
                                                                     });
                                                                     cx.notify();
@@ -2258,23 +2930,58 @@ impl Render for TranscriptionView {
                                                     let id = selected_id.unwrap();
                                                     let srt =
                                                         self.last_srt_path.clone().unwrap();
+                                                    let count = self.track_results.len().max(1);
+                                                    let attach_lbl = if count > 1 {
+                                                        format!("Attach All {count} Tracks to Clip")
+                                                    } else {
+                                                        "Attach Subtitles to Clip".to_string()
+                                                    };
                                                     el.child(
                                                         Button::new("tr-attach-sub")
                                                             .primary()
                                                             .xsmall()
-                                                            .label("Attach Subtitles to Clip")
+                                                            .label(attach_lbl)
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    this.sync_active_result_segments();
+                                                                    let tracks: Vec<TranscribedSubtitleAttachment> =
+                                                                        if !this.track_results.is_empty() {
+                                                                            this.track_results
+                                                                                .iter()
+                                                                                .map(|tr| {
+                                                                                    let _ = std::fs::write(
+                                                                                        &tr.srt_path,
+                                                                                        amc_core::format_srt(&tr.segments),
+                                                                                    );
+                                                                                    TranscribedSubtitleAttachment {
+                                                                                        srt_path: tr.srt_path.clone(),
+                                                                                        language: tr.iso_language.clone(),
+                                                                                        title: tr.title.clone(),
+                                                                                    }
+                                                                                })
+                                                                                .collect()
+                                                                        } else {
+                                                                            let iso = whisper_to_iso639_2(&this.config.language).to_string();
+                                                                            let title = (iso != "und")
+                                                                                .then(|| language_display_name(&iso).to_string());
+                                                                            vec![TranscribedSubtitleAttachment {
+                                                                                srt_path: srt.clone(),
+                                                                                language: iso,
+                                                                                title,
+                                                                            }]
+                                                                        };
+                                                                    let n = tracks.len();
                                                                     cx.emit(
-                                                                        TranscriptionEvent::AttachSubtitle {
+                                                                        TranscriptionEvent::AttachSubtitles {
                                                                             item_id: id,
-                                                                            srt_path: srt.clone(),
+                                                                            tracks,
                                                                         },
                                                                     );
-                                                                    this.notice = Some(
-                                                                        "Attached SRT subtitles to queue clip."
-                                                                            .into(),
-                                                                    );
+                                                                    this.notice = Some(if n > 1 {
+                                                                        format!("Attached {n} language-tagged subtitle tracks to clip's Subtitle Routing.")
+                                                                    } else {
+                                                                        "Attached SRT subtitle track with language metadata to clip.".into()
+                                                                    });
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -2350,6 +3057,7 @@ impl Render for TranscriptionView {
                                                                                 let val = this.cue_edit_input.read(cx).value().trim().to_string();
                                                                                 if !val.is_empty() && seg_idx < this.segments.len() {
                                                                                     this.segments[seg_idx].text = val;
+                                                                                    this.sync_active_result_segments();
                                                                                 }
                                                                                 this.editing_cue_idx = None;
                                                                                 cx.notify();

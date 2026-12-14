@@ -1136,6 +1136,8 @@ pub struct SavedQueueItem {
     #[serde(default)]
     pub audio_routing: Option<crate::audio_routing::AudioRoutingConfig>,
     #[serde(default)]
+    pub subtitle_routing: Option<crate::subtitle_routing::SubtitleRoutingConfig>,
+    #[serde(default)]
     pub loudness_override: Option<crate::loudness::LoudnessConfig>,
     #[serde(default)]
     pub metadata_edits: Option<crate::metadata_edit::MetadataEdits>,
@@ -1187,6 +1189,7 @@ impl SavedQueueItem {
             crop: item.crop.clone(),
             adjustments: item.adjustments.clone(),
             audio_routing: item.audio_routing.clone(),
+            subtitle_routing: item.subtitle_routing.clone(),
             loudness_override: item.loudness_override.clone(),
             metadata_edits: item.metadata_edits.clone(),
             comment: item.comment.clone(),
@@ -1238,6 +1241,13 @@ impl SavedQueueItem {
         }) {
             lines.push("Audio routing".to_string());
         }
+        if let Some(badge) = self
+            .subtitle_routing
+            .as_ref()
+            .and_then(|r| r.short_badge())
+        {
+            lines.push(badge);
+        }
         if let Some(c) = self.comment.as_deref().filter(|s| !s.trim().is_empty()) {
             lines.push(format!("Comment: {}", c.trim()));
         }
@@ -1264,6 +1274,7 @@ impl SavedQueueItem {
         item.crop = self.crop;
         item.adjustments = self.adjustments;
         item.audio_routing = self.audio_routing;
+        item.subtitle_routing = self.subtitle_routing;
         item.loudness_override = self.loudness_override;
         item.metadata_edits = self.metadata_edits;
         item.comment = self.comment;

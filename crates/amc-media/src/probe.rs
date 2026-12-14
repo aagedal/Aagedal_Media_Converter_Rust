@@ -55,6 +55,8 @@ struct FfprobeDisposition {
     #[serde(default)]
     default: i32,
     #[serde(default)]
+    forced: i32,
+    #[serde(default)]
     attached_pic: i32,
 }
 
@@ -294,6 +296,7 @@ pub fn probe_file_native(input: &Path) -> Result<MediaMetadata, amc_metadata::Me
             language: s.language,
             title: s.title,
             codec: (!s.codec.is_empty()).then_some(s.codec),
+            ..Default::default()
         });
     }
 
@@ -549,11 +552,18 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaMetadata, ProbeError> {
                 });
             }
             Some("subtitle") => {
+                let (is_default, is_forced) = stream
+                    .disposition
+                    .as_ref()
+                    .map(|d| (d.default != 0, d.forced != 0))
+                    .unwrap_or((false, false));
                 meta.subtitle_streams.push(SubtitleStream {
                     index: stream.index,
                     language: tag_ci(&stream.tags, "language"),
                     title: tag_ci(&stream.tags, "title"),
                     codec: stream.codec_name,
+                    is_default,
+                    is_forced,
                 });
             }
             Some("data") => {

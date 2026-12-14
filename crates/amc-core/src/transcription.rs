@@ -285,6 +285,12 @@ pub struct WhisperConfig {
     /// Optional trim end timestamp in seconds.
     #[serde(default)]
     pub trim_end: Option<f64>,
+    /// Optional custom stem override for sidecar output files (e.g. encoded output filename stem).
+    #[serde(default)]
+    pub output_stem_override: Option<String>,
+    /// Optional language/track suffix appended before `.srt`/`.vtt`/`.txt` (e.g. `"nor"` → `<stem>.nor.srt`).
+    #[serde(default)]
+    pub output_suffix: Option<String>,
 }
 
 fn default_max_line_length() -> usize {
@@ -329,6 +335,8 @@ impl Default for WhisperConfig {
             faster_transcription: false,
             trim_start: None,
             trim_end: None,
+            output_stem_override: None,
+            output_suffix: None,
         }
     }
 }
