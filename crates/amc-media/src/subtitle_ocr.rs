@@ -321,7 +321,8 @@ where
     };
 
     let tmp_dir = tempfile::tempdir()?;
-    let tessdata_prefix = resolve_tessdata_prefix_for_lang(tesseract_path, lang);
+    let tessdata_prefix =
+        resolve_tessdata_prefix_for_lang(tesseract_path, lang, Some(tmp_dir.path()));
 
     // Parallelize Tesseract OCR across a bounded worker pool (up to 4 workers) for 3-4x speedup
     // on feature-length PGS/VOBSUB streams while preserving exact cue ordering and cancellation.
@@ -529,25 +530,81 @@ fn resolve_ocr_output_target(output_srt_path: &Path, input: &Path) -> (PathBuf, 
     }
 }
 
-/// Resolves `TESSDATA_PREFIX` so user-installed `.traineddata` packs in
-/// `user_tesseract_tessdata_dir()` take precedence ONLY when every requested language
-/// (e.g. `eng+nor`) exists there, preventing partial multi-language lookup failures.
-fn resolve_tessdata_prefix_for_lang(tesseract_path: &Path, lang: &str) -> Option<PathBuf> {
+/// Resolves `TESSDATA_PREFIX` for single or combined (`eng+nor`) language specs.
+/// If requested languages are split across `user_tesseract_tessdata_dir()` and system/bundled
+/// `tessdata`, stages a merged `tessdata` directory inside `scratch_root` via symlinks/copies
+/// so Tesseract can load all requested `.traineddata` packs simultaneously.
+fn resolve_tessdata_prefix_for_lang(
+    tesseract_path: &Path,
+    lang: &str,
+    scratch_root: Option<&Path>,
+) -> Option<PathBuf> {
     let langs: Vec<&str> = lang
         .split('+')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    let user_dir = user_tesseract_tessdata_dir().filter(|d| d.is_dir());
+    let sys_dir = find_tesseract_tessdata_dir(Some(tesseract_path));
+
     if !langs.is_empty()
-        && let Some(user_dir) = user_tesseract_tessdata_dir()
-        && user_dir.is_dir()
+        && let Some(ref ud) = user_dir
         && langs
             .iter()
-            .all(|l| user_dir.join(format!("{l}.traineddata")).is_file())
+            .all(|l| ud.join(format!("{l}.traineddata")).is_file())
     {
-        return Some(user_dir);
+        return Some(ud.clone());
     }
-    find_tesseract_tessdata_dir(Some(tesseract_path))
+    if !langs.is_empty()
+        && let Some(ref sd) = sys_dir
+        && langs
+            .iter()
+            .all(|l| sd.join(format!("{l}.traineddata")).is_file())
+    {
+        return Some(sd.clone());
+    }
+
+    // Combined language spec split across user + system tessdata dirs: assemble a merged dir.
+    if langs.len() > 1
+        && let Some(scratch) = scratch_root
+    {
+        let merged = scratch.join("merged_tessdata");
+        if fs::create_dir_all(&merged).is_ok() {
+            let mut found_all = true;
+            for l in &langs {
+                let fname = format!("{l}.traineddata");
+                let src = user_dir
+                    .as_ref()
+                    .map(|d| d.join(&fname))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        sys_dir
+                            .as_ref()
+                            .map(|d| d.join(&fname))
+                            .filter(|p| p.is_file())
+                    });
+                if let Some(src_path) = src {
+                    let dst_path = merged.join(&fname);
+                    #[cfg(unix)]
+                    let linked = std::os::unix::fs::symlink(&src_path, &dst_path).is_ok();
+                    #[cfg(not(unix))]
+                    let linked = false;
+                    if !linked && fs::copy(&src_path, &dst_path).is_err() {
+                        found_all = false;
+                        break;
+                    }
+                } else {
+                    found_all = false;
+                    break;
+                }
+            }
+            if found_all {
+                return Some(merged);
+            }
+        }
+    }
+
+    sys_dir.or(user_dir)
 }
 
 fn run_cancellable_command(

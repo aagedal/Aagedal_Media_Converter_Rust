@@ -56,6 +56,9 @@ const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
 struct MpvOpenGlInitParams {
     get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     get_proc_address_ctx: *mut c_void,
+    // API 1.x had a 3rd `const char *extra_exts` field (ignored by API 2.0); initializing it
+    // to NULL prevents stack OOB reads if a legacy unversioned `libmpv.dylib` is ever encountered.
+    extra_exts: *const c_char,
 }
 
 #[cfg(target_os = "macos")]
@@ -120,7 +123,7 @@ pub struct MpvFrame {
 struct MpvEvent {
     event_id: c_int,
     error: c_int,
-    _reply_userdata: u64,
+    reply_userdata: u64,
     _data: *mut c_void,
 }
 
@@ -288,6 +291,25 @@ impl MpvVtable {
         for name in &candidates {
             match unsafe { Library::new(name) } {
                 Ok(lib) => {
+                    // Verify libmpv client API major version == 2 before accepting an unversioned
+                    // `libmpv.dylib` / `libmpv.so` symlink to avoid ABI mismatches with API 1.x.
+                    let api_ver = unsafe {
+                        lib.get::<unsafe extern "C" fn() -> std::os::raw::c_ulong>(
+                            b"mpv_client_api_version\0",
+                        )
+                        .ok()
+                        .map(|f| f())
+                    };
+                    if let Some(ver) = api_ver {
+                        let major = (ver >> 16) as u32;
+                        if major != 2 {
+                            last_err = format!(
+                                "{name}: unsupported libmpv API version {major}.{} (expected 2.x)",
+                                ver & 0xFFFF
+                            );
+                            continue;
+                        }
+                    }
                     loaded = Some((Arc::new(lib), name.clone()));
                     break;
                 }
@@ -784,6 +806,7 @@ pub struct MpvPlayer {
     reverse: bool,
     file_loaded: std::sync::atomic::AtomicBool,
     seeking: std::sync::atomic::AtomicBool,
+    seek_seq: std::sync::atomic::AtomicU64,
 }
 
 // `MpvPlayer` owns its private mpv core and is synchronized externally via `Mutex` when shared.
@@ -817,6 +840,7 @@ impl MpvPlayer {
             reverse: false,
             file_loaded: std::sync::atomic::AtomicBool::new(false),
             seeking: std::sync::atomic::AtomicBool::new(false),
+            seek_seq: std::sync::atomic::AtomicU64::new(0),
         };
 
         #[cfg(target_os = "macos")]
@@ -901,6 +925,7 @@ impl MpvPlayer {
                     let mut init_params = MpvOpenGlInitParams {
                         get_proc_address: macos_gl::get_proc_address,
                         get_proc_address_ctx: gl.proc_address_ctx(),
+                        extra_exts: ptr::null(),
                     };
                     let mut params = [
                         MpvRenderParam {
@@ -1013,6 +1038,7 @@ impl MpvPlayer {
             reverse: false,
             file_loaded: std::sync::atomic::AtomicBool::new(false),
             seeking: std::sync::atomic::AtomicBool::new(false),
+            seek_seq: std::sync::atomic::AtomicU64::new(0),
         };
 
         let mut wid: i64 = metal_layer_ptr as i64;
@@ -1177,12 +1203,12 @@ impl MpvPlayer {
         Ok(())
     }
 
-    fn command_async(&self, args: &[&str]) -> Result<(), MpvError> {
+    fn command_async(&self, reply_userdata: u64, args: &[&str]) -> Result<(), MpvError> {
         let c_strings: Result<Vec<CString>, _> = args.iter().map(|s| CString::new(*s)).collect();
         let c_strings = c_strings.map_err(|_| MpvError::InvalidCString)?;
         let mut ptrs: Vec<*const c_char> = c_strings.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(ptr::null());
-        let rc = unsafe { (self.vt.mpv_command_async)(self.handle, 0, ptrs.as_ptr()) };
+        let rc = unsafe { (self.vt.mpv_command_async)(self.handle, reply_userdata, ptrs.as_ptr()) };
         if rc < 0 {
             return Err(MpvError::MpvApi {
                 code: rc,
@@ -1284,13 +1310,19 @@ impl MpvPlayer {
             }
             let event_id = unsafe { (*ev).event_id };
             let event_error = unsafe { (*ev).error };
+            let reply_userdata = unsafe { (*ev).reply_userdata };
             if event_id == MPV_EVENT_NONE {
                 break;
             }
             match event_id {
-                MPV_EVENT_COMMAND_REPLY if event_error < 0 => {
-                    self.seeking
-                        .store(false, std::sync::atomic::Ordering::Release);
+                MPV_EVENT_COMMAND_REPLY => {
+                    let latest = self.seek_seq.load(std::sync::atomic::Ordering::Acquire);
+                    if (reply_userdata != 0 && reply_userdata == latest)
+                        || (reply_userdata == 0 && event_error < 0)
+                    {
+                        self.seeking
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 MPV_EVENT_FILE_LOADED => {
                     self.file_loaded
@@ -1562,9 +1594,13 @@ impl MpvPlayer {
             return Ok(());
         }
         let arg = format!("{seconds:.3}");
+        let seq = self
+            .seek_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.seeking
             .store(true, std::sync::atomic::Ordering::Release);
-        let res = self.command_async(&["seek", &arg, "relative"]);
+        let res = self.command_async(seq, &["seek", &arg, "relative"]);
         if res.is_err() {
             self.seeking
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1580,9 +1616,13 @@ impl MpvPlayer {
             0.0
         };
         let arg = format!("{clamped:.3}");
+        let seq = self
+            .seek_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.seeking
             .store(true, std::sync::atomic::Ordering::Release);
-        let res = self.command_async(&["seek", &arg, "absolute+exact"]);
+        let res = self.command_async(seq, &["seek", &arg, "absolute+exact"]);
         if res.is_err() {
             self.seeking
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -1599,9 +1639,13 @@ impl MpvPlayer {
             0.0
         };
         let arg = format!("{clamped:.3}");
+        let seq = self
+            .seek_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.seeking
             .store(true, std::sync::atomic::Ordering::Release);
-        let res = self.command_async(&["seek", &arg, "absolute+keyframes"]);
+        let res = self.command_async(seq, &["seek", &arg, "absolute+keyframes"]);
         if res.is_err() {
             self.seeking
                 .store(false, std::sync::atomic::Ordering::Release);

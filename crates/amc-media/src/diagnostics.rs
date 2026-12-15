@@ -51,6 +51,14 @@ pub fn inspect_binary_architecture(header: &[u8]) -> (String, bool) {
 }
 
 pub fn inspect_binary_architecture_for_host(header: &[u8], host_arch: &str) -> (String, bool) {
+    inspect_binary_architecture_for_target(header, std::env::consts::OS, host_arch)
+}
+
+pub fn inspect_binary_architecture_for_target(
+    header: &[u8],
+    host_os: &str,
+    host_arch: &str,
+) -> (String, bool) {
     if header.starts_with(b"#!") {
         return ("Script (interpreter-dependent)".to_string(), true);
     }
@@ -71,14 +79,15 @@ pub fn inspect_binary_architecture_for_host(header: &[u8], host_arch: &str) -> (
             0xF3 => "riscv64",
             _ => "ELF (unknown)",
         };
-        let compatible = matches!(
+        let os_ok = matches!(host_os, "linux" | "freebsd" | "openbsd" | "netbsd");
+        let arch_ok = matches!(
             (host_arch, arch),
             ("x86_64", "x86_64" | "i386")
                 | ("aarch64", "aarch64" | "arm")
                 | ("riscv64", "riscv64")
                 | (_, "ELF (unknown)")
         );
-        return (arch.to_string(), compatible);
+        return (arch.to_string(), os_ok && arch_ok);
     }
 
     // macOS thin or fat Mach-O binary
@@ -96,7 +105,8 @@ pub fn inspect_binary_architecture_for_host(header: &[u8], host_arch: &str) -> (
         let all_known = cpus
             .iter()
             .all(|&c| matches!(c, 0x0100_000C | 0x0100_0007 | 12 | 7));
-        let compatible = if !all_known {
+        let os_ok = host_os == "macos";
+        let arch_ok = if !all_known {
             true
         } else {
             match host_arch {
@@ -106,10 +116,10 @@ pub fn inspect_binary_architecture_for_host(header: &[u8], host_arch: &str) -> (
                 _ => false,
             }
         };
-        return (labels.join(", "), compatible);
+        return (labels.join(", "), os_ok && arch_ok);
     }
 
-    ("Unknown".to_string(), true)
+    ("Unknown".to_string(), false)
 }
 
 fn parse_macho_cpus(header: &[u8]) -> Option<Vec<u32>> {
@@ -684,6 +694,10 @@ pub fn check_latest_github_release(current_version: &str) -> Result<ReleaseUpdat
     let out = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--max-time",
             "10",
             "-H",
@@ -716,10 +730,13 @@ pub fn check_latest_github_release(current_version: &str) -> Result<ReleaseUpdat
     if tag.is_empty() {
         return Err("GitHub release response did not include tag_name.".to_string());
     }
+    let default_releases = "https://github.com/aagedal/aagedal-media-converter-rs/releases";
     let release_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/aagedal/aagedal-media-converter-rs/releases")
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://"))
+        .unwrap_or(default_releases)
         .to_string();
     let release_notes = val
         .get("body")
@@ -803,11 +820,15 @@ mod tests {
         elf_x64[5] = 1; // LE
         elf_x64[18..20].copy_from_slice(&0x3Eu16.to_le_bytes());
         assert_eq!(
-            inspect_binary_architecture_for_host(&elf_x64, "x86_64"),
+            inspect_binary_architecture_for_target(&elf_x64, "linux", "x86_64"),
             ("x86_64".to_string(), true)
         );
         assert_eq!(
-            inspect_binary_architecture_for_host(&elf_x64, "aarch64"),
+            inspect_binary_architecture_for_target(&elf_x64, "linux", "aarch64"),
+            ("x86_64".to_string(), false)
+        );
+        assert_eq!(
+            inspect_binary_architecture_for_target(&elf_x64, "macos", "x86_64"),
             ("x86_64".to_string(), false)
         );
 
@@ -816,12 +837,20 @@ mod tests {
         macho_arm64[0..4].copy_from_slice(&0xCFFA_EDFEu32.to_be_bytes());
         macho_arm64[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
         assert_eq!(
-            inspect_binary_architecture_for_host(&macho_arm64, "aarch64"),
+            inspect_binary_architecture_for_target(&macho_arm64, "macos", "aarch64"),
             ("arm64".to_string(), true)
         );
         assert_eq!(
-            inspect_binary_architecture_for_host(&macho_arm64, "x86_64"),
+            inspect_binary_architecture_for_target(&macho_arm64, "macos", "x86_64"),
             ("arm64".to_string(), false)
+        );
+        assert_eq!(
+            inspect_binary_architecture_for_target(&macho_arm64, "linux", "aarch64"),
+            ("arm64".to_string(), false)
+        );
+        assert_eq!(
+            inspect_binary_architecture_for_target(b"not a valid binary", "linux", "x86_64"),
+            ("Unknown".to_string(), false)
         );
     }
 

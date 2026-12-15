@@ -553,9 +553,13 @@ fn query_macos_display_geometries() -> Vec<MacDisplayGeometry> {
                 let ph = mode_pixel_h(mode) as u32;
                 let hz = mode_refresh(mode);
                 mode_release(mode);
+                // Keep width/height in logical points matching `CGDisplayBounds` origin so
+                // multi-monitor Retina layouts never mix point origins with 2x pixel widths.
+                let logical_w = bounds.size.width.round().max(0.0) as u32;
+                let logical_h = bounds.size.height.round().max(0.0) as u32;
                 (
-                    if pw > 0 { pw } else { bounds.size.width.round().max(0.0) as u32 },
-                    if ph > 0 { ph } else { bounds.size.height.round().max(0.0) as u32 },
+                    if logical_w > 0 { logical_w } else { pw },
+                    if logical_h > 0 { logical_h } else { ph },
                     (hz > 1.0).then_some(hz),
                 )
             } else {
@@ -860,7 +864,7 @@ pub fn capture_preview_png(
     {
         let (x, y, w, h) = if let Some(r) = region.filter(|r| r.is_valid()) {
             let n = r.normalized();
-            (n.x, n.y, n.width, n.height)
+            (n.x.max(0), n.y.max(0), n.width, n.height)
         } else {
             (
                 display.x.max(0),
@@ -963,7 +967,7 @@ pub fn take_screenshot_to_file(
     {
         let (x, y, w, h) = if let Some(r) = region.filter(|r| r.is_valid()) {
             let n = r.normalized();
-            (n.x, n.y, n.width, n.height)
+            (n.x.max(0), n.y.max(0), n.width, n.height)
         } else {
             (
                 display.x.max(0),

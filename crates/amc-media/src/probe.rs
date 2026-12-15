@@ -103,6 +103,16 @@ struct FfprobeStream {
 }
 
 pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, ProbeError> {
+    // Prefix local file paths with `-i` / `file:`? Pass `-i` explicitly (with `./` for leading `-`
+    // relative paths) so filenames starting with `-` can never be parsed as ffprobe flags.
+    let safe_arg: std::borrow::Cow<'_, Path> = if input
+        .to_str()
+        .is_some_and(|s| s.starts_with('-'))
+    {
+        std::borrow::Cow::Owned(Path::new(".").join(input))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
     let output = Command::new(ffprobe_path)
         .args([
             "-v",
@@ -112,8 +122,9 @@ pub fn probe_file(ffprobe_path: &Path, input: &Path) -> Result<MediaMetadata, Pr
             "-show_format",
             "-show_streams",
             "-show_chapters",
+            "-i",
         ])
-        .arg(input)
+        .arg(safe_arg.as_ref())
         .stdin(std::process::Stdio::null())
         .output()?;
 
