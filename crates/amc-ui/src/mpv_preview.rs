@@ -816,12 +816,20 @@ impl MpvPreviewView {
 
     /// Temporarily suppresses the native macOS Metal layer when a higher-z modal/popover opens
     /// above the preview sheet.
-    pub fn set_native_layer_suppressed(&mut self, suppressed: bool) {
+    pub fn set_native_layer_suppressed(&mut self, suppressed: bool, cx: &mut Context<Self>) {
+        if self.native_layer_suppressed == suppressed {
+            return;
+        }
         self.native_layer_suppressed = suppressed;
         #[cfg(target_os = "macos")]
-        if suppressed && let Some(host) = &self.metal_host {
-            host.set_hidden(true);
+        if let Some(host) = &self.metal_host {
+            if suppressed {
+                host.set_hidden(true);
+            } else if self.init_error.is_none() {
+                host.set_hidden(false);
+            }
         }
+        cx.notify();
     }
 
     pub fn set_media_context(
@@ -3140,6 +3148,8 @@ impl Render for MpvPreviewView {
         };
 
         div()
+            .size_full()
+            .min_h_0()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
@@ -3152,8 +3162,10 @@ impl Render for MpvPreviewView {
             .flex_col()
             .gap_2()
             .child(
-                // Centered 16:9 video viewport container with crop overlay, speed indicator, and timecode HUD
+                // Centered 16:9 video viewport container (pinned above scrollable controls so
+                // native macOS CAMetalLayer never bleeds over the modal titlebar or footer).
                 div()
+                    .flex_none()
                     .w_full()
                     .flex()
                     .justify_center()
@@ -3533,8 +3545,17 @@ impl Render for MpvPreviewView {
                             }),
                     ),
             )
-            // Compact HUD strip below the Metal viewport (never occluded by CAMetalLayer)
-            .when(self.native_metal, |el| {
+            .child(
+                div()
+                    .id("mpv-preview-controls-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    // Compact HUD strip below the Metal viewport (never occluded by CAMetalLayer)
+                    .when(self.native_metal, |el| {
                 el.child(
                     div()
                         .w_full()
@@ -5002,6 +5023,7 @@ impl Render for MpvPreviewView {
                                 )),
                         )
                     }),
+            ),
             )
     }
 }

@@ -317,10 +317,28 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
         .detach();
 
         let quit_entity = app_entity_open.clone();
-        cx.on_app_quit(move |_cx| {
-            *quit_entity.borrow_mut() = None;
+        cx.on_app_quit(move |cx| {
+            let entity = quit_entity.borrow_mut().take();
+            let mut wait_converting = false;
+            if let Some(ref view) = entity {
+                wait_converting = view.update(cx, |v, cx| {
+                    if v.is_converting() {
+                        v.cancel_conversion(cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
             cleanup_single_instance_socket();
-            async {}
+            let exec = cx.background_executor().clone();
+            async move {
+                if wait_converting {
+                    // Brief bounded grace wait so worker watchdogs can SIGTERM/SIGKILL
+                    // active child encoders and remove partial outputs before exit.
+                    exec.timer(std::time::Duration::from_millis(250)).await;
+                }
+            }
         })
         .detach();
 
@@ -403,6 +421,7 @@ fn cleanup_single_instance_socket() {
 }
 
 /// Returns the path to the local Unix domain socket used for single-instance CLI forwarding.
+/// Placed inside a user-private `0o700` directory so the socket is never created in world-writable `/tmp`.
 pub fn single_instance_socket_path() -> PathBuf {
     #[cfg(unix)]
     let uid_suffix = {
@@ -416,8 +435,95 @@ pub fn single_instance_socket_path() -> PathBuf {
     amc_core::AppSettings::config_path()
         .and_then(|p| p.parent().map(|d| d.join("amc-single-instance.sock")))
         .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("amc-single-instance{uid_suffix}.sock"))
+            std::env::temp_dir()
+                .join(format!("amc-ipc{uid_suffix}"))
+                .join("amc-single-instance.sock")
         })
+}
+
+#[cfg(unix)]
+fn ensure_private_ipc_dir(sock: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(parent) = sock.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(unix)]
+fn acquire_single_instance_lock(sock: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt as _;
+    ensure_private_ipc_dir(sock);
+    let lock_path = sock.with_extension("lock");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()
+        .and_then(|f| {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            f.lock().ok().map(|()| f)
+        })
+}
+
+/// Verifies that the peer on a Unix domain socket runs under the same effective UID as us.
+#[cfg(target_os = "linux")]
+fn peer_matches_current_uid(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+    #[repr(C)]
+    struct Ucred {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn getsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut std::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
+    }
+    let mut cred = Ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<Ucred>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&mut cred as *mut Ucred).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && cred.uid == unsafe { geteuid() }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_matches_current_uid(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn getpeereid(sockfd: i32, euid: *mut u32, egid: *mut u32) -> i32;
+    }
+    let mut euid = u32::MAX;
+    let mut egid = u32::MAX;
+    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    rc == 0 && euid == unsafe { geteuid() }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn peer_matches_current_uid(_stream: &std::os::unix::net::UnixStream) -> bool {
+    true
 }
 
 fn absolutize_cli_path(path: &Path) -> PathBuf {
@@ -440,8 +546,11 @@ pub fn try_forward_to_running_instance(opts: &CliLaunchOptions) -> bool {
         use std::io::{BufRead as _, Write as _};
         use std::os::unix::net::UnixStream;
         let sock = single_instance_socket_path();
+        // Coordinate with `start_single_instance_listener` via the shared lockfile so
+        // near-simultaneous launches serialize cleanly instead of spawning duplicate windows.
+        let _lock = acquire_single_instance_lock(&sock);
         if let Ok(mut stream) = UnixStream::connect(&sock) {
-            let timeout = Some(std::time::Duration::from_millis(800));
+            let timeout = Some(std::time::Duration::from_millis(1200));
             let _ = stream.set_read_timeout(timeout);
             let _ = stream.set_write_timeout(timeout);
             let paths: Vec<String> = opts
@@ -484,23 +593,9 @@ fn start_single_instance_listener() {
         use std::io::{BufRead as _, Read as _, Write as _};
         use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::net::{UnixListener, UnixStream};
+        const MAX_IPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
         let sock = single_instance_socket_path();
-        if let Some(parent) = sock.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Serialize stale-socket detection and bind across concurrent startups with a lockfile.
-        let lock_path = sock.with_extension("lock");
-        let _lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .ok()
-            .and_then(|f| {
-                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-                f.lock().ok().map(|()| f)
-            });
+        let _lock_file = acquire_single_instance_lock(&sock);
 
         let listener = match UnixListener::bind(&sock) {
             Ok(l) => Some(l),
@@ -519,64 +614,75 @@ fn start_single_instance_listener() {
             OWNS_SINGLE_INSTANCE_SOCKET.store(true, std::sync::atomic::Ordering::Release);
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let timeout = Some(std::time::Duration::from_millis(500));
-                    let _ = stream.set_read_timeout(timeout);
-                    let _ = stream.set_write_timeout(timeout);
-                    let mut reply_stream = stream.try_clone().ok();
-                    let mut line = String::new();
-                    let mut limited = std::io::BufReader::new(stream.take(256 * 1024));
-                    if limited.read_line(&mut line).is_ok()
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
-                    {
-                        let initial_files: Vec<PathBuf> = val
-                            .get("files")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(PathBuf::from)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let preset_override: Option<ExportPreset> = val
-                            .get("preset_override")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        let output_dir_override: Option<PathBuf> = val
-                            .get("output_dir_override")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .map(PathBuf::from);
-                        let auto_start = val
-                            .get("auto_start")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let quit_on_complete = val
-                            .get("quit_on_complete")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let overwrite = val
-                            .get("overwrite")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let opts = CliLaunchOptions {
-                            initial_files,
-                            preset_override,
-                            output_dir_override,
-                            auto_start,
-                            quit_on_complete,
-                            overwrite,
-                        };
-                        // Always enqueue forwarded launches (even zero-file launches) so the
-                        // running GUI window focuses itself rather than spawning duplicates.
-                        if let Ok(mut pending) = PENDING_IPC_LAUNCHES.lock() {
-                            pending.push(opts);
-                        }
-                        if let Some(ref mut rs) = reply_stream {
-                            let _ = rs.write_all(b"ok\n");
+                    if !peer_matches_current_uid(&stream) {
+                        continue;
+                    }
+                    // Handle each peer on a short-lived worker thread so a stalled or probing
+                    // client can never block the listener accept loop.
+                    std::thread::spawn(move || {
+                        let timeout = Some(std::time::Duration::from_millis(800));
+                        let _ = stream.set_read_timeout(timeout);
+                        let _ = stream.set_write_timeout(timeout);
+                        let mut reply_stream = stream.try_clone().ok();
+                        let mut line = String::new();
+                        let mut limited =
+                            std::io::BufReader::new(stream.take(MAX_IPC_LINE_BYTES + 1));
+                        let read_ok = limited.read_line(&mut line).is_ok()
+                            && (line.len() as u64) <= MAX_IPC_LINE_BYTES;
+                        if read_ok
+                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+                        {
+                            let initial_files: Vec<PathBuf> = val
+                                .get("files")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(PathBuf::from)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let preset_override: Option<ExportPreset> = val
+                                .get("preset_override")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                            let output_dir_override: Option<PathBuf> = val
+                                .get("output_dir_override")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(PathBuf::from);
+                            let auto_start = val
+                                .get("auto_start")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let quit_on_complete = val
+                                .get("quit_on_complete")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let overwrite = val
+                                .get("overwrite")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let opts = CliLaunchOptions {
+                                initial_files,
+                                preset_override,
+                                output_dir_override,
+                                auto_start,
+                                quit_on_complete,
+                                overwrite,
+                            };
+                            if let Ok(mut pending) = PENDING_IPC_LAUNCHES.lock() {
+                                pending.push(opts);
+                            }
+                            if let Some(ref mut rs) = reply_stream {
+                                let _ = rs.write_all(b"ok\n");
+                                let _ = rs.flush();
+                            }
+                        } else if let Some(ref mut rs) = reply_stream {
+                            let _ = rs.write_all(b"err\n");
                             let _ = rs.flush();
                         }
-                    }
+                    });
                 }
             });
         }

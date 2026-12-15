@@ -968,7 +968,14 @@ impl DownloadView {
         }
         if self.binaries.yt_dlp.is_none() && self.binaries.yt_dlp_rs.is_none() {
             if self.is_installing_tools {
-                self.notice = Some("Downloading yt-dlp & Deno… please wait.".into());
+                let msg = "Downloading yt-dlp & Deno… please wait.".to_string();
+                self.notice = Some(msg.clone());
+                if let Some(sid) = scheduled_id {
+                    cx.emit(DownloadEvent::Failed {
+                        job_id: sid,
+                        error: msg,
+                    });
+                }
                 cx.notify();
                 return false;
             }
@@ -1007,9 +1014,14 @@ impl DownloadView {
                             );
                         }
                         Err(err) => {
-                            view.notice = Some(format!(
-                                "Auto-download of yt-dlp/Deno failed: {err}"
-                            ));
+                            let msg = format!("Auto-download of yt-dlp/Deno failed: {err}");
+                            view.notice = Some(msg.clone());
+                            if let Some(sid) = scheduled_id {
+                                cx.emit(DownloadEvent::Failed {
+                                    job_id: sid,
+                                    error: msg,
+                                });
+                            }
                             cx.notify();
                         }
                     }

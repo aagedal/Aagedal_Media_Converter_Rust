@@ -466,6 +466,13 @@ impl MergeView {
         self.range_in = None;
         self.range_out = None;
         self.clips = clips;
+        // Prune visual/meter caches to active clip paths so decoded RenderImage bitmaps don't leak.
+        let active_paths: HashSet<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+        self.clip_filmstrips.retain(|p, _| active_paths.contains(p));
+        self.clip_waveforms.retain(|p, _| active_paths.contains(p));
+        self.clip_audio_meters.retain(|p, _| active_paths.contains(p));
+        self.clip_keyframes.retain(|p, _| active_paths.contains(p));
+        self.visuals_requested.retain(|p| active_paths.contains(p));
         self.selected_clip_id = self.clips.first().map(|c| c.id);
         self.playhead = 0.0;
         self.loaded_clip_index = None;
@@ -1200,6 +1207,8 @@ impl MergeView {
         self.notice = Some(format!("Removed {removed_count} clip(s) from timeline."));
         if self.clips.is_empty() {
             self.pause_playback(cx);
+            self.loaded_clip_index = None;
+            self.loaded_clip_path = None;
             self.current_frame = None;
             self.playhead = 0.0;
             cx.notify();
@@ -1274,6 +1283,8 @@ impl MergeView {
                 .sort_by_key(|a| std::cmp::Reverse(mtime_of(&a.path))),
         }
         self.resync_markers_to_clips();
+        self.loaded_clip_index = None;
+        self.loaded_clip_path = None;
         self.notice = Some(match mode {
             0 => "Sorted timeline clips A → Z.".into(),
             1 => "Sorted timeline clips Z → A.".into(),
@@ -1281,6 +1292,10 @@ impl MergeView {
             3 => "Sorted timeline clips by date (oldest first).".into(),
             _ => "Sorted timeline clips by date (newest first).".into(),
         });
+        let target = self
+            .playhead
+            .min(StitchingTimeline::total_duration(&self.clips));
+        self.seek_sequence(target, false, cx);
         cx.notify();
     }
 
@@ -2987,6 +3002,14 @@ impl Render for MergeView {
                                                         }),
                                                     )
                                                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                                        if ev.pressed_button != Some(MouseButton::Left) {
+                                                            let changed = this.range_drag_anchor.take().is_some()
+                                                                || std::mem::take(&mut this.scrub_dragging);
+                                                            if changed {
+                                                                cx.notify();
+                                                            }
+                                                            return;
+                                                        }
                                                         if let Some(anchor) = this.range_drag_anchor {
                                                             let bounds = bounds_for_move.get();
                                                             let width = f32::from(bounds.size.width).max(1.0);

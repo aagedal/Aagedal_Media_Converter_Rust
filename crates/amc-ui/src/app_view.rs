@@ -937,7 +937,10 @@ impl ConverterAppView {
         let mut moved = Vec::new();
         let mut remaining = Vec::new();
         for item in std::mem::take(&mut self.items) {
-            if selected.contains(&item.id) && item.status != ConversionStatus::Converting {
+            if selected.contains(&item.id)
+                && item.status != ConversionStatus::Converting
+                && !item.is_downloading()
+            {
                 moved.push(item);
             } else {
                 remaining.push(item);
@@ -1081,30 +1084,34 @@ impl ConverterAppView {
         if had_new_files {
             self.enqueue_paths(opts.initial_files, cx);
         }
-        if opts.auto_start && !self.is_converting && !self.items.is_empty() {
-            if had_new_files {
-                // Allow async ffprobe tasks on newly enqueued files to complete before encoding.
-                cx.spawn(async move |this, cx| {
-                    for _ in 0..25 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                        let ready = this
-                            .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
-                            .unwrap_or(true);
-                        if ready {
-                            break;
+        if opts.auto_start {
+            if self.is_converting {
+                self.pending_auto_encode_all = true;
+            } else if !self.items.is_empty() {
+                if had_new_files {
+                    // Allow async ffprobe tasks on newly enqueued files to complete before encoding.
+                    cx.spawn(async move |this, cx| {
+                        for _ in 0..25 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(60))
+                                .await;
+                            let ready = this
+                                .update(cx, |v, _| v.items.iter().all(|i| i.metadata_loaded))
+                                .unwrap_or(true);
+                            if ready {
+                                break;
+                            }
                         }
-                    }
-                    let _ = this.update(cx, |v, cx| {
-                        if !v.is_converting && !v.items.is_empty() {
-                            v.start_conversion(cx);
-                        }
-                    });
-                })
-                .detach();
-            } else {
-                self.start_conversion(cx);
+                        let _ = this.update(cx, |v, cx| {
+                            if !v.is_converting && !v.items.is_empty() {
+                                v.start_conversion(cx);
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.start_conversion(cx);
+                }
             }
         }
         cx.activate(true);
@@ -1169,6 +1176,47 @@ impl ConverterAppView {
         self.queue_redo_stack.clear();
     }
 
+    fn restore_missing_thumbnails(&self, cx: &mut Context<Self>) {
+        let Some(ffmpeg) = self.binaries.ffmpeg.clone() else {
+            return;
+        };
+        let missing: Vec<(QueueItemId, PathBuf, Option<f64>)> = self
+            .items
+            .iter()
+            .chain(self.groups.iter().flat_map(|g| g.items.iter()))
+            .filter(|i| !i.is_downloading() && !self.thumbnails.contains_key(&i.id))
+            .map(|i| {
+                (
+                    i.id,
+                    i.source_path.clone(),
+                    i.metadata.as_ref().and_then(|m| m.duration),
+                )
+            })
+            .collect();
+        for (id, path, dur) in missing {
+            let ff = ffmpeg.clone();
+            cx.spawn(async move |this, cx| {
+                let thumb = cx
+                    .background_executor()
+                    .spawn(async move {
+                        extract_thumbnail_png(&ff, &path, dur, 240, 136)
+                            .ok()
+                            .and_then(|png| png_bytes_to_render_image(&png))
+                    })
+                    .await;
+                if let Some(img) = thumb {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.find_item(id).is_some() {
+                            view.thumbnails.insert(id, img);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
     fn undo_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_converting {
             return;
@@ -1200,6 +1248,7 @@ impl ConverterAppView {
                 self.clear_inspector_inputs(window, cx);
             }
         }
+        self.restore_missing_thumbnails(cx);
         self.persist_last_session();
         self.status_notice = Some("Undid last queue change.".into());
         cx.notify();
@@ -1236,6 +1285,7 @@ impl ConverterAppView {
                 self.clear_inspector_inputs(window, cx);
             }
         }
+        self.restore_missing_thumbnails(cx);
         self.persist_last_session();
         self.status_notice = Some("Redid queue change.".into());
         cx.notify();
@@ -1363,14 +1413,22 @@ impl ConverterAppView {
             self.push_queue_undo_snapshot();
         }
         let mut removed_ids: Vec<QueueItemId> = Vec::new();
+        let mut download_jobs_to_cancel: Vec<uuid::Uuid> = Vec::new();
         self.items.retain(|i| {
             if selected.contains(&i.id) && i.status != ConversionStatus::Converting {
                 removed_ids.push(i.id);
+                if let Some(dl) = &i.download {
+                    download_jobs_to_cancel.push(dl.job_id);
+                }
                 false
             } else {
                 true
             }
         });
+        for job_id in download_jobs_to_cancel {
+            self.download_view
+                .update(cx, |dv, cx| dv.cancel_job_or_scheduled(job_id, cx));
+        }
         let removed = removed_ids.len();
         for id in &removed_ids {
             self.thumbnails.remove(id);
@@ -5757,6 +5815,7 @@ impl ConverterAppView {
             .items
             .iter()
             .chain(self.groups.iter().flat_map(|g| g.items.iter()))
+            .filter(|q| !q.is_downloading())
             .map(|q| FullscreenPlaylistItem {
                 item_id: q.id,
                 path: q.source_path.clone(),
@@ -5895,7 +5954,11 @@ impl ConverterAppView {
                         }
                     });
                 }
-                if let Ok((pos_id, pos_secs)) = pos_rx.try_recv() {
+                let mut latest_pos = None;
+                while let Ok(p) = pos_rx.try_recv() {
+                    latest_pos = Some(p);
+                }
+                if let Some((pos_id, pos_secs)) = latest_pos {
                     let _ = this.update(cx, |view, cx| {
                         if view.selected_item_id == Some(pos_id) {
                             view.mpv_preview.update(cx, |pv, cx| {
@@ -6863,6 +6926,12 @@ impl ConverterAppView {
                         item.progress = 0.0;
                         item.error_message = None;
                         item.output_path = Some(output_path.clone());
+                        // Pre-register the target output path with the Watch Folder scanner before
+                        // FFmpeg creates it so "Save Next to Original" outputs never trigger an
+                        // infinite Watch Folder re-encode loop.
+                        if let Ok(mut guard) = view.watch_scanner.lock() {
+                            guard.mark_processed(output_path.clone());
+                        }
                         if view.settings.post_conversion.record_encode_history {
                             let (dev_id, host) = local_history_device_identity();
                             let pending_hist_entry = EncodeHistoryEntry {
@@ -7727,10 +7796,26 @@ impl ConverterAppView {
                                 item.output_path = Some(final_path.clone());
                             }
                             if final_path.is_file() || final_path.is_dir() {
-                                if final_path.is_file()
-                                    && let Ok(mut guard) = view.watch_scanner.lock()
-                                {
-                                    guard.mark_processed(final_path.clone());
+                                if let Ok(mut guard) = view.watch_scanner.lock() {
+                                    if final_path.is_file() {
+                                        guard.mark_processed(final_path.clone());
+                                    } else if final_path.is_dir() {
+                                        // Mark all files inside directory outputs (DCP/IMF packages,
+                                        // Image Sequences) so Watch Folder never re-ingests them.
+                                        let mut stack = vec![final_path.clone()];
+                                        while let Some(dir) = stack.pop() {
+                                            if let Ok(entries) = std::fs::read_dir(&dir) {
+                                                for entry in entries.flatten() {
+                                                    let p = entry.path();
+                                                    if p.is_dir() {
+                                                        stack.push(p);
+                                                    } else if p.is_file() {
+                                                        guard.mark_processed(p);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 probed_output = Some(final_path.clone());
                             }
@@ -8005,7 +8090,7 @@ impl ConverterAppView {
         .detach();
     }
 
-    fn cancel_conversion(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_conversion(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
         }
@@ -10872,15 +10957,42 @@ impl ConverterAppView {
                     .into_any_element()
             })
     }
+    pub fn is_converting(&self) -> bool {
+        self.is_converting
+    }
+
+    /// Cancels active conversions and gives worker/watchdog threads a brief bounded grace window
+    /// to kill child processes (`ffmpeg`/`avmenc`/`bmxtranswrap`) and discard partial files before
+    /// terminating the application.
+    pub fn cancel_and_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.is_converting {
+            cx.quit();
+            return;
+        }
+        self.cancel_conversion(cx);
+        cx.spawn(async move |this, cx| {
+            for _ in 0..20 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let still_running = this
+                    .update(cx, |v, _| v.is_converting)
+                    .unwrap_or(false);
+                if !still_running {
+                    break;
+                }
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
         if self.is_converting && self.settings.confirm_quit_while_encoding {
             self.confirm_action = Some(ConfirmAction::QuitWhileEncoding);
             cx.notify();
         } else {
-            if self.is_converting {
-                self.cancel_conversion(cx);
-            }
-            cx.quit();
+            self.cancel_and_quit(cx);
         }
     }
 
@@ -11649,7 +11761,11 @@ impl ConverterAppView {
                             && self.items[pos].status != ConversionStatus::Converting
                         {
                             self.push_queue_undo_snapshot();
-                            self.items.remove(pos);
+                            let removed = self.items.remove(pos);
+                            if let Some(dl) = removed.download {
+                                self.download_view
+                                    .update(cx, |dv, cx| dv.cancel_job_or_scheduled(dl.job_id, cx));
+                            }
                             self.thumbnails.remove(&sel_id);
                             self.selected_item_ids.remove(&sel_id);
                             if self.inline_comment_item_id == Some(sel_id) {
@@ -12038,9 +12154,19 @@ impl ConverterAppView {
         if !self.items.is_empty() || !self.groups.is_empty() {
             self.push_queue_undo_snapshot();
         }
+        let download_jobs: Vec<uuid::Uuid> = self
+            .items
+            .iter()
+            .filter_map(|i| i.download.as_ref().map(|d| d.job_id))
+            .collect();
+        for job_id in download_jobs {
+            self.download_view
+                .update(cx, |dv, cx| dv.cancel_job_or_scheduled(job_id, cx));
+        }
         self.items.clear();
         self.groups.clear();
         self.thumbnails.clear();
+        self.active_sheet = None;
         self.selected_item_id = None;
         self.selected_item_ids.clear();
         self.selected_group_id = None;
@@ -12611,7 +12737,9 @@ impl ConverterAppView {
                             .id("preview-sheet-scroll")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
                             .child(self.mpv_preview.clone()),
                     )
                     .child(design::divider_h())
@@ -17768,8 +17896,7 @@ impl ConverterAppView {
                                                 this.delete_group_confirmed(gid, window, cx);
                                             }
                                             ConfirmAction::QuitWhileEncoding => {
-                                                this.cancel_conversion(cx);
-                                                cx.quit();
+                                                this.cancel_and_quit(cx);
                                             }
                                         }
                                     })),
@@ -20272,7 +20399,9 @@ impl Render for ConverterAppView {
                                 return;
                             }
                             if let Some(pos) = this.items.iter().position(|i| i.id == item_id) {
-                                if this.items[pos].status == ConversionStatus::Converting {
+                                if this.items[pos].status == ConversionStatus::Converting
+                                    || this.items[pos].is_downloading()
+                                {
                                     return;
                                 }
                                 let moved = this.items.remove(pos);
@@ -21136,8 +21265,8 @@ impl Render for ConverterAppView {
             || self.show_preset_drawer
             || self.show_tools_menu
             || self.show_watch_drawer;
-        self.mpv_preview.update(cx, |pv, _| {
-            pv.set_native_layer_suppressed(suppress_preview_metal);
+        self.mpv_preview.update(cx, |pv, cx| {
+            pv.set_native_layer_suppressed(suppress_preview_metal, cx);
         });
 
         div()
@@ -21205,10 +21334,14 @@ impl Render for ConverterAppView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::UndoQueue, window, cx| {
-                this.undo_queue(window, cx);
+                if this.active_page == ActivePage::Queue && this.active_sheet.is_none() {
+                    this.undo_queue(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &crate::RedoQueue, window, cx| {
-                this.redo_queue(window, cx);
+                if this.active_page == ActivePage::Queue && this.active_sheet.is_none() {
+                    this.redo_queue(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &crate::SelectAllQueue, _, cx| {
                 if this.active_page == ActivePage::Queue {
