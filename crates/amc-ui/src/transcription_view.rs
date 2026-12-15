@@ -125,6 +125,7 @@ pub struct TranscriptionView {
     audio_tracks: Vec<(usize, String)>,
     audio_track_targets: Vec<AudioTrackTarget>,
     expanded_track_lang_idx: Option<usize>,
+    last_scanned_tracks_key: Option<(Option<PathBuf>, Option<PathBuf>)>,
     track_results: Vec<MultiTrackTranscriptResult>,
     active_result_idx: usize,
     diarization_segments: Vec<SpeakerSegment>,
@@ -227,6 +228,7 @@ impl TranscriptionView {
             audio_tracks: Vec::new(),
             audio_track_targets: Vec::new(),
             expanded_track_lang_idx: None,
+            last_scanned_tracks_key: None,
             track_results: Vec::new(),
             active_result_idx: 0,
             diarization_segments: Vec::new(),
@@ -296,6 +298,11 @@ impl TranscriptionView {
     }
 
     fn scan_bitmap_tracks(&mut self, cx: &mut Context<Self>) {
+        let scan_key = (self.active_file(), self.binaries.ffprobe.clone());
+        if self.last_scanned_tracks_key.as_ref() == Some(&scan_key) {
+            return;
+        }
+        self.last_scanned_tracks_key = Some(scan_key);
         self.bitmap_tracks.clear();
         self.selected_bitmap_track = None;
         self.audio_tracks.clear();

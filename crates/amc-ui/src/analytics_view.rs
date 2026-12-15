@@ -371,6 +371,8 @@ impl AnalyticsView {
         self.audio_peak_result = None;
         self.audio_phase_result = None;
         self.video_events_result = None;
+        self.preview_frame = None;
+        self.preview_frame_loading = false;
         self.notice = None;
     }
 

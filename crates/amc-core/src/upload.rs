@@ -839,7 +839,11 @@ pub fn discover_sidecar_files_filtered(
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() || path == media_file {
+            // Reject symlinks so sidecar discovery cannot follow a link outside the media directory.
+            let is_regular_file = std::fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if !is_regular_file || path == media_file {
                 continue;
             }
             let Some(kind) = classify_sidecar_kind(&path) else {
@@ -920,9 +924,26 @@ impl FileZillaServer {
             "create".into(),
             self.rclone_remote_name(),
             self.protocol.clone(),
-            format!("host={}", self.host),
-            format!("port={}", self.port),
         ];
+        if self.protocol.eq_ignore_ascii_case("webdav") {
+            let host_trimmed = self.host.trim();
+            let url = if host_trimmed.starts_with("http://") || host_trimmed.starts_with("https://")
+            {
+                host_trimmed.to_string()
+            } else {
+                let scheme = if self.port == 443 { "https" } else { "http" };
+                let default_port = if scheme == "https" { 443 } else { 80 };
+                if self.port == default_port || self.port == 0 {
+                    format!("{scheme}://{host_trimmed}")
+                } else {
+                    format!("{scheme}://{host_trimmed}:{}", self.port)
+                }
+            };
+            args.push(format!("url={url}"));
+        } else {
+            args.push(format!("host={}", self.host));
+            args.push(format!("port={}", self.port));
+        }
         if !self.user.is_empty() {
             args.push(format!("user={}", self.user));
         }

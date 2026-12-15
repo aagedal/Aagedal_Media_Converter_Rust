@@ -268,12 +268,25 @@ impl FfmpegCommandBuilder {
             "-c".into(),
             "copy".into(),
         ];
+        let ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_mov_mp4 = matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "m4a");
+        if is_mov_mp4 && edits.effective_timecode_mode() == crate::metadata_edit::TimecodeMode::Disable {
+            // Exclude source `tmcd` data tracks and prevent the MOV/MP4 muxer from writing a new one.
+            args.extend(["-map".into(), "-0:d?".into(), "-write_tmcd".into(), "0".into()]);
+        }
         if edits.strip_existing_metadata {
             args.extend(["-map_metadata".into(), "-1".into()]);
         } else {
             args.extend(["-map_metadata".into(), "0".into()]);
         }
         edits.append_ffmpeg_args(&mut args);
+        if is_mov_mp4 {
+            args.extend(["-movflags".into(), "+use_metadata_tags".into()]);
+        }
         args.push(output.to_string_lossy().into_owned());
 
         FfmpegCommand {
@@ -310,7 +323,8 @@ impl FfmpegCommandBuilder {
         let audio_routing = extras.audio_routing;
         if preset == ExportPreset::AudioOnly
             && let Some(routing) = audio_routing
-            && (routing.mute_all || routing.enabled_tracks().is_empty())
+            && (routing.mute_all
+                || (routing.enabled_tracks().is_empty() && routing.channel_operation.is_none()))
         {
             return Err(CommandBuildError::IncompatibleAdjustments(
                 "Audio Only preset cannot mute all audio tracks.".into(),
@@ -519,17 +533,13 @@ impl FfmpegCommandBuilder {
             }
         }
 
-        // Optional external replacement audio input (seeked/trimmed to stay aligned)
+        // Optional external replacement audio input. Do NOT apply the video clip's `trim.start`
+        // (`-ss`) to standalone replacement audio files, as they begin at 00:00 and seeking by the
+        // video trim point would skip past their start or past EOF.
         let mut replacement_audio_input: Option<(usize, ReplacementAudioMode)> = None;
         if let Some((rep_path, rep_mode)) = replacement_audio {
-            if let Some(start) = trim.start
-                && start > 0.0005
-            {
-                args.push("-ss".into());
-                args.push(format!("{start:.3}"));
-            }
             if has_speed_change && let Some(end) = trim.end {
-                let dur = end - trim.start.unwrap_or(0.0);
+                let dur = (end - trim.start.unwrap_or(0.0)).max(0.05);
                 args.push("-t".into());
                 args.push(format!("{dur:.3}"));
             }
@@ -752,6 +762,44 @@ impl FfmpegCommandBuilder {
                 .map(|m| m.audio_streams.iter().any(|a| a.is_decodable()))
                 .unwrap_or(true);
             match rep_mode {
+                ReplacementAudioMode::Replace
+                | ReplacementAudioMode::Mix
+                    if matches!(preset, ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422)
+                        && (rep_mode == ReplacementAudioMode::Replace || !source_has_audio) =>
+                {
+                    // Broadcast MXF (SMPTE OP1a / RDD9) requires discrete 48 kHz mono PCM tracks.
+                    let target_ch = match preset {
+                        ExportPreset::TvAvcIntra => {
+                            options.avc_intra_audio_channels.count() as usize
+                        }
+                        ExportPreset::XdcamHd422 => options.xdcam_audio_channels.count() as usize,
+                        _ => 8,
+                    };
+                    let mut graph_parts = Vec::new();
+                    let split_outs: String = (0..target_ch).map(|c| format!("[rep_s{c}]")).collect();
+                    graph_parts.push(format!(
+                        "[{rep_in}:a:0]aresample=48000,aformat=sample_fmts=s32:sample_rates=48000,asplit={target_ch}{split_outs}"
+                    ));
+                    for c in 0..target_ch {
+                        if c < 2 {
+                            graph_parts.push(format!(
+                                "[rep_s{c}]pan=mono|c0=c{c},aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono[mono{c}]"
+                            ));
+                        } else {
+                            let dur = effective_duration.unwrap_or(1.0).max(0.1);
+                            graph_parts.push(format!(
+                                "[rep_s{c}]anullsink;anullsrc=r=48000:cl=mono:d={dur:.3},aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=mono[mono{c}]"
+                            ));
+                        }
+                    }
+                    args.extend(["-filter_complex".into(), graph_parts.join(";")]);
+                    for c in 0..target_ch {
+                        args.extend(["-map".into(), format!("[mono{c}]")]);
+                    }
+                    if !args.iter().any(|a| a == "-shortest") {
+                        args.push("-shortest".into());
+                    }
+                }
                 ReplacementAudioMode::Replace => {
                     args.extend(["-map".into(), format!("{rep_in}:a:0")]);
                     if !args.iter().any(|a| a == "-shortest") {
@@ -1364,28 +1412,80 @@ impl FfmpegCommandBuilder {
                     } else {
                         layout.trim()
                     };
-                    let graph = format!(
-                        "[0:a:{stream_index}]channelsplit=channel_layout={eff_layout}[splitL][splitR];[splitL]aformat=channel_layouts=mono[L];[splitR]aformat=channel_layouts=mono[R]"
+                    let ch_count = Self::channel_count_for_layout(
+                        eff_layout,
+                        source_metadata
+                            .and_then(|m| m.audio_streams.get(*stream_index))
+                            .and_then(|s| s.channels),
                     );
-                    args.extend([
-                        "-filter_complex".into(),
-                        graph,
-                        "-map".into(),
-                        "[L]".into(),
-                        "-map".into(),
-                        "[R]".into(),
-                    ]);
-                    if passthrough {
+                    if ch_count <= 1 {
+                        // Single-channel input: avoid `channelsplit` with 2 output pads (which
+                        // crashes FFmpeg) and pass through as a single mono stream.
+                        let graph =
+                            format!("[0:a:{stream_index}]aformat=channel_layouts=mono[amc_aout]");
                         args.extend([
-                            "-c:a:0".into(),
-                            "aac".into(),
-                            "-b:a:0".into(),
-                            "256k".into(),
-                            "-c:a:1".into(),
-                            "aac".into(),
-                            "-b:a:1".into(),
-                            "256k".into(),
+                            "-filter_complex".into(),
+                            graph,
+                            "-map".into(),
+                            "[amc_aout]".into(),
                         ]);
+                        if passthrough {
+                            args.extend([
+                                "-c:a:0".into(),
+                                "aac".into(),
+                                "-b:a:0".into(),
+                                "256k".into(),
+                            ]);
+                        }
+                    } else if ch_count == 2 {
+                        let graph = format!(
+                            "[0:a:{stream_index}]channelsplit=channel_layout={eff_layout}[splitL][splitR];[splitL]aformat=channel_layouts=mono[L];[splitR]aformat=channel_layouts=mono[R]"
+                        );
+                        args.extend([
+                            "-filter_complex".into(),
+                            graph,
+                            "-map".into(),
+                            "[L]".into(),
+                            "-map".into(),
+                            "[R]".into(),
+                        ]);
+                        if passthrough {
+                            args.extend([
+                                "-c:a:0".into(),
+                                "aac".into(),
+                                "-b:a:0".into(),
+                                "256k".into(),
+                                "-c:a:1".into(),
+                                "aac".into(),
+                                "-b:a:1".into(),
+                                "256k".into(),
+                            ]);
+                        }
+                    } else {
+                        // Surround / multi-channel layout: emit one mono output per channel so
+                        // `channelsplit` matches the exact channel count and drops no channels.
+                        let raw_pads: String =
+                            (0..ch_count).map(|c| format!("[split{c}]")).collect();
+                        let mut parts = vec![format!(
+                            "[0:a:{stream_index}]channelsplit=channel_layout={eff_layout}{raw_pads}"
+                        )];
+                        for c in 0..ch_count {
+                            parts.push(format!(
+                                "[split{c}]aformat=channel_layouts=mono[ch{c}]"
+                            ));
+                        }
+                        args.extend(["-filter_complex".into(), parts.join(";")]);
+                        for c in 0..ch_count {
+                            args.extend(["-map".into(), format!("[ch{c}]")]);
+                            if passthrough {
+                                args.extend([
+                                    format!("-c:a:{c}"),
+                                    "aac".into(),
+                                    format!("-b:a:{c}"),
+                                    "256k".into(),
+                                ]);
+                            }
+                        }
                     }
                     return;
                 }
@@ -1706,6 +1806,57 @@ impl FfmpegCommandBuilder {
                 args[vf_idx + 1] = format!("{before},{vf_clause}{after}");
             } else {
                 args[vf_idx + 1] = format!("{existing},{vf_clause}");
+            }
+        } else {
+            args.push("-vf".into());
+            args.push(vf_clause.to_string());
+        }
+    }
+
+    fn channel_count_for_layout(layout: &str, probed_channels: Option<u32>) -> usize {
+        let lower = layout.trim().to_ascii_lowercase();
+        let from_name = match lower.as_str() {
+            "mono" | "1.0" => Some(1),
+            "stereo" | "2.0" => Some(2),
+            "2.1" | "3.0" | "3.0(back)" => Some(3),
+            "4.0" | "quad" | "quad(side)" | "3.1" => Some(4),
+            "5.0" | "5.0(side)" | "4.1" => Some(5),
+            "5.1" | "5.1(side)" | "6.0" | "6.0(front)" | "hexagonal" => Some(6),
+            "6.1" | "6.1(back)" | "6.1(front)" | "7.0" | "7.0(front)" => Some(7),
+            "7.1" | "7.1(wide)" | "7.1(wide-side)" | "octagonal" => Some(8),
+            _ => lower
+                .strip_suffix(" channels")
+                .or_else(|| lower.strip_suffix("ch"))
+                .and_then(|n| n.trim().parse::<usize>().ok()),
+        };
+        from_name
+            .or_else(|| probed_channels.map(|c| c as usize))
+            .unwrap_or(2)
+            .max(1)
+    }
+
+    fn prepend_color_matrix_filter(args: &mut Vec<String>, vf_clause: &str) {
+        if let Some(vf_idx) = Self::find_video_filter_arg_index(args)
+            && vf_idx + 1 < args.len()
+        {
+            let existing = &args[vf_idx + 1];
+            // Keep untagged SDR BT.601->BT.709 matrix conversion BEFORE RGB/LUT3D/EQ/subtitle
+            // filters (and before hwupload/tinterlace), placing it immediately after any leading
+            // deinterlacer (`yadif`/`bwdif`) so fields are progressive first.
+            let mut insert_at = 0usize;
+            for prefix in ["bwdif=", "bwdif,", "yadif=", "yadif,"] {
+                if existing.starts_with(prefix) {
+                    if let Some(comma) = existing.find(',') {
+                        insert_at = comma + 1;
+                    }
+                    break;
+                }
+            }
+            if insert_at > 0 && insert_at <= existing.len() {
+                let (before, after) = existing.split_at(insert_at);
+                args[vf_idx + 1] = format!("{before}{vf_clause},{after}");
+            } else {
+                args[vf_idx + 1] = format!("{vf_clause},{existing}");
             }
         } else {
             args.push("-vf".into());
@@ -2132,7 +2283,7 @@ impl FfmpegCommandBuilder {
             ]
         } else {
             let std_name = if src_h == 576 { "bt470bg" } else { "smpte170m" };
-            Self::append_video_filter(
+            Self::prepend_color_matrix_filter(
                 args,
                 &format!("scale=in_color_matrix={std_name}:out_color_matrix=bt709"),
             );
@@ -4850,7 +5001,7 @@ mod tests {
 
         let vf_idx = cmd.args.iter().position(|a| a == "-vf").unwrap();
         assert!(
-            cmd.args[vf_idx + 1].contains("subtitles='/tmp/movie.deu.srt'"),
+            cmd.args[vf_idx + 1].contains("subtitles=filename='/tmp/movie.deu.srt'"),
             "Burn-in track must be injected into -vf, got: {}",
             cmd.args[vf_idx + 1]
         );
@@ -5118,5 +5269,88 @@ mod tests {
         .unwrap();
         assert!(cmd2.args.windows(2).any(|w| w == ["-map", "0:t?"]));
         assert!(cmd2.args.windows(2).any(|w| w == ["-c:t", "copy"]));
+    }
+
+    #[test]
+    fn split_to_mono_handles_mono_and_surround_and_audio_only_accepts_channel_ops() {
+        // 1. Mono SplitToMono must not request 2 outputs from channelsplit
+        let routing_mono = AudioRoutingConfig {
+            channel_operation: Some(AudioChannelOperation::SplitToMono {
+                stream_index: 0,
+                layout: "mono".into(),
+            }),
+            ..Default::default()
+        };
+        let cmd_mono = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/mono.wav"),
+            Path::new("/out/mono.wav"),
+            ExportPreset::AudioOnly,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing_mono),
+                ..Default::default()
+            },
+            None,
+            Some(5.0),
+        )
+        .unwrap();
+        let fc_idx = cmd_mono.args.iter().position(|a| a == "-filter_complex").unwrap();
+        assert!(!cmd_mono.args[fc_idx + 1].contains("channelsplit"));
+        assert!(cmd_mono.args[fc_idx + 1].contains("aformat=channel_layouts=mono[amc_aout]"));
+
+        // 2. 5.1 SplitToMono emits all 6 mono outputs instead of truncating to 2
+        let routing_51 = AudioRoutingConfig {
+            channel_operation: Some(AudioChannelOperation::SplitToMono {
+                stream_index: 0,
+                layout: "5.1(side)".into(),
+            }),
+            ..Default::default()
+        };
+        let cmd_51 = FfmpegCommandBuilder::build_with_extras(
+            Path::new("/in/surround.mov"),
+            Path::new("/out/surround.mov"),
+            ExportPreset::H264,
+            &PresetOptions::default(),
+            &TrimPlan::default(),
+            &CommandExtras {
+                audio_routing: Some(&routing_51),
+                ..Default::default()
+            },
+            Some((1920, 1080)),
+            Some(10.0),
+        )
+        .unwrap();
+        for ch in 0..6 {
+            assert!(
+                cmd_51.args.windows(2).any(|w| w == ["-map", &format!("[ch{ch}]")]),
+                "missing mono output [ch{ch}] in {:?}",
+                cmd_51.args
+            );
+        }
+
+        // 3. Subtitle burn-in path with `=` uses explicit `filename=`
+        let mut sub = SubtitleAttachment::new(PathBuf::from("/tmp/watch?v=dQw4w9WgXcQ.srt"));
+        sub.mode = SubtitleMode::BurnIn;
+        assert!(
+            sub.ffmpeg_burn_filter()
+                .starts_with("subtitles=filename='/tmp/watch?v=dQw4w9WgXcQ.srt':")
+        );
+
+        // 4. build_metadata_remux emits +use_metadata_tags and disables tmcd on MOV/MP4
+        let edits = MetadataEdits {
+            title: Some("Master".into()),
+            timecode_mode: TimecodeMode::Disable,
+            ..Default::default()
+        };
+        let remux = FfmpegCommandBuilder::build_metadata_remux(
+            Path::new("/in/src.mov"),
+            Path::new("/out/dst.mov"),
+            &edits,
+            Some(10.0),
+        );
+        assert!(remux.args.windows(2).any(|w| w == ["-movflags", "+use_metadata_tags"]));
+        assert!(remux.args.windows(2).any(|w| w == ["-write_tmcd", "0"]));
+        assert!(remux.args.windows(2).any(|w| w == ["-map", "-0:d?"]));
     }
 }

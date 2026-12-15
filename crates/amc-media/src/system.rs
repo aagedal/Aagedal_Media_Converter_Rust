@@ -257,9 +257,14 @@ pub fn check_conversion_preflight(
 
 /// Moves a file or directory to the user's OS Trash (XDG Trash on Linux, `~/.Trash` / Finder on macOS).
 /// Never silently deletes files across volumes (`EXDEV`) on macOS.
+fn path_entry_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn unique_trash_entry(dir: &Path, name: &str) -> (String, std::path::PathBuf) {
     let direct = dir.join(name);
-    if !direct.exists() {
+    if !path_entry_exists(&direct) {
         return (name.to_string(), direct);
     }
     let ts = std::time::SystemTime::now()
@@ -268,19 +273,75 @@ fn unique_trash_entry(dir: &Path, name: &str) -> (String, std::path::PathBuf) {
         .unwrap_or(0);
     let candidate_name = format!("{ts}_{name}");
     let candidate = dir.join(&candidate_name);
-    if !candidate.exists() {
+    if !path_entry_exists(&candidate) {
         return (candidate_name, candidate);
     }
     for n in 2u32..=10_000 {
         let next_name = format!("{ts}_{n}_{name}");
         let next = dir.join(&next_name);
-        if !next.exists() {
+        if !path_entry_exists(&next) {
             return (next_name, next);
         }
     }
     let fallback_name = format!("{ts}_{}_{name}", uuid::Uuid::new_v4());
     let fallback = dir.join(&fallback_name);
     (fallback_name, fallback)
+}
+
+/// Atomically reserves a unique `<dest_name>.trashinfo` via `O_CREAT | O_EXCL` per Freedesktop
+/// Trash specification so concurrent trashes of files sharing a basename cannot overwrite each
+/// other in `Trash/files`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn reserve_xdg_trash_entry(
+    files_dir: &Path,
+    info_dir: &Path,
+    name: &str,
+    info_content: &str,
+) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::io::Write as _;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let try_reserve = |cand_name: &str| -> std::io::Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+        let dest = files_dir.join(cand_name);
+        if path_entry_exists(&dest) {
+            return Ok(None);
+        }
+        let info_path = info_dir.join(format!("{cand_name}.trashinfo"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_path)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(info_content.as_bytes()) {
+                    let _ = std::fs::remove_file(&info_path);
+                    return Err(e);
+                }
+                Ok(Some((dest, info_path)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    if let Some(pair) = try_reserve(name)? {
+        return Ok(pair);
+    }
+    let first_ts = format!("{ts}_{name}");
+    if let Some(pair) = try_reserve(&first_ts)? {
+        return Ok(pair);
+    }
+    for n in 2u32..=1_000 {
+        let cand = format!("{ts}_{n}_{name}");
+        if let Some(pair) = try_reserve(&cand)? {
+            return Ok(pair);
+        }
+    }
+    let fallback = format!("{ts}_{}_{name}", uuid::Uuid::new_v4());
+    try_reserve(&fallback)?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "failed to reserve trash slot")
+    })
 }
 
 #[cfg(test)]
@@ -303,7 +364,7 @@ pub(crate) fn with_test_trash_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
 }
 
 pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
-    if !path.exists() {
+    if !path_entry_exists(path) {
         return Ok(());
     }
     #[cfg(test)]
@@ -399,21 +460,28 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
                 && std::fs::create_dir_all(&info_dir).is_ok()
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
             {
-                let orig = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                let (dest_name, dest) = unique_trash_entry(&files_dir, name);
-                match std::fs::rename(path, &dest) {
-                    Ok(()) => {
-                        let encoded_path = percent_encode_trash_path(&orig.to_string_lossy());
-                        let deletion_date = format_utc_trash_timestamp();
-                        let info_content = format!(
-                            "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
-                        );
-                        let _ = std::fs::write(
-                            info_dir.join(format!("{dest_name}.trashinfo")),
-                            info_content,
-                        );
-                        return Ok(());
-                    }
+                // Preserve the symlink's own path in `.trashinfo` (canonicalize only its parent
+                // directory rather than dereferencing the symlink target itself).
+                let orig = if let Some(parent) = path.parent() {
+                    let base_parent = std::fs::canonicalize(parent)
+                        .unwrap_or_else(|_| parent.to_path_buf());
+                    base_parent.join(name)
+                } else {
+                    path.to_path_buf()
+                };
+                let encoded_path = percent_encode_trash_path(&orig.to_string_lossy());
+                let deletion_date = format_utc_trash_timestamp();
+                let info_content = format!(
+                    "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
+                );
+                match reserve_xdg_trash_entry(&files_dir, &info_dir, name, &info_content) {
+                    Ok((dest, info_path)) => match std::fs::rename(path, &dest) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&info_path);
+                            rename_err = Some(err);
+                        }
+                    },
                     Err(err) => rename_err = Some(err),
                 }
             }
@@ -895,11 +963,12 @@ impl CompletedOutputLedger {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let key = output.to_string_lossy().into_owned();
+        let canonical = std::fs::canonicalize(output).unwrap_or_else(|_| output.to_path_buf());
+        let key = canonical.to_string_lossy().into_owned();
         self.entries.insert(
             key,
             CompletedOutputMarker {
-                path: output.to_path_buf(),
+                path: canonical,
                 size_bytes: meta.len(),
                 modified_secs,
                 completed_at_utc,
@@ -911,8 +980,13 @@ impl CompletedOutputLedger {
     /// Returns true only if `output` is a recorded completed output whose current file size and
     /// modification timestamp still match the recorded values.
     pub fn is_unmodified_owned_output(&self, output: &std::path::Path) -> bool {
-        let key = output.to_string_lossy();
-        let Some(marker) = self.entries.get(key.as_ref()) else {
+        let raw_key = output.to_string_lossy();
+        let marker = self.entries.get(raw_key.as_ref()).or_else(|| {
+            std::fs::canonicalize(output)
+                .ok()
+                .and_then(|c| self.entries.get(c.to_string_lossy().as_ref()))
+        });
+        let Some(marker) = marker else {
             return false;
         };
         let Ok(meta) = std::fs::symlink_metadata(output) else {

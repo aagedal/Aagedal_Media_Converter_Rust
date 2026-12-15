@@ -22,8 +22,10 @@ TREE="${SOURCE_DIR}/ffmpeg-${FFMPEG_VERSION}"
 if [ ! -d "${TREE}" ]; then
     ARCHIVE="${SOURCE_DIR}/ffmpeg-${FFMPEG_VERSION}.tar.xz"
     download_file "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" "${ARCHIVE}"
-    mkdir -p "${TREE}"
-    tar xf "${ARCHIVE}" --strip-components=1 -C "${TREE}"
+    rm -rf "${TREE}.tmp"
+    mkdir -p "${TREE}.tmp"
+    tar xf "${ARCHIVE}" --strip-components=1 -C "${TREE}.tmp"
+    mv "${TREE}.tmp" "${TREE}"
 fi
 
 cd "${TREE}"
@@ -77,8 +79,14 @@ if [ "$(sha256sum libavfilter/af_whisper.c | cut -d ' ' -f1)" != "${PATCHED_HASH
     exit 1
 fi
 
-if [ ! -f FF_VERSION ] || [ "$(tr -d '\r\n' < FF_VERSION)" != "${FFMPEG_VERSION}" ]; then
-    echo "ERROR: FFmpeg source tree does not match version ${FFMPEG_VERSION}" >&2
+SRC_FF_VER=""
+if [ -f VERSION ]; then
+    SRC_FF_VER="$(tr -d '\r\n' < VERSION)"
+elif [ -f RELEASE ]; then
+    SRC_FF_VER="$(tr -d '\r\n' < RELEASE)"
+fi
+if [ -z "${SRC_FF_VER}" ] || { [ "${SRC_FF_VER}" != "${FFMPEG_VERSION}" ] && [ "${SRC_FF_VER%.git}" != "${FFMPEG_VERSION}" ]; }; then
+    echo "ERROR: FFmpeg source tree version '${SRC_FF_VER:-missing}' does not match ${FFMPEG_VERSION}" >&2
     exit 1
 fi
 
@@ -161,7 +169,8 @@ fi
 make ${MAKEFLAGS}
 make install
 
-if ! ./ffmpeg -version | head -1 | grep -Fq "ffmpeg version ${FFMPEG_VERSION}"; then
+FF_VER_OUT="$(./ffmpeg -version)"
+if ! printf '%s\n' "${FF_VER_OUT}" | sed -n '1p' | grep -Fq "ffmpeg version ${FFMPEG_VERSION}"; then
     echo "ERROR: Built FFmpeg binary does not report version ${FFMPEG_VERSION}" >&2
     exit 1
 fi

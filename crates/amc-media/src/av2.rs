@@ -9,8 +9,8 @@ use crate::converter::{CancelFlag, wait_child_cancellable};
 use amc_core::{
     Av2AudioCodec, Av2Container, Av2MemoryPressure, Av2MemorySnapshot, Av2SegmentCommand,
     Av2SegmentPlan, Av2Settings, Av2SourceGeometry, Av2TrimPlan, CropRect, FfmpegProgress,
-    MatroskaAudioTrack, MatroskaMetadata, MatroskaVideoTrack, apply_audio_packet_timing,
-    build_av2_command, build_av2_segment_plan, concatenate_ivf_segments,
+    MatroskaAudioTrack, MatroskaMetadata, MatroskaVideoTrack, Sha256Hasher,
+    apply_audio_packet_timing, build_av2_command, build_av2_segment_plan, concatenate_ivf_segments,
     extract_avmenc_error_reason, extract_ffmpeg_error_reason, extract_matroska_discard_padding,
     parse_aac_adts, parse_ivf_header_file, parse_ogg_opus, scan_ivf_frame_records,
     sha256_file_hex, sha256_hex, write_matroska_from_ivf,
@@ -283,6 +283,20 @@ impl Av2RecoveryStore {
         avmenc_path: &Path,
         root: &Path,
     ) -> Result<Option<Self>, Av2RunError> {
+        let never_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Self::open_cancellable(source, plan, ffmpeg_path, avmenc_path, root, &never_cancel)
+    }
+
+    /// Cancellable variant of [`Self::open`] that checks `cancel` between 256 KiB chunks while
+    /// hashing large source masters so cancellation responds promptly during job startup.
+    pub fn open_cancellable(
+        source: &Path,
+        plan: &Av2SegmentPlan,
+        ffmpeg_path: &Path,
+        avmenc_path: &Path,
+        root: &Path,
+        cancel: &CancelFlag,
+    ) -> Result<Option<Self>, Av2RunError> {
         let stamp = SourceStamp::capture(source)?;
         let mut commands = Vec::with_capacity(plan.segments.len() * 3);
         for seg in &plan.segments {
@@ -304,9 +318,9 @@ impl Av2RecoveryStore {
         let identity = RecoveryIdentity {
             version: 1,
             source_path: canonical_source,
-            source_digest: sha256_file_hex(source)?,
-            ffmpeg_digest: sha256_file_hex(ffmpeg_path)?,
-            encoder_digest: sha256_file_hex(avmenc_path)?,
+            source_digest: sha256_file_hex_cancellable(source, cancel)?,
+            ffmpeg_digest: sha256_file_hex_cancellable(ffmpeg_path, cancel)?,
+            encoder_digest: sha256_file_hex_cancellable(avmenc_path, cancel)?,
             width: plan.output_width,
             height: plan.output_height,
             bit_depth: plan.bit_depth,
@@ -621,6 +635,26 @@ fn is_regular_non_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn sha256_file_hex_cancellable(
+    path: &Path,
+    cancel: &CancelFlag,
+) -> Result<String, Av2RunError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Av2RunError::Cancelled);
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -727,7 +761,16 @@ pub fn extract_av2_audio_tracks(
     let kbps = format!("{}k", audio_bitrate_kbps.clamp(32, 512));
     match audio_codec {
         Av2AudioCodec::Opus => {
-            stage_args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), kbps]);
+            // Normalize surround layouts like `5.1(side)` to Opus-supported layouts (`7.1|5.1|stereo|mono`)
+            // so `libopus` does not abort with "Invalid channel layout for specified mapping family -1".
+            stage_args.extend([
+                "-af".into(),
+                "aformat=channel_layouts=7.1|5.1|stereo|mono".into(),
+                "-c:a".into(),
+                "libopus".into(),
+                "-b:a".into(),
+                kbps,
+            ]);
         }
         Av2AudioCodec::Aac => {
             stage_args.extend([
@@ -1086,9 +1129,16 @@ where
     {
         let total = plan.segments.len();
         let recovery_root = Av2RecoveryStore::default_root();
-        let recovery = match Av2RecoveryStore::open(input, &plan, ffmpeg_path, avmenc_path, &recovery_root) {
+        let recovery = match Av2RecoveryStore::open_cancellable(
+            input,
+            &plan,
+            ffmpeg_path,
+            avmenc_path,
+            &recovery_root,
+            &cancel,
+        ) {
             Ok(store) => store,
-            Err(err @ Av2RunError::SourceChanged) => return Err(err),
+            Err(err @ (Av2RunError::SourceChanged | Av2RunError::Cancelled)) => return Err(err),
             Err(_) => None,
         };
         let recovery_mutex = Mutex::new(recovery);

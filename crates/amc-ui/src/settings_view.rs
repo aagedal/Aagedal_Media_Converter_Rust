@@ -1045,6 +1045,7 @@ impl SettingsView {
             if !this.syncing_inputs
                 && matches!(event, InputEvent::Change)
                 && let Ok(v) = state.read(cx).value().trim().parse::<f64>()
+                && v.is_finite()
             {
                 this.settings.preset_options.loudness.target = LoudnessTarget::Custom;
                 this.settings.preset_options.loudness.target_lufs = v.clamp(-70.0, -5.0);
@@ -1055,6 +1056,7 @@ impl SettingsView {
             if !this.syncing_inputs
                 && matches!(event, InputEvent::Change)
                 && let Ok(v) = state.read(cx).value().trim().parse::<f64>()
+                && v.is_finite()
             {
                 this.settings.preset_options.loudness.target = LoudnessTarget::Custom;
                 this.settings.preset_options.loudness.target_lra = v.clamp(1.0, 50.0);
@@ -1065,6 +1067,7 @@ impl SettingsView {
             if !this.syncing_inputs
                 && matches!(event, InputEvent::Change)
                 && let Ok(v) = state.read(cx).value().trim().parse::<f64>()
+                && v.is_finite()
             {
                 this.settings.preset_options.loudness.target = LoudnessTarget::Custom;
                 this.settings.preset_options.loudness.target_tp = v.clamp(-9.0, 0.0);
@@ -9167,6 +9170,12 @@ impl SettingsView {
     ) {
         let primary = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if self.recording_command.is_none() {
+            if self.show_builtin_shortcuts && event.keystroke.key == "escape" {
+                self.show_builtin_shortcuts = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             // Ctrl/Cmd+1..8 quick-jump across Settings sidebar tabs (Swift SettingsView parity).
             if primary
                 && !event.keystroke.modifiers.alt

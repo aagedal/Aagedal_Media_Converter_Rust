@@ -353,25 +353,31 @@ pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
         false,
     )?;
 
-    // If Header Partition was open/incomplete (missing duration or descriptors) and FooterPartition
-    // points further into the file, jump straight to FooterPartition without reading body essence.
+    // If Header Partition was open/incomplete (missing duration or descriptors), jump straight to
+    // FooterPartition without reading body essence. When the Header Partition Pack left
+    // `FooterPartition == 0` (common on open-header live/camera/FFmpeg MXFs), fall back to the
+    // Random Index Pack (RIP) at EOF to locate the final partition offset.
     let needs_footer = meta.duration_secs.is_none()
         || (meta.video_tracks.is_empty() && meta.audio_tracks.is_empty());
-    if needs_footer
-        && let Some(footer_rel) = footer_offset
-        && footer_rel > 0
-    {
-        let footer_abs = header_pos.saturating_add(footer_rel);
-        if footer_abs > header_pos && footer_abs < file_len {
-            let _ = scan_partition_metadata(
-                &mut file,
-                footer_abs,
-                file_len,
-                &mut meta,
-                &mut seen_picture_uids,
-                &mut seen_sound_uids,
-                true,
-            );
+    if needs_footer {
+        let resolved_footer_rel = footer_offset
+            .filter(|&rel| rel > 0)
+            .or_else(|| find_footer_offset_from_rip(&mut file, file_len, header_pos).ok().flatten());
+        if let Some(footer_rel) = resolved_footer_rel
+            && footer_rel > 0
+        {
+            let footer_abs = header_pos.saturating_add(footer_rel);
+            if footer_abs > header_pos && footer_abs < file_len {
+                let _ = scan_partition_metadata(
+                    &mut file,
+                    footer_abs,
+                    file_len,
+                    &mut meta,
+                    &mut seen_picture_uids,
+                    &mut seen_sound_uids,
+                    true,
+                );
+            }
         }
     }
 
@@ -384,6 +390,78 @@ pub fn read_mxf_metadata(path: &Path) -> Result<MxfMetadata> {
             .is_some_and(|s| s.to_ascii_uppercase().contains("X-OCN"));
 
     Ok(meta)
+}
+
+/// Reads the SMPTE ST 377-1 Random Index Pack (RIP) at EOF to locate the final partition offset
+/// relative to `header_pos` when the Header Partition Pack left `FooterPartition == 0`.
+fn find_footer_offset_from_rip(
+    file: &mut File,
+    file_len: u64,
+    header_pos: u64,
+) -> Result<Option<u64>> {
+    const RIP_UL: [u8; 16] = [
+        0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x11, 0x01,
+        0x00,
+    ];
+    if file_len < 24 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(file_len - 4))?;
+    let mut len_buf = [0u8; 4];
+    file.read_exact(&mut len_buf)?;
+    let rip_len = u32::from_be_bytes(len_buf) as u64;
+    // Reasonable RIP bounds: at least 16B UL + 1B BER + 4B overall length, capped at 1 MiB.
+    if !(21..=(1024 * 1024)).contains(&rip_len) || rip_len > file_len {
+        return Ok(None);
+    }
+    let rip_start = file_len - rip_len;
+    file.seek(SeekFrom::Start(rip_start))?;
+    let mut rip = vec![0u8; rip_len as usize];
+    file.read_exact(&mut rip)?;
+    if rip.len() < 21 || rip[..16] != RIP_UL {
+        return Ok(None);
+    }
+    let (ber_len, val_len) = match decode_ber_slice(&rip[16..]) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let val_start = 16 + ber_len;
+    let val_end = val_start.saturating_add(val_len as usize).min(rip.len());
+    // RIP value consists of N × (BodySID: u32, ByteOffset: u64) entries followed by OverallLength: u32.
+    if val_end < val_start + 4 {
+        return Ok(None);
+    }
+    let entries_bytes = &rip[val_start..val_end - 4];
+    if !entries_bytes.len().is_multiple_of(12) {
+        return Ok(None);
+    }
+    let mut last_rel: Option<u64> = None;
+    for chunk in entries_bytes.as_chunks::<12>().0 {
+        let byte_offset = u64::from_be_bytes([
+            chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10], chunk[11],
+        ]);
+        if byte_offset > 0 && header_pos.saturating_add(byte_offset) < file_len {
+            last_rel = Some(byte_offset);
+        }
+    }
+    Ok(last_rel)
+}
+
+fn decode_ber_slice(buf: &[u8]) -> Option<(usize, u64)> {
+    let first = *buf.first()?;
+    if first < 0x80 {
+        Some((1, first as u64))
+    } else {
+        let n = (first & 0x7F) as usize;
+        if n == 0 || n > 8 || buf.len() < 1 + n {
+            return None;
+        }
+        let mut val = 0u64;
+        for &b in &buf[1..1 + n] {
+            val = (val << 8) | b as u64;
+        }
+        Some((1 + n, val))
+    }
 }
 
 fn find_partition_pack_offset(file: &mut File, file_len: u64) -> Result<Option<u64>> {
@@ -1490,5 +1568,69 @@ mod tests {
         assert_eq!(meta.audio_tracks.len(), 1);
         assert_eq!(meta.audio_tracks[0].codec, "pcm_s24le");
         assert_eq!(meta.audio_tracks[0].bit_depth, Some(24));
+    }
+
+    #[test]
+    fn open_header_mxf_with_zero_footer_offset_falls_back_to_rip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open_rip.mxf");
+
+        // Header Partition Pack with FooterPartition == 0 (open header, no descriptors).
+        let mut header_pack = vec![0u8; 88];
+        header_pack[0..2].copy_from_slice(&1u16.to_be_bytes());
+        header_pack[2..4].copy_from_slice(&3u16.to_be_bytes());
+        header_pack[32..40].copy_from_slice(&0u64.to_be_bytes()); // HeaderByteCount = 0
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&PARTITION_PACK_PREFIX);
+        buf.extend_from_slice(&[0x02, 0x01, 0x00]); // Open/Incomplete Header
+        buf.push(header_pack.len() as u8);
+        buf.extend_from_slice(&header_pack);
+
+        // Simulated body filler
+        buf.extend_from_slice(&[0u8; 64]);
+
+        // Footer Partition Pack with Picture Descriptor
+        let footer_offset = buf.len() as u64;
+        let mut pic_set = Vec::new();
+        push_tag(&mut pic_set, 0x3203, &1920u32.to_be_bytes());
+        push_tag(&mut pic_set, 0x3202, &1080u32.to_be_bytes());
+
+        let mut footer_pack = vec![0u8; 88];
+        footer_pack[0..2].copy_from_slice(&1u16.to_be_bytes());
+        footer_pack[2..4].copy_from_slice(&3u16.to_be_bytes());
+        footer_pack[32..40].copy_from_slice(&((17 + pic_set.len()) as u64).to_be_bytes());
+
+        buf.extend_from_slice(&PARTITION_PACK_PREFIX);
+        buf.extend_from_slice(&[0x04, 0x04, 0x00]); // Closed/Complete Footer
+        buf.push(footer_pack.len() as u8);
+        buf.extend_from_slice(&footer_pack);
+
+        buf.extend_from_slice(&HEADER_METADATA_PREFIX);
+        buf.extend_from_slice(&[0x01, 0x28, 0x00]);
+        buf.push(pic_set.len() as u8);
+        buf.extend_from_slice(&pic_set);
+
+        // Random Index Pack (RIP) pointing to header (0) and footer_offset.
+        let mut rip_val = Vec::new();
+        rip_val.extend_from_slice(&0u32.to_be_bytes());
+        rip_val.extend_from_slice(&0u64.to_be_bytes());
+        rip_val.extend_from_slice(&0u32.to_be_bytes());
+        rip_val.extend_from_slice(&footer_offset.to_be_bytes());
+        let overall_len = (16 + 1 + rip_val.len() + 4) as u32;
+        rip_val.extend_from_slice(&overall_len.to_be_bytes());
+
+        buf.extend_from_slice(&[
+            0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x11,
+            0x01, 0x00,
+        ]);
+        buf.push(rip_val.len() as u8);
+        buf.extend_from_slice(&rip_val);
+
+        std::fs::write(&path, &buf).unwrap();
+        let parsed = read_mxf_metadata(&path).unwrap();
+        assert_eq!(parsed.video_tracks.len(), 1);
+        assert_eq!(parsed.video_tracks[0].width, Some(1920));
+        assert_eq!(parsed.video_tracks[0].height, Some(1080));
     }
 }

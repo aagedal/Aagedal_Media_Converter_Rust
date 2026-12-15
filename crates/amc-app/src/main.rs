@@ -63,6 +63,23 @@ where
             out.files.push(PathBuf::from(arg));
             continue;
         }
+        // On Unix, match `--output-dir=<DIR>` and `-o=<DIR>` on raw OsStr bytes before `.to_str()`
+        // so non-UTF-8 output directories work identically to `--output-dir <DIR>`.
+        #[cfg(unix)]
+        if arg.to_str().is_none() {
+            use std::os::unix::ffi::OsStrExt as _;
+            let bytes = arg.as_bytes();
+            if let Some(rest) = bytes
+                .strip_prefix(b"--output-dir=")
+                .or_else(|| bytes.strip_prefix(b"-o="))
+            {
+                if rest.is_empty() {
+                    return Err("Empty path for --output-dir".to_string());
+                }
+                out.output_dir = Some(PathBuf::from(std::ffi::OsStr::from_bytes(rest)));
+                continue;
+            }
+        }
         let Some(s) = arg.to_str() else {
             out.files.push(PathBuf::from(arg));
             continue;
@@ -75,16 +92,27 @@ where
             "--headless" => out.headless = true,
             "--overwrite" => out.overwrite = true,
             "--" => positional_only = true,
-            // Ignore macOS LaunchServices process serial number (`-psn_0_*`) and Cocoa defaults
-            // flags (`-NS*`, `-Apple*`) passed automatically when launched as a `.app` bundle.
+            // Ignore macOS LaunchServices process serial number (`-psn_0_*`) and known Cocoa
+            // defaults key-value flags (`-NSDocumentRevisionsDebugMode`, `-AppleLanguages`, etc.)
+            // without blindly swallowing arbitrary next filename tokens on unknown `-NS*` flags.
             other if other.starts_with("-psn_") => {}
-            other if other.starts_with("-NS") || other.starts_with("-Apple") => {
+            other
+                if matches!(
+                    other,
+                    "-NSDocumentRevisionsDebugMode"
+                        | "-AppleLanguages"
+                        | "-AppleLocale"
+                        | "-AppleTextDirection"
+                ) =>
+            {
                 if let Some(next) = iter.peek()
                     && next.to_str().is_some_and(|v| !v.starts_with('-'))
                 {
                     let _ = iter.next();
                 }
             }
+            #[cfg(target_os = "macos")]
+            other if other.starts_with("-NS") || other.starts_with("-Apple") => {}
             "-p" | "--preset" => {
                 let raw_val = iter
                     .next()
@@ -419,34 +447,54 @@ fn record_headless_failure(
 }
 
 #[cfg(unix)]
-static HEADLESS_SIGINT: AtomicBool = AtomicBool::new(false);
+static HEADLESS_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 #[cfg(unix)]
-extern "C" fn handle_headless_sigint(_sig: i32) {
-    HEADLESS_SIGINT.store(true, std::sync::atomic::Ordering::SeqCst);
+unsafe extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+#[cfg(unix)]
+extern "C" fn handle_headless_sigint(sig: i32) {
+    // First signal triggers graceful cancellation; restore SIG_DFL immediately so a second
+    // Ctrl-C / SIGTERM force-terminates promptly if a subprocess or I/O call is stalled.
+    HEADLESS_SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
+    const SIG_DFL: usize = 0;
+    unsafe {
+        signal(sig, SIG_DFL);
+    }
 }
 
 #[cfg(unix)]
 fn install_headless_sigint_handler(cancel: CancelFlag) {
-    HEADLESS_SIGINT.store(false, std::sync::atomic::Ordering::SeqCst);
-    unsafe extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-    }
+    HEADLESS_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
+    let handler_ptr = handle_headless_sigint as *const () as usize;
     unsafe {
-        signal(SIGINT, handle_headless_sigint);
-        signal(SIGTERM, handle_headless_sigint);
+        signal(SIGINT, handler_ptr);
+        signal(SIGTERM, handler_ptr);
     }
     std::thread::spawn(move || {
         while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            if HEADLESS_SIGINT.load(std::sync::atomic::Ordering::SeqCst) {
+            if HEADLESS_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     });
+}
+
+fn headless_signal_exit_code() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let sig = HEADLESS_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+        if sig > 0 {
+            return Some(128 + sig);
+        }
+    }
+    None
 }
 
 fn run_headless_batch(launch: LaunchArgs) -> i32 {
@@ -473,11 +521,9 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         eprintln!("Error: failed to create output directory '{}': {err}", d.display());
         return 1;
     }
-    if let Err(err) = check_conversion_preflight(preset, &options, &binaries) {
-        eprintln!("Preflight error: {err}");
-        return 1;
-    }
     let overwrite = launch.overwrite || settings.overwrite_existing;
+    let mut preflight_checked: std::collections::HashSet<ExportPreset> =
+        std::collections::HashSet::new();
     let _power_guard = settings
         .post_conversion
         .prevent_sleep_during_conversion
@@ -518,6 +564,13 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
         } else {
             preset
         };
+        if preflight_checked.insert(effective_preset)
+            && let Err(err) = check_conversion_preflight(effective_preset, &options, &binaries)
+        {
+            eprintln!("Preflight error for {:?}: {err}", effective_preset);
+            failed += 1;
+            continue;
+        }
         let target_dir = out_dir_override
             .clone()
             .unwrap_or_else(|| settings.resolved_output_dir_for(input, effective_preset));
@@ -912,7 +965,12 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                         |_| {},
                     )
                 {
-                    eprintln!("Warning: post-conversion upload failed for {}: {err}", final_out.display());
+                    eprintln!("Error: post-conversion upload failed for {}: {err}", final_out.display());
+                    failed += 1;
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    continue;
                 }
                 println!("{}", final_out.display());
             }
@@ -932,6 +990,9 @@ fn run_headless_batch(launch: LaunchArgs) -> i32 {
                 failed += 1;
             }
         }
+    }
+    if let Some(sig_code) = headless_signal_exit_code() {
+        return sig_code;
     }
     if failed > 0 { 1 } else { 0 }
 }

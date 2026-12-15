@@ -420,7 +420,13 @@ impl ExportPreset {
     pub fn supports_audio_routing(self, options: &PresetOptions) -> bool {
         if matches!(
             self,
-            Self::VideoLoop | Self::AnimatedStill | Self::WaveformVideo
+            Self::VideoLoop
+                | Self::AnimatedStill
+                | Self::WaveformVideo
+                | Self::ImageSequence
+                | Self::Dcp
+                | Self::Imf
+                | Self::Av2
         ) {
             return false;
         }

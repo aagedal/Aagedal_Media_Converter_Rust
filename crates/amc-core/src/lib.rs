@@ -87,9 +87,9 @@ pub use cinema::{
     DcpConfig, DcpContentKind, DcpItemMetadata, DcpResolution, ImageSequenceFormat,
     ImageSequenceImport, ImfConfig, ImfContentKind, ImfCplParams, ImfItemMetadata, ImfProfile,
     Sha1Hasher, SmptePackageAsset, build_assetmap_xml, build_assetmap_xml_with_issuer,
-    build_cpl_xml, build_cpl_xml_full, build_cpl_xml_with_metadata, build_imf_cpl_xml,
-    build_pkl_xml, build_pkl_xml_with_metadata, build_volindex_xml, detect_image_sequence,
-    sha1_base64,
+    build_cpl_xml, build_cpl_xml_full, build_cpl_xml_with_aspect, build_cpl_xml_with_metadata,
+    build_imf_cpl_xml, build_pkl_xml, build_pkl_xml_with_metadata, build_volindex_xml,
+    detect_image_sequence, sha1_base64,
 };
 pub use cinema_validate::{
     DcpCompositionSummary, DcpValidationIssue, DcpValidationReport, DcpValidationSeverity,
@@ -191,7 +191,8 @@ pub use transcription::{
     SubtitleCueBuilder, SubtitleSpeakerStyle, TranscriptFormat, TranscriptScript,
     TranscriptSegment, TranscriptWord, WHISPER_LANGUAGES, WhisperConfig, WhisperModel,
     assign_speaker_segments_to_words, assign_speakers_to_words, build_ffmpeg_whisper_filter,
-    build_ffmpeg_whisper_filter_with_vad, build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
+    build_ffmpeg_whisper_filter_with_options, build_ffmpeg_whisper_filter_with_vad,
+    build_whisper_cpp_args, build_whisper_cpp_args_with_vad,
     format_srt, format_srt_timestamp, format_srt_wrapped, format_txt, format_vtt,
     format_vtt_timestamp, format_vtt_wrapped, parse_diarization_auto, parse_diarization_json,
     parse_diarization_rttm, parse_srt, words_from_segments, wrap_subtitle_lines,

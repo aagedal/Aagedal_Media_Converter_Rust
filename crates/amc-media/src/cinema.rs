@@ -3,7 +3,7 @@ use crate::converter::{CancelFlag, ConversionError, run_conversion};
 use amc_core::{
     CropRect, DcpConfig, DcpResolution, FfmpegCommand, FfmpegProgress, ImageSequenceFormat,
     ImfConfig, ImfProfile, MediaAdjustments, Sha1Hasher, SmptePackageAsset, TrimPlan,
-    build_assetmap_xml_with_issuer, build_cpl_xml_full, build_pkl_xml_with_metadata,
+    build_assetmap_xml_with_issuer, build_cpl_xml_with_aspect, build_pkl_xml_with_metadata,
     build_volindex_xml, dcp_lut_filter_chain, ensure_dcp_lut_file,
 };
 use std::io::Read;
@@ -92,6 +92,7 @@ fn write_smpte_manifests(
     rating_label: &str,
     audio_language: &str,
     fps: u32,
+    screen_aspect_ratio: (u32, u32),
     duration_secs: f64,
     video_mxf: &Path,
     audio_mxf: Option<&Path>,
@@ -117,7 +118,7 @@ fn write_smpte_manifests(
     let cpl_path = pkg_dir.join(&cpl_name);
     std::fs::write(
         &cpl_path,
-        build_cpl_xml_full(
+        build_cpl_xml_with_aspect(
             cpl_uuid,
             title,
             content_kind,
@@ -129,6 +130,7 @@ fn write_smpte_manifests(
             duration_frames,
             video_uuid,
             audio_uuid,
+            screen_aspect_ratio,
         ),
     )?;
 
@@ -522,12 +524,15 @@ where
         "0.25".into(),
     ];
     push_trim_input(&mut v_args, input, trim);
-    // Use BT.1886 (2.4) -> DCI X'Y'Z' (2.6, 48/52.37) 3D LUT when FFmpeg has `lut3d`
-    // (avoids FFmpeg's implicit xyz12le D65 white highlight clipping), cached in user cache dir.
+    // Use BT.1886 (2.4) -> DCI X'Y'Z' (2.6, 48/52.37) 3D LUT only with `libopenjpeg` (which
+    // accepts `gbrp12le` as DCI XYZ). FFmpeg's built-in `jpeg2000` fallback treats `gbrp12le`
+    // as `rgb48le`, so it must receive `format=xyz12le` directly.
+    let has_libopenjpeg = ffmpeg_supports_encoder(ffmpeg_path, "libopenjpeg");
     let lut_cache_dir = directories::ProjectDirs::from("com", "aagedal", "AagedalMediaConverter")
         .map(|d| d.cache_dir().to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir().join("amc-dcp-lut-cache"));
-    let color_filter = if ffmpeg_supports_filter(ffmpeg_path, "lut3d")
+    let color_filter = if has_libopenjpeg
+        && ffmpeg_supports_filter(ffmpeg_path, "lut3d")
         && let Ok(lut_path) = ensure_dcp_lut_file(&lut_cache_dir)
     {
         dcp_lut_filter_chain(&lut_path)
@@ -544,7 +549,7 @@ where
             "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},{color_filter}"
         ),
     ]);
-    if ffmpeg_supports_encoder(ffmpeg_path, "libopenjpeg") {
+    if has_libopenjpeg {
         let cinema_profile = match config.resolution {
             DcpResolution::Scope4K | DcpResolution::Flat4K => "cinema4k",
             _ => "cinema2k",
@@ -613,6 +618,7 @@ where
         &config.rating_label,
         &config.audio_language,
         fps,
+        (w, h),
         eff_dur,
         &video_mxf,
         audio_mxf_opt.as_deref(),
@@ -719,11 +725,27 @@ where
 
     let audio_mxf_opt = if has_audio {
         let a_mxf = package_dir.join("audio_imf.mxf");
-        let imf_fps = crate::probe::probe_file_native(input)
+        // Prefer the edit rate written into `video_imf.mxf` so audio MXF always matches video MXF
+        // even when `input` is a container unsupported by `probe_file_native` (e.g. `.ts`/`.avi`).
+        let imf_fps = amc_metadata::read_mxf_metadata(&video_mxf)
             .ok()
             .and_then(|m| {
-                m.primary_video()
-                    .and_then(|v| v.frame_rate.as_ref().map(|f| f.as_f64()))
+                m.video_tracks
+                    .first()
+                    .and_then(|v| v.frame_rate)
+            })
+            .or_else(|| {
+                amc_core::dcp_essence::inspect_mxf_essence(&video_mxf)
+                    .ok()
+                    .and_then(|e| e.edit_rate)
+                    .filter(|&(n, d)| n > 0 && d > 0)
+                    .map(|(n, d)| n as f64 / d as f64)
+            })
+            .or_else(|| {
+                crate::probe::probe_file_native(input).ok().and_then(|m| {
+                    m.primary_video()
+                        .and_then(|v| v.frame_rate.as_ref().map(|f| f.as_f64()))
+                })
             })
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(24.0);

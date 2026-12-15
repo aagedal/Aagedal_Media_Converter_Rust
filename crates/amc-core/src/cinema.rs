@@ -971,7 +971,39 @@ pub fn build_cpl_xml_full(
     video_uuid: Uuid,
     audio_uuid: Option<Uuid>,
 ) -> String {
+    build_cpl_xml_with_aspect(
+        cpl_uuid,
+        title,
+        content_kind,
+        issuer,
+        annotation,
+        rating_label,
+        audio_language,
+        fps,
+        duration_frames,
+        video_uuid,
+        audio_uuid,
+        (1998, 1080),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cpl_xml_with_aspect(
+    cpl_uuid: Uuid,
+    title: &str,
+    content_kind: &str,
+    issuer: &str,
+    annotation: Option<&str>,
+    rating_label: Option<&str>,
+    audio_language: Option<&str>,
+    fps: u32,
+    duration_frames: u64,
+    video_uuid: Uuid,
+    audio_uuid: Option<Uuid>,
+    screen_aspect_ratio: (u32, u32),
+) -> String {
     let reel_uuid = Uuid::new_v4();
+    let (sar_w, sar_h) = (screen_aspect_ratio.0.max(1), screen_aspect_ratio.1.max(1));
     let issue_date = current_utc_iso8601();
     let kind_clean = if content_kind.trim().is_empty() {
         "feature"
@@ -1032,6 +1064,7 @@ pub fn build_cpl_xml_full(
           <EntryPoint>0</EntryPoint>
           <Duration>{duration_frames}</Duration>
           <FrameRate>{fps} 1</FrameRate>
+          <ScreenAspectRatio>{sar_w} {sar_h}</ScreenAspectRatio>
         </MainPicture>
 {audio_block}      </AssetList>
     </Reel>
@@ -1187,6 +1220,20 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         ImfProfile::Rdd45ProRes4444 => "RGBAEssenceDescriptor",
         ImfProfile::App2eJ2k | ImfProfile::Rdd45ProResHq => "CDCIEssenceDescriptor",
     };
+    let bits = params.video_bit_depth.max(8);
+    let video_pixel_fields = match params.video_profile {
+        // Per SMPTE ST 377-1 / ST 2067-3 Reg-XML, `ComponentDepth` belongs exclusively to
+        // `CDCIEssenceDescriptor`; `RGBAEssenceDescriptor` uses `ComponentMaxRef`/`ComponentMinRef`.
+        ImfProfile::Rdd45ProRes4444 => {
+            let max_ref = (1u32 << bits.min(16)).saturating_sub(1);
+            format!(
+                "        <r1:ComponentMaxRef>{max_ref}</r1:ComponentMaxRef>\n        <r1:ComponentMinRef>0</r1:ComponentMinRef>"
+            )
+        }
+        ImfProfile::App2eJ2k | ImfProfile::Rdd45ProResHq => {
+            format!("        <r1:ComponentDepth>{bits}</r1:ComponentDepth>")
+        }
+    };
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1210,7 +1257,7 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         <r1:EssenceLength>{dur}</r1:EssenceLength>
         <r1:StoredWidth>{w}</r1:StoredWidth>
         <r1:StoredHeight>{h}</r1:StoredHeight>
-        <r1:ComponentDepth>{bits}</r1:ComponentDepth>
+{video_pixel_fields}
         <r1:PictureCompression>{codec_label}</r1:PictureCompression>
       </r0:{video_ed_tag}>
     </EssenceDescriptor>
@@ -1247,7 +1294,6 @@ pub fn build_imf_cpl_xml(params: &ImfCplParams) -> String {
         dur = params.duration_frames,
         w = params.video_width.max(16),
         h = params.video_height.max(16),
-        bits = params.video_bit_depth.max(8),
         v_track_file = params.video_track_uuid,
     )
 }

@@ -307,7 +307,9 @@ impl FullscreenPlayerView {
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
-            let _ = guard.load_file_at(&self.path, self.trim.start);
+            if let Err(err) = guard.load_file_at(&self.path, self.trim.start) {
+                self.init_error = Some(err.to_string());
+            }
         } else {
             let created = {
                 #[cfg(target_os = "macos")]
@@ -1580,21 +1582,6 @@ impl FullscreenPlayerView {
             return;
         }
 
-        if !primary
-            && !alt
-            && let Some(ch) = event.keystroke.key_char.as_deref()
-            && ch.len() == 1
-            && let Some(c) = ch.chars().next()
-            && (c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ':' | ';'))
-        {
-            self.tc_jump_active = true;
-            self.tc_jump_buffer.clear();
-            self.tc_jump_buffer.push(c);
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-
         if let Some(cmd) = self.shortcuts.resolve(
             ShortcutScope::Fullscreen,
             &event.keystroke.key,
@@ -1656,6 +1643,21 @@ impl FullscreenPlayerView {
                 ShortcutCommand::FullscreenScreenshot => self.take_screenshot(cx),
                 _ => return,
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        if !primary
+            && !alt
+            && let Some(ch) = event.keystroke.key_char.as_deref()
+            && ch.len() == 1
+            && let Some(c) = ch.chars().next()
+            && (c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ':' | ';'))
+        {
+            self.tc_jump_active = true;
+            self.tc_jump_buffer.clear();
+            self.tc_jump_buffer.push(c);
+            cx.notify();
             cx.stop_propagation();
             return;
         }

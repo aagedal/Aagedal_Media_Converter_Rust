@@ -180,14 +180,32 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let top_boxes = scan_stream_boxes(&mut file, 0, file_len)?;
+    if top_boxes.is_empty()
+        || !top_boxes
+            .iter()
+            .any(|b| b.box_type == *b"ftyp" || b.box_type == *b"moov")
+    {
+        return Err(MetadataError::InvalidContainer(
+            "File is not a valid ISO-BMFF (MP4/MOV) container".into(),
+        ));
+    }
 
     let xmp_xml = xmp.to_xml();
     let mut new_uuid_box = BinaryWriter::with_capacity(xmp_xml.len() + 32);
     new_uuid_box.write_uuid_box(&BMFF_XMP_UUID, xmp_xml.as_bytes());
 
-    // Check if the final box is already an XMP `uuid` box we can cleanly replace at EOF,
+    // Check if the final box is an `mfra` (Movie Fragment Random Access) box — per ISO 14496-12,
+    // its trailing `mfro` box MUST remain the final 16 bytes of the file so readers can locate
+    // `mfra` from EOF. Insert the XMP `uuid` box immediately before `mfra` instead of after it
+    // (leaving all `ftyp`/`moov`/`moof`/`mdat` offsets untouched).
+    let trailing_mfra_offset = top_boxes
+        .last()
+        .filter(|b| b.box_type == *b"mfra")
+        .map(|b| b.file_offset);
+
+    // Check if the insertion point already ends with an XMP `uuid` box we can cleanly replace,
     // OR if an earlier XMP `uuid` exists anywhere in the file (we avoid shifting `mdat`;
-    // instead we convert any earlier XMP box to `free` in-place and append the fresh XMP box at EOF).
+    // instead we convert any earlier XMP box to `free` in-place and write the fresh XMP box).
     let unique_tag = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -207,44 +225,52 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
     let mut cleanup = TempCleanup(tmp_path.clone(), true);
     let mut out = File::create(&tmp_path)?;
 
-    let trailing_xmp_offset = top_boxes
-        .last()
+    let box_before_insert = if trailing_mfra_offset.is_some() {
+        top_boxes.get(top_boxes.len().saturating_sub(2))
+    } else {
+        top_boxes.last()
+    };
+
+    let trailing_xmp_offset = box_before_insert
         .filter(|b| b.uuid == Some(BMFF_XMP_UUID))
         .map(|b| b.file_offset);
 
     // If we are appending after a box whose on-disk 32-bit size header is `0` (meaning
     // "extends to EOF"), patch that box's size header so our appended `uuid` box isn't
     // absorbed into it.
-    let eof_box_to_patch: Option<(u64, u32)> = if trailing_xmp_offset.is_none() {
-        if let Some(last) = top_boxes.last() {
-            file.seek(SeekFrom::Start(last.file_offset))?;
-            let mut sz_bytes = [0u8; 4];
-            file.read_exact(&mut sz_bytes)?;
-            if u32::from_be_bytes(sz_bytes) == 0 {
-                let actual_box_size = file_len.saturating_sub(last.file_offset);
-                let sz_u32 = u32::try_from(actual_box_size).map_err(|_| {
-                    MetadataError::InvalidContainer(
-                        "Cannot append XMP after a >4 GiB open-ended (size=0) MP4 box".into(),
-                    )
-                })?;
-                Some((last.file_offset, sz_u32))
+    let eof_box_to_patch: Option<(u64, u32)> =
+        if trailing_xmp_offset.is_none() && trailing_mfra_offset.is_none() {
+            if let Some(last) = top_boxes.last() {
+                file.seek(SeekFrom::Start(last.file_offset))?;
+                let mut sz_bytes = [0u8; 4];
+                file.read_exact(&mut sz_bytes)?;
+                if u32::from_be_bytes(sz_bytes) == 0 {
+                    let actual_box_size = file_len.saturating_sub(last.file_offset);
+                    let sz_u32 = u32::try_from(actual_box_size).map_err(|_| {
+                        MetadataError::InvalidContainer(
+                            "Cannot append XMP after a >4 GiB open-ended (size=0) MP4 box".into(),
+                        )
+                    })?;
+                    Some((last.file_offset, sz_u32))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    let copy_end = trailing_xmp_offset.unwrap_or(file_len);
+    let copy_end = trailing_xmp_offset
+        .or(trailing_mfra_offset)
+        .unwrap_or(file_len);
 
     // Copy `[0..copy_end)` in 256 KiB chunks, neutering any older XMP `uuid` box into `free`
     // in-place (same byte length, zero offset shift).
     let old_xmp_headers: Vec<u64> = top_boxes
         .iter()
-        .filter(|b| b.uuid == Some(BMFF_XMP_UUID) && Some(b.file_offset) != trailing_xmp_offset)
+        .filter(|b| b.uuid == Some(BMFF_XMP_UUID) && b.file_offset < copy_end)
         .map(|b| b.file_offset)
         .collect();
 
@@ -272,6 +298,19 @@ pub fn write_mp4_xmp(path: &Path, xmp: &XmpData) -> Result<()> {
 
     out.seek(SeekFrom::End(0))?;
     out.write_all(new_uuid_box.as_slice())?;
+
+    // Preserve trailing `mfra` box at EOF so `mfro` stays in the final 16 bytes.
+    if let Some(mfra_off) = trailing_mfra_offset {
+        file.seek(SeekFrom::Start(mfra_off))?;
+        let mut tail_remaining = file_len.saturating_sub(mfra_off);
+        while tail_remaining > 0 {
+            let to_read = (tail_remaining as usize).min(buf.len());
+            file.read_exact(&mut buf[..to_read])?;
+            out.write_all(&buf[..to_read])?;
+            tail_remaining -= to_read as u64;
+        }
+    }
+
     out.flush()?;
     if let Ok(src_meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp_path, src_meta.permissions());
@@ -1598,10 +1637,36 @@ fn extract_ilst_string(data: &[u8]) -> Option<String> {
             let s = String::from_utf16_lossy(&u16s).trim().to_string();
             (!s.is_empty()).then_some(s)
         }
-        21 | 22 if payload.len() == 4 => {
-            let v = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            Some(v.to_string())
-        }
+        21 => match payload.len() {
+            1 => Some((payload[0] as i8).to_string()),
+            2 => Some(i16::from_be_bytes([payload[0], payload[1]]).to_string()),
+            4 => Some(
+                i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]).to_string(),
+            ),
+            8 => Some(
+                i64::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ])
+                .to_string(),
+            ),
+            _ => None,
+        },
+        22 => match payload.len() {
+            1 => Some(payload[0].to_string()),
+            2 => Some(u16::from_be_bytes([payload[0], payload[1]]).to_string()),
+            4 => Some(
+                u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]).to_string(),
+            ),
+            8 => Some(
+                u64::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ])
+                .to_string(),
+            ),
+            _ => None,
+        },
         23 if payload.len() == 4 => {
             let v = f32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             Some(format!("{v}"))
@@ -2035,5 +2100,70 @@ mod tests {
         apply_fragment_durations(&frag, &mut meta);
         assert!((meta.duration_secs.unwrap() - 10.0).abs() < 1e-6);
         assert!((meta.video_tracks[0].duration_secs.unwrap() - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn write_mp4_xmp_rejects_non_mp4_and_preserves_trailing_mfra() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("not_mp4.bin");
+        std::fs::write(&bad, b"hello world not an mp4").unwrap();
+        let xmp = XmpData {
+            title: Some("Test".into()),
+            ..Default::default()
+        };
+        assert!(write_mp4_xmp(&bad, &xmp).is_err());
+
+        // Build a minimal fMP4 ending with an `mfra` box containing an `mfro` tail.
+        let mut fmp4 = BinaryWriter::new();
+        fmp4.write_iso_box(b"ftyp", b"isom\0\0\0\x01isom");
+        fmp4.write_iso_box(b"mdat", b"fragment-payload");
+        let mut mfro = BinaryWriter::new();
+        mfro.write_iso_box(b"mfro", &[0, 0, 0, 0, 0, 0, 0, 24]);
+        fmp4.write_iso_box(b"mfra", mfro.as_slice());
+
+        let fmp4_path = dir.path().join("frag.mp4");
+        std::fs::write(&fmp4_path, fmp4.as_slice()).unwrap();
+
+        write_mp4_xmp(&fmp4_path, &xmp).unwrap();
+        let mut f = File::open(&fmp4_path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let boxes = scan_stream_boxes(&mut f, 0, len).unwrap();
+        assert_eq!(boxes.last().unwrap().box_type, *b"mfra");
+        assert_eq!(boxes[boxes.len() - 2].uuid, Some(BMFF_XMP_UUID));
+
+        // Second update replaces the XMP box right before `mfra` cleanly.
+        let xmp2 = XmpData {
+            title: Some("Updated".into()),
+            ..Default::default()
+        };
+        write_mp4_xmp(&fmp4_path, &xmp2).unwrap();
+        let parsed = read_mp4_metadata(&fmp4_path).unwrap();
+        assert_eq!(
+            parsed.xmp.as_ref().and_then(|x| x.title.as_deref()),
+            Some("Updated")
+        );
+    }
+
+    #[test]
+    fn quicktime_ilst_type_22_decodes_as_unsigned_int() {
+        let mut data_payload = vec![0u8; 8];
+        data_payload[0..4].copy_from_slice(&22u32.to_be_bytes());
+        data_payload.extend_from_slice(&3_000_000_000u32.to_be_bytes());
+        let mut unsigned_box = BinaryWriter::new();
+        unsigned_box.write_iso_box(b"data", &data_payload);
+        assert_eq!(
+            extract_ilst_string(unsigned_box.as_slice()).as_deref(),
+            Some("3000000000")
+        );
+
+        let mut signed_payload = vec![0u8; 8];
+        signed_payload[0..4].copy_from_slice(&21u32.to_be_bytes());
+        signed_payload.extend_from_slice(&(-42i32).to_be_bytes());
+        let mut signed_box = BinaryWriter::new();
+        signed_box.write_iso_box(b"data", &signed_payload);
+        assert_eq!(
+            extract_ilst_string(signed_box.as_slice()).as_deref(),
+            Some("-42")
+        );
     }
 }

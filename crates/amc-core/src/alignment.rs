@@ -135,7 +135,10 @@ pub fn ctc_forced_align_words(
     frame_duration_secs: f64,
     time_offset_secs: f64,
 ) -> Vec<AlignedWord> {
-    if num_frames == 0 || vocab_size == 0 || words.is_empty() || log_probs.len() < num_frames * vocab_size {
+    let Some(expected_probs) = num_frames.checked_mul(vocab_size) else {
+        return Vec::new();
+    };
+    if num_frames == 0 || vocab_size == 0 || words.is_empty() || log_probs.len() < expected_probs {
         return Vec::new();
     }
 
@@ -196,7 +199,12 @@ pub fn ctc_forced_align_words(
     }
 
     let num_tokens = tokens.len();
-    let num_states = num_tokens * 2 + 1;
+    let Some(num_states) = num_tokens.checked_mul(2).and_then(|v| v.checked_add(1)) else {
+        return Vec::new();
+    };
+    let Some(backptr_len) = num_frames.checked_mul(num_states) else {
+        return Vec::new();
+    };
     let safe_blank_id = blank_id.min(vocab_size - 1);
     let state_token = |s: usize| -> usize {
         if s.is_multiple_of(2) {
@@ -210,7 +218,7 @@ pub fn ctc_forced_align_words(
     let mut prev_dp = vec![neg_inf; num_states];
     let mut curr_dp = vec![neg_inf; num_states];
     // Backpointer encodes predecessor delta: 0 => stay (s), 1 => s-1, 2 => s-2
-    let mut backptr = vec![0u8; num_frames * num_states];
+    let mut backptr = vec![0u8; backptr_len];
 
     prev_dp[0] = log_probs[safe_blank_id];
     if num_states > 1 {

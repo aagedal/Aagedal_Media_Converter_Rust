@@ -226,6 +226,99 @@ pub fn inspect_ytdlp_url(
     inspect_ytdlp_url_inner(ytdlp_path, url, cookie_source, None, None, false)
 }
 
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+                || (a == 0)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn parse_url_host_port(url: &str) -> Option<(String, u16)> {
+    let lower = url.to_ascii_lowercase();
+    let (default_port, rest) = if let Some(r) = lower.strip_prefix("https://") {
+        (443u16, &url[url.len() - r.len()..])
+    } else {
+        let r = lower.strip_prefix("http://")?;
+        (80u16, &url[url.len() - r.len()..])
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (host, tail) = after_bracket.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        Some((host.to_string(), port))
+    } else if let Some((h, p)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        Some((h.to_string(), port))
+    } else {
+        Some((host_port.to_string(), default_port))
+    }
+}
+
+/// Validates a URL against both syntactic private-network checks and live DNS resolution to
+/// prevent SSRF via hostnames resolving to loopback/RFC1918/link-local addresses.
+/// Returns `Ok(Some((host, port, ip)))` with a validated public IP for `curl --resolve` pinning
+/// when local DNS resolution succeeds, `Ok(None)` if DNS could not resolve (e.g. proxy-only),
+/// or `Err(())` when blocked.
+fn resolve_public_url_target(url: &str) -> Result<Option<(String, u16, std::net::IpAddr)>, ()> {
+    if amc_core::is_private_or_local_url(url) {
+        return Err(());
+    }
+    let Some((host, port)) = parse_url_host_port(url) else {
+        return Err(());
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return if is_non_public_ip(ip) {
+            Err(())
+        } else {
+            Ok(Some((host, port, ip)))
+        };
+    }
+    use std::net::ToSocketAddrs;
+    if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+        let mut chosen: Option<std::net::IpAddr> = None;
+        for addr in addrs {
+            let ip = addr.ip();
+            if is_non_public_ip(ip) {
+                return Err(());
+            }
+            if chosen.is_none() {
+                chosen = Some(ip);
+            }
+        }
+        return Ok(chosen.map(|ip| (host, port, ip)));
+    }
+    Ok(None)
+}
+
 fn inspect_ytdlp_url_inner(
     ytdlp_path: &Path,
     url: &str,
@@ -239,7 +332,7 @@ fn inspect_ytdlp_url_inner(
     if clean_url.is_empty() || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
         return Err(YtDlpError::InvalidUrl);
     }
-    if !allow_private_network && amc_core::is_private_or_local_url(clean_url) {
+    if !allow_private_network && resolve_public_url_target(clean_url).is_err() {
         return Err(YtDlpError::PrivateNetworkBlocked(clean_url.to_string()));
     }
 
@@ -262,19 +355,62 @@ fn inspect_ytdlp_url_inner(
     args.push("--".to_string());
     args.push(clean_url.to_string());
 
-    let output = Command::new(ytdlp_path)
+    let mut child = Command::new(ytdlp_path)
         .args(&args)
         .stdin(Stdio::null())
-        .output()?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
 
-    if !output.status.success() {
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let never_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let status = match crate::converter::wait_child_cancellable_with_timeout(
+        &mut child,
+        &never_cancel,
+        Some(std::time::Duration::from_secs(45)),
+    ) {
+        Ok((_, true)) => {
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(YtDlpError::Failed {
+                code: None,
+                stderr: "Timed out inspecting URL after 45s".to_string(),
+            });
+        }
+        Ok((st, false)) => st,
+        Err(e) => {
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(e.into());
+        }
+    };
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    if !status.success() {
         return Err(YtDlpError::Failed {
-            code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     parse_ytdlp_inspect_json(clean_url, &stdout)
 }
 
@@ -297,26 +433,40 @@ pub fn fetch_remote_thumbnail_bytes(url: &str) -> Option<Vec<u8>> {
     const MAX_REDIRECTS: usize = 3;
 
     let mut current_url = url.trim().to_string();
+    let has_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
     for _hop in 0..=MAX_REDIRECTS {
         if !current_url.starts_with("http://") && !current_url.starts_with("https://") {
             return None;
         }
-        if amc_core::is_private_or_local_url(&current_url) {
+        let Ok(resolved_target) = resolve_public_url_target(&current_url) else {
             return None;
+        };
+        let mut curl_cmd = Command::new("curl");
+        curl_cmd.args([
+            "-sS",
+            "-i",
+            "--proto",
+            "=http,https",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            "5242880",
+        ]);
+        // Pin DNS resolution to the validated public IP when not routing through an HTTP proxy
+        // to eliminate TOCTOU DNS rebinding between our check and curl's connection.
+        if !has_proxy
+            && let Some((ref host, port, ip)) = resolved_target
+        {
+            let ip_fmt = match ip {
+                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+            };
+            curl_cmd.args(["--resolve", &format!("{host}:{port}:{ip_fmt}")]);
         }
-        let mut child = Command::new("curl")
-            .args([
-                "-sS",
-                "-i",
-                "--proto",
-                "=http,https",
-                "--max-time",
-                "8",
-                "--max-filesize",
-                "5242880",
-                "--",
-                &current_url,
-            ])
+        let mut child = curl_cmd
+            .args(["--", &current_url])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -338,7 +488,8 @@ pub fn fetch_remote_thumbnail_bytes(url: &str) -> Option<Vec<u8>> {
             return None;
         }
 
-        // Skip any interim `1xx` header blocks (e.g. `100 Continue`) and locate header/body split.
+        // Skip interim `1xx` header blocks (e.g. `100 Continue`) AND `HTTP/1.1 200 Connection established`
+        // proxy tunnel preludes emitted by `curl -i` over `HTTPS_PROXY`.
         let mut slice = raw.as_slice();
         let (headers_str, body) = loop {
             let sep = slice
@@ -348,12 +499,17 @@ pub fn fetch_remote_thumbnail_bytes(url: &str) -> Option<Vec<u8>> {
                 .or_else(|| slice.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2usize)))?;
             let head = std::str::from_utf8(&slice[..sep.0]).ok()?;
             let rest = &slice[sep.0 + sep.1..];
-            let code = head
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
+            let status_line = head.lines().next().unwrap_or("");
+            let code = status_line
+                .split_whitespace()
+                .nth(1)
                 .and_then(|c| c.parse::<u16>().ok())?;
-            if (100..200).contains(&code) {
+            let is_proxy_tunnel = code == 200
+                && status_line
+                    .to_ascii_lowercase()
+                    .contains("connection established")
+                && rest.starts_with(b"HTTP/");
+            if (100..200).contains(&code) || is_proxy_tunnel {
                 slice = rest;
                 continue;
             }
@@ -791,7 +947,7 @@ where
     if clean_url.is_empty() || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
         return Err(YtDlpError::InvalidUrl);
     }
-    if !allow_private_network && amc_core::is_private_or_local_url(clean_url) {
+    if !allow_private_network && resolve_public_url_target(clean_url).is_err() {
         return Err(YtDlpError::PrivateNetworkBlocked(clean_url.to_string()));
     }
     if cancel.load(Ordering::Relaxed) {
@@ -953,6 +1109,12 @@ pub fn cleanup_failed_ytdlp_leftovers(
     }
 
     let mut removed = Vec::new();
+    // Never run the un-scoped wildcard sweep while another download is actively running in the
+    // same folder, or a failing sibling job can delete an active download's finished video/audio
+    // fragment (e.g. `.f137.mp4`) before FFmpeg muxes it.
+    if stems.is_empty() && ACTIVE_DOWNLOADS.load(Ordering::Acquire) > 0 {
+        return removed;
+    }
     for name in snapshot_download_dir(folder).difference(preexisting) {
         let matches = if stems.is_empty() {
             let base_stem = Path::new(name)

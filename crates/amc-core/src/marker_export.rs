@@ -134,17 +134,35 @@ fn is_drop_frame_rate(fps: f64) -> bool {
     (fps - 29.97).abs() < 0.02 || (fps - 59.94).abs() < 0.04
 }
 
-/// Formats seconds into SMPTE timecode, using exact drop-frame (`;`) math for 29.97 / 59.94 fps.
+/// Formats seconds into SMPTE timecode using rounded frame math consistently across both
+/// non-drop-frame (`:`) and drop-frame (`;` for 29.97 / 59.94 fps) rates so EDL source and
+/// record spans match frame-for-frame.
 pub fn format_edl_timecode(secs: f64, fps: f64) -> String {
     let clamped = secs.max(0.0);
-    if !is_drop_frame_rate(fps) {
-        return format_timecode(clamped, fps);
+    let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 25.0 };
+    if !is_drop_frame_rate(safe_fps) {
+        let nominal = safe_fps.round().max(1.0) as u64;
+        let total_frames = (clamped * safe_fps).round() as u64;
+        return format_ndf_frames(total_frames, nominal);
     }
-    let nominal = if fps > 45.0 { 60u64 } else { 30u64 };
+    let nominal = if safe_fps > 45.0 { 60u64 } else { 30u64 };
+    let frame_num = (clamped * safe_fps).round() as u64;
+    format_df_frames(frame_num, nominal)
+}
+
+fn format_ndf_frames(total_frames: u64, nominal: u64) -> String {
+    let f = total_frames % nominal;
+    let total_secs = total_frames / nominal;
+    let s = total_secs % 60;
+    let min = (total_secs / 60) % 60;
+    let h = (total_secs / 3600) % 24;
+    format!("{h:02}:{min:02}:{s:02}:{f:02}")
+}
+
+fn format_df_frames(mut frame_num: u64, nominal: u64) -> String {
     let drop_frames = if nominal == 60 { 4u64 } else { 2u64 };
     let frames_per_min = nominal * 60 - drop_frames;
     let frames_per_10min = nominal * 600 - drop_frames * 9;
-    let mut frame_num = (clamped * fps).round() as u64;
     let d = frame_num / frames_per_10min;
     let m = frame_num % frames_per_10min;
     if m >= drop_frames {
@@ -157,6 +175,14 @@ pub fn format_edl_timecode(secs: f64, fps: f64) -> String {
     let min = (frame_num / (nominal * 60)) % 60;
     let h = (frame_num / (nominal * 3600)) % 24;
     format!("{h:02}:{min:02}:{s:02};{f:02}")
+}
+
+fn sanitize_edl_label(label: &str) -> String {
+    label
+        .replace(['\r', '\n'], " ")
+        .replace('|', "/")
+        .trim()
+        .to_string()
 }
 
 /// Returns a non-overwriting `.cuts.edl` sidecar path beside `media_output`.
@@ -180,17 +206,23 @@ pub fn non_overwriting_cuts_edl_path(media_output: &std::path::Path) -> std::pat
 }
 
 fn render_edl(markers: &[ExportMarkerRecord], title: &str, fps: f64) -> String {
-    let drop = is_drop_frame_rate(fps);
+    let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 25.0 };
+    let drop = is_drop_frame_rate(safe_fps);
+    let nominal = if drop {
+        if safe_fps > 45.0 { 60u64 } else { 30u64 }
+    } else {
+        safe_fps.round().max(1.0) as u64
+    };
     let fcm = if drop { "DROP FRAME" } else { "NON-DROP FRAME" };
-    let mut out = format!("TITLE: {}\r\nFCM: {fcm}\r\n\r\n", title.trim());
-    let frame_step = 1.0 / fps.max(1.0);
+    let safe_title = sanitize_edl_label(title);
+    let mut out = format!("TITLE: {safe_title}\r\nFCM: {fcm}\r\n\r\n");
 
     // Coalesce markers landing on the exact same timeline frame (Swift StitchMarkerExport parity)
     let mut coalesced: Vec<ExportMarkerRecord> = Vec::with_capacity(markers.len());
     for m in markers {
-        let m_frame = (m.start_secs * fps.max(1.0)).round() as u64;
+        let m_frame = (m.start_secs * safe_fps).round() as u64;
         if let Some(prev) = coalesced.last_mut() {
-            let p_frame = (prev.start_secs * fps.max(1.0)).round() as u64;
+            let p_frame = (prev.start_secs * safe_fps).round() as u64;
             if p_frame == m_frame {
                 if !m.label.trim().is_empty() && !prev.label.contains(m.label.trim()) {
                     prev.label = format!("{} / {}", prev.label, m.label.trim());
@@ -204,23 +236,41 @@ fn render_edl(markers: &[ExportMarkerRecord], title: &str, fps: f64) -> String {
     }
 
     for (idx, m) in coalesced.iter().take(999).enumerate() {
-        let span_secs = m.duration_secs.max(frame_step);
-        let rec_in = format_edl_timecode(m.start_secs, fps);
-        let rec_out = format_edl_timecode(m.start_secs + span_secs, fps);
+        let rec_in_frames = (m.start_secs.max(0.0) * safe_fps).round() as u64;
+        let span_frames = ((m.duration_secs.max(0.0) * safe_fps).round() as u64).max(1);
+        let rec_out_frames = rec_in_frames + span_frames;
+        let rec_in = if drop {
+            format_df_frames(rec_in_frames, nominal)
+        } else {
+            format_ndf_frames(rec_in_frames, nominal)
+        };
+        let rec_out = if drop {
+            format_df_frames(rec_out_frames, nominal)
+        } else {
+            format_ndf_frames(rec_out_frames, nominal)
+        };
         let src_in = m
             .source_timecode
             .clone()
             .unwrap_or_else(|| if drop { "00:00:00;00".into() } else { "00:00:00:00".into() });
-        let src_out = crate::metadata_edit::offset_timecode_by_seconds(&src_in, span_secs, fps)
-            .unwrap_or_else(|| format_edl_timecode(span_secs, fps));
+        // Compute src_out from the exact same `span_frames` count so `src_dur == rec_dur` by construction.
+        let exact_span_secs = (span_frames as f64) / safe_fps;
+        let src_out = crate::metadata_edit::offset_timecode_by_seconds(&src_in, exact_span_secs, safe_fps)
+            .unwrap_or_else(|| {
+                if drop {
+                    format_df_frames(span_frames, nominal)
+                } else {
+                    format_ndf_frames(span_frames, nominal)
+                }
+            });
         let color = resolve_edl_color(m.color.as_deref(), m.is_manual);
+        let safe_label = sanitize_edl_label(&m.label);
         out.push_str(&format!(
             "{:03}  001      V     C        {src_in} {src_out} {rec_in} {rec_out}\r\n",
             idx + 1
         ));
         out.push_str(&format!(
-            "* FROM CLIP NAME: {}\r\n |C:{color} |M:{} |D:1\r\n\r\n",
-            m.label, m.label
+            "* FROM CLIP NAME: {safe_label}\r\n |C:{color} |M:{safe_label} |D:1\r\n\r\n"
         ));
     }
     out
@@ -546,8 +596,20 @@ mod tests {
             MarkerExportFormat::Cmx3600Edl,
         );
         assert!(
-            edl_23976.contains("01:00:00:00 01:00:10:00"),
-            "Expected 23.976fps src_out to advance forward, got:\n{edl_23976}"
+            edl_23976.contains("01:00:00:00 01:00:10:00 00:00:00:00 00:00:10:00"),
+            "Expected 23.976fps src and rec durations to match frame-for-frame, got:\n{edl_23976}"
         );
+
+        // Pipe / newline characters in marker labels must be sanitized in EDL comments
+        let dirty_marker = TimelineMarker::new(1.0, "Note | with | pipes\nand newline");
+        let dirty_edl = export_timeline_markers(
+            &clips,
+            &[dirty_marker],
+            MergeTransition::Cut,
+            "DIRTY | TITLE\nLINE2",
+            25.0,
+            MarkerExportFormat::Cmx3600Edl,
+        );
+        assert!(dirty_edl.contains("|M:Note / with / pipes and newline |D:1"));
     }
 }

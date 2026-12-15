@@ -478,17 +478,29 @@ impl EncodingGroup {
         };
 
         let stem = self.sanitized_name();
+        let collides_with_input = |p: &Path| -> bool {
+            let p_canon = std::fs::canonicalize(p).ok();
+            self.items.iter().any(|item| {
+                item.source_path == p
+                    || p_canon.as_ref().is_some_and(|pc| {
+                        std::fs::canonicalize(&item.source_path)
+                            .ok()
+                            .as_ref()
+                            == Some(pc)
+                    })
+            })
+        };
         let candidate = output_dir.join(format!("{stem}.{ext}"));
-        if overwrite || !candidate.exists() {
+        if !collides_with_input(&candidate) && (overwrite || !candidate.exists()) {
             return candidate;
         }
         for i in 1..=999 {
             let numbered = output_dir.join(format!("{stem}_{i}.{ext}"));
-            if !numbered.exists() {
+            if !collides_with_input(&numbered) && !numbered.exists() {
                 return numbered;
             }
         }
-        candidate
+        output_dir.join(format!("{stem}_merged.{ext}"))
     }
 
     /// Builds a `MergePlan` for executing this group in concat mode.

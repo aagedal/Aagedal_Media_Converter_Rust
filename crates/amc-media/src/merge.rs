@@ -237,8 +237,12 @@ fn export_stitch_markers_after_merge(
             ])
             .arg(&plan.output_path)
             .arg("-i")
-            .arg(meta_file.path())
-            .args(["-map", "0", "-map_metadata", "0", "-map_chapters", "1", "-c", "copy"]);
+            .arg(meta_file.path());
+            cmd.args(["-map", "0"]);
+            if matches!(ext.as_str(), "mp4" | "m4v" | "webm") {
+                cmd.args(["-map", "-0:d?"]);
+            }
+            cmd.args(["-map_metadata", "0", "-map_chapters", "1", "-c", "copy"]);
             if matches!(ext.as_str(), "mp4" | "m4v") {
                 cmd.args(["-movflags", "+faststart"]);
             }
@@ -466,7 +470,47 @@ pub fn is_mxf_intra_coded_for_trim(mxf2raw_path: Option<&Path>, mxf_path: &Path)
         String::from_utf8_lossy(&out.stderr)
     )
     .to_ascii_lowercase();
-    !(text.contains("longgop") || text.contains("long_gop") || text.contains("mpeg2lg"))
+    is_mxf2raw_info_intra_coded(&text)
+}
+
+/// Evaluates `mxf2raw --info` output using an explicit intra-only allowlist (plus Long-GOP
+/// rejection) so MPEG-2 Long GOP (`MPEG-2 Long GOP`) and Long-GOP AVC/XAVC-L fail closed.
+pub(crate) fn is_mxf2raw_info_intra_coded(info_lower: &str) -> bool {
+    if info_lower.contains("long gop")
+        || info_lower.contains("longgop")
+        || info_lower.contains("long_gop")
+        || info_lower.contains("mpeg2lg")
+        || info_lower.contains("avc_high")
+        || info_lower.contains("avc_main")
+        || info_lower.contains("avc_baseline")
+    {
+        return false;
+    }
+    const INTRA_TOKENS: &[&str] = &[
+        "avci",
+        "avc_intra",
+        "avc-intra",
+        "avc intra",
+        "dnxhd",
+        "dnxhr",
+        "vc3",
+        "vc-3",
+        "prores",
+        "rdd36",
+        "rdd 36",
+        "d10",
+        "d-10",
+        "imx",
+        "dv25",
+        "dv50",
+        "dv100",
+        "dvcpro",
+        "jpeg2000",
+        "j2k",
+        "unc_",
+        "uncompressed",
+    ];
+    INTRA_TOKENS.iter().any(|tok| info_lower.contains(tok))
 }
 
 /// Updates a Sony NonRealTimeMeta (`M01.XML`) sidecar `<Duration value="..."/>` to match the
@@ -1060,5 +1104,15 @@ mod tests {
         assert!(updated.contains(r#"<Duration value="1250"/>"#));
         assert!(!updated.contains("BodyUmidChangeTable"));
         assert!(updated.contains("Sony"));
+    }
+
+    #[test]
+    fn mxf2raw_intra_check_rejects_long_gop_with_spaces_and_avc_long_gop() {
+        assert!(!is_mxf2raw_info_intra_coded("essence_type : mpeg-2 long gop"));
+        assert!(!is_mxf2raw_info_intra_coded("essence_type : avc_high_422_intra_no_wait_avc_high"));
+        assert!(!is_mxf2raw_info_intra_coded("essence_type : unknown_essence"));
+        assert!(is_mxf2raw_info_intra_coded("essence_type : avci100_1080i"));
+        assert!(is_mxf2raw_info_intra_coded("essence_type : prores_422_hq"));
+        assert!(is_mxf2raw_info_intra_coded("essence_type : vc3_1080p_1235"));
     }
 }

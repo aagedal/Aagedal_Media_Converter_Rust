@@ -4,7 +4,7 @@ use crate::converter::CancelFlag;
 use crate::wav2vec2::find_local_wav2vec2_model;
 use amc_core::{
     SubtitleSrtMethod, SubtitleSrtOwnershipLedger, TranscriptFormat, TranscriptSegment,
-    WhisperConfig, WhisperModel, build_ffmpeg_whisper_filter_with_vad,
+    WhisperConfig, WhisperModel, build_ffmpeg_whisper_filter_with_options,
     build_whisper_cpp_args_with_vad, format_srt_wrapped, format_txt, format_vtt_wrapped, parse_srt,
 };
 use std::io::{BufRead, BufReader};
@@ -49,6 +49,27 @@ pub enum TranscriptionError {
 /// Returns true when the given FFmpeg binary includes the built-in `whisper` (`af_whisper`) filter.
 pub fn ffmpeg_supports_whisper(ffmpeg_path: &Path) -> bool {
     ffmpeg_supports_filter(ffmpeg_path, "whisper")
+}
+
+/// Returns true when the FFmpeg `whisper` filter exposes the `initial_prompt` option (present in
+/// Aagedal's patched FFmpeg 9.1 build, absent in stock upstream FFmpeg 8.0+).
+pub fn ffmpeg_whisper_supports_initial_prompt(ffmpeg_path: &Path) -> bool {
+    let Ok(out) = Command::new(ffmpeg_path)
+        .args(["-hide_banner", "-h", "filter=whisper"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.contains("initial_prompt")
 }
 
 /// Parses `whisper.cpp` progress lines like `whisper_print_progress_callback: progress = 42%`.
@@ -583,11 +604,13 @@ where
         }
     } else if ffmpeg_supports_whisper(ffmpeg_path) {
         let model_path = find_local_whisper_model(config).ok_or(TranscriptionError::MissingModel)?;
-        let filter = build_ffmpeg_whisper_filter_with_vad(
+        let supports_prompt = ffmpeg_whisper_supports_initial_prompt(ffmpeg_path);
+        let filter = build_ffmpeg_whisper_filter_with_options(
             &model_path,
             &staged_srt,
             config,
             vad_model.as_deref(),
+            supports_prompt,
         );
 
         on_progress(WhisperProgress {
@@ -1052,6 +1075,10 @@ pub fn embed_subtitles_into_video(
     }
 
     cmd.args(["-map", "0"]);
+    // MP4/M4V/WebM muxers reject raw `tmcd` / camera data streams (`codec none`) under `-map 0 -c copy`.
+    if matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "webm") {
+        cmd.args(["-map", "-0:d?"]);
+    }
     for idx in 0..tracks.len() {
         cmd.args(["-map", &format!("{}:0", idx + 1)]);
     }

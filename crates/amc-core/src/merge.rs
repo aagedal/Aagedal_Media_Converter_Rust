@@ -13,6 +13,8 @@ pub enum MergePlanError {
     TooFewClips,
     #[error("Crossfade duration ({crossfade:.2}s) must be shorter than every clip (shortest is {shortest:.2}s)")]
     CrossfadeTooLong { crossfade: f64, shortest: f64 },
+    #[error("No video or audio streams are available to merge with the selected preset")]
+    NoOutputStreams,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1406,9 +1408,23 @@ impl MergePlan {
         let any_video = self.clips.iter().any(|c| c.has_video);
         let any_audio = self.preset != ExportPreset::VideoLoop
             && self.clips.iter().any(|c| c.has_audio);
-        let (target_w, target_h) = self
+        if !any_video && !any_audio {
+            return Err(MergePlanError::NoOutputStreams);
+        }
+        let (raw_w, raw_h) = self
             .resolution
             .dimensions(self.clips.iter().find_map(|c| c.dimensions));
+        let is_avc_intra_50 = self.preset == ExportPreset::TvAvcIntra
+            && options.avc_intra_class == crate::preset::AvcIntraClass::Class50;
+        let (target_w, target_h, avc_intra_50_squeeze) = if is_avc_intra_50 {
+            if raw_h <= 720 {
+                (1280u32, 720u32, Some((960u32, 720u32)))
+            } else {
+                (1920u32, 1080u32, Some((1440u32, 1080u32)))
+            }
+        } else {
+            (raw_w, raw_h, None)
+        };
         let fps_num = self.fps.clamp(12, 120);
         let fps = self.effective_fps_expr(fps_num);
 
@@ -1517,16 +1533,20 @@ impl MergePlan {
         };
 
         // Normalize each input's video & audio streams
+        let squeeze_suffix = match avc_intra_50_squeeze {
+            Some((sw, sh)) => format!(",scale={sw}:{sh},setsar=4/3"),
+            None => ",setsar=1".to_string(),
+        };
         for (idx, clip) in self.clips.iter().enumerate() {
             let dur = clip.effective_duration();
             if any_video {
                 if clip.has_video {
                     filters.push(format!(
-                        "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format={merge_pix_fmt},setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+                        "[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={fps},format={merge_pix_fmt}{squeeze_suffix},setpts=PTS-STARTPTS[v{idx}]"
                     ));
                 } else {
                     filters.push(format!(
-                        "color=c=black:s={target_w}x{target_h}:r={fps}:d={dur:.3},format={merge_pix_fmt},setsar=1,setpts=PTS-STARTPTS[v{idx}]"
+                        "color=c=black:s={target_w}x{target_h}:r={fps}:d={dur:.3},format={merge_pix_fmt}{squeeze_suffix},setpts=PTS-STARTPTS[v{idx}]"
                     ));
                 }
             }
@@ -2455,5 +2475,33 @@ mod tests {
         let loop_cmd = loop_plan.build_reencode_command(&PresetOptions::default()).unwrap();
         assert!(loop_cmd.args.iter().any(|a| a == "-an"));
         assert!(!loop_cmd.args.windows(2).any(|w| w == ["-c:a", "aac"]));
+
+        // AVC-Intra Class 50 must horizontally squeeze 1920x1080 -> 1440x1080 with setsar=4/3
+        let opts_50 = PresetOptions {
+            avc_intra_class: crate::preset::AvcIntraClass::Class50,
+            ..Default::default()
+        };
+        let avc50_cmd = avc_plan.build_reencode_command(&opts_50).unwrap();
+        let fc_idx = avc50_cmd.args.iter().position(|a| a == "-filter_complex").unwrap();
+        assert!(avc50_cmd.args[fc_idx + 1].contains("scale=1440:1080,setsar=4/3"));
+
+        // Audio-only clips merged with VideoLoop (which mutes audio) must return NoOutputStreams
+        let mut audio_only = sample_clip("a.wav", 4.0);
+        audio_only.has_video = false;
+        let mut audio_only_2 = sample_clip("b.wav", 4.0);
+        audio_only_2.has_video = false;
+        let empty_plan = MergePlan {
+            clips: vec![audio_only, audio_only_2],
+            mode: MergeMode::Reencode,
+            resolution: MergeResolution::Fhd1080p,
+            transition: MergeTransition::Cut,
+            fps: 25,
+            output_path: PathBuf::from("/tmp/empty.mp4"),
+            preset: ExportPreset::VideoLoop,
+        };
+        assert!(matches!(
+            empty_plan.build_reencode_command(&PresetOptions::default()),
+            Err(MergePlanError::NoOutputStreams)
+        ));
     }
 }

@@ -111,6 +111,7 @@ SSIMULACRA2_SCRIPTS=(
 )
 
 TESSERACT_SCRIPTS=(
+    "11-extras.sh"
     "20-tesseract.sh"
 )
 
