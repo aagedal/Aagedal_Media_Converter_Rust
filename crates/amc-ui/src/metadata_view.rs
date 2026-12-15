@@ -297,58 +297,27 @@ pub fn render_metadata_viewer(
         })
         .collect();
 
-    let (copy_payload, text_payload, html_payload) = if state.mode == MetadataMode::Compare
-        && compare_resolved.len() >= 2
-    {
-        let diff_json = serde_json::to_string_pretty(&serde_json::json!({
-            "files": compare_resolved
-                .iter()
-                .map(|r| serde_json::json!({ "role": r.role_label, "name": r.name, "metadata": r.meta }))
-                .collect::<Vec<_>>(),
-            "comparison": visible_compare_rows,
-        }))
-        .ok();
-        // Filtered plain-text copy matching Swift `copyAsText(sections:)`
-        let mut diff_text = format!(
-            "Metadata Comparison ({})\n{}\n",
-            compare_names.join(" vs "),
-            "=".repeat(48)
-        );
-        for row in &visible_compare_rows {
-            diff_text.push_str(&format!(
-                "[{}] {}: {}\n",
-                row.section,
-                row.label,
-                row.values.join("  |  ")
-            ));
-        }
-        let diff_html = render_multi_comparison_html(
-            &compare_names,
-            &all_compare_rows,
-            state.diffs_only,
-        );
-        let base_name = format!(
-            "{}_vs_{}_metadata.html",
-            compare_names[0],
-            compare_names[1]
-        );
-        (diff_json, Some(diff_text), Some((base_name, diff_html)))
+    // Defer expensive JSON / plain-text / HTML / Markdown serialization until a Copy/Export button
+    // is actually clicked instead of re-serializing full metadata on every GPUI render() frame.
+    let is_compare_export = state.mode == MetadataMode::Compare && compare_resolved.len() >= 2;
+    let has_export_target = is_compare_export || left_resolved.is_some();
+    let export_compare_files: Vec<(String, String, MediaMetadata)> = if is_compare_export {
+        compare_resolved
+            .iter()
+            .map(|r| (r.role_label.clone(), r.name.clone(), r.meta.clone()))
+            .collect()
     } else {
-        (
-            left_resolved
-                .as_ref()
-                .and_then(|r| serde_json::to_string_pretty(r.meta).ok()),
-            left_resolved
-                .as_ref()
-                .map(|r| render_metadata_plain_text(&r.name, r.meta)),
-            left_resolved.as_ref().map(|r| {
-                (
-                    format!("{}_metadata.html", r.name),
-                    render_metadata_report_html(&r.name, r.meta),
-                )
-            }),
-        )
+        Vec::new()
     };
+    let export_single_target: Option<(String, Option<PathBuf>, MediaMetadata)> =
+        if !is_compare_export {
+            left_resolved
+                .as_ref()
+                .map(|r| (r.name.clone(), r.path.clone(), r.meta.clone()))
+        } else {
+            None
+        };
+    let export_diffs_only = state.diffs_only;
 
     div()
         .size_full()
@@ -492,55 +461,87 @@ pub fn render_metadata_viewer(
                                     })
                                 })
                         })
-                        .when_some(text_payload, |el, txt| {
-                            let cb = on_copy_text.clone();
+                        .when(has_export_target, |el| {
+                            let cb_txt = on_copy_text.clone();
+                            let cmp_names_txt = compare_names.clone();
+                            let cmp_rows_txt: Vec<MetadataCompareRow> =
+                                visible_compare_rows.iter().copied().cloned().collect();
+                            let single_txt = export_single_target.clone();
+
+                            let cmp_files_json = export_compare_files.clone();
+                            let cmp_rows_json: Vec<MetadataCompareRow> = cmp_rows_txt.clone();
+                            let single_json = export_single_target.clone();
+                            let cb_save_json = on_export_report.clone();
+                            let json_fname = if is_compare_export {
+                                format!(
+                                    "{}_vs_{}_metadata.json",
+                                    compare_names[0], compare_names[1]
+                                )
+                            } else {
+                                export_single_target
+                                    .as_ref()
+                                    .map(|(n, _, _)| format!("{n}_metadata.json"))
+                                    .unwrap_or_else(|| "metadata.json".into())
+                            };
+                            let build_json = std::rc::Rc::new(move || -> Option<String> {
+                                if is_compare_export {
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "files": cmp_files_json
+                                            .iter()
+                                            .map(|(role, name, meta)| serde_json::json!({ "role": role, "name": name, "metadata": meta }))
+                                            .collect::<Vec<_>>(),
+                                        "comparison": cmp_rows_json,
+                                    }))
+                                    .ok()
+                                } else {
+                                    single_json
+                                        .as_ref()
+                                        .and_then(|(_, _, meta)| serde_json::to_string_pretty(meta).ok())
+                                }
+                            });
+                            let build_json_copy = build_json.clone();
+                            let build_json_save = build_json.clone();
+
+                            let single_md = export_single_target.clone();
+                            let cb_md = on_export_report.clone();
+
+                            let cmp_names_html = compare_names.clone();
+                            let cmp_rows_html = all_compare_rows.clone();
+                            let single_html = export_single_target.clone();
+                            let cb_html = on_export_report.clone();
+
                             el.child(
                                 Button::new("meta-copy-text")
                                     .outline()
                                     .xsmall()
                                     .label("Copy Text")
-                                    .on_click(move |_, w, cx| cb(txt.clone(), w, cx)),
+                                    .on_click(move |_, w, cx| {
+                                        let txt = if is_compare_export {
+                                            let mut diff_text = format!(
+                                                "Metadata Comparison ({})\n{}\n",
+                                                cmp_names_txt.join(" vs "),
+                                                "=".repeat(48)
+                                            );
+                                            for row in &cmp_rows_txt {
+                                                diff_text.push_str(&format!(
+                                                    "[{}] {}: {}\n",
+                                                    row.section,
+                                                    row.label,
+                                                    row.values.join("  |  ")
+                                                ));
+                                            }
+                                            Some(diff_text)
+                                        } else {
+                                            single_txt.as_ref().map(|(name, _, meta)| {
+                                                render_metadata_plain_text(name, meta)
+                                            })
+                                        };
+                                        if let Some(txt) = txt {
+                                            cb_txt(txt, w, cx);
+                                        }
+                                    }),
                             )
-                        })
-                        .when_some(copy_payload, |el, json| {
-                            let json_for_save = json.clone();
-                            let cb_save = on_export_report.clone();
-                            let json_fname = if state.mode == MetadataMode::Compare
-                                && compare_resolved.len() >= 2
-                            {
-                                format!(
-                                    "{}_vs_{}_metadata.json",
-                                    compare_resolved[0].name, compare_resolved[1].name
-                                )
-                            } else {
-                                left_resolved
-                                    .as_ref()
-                                    .map(|r| format!("{}_metadata.json", r.name))
-                                    .unwrap_or_else(|| "metadata.json".into())
-                            };
-                            let md_sidecar = if state.mode == MetadataMode::Single {
-                                left_resolved.as_ref().map(|r| {
-                                    let p = r
-                                        .path
-                                        .clone()
-                                        .unwrap_or_else(|| PathBuf::from(&r.name));
-                                    (
-                                        format!("{}_metadata.md", r.name),
-                                        amc_core::render_metadata_sidecar(
-                                            &p,
-                                            &p,
-                                            "Metadata Inspection",
-                                            Some(r.meta),
-                                            None,
-                                            amc_core::MetadataSidecarFormat::Markdown,
-                                        ),
-                                    )
-                                })
-                            } else {
-                                None
-                            };
-                            let cb_md = on_export_report.clone();
-                            el.child(
+                            .child(
                                 Button::new("meta-copy-json")
                                     .outline()
                                     .xsmall()
@@ -549,7 +550,11 @@ pub fn render_metadata_viewer(
                                     } else {
                                         "Copy JSON"
                                     })
-                                    .on_click(move |_, w, cx| on_copy_json(json.clone(), w, cx)),
+                                    .on_click(move |_, w, cx| {
+                                        if let Some(json) = build_json_copy() {
+                                            on_copy_json(json, w, cx);
+                                        }
+                                    }),
                             )
                             .child(
                                 Button::new("meta-save-json")
@@ -557,29 +562,63 @@ pub fn render_metadata_viewer(
                                     .xsmall()
                                     .label("Save JSON")
                                     .on_click(move |_, w, cx| {
-                                        cb_save(json_fname.clone(), json_for_save.clone(), w, cx)
+                                        if let Some(json) = build_json_save() {
+                                            cb_save_json(json_fname.clone(), json, w, cx);
+                                        }
                                     }),
                             )
-                            .when_some(md_sidecar, |b, (md_name, md_body)| {
+                            .when_some(single_md, |b, (name, path_opt, meta)| {
                                 b.child(
                                     Button::new("meta-save-md")
                                         .outline()
                                         .xsmall()
                                         .label("Export .md")
                                         .on_click(move |_, w, cx| {
-                                            cb_md(md_name.clone(), md_body.clone(), w, cx)
+                                            let p = path_opt
+                                                .clone()
+                                                .unwrap_or_else(|| PathBuf::from(&name));
+                                            let md_body = amc_core::render_metadata_sidecar(
+                                                &p,
+                                                &p,
+                                                "Metadata Inspection",
+                                                Some(&meta),
+                                                None,
+                                                amc_core::MetadataSidecarFormat::Markdown,
+                                            );
+                                            cb_md(format!("{name}_metadata.md"), md_body, w, cx);
                                         }),
                                 )
                             })
-                        })
-                        .when_some(html_payload, |el, (fname, html)| {
-                            let cb = on_export_report.clone();
-                            el.child(
+                            .child(
                                 Button::new("meta-export-html")
                                     .outline()
                                     .xsmall()
                                     .label("Export HTML")
-                                    .on_click(move |_, w, cx| cb(fname.clone(), html.clone(), w, cx)),
+                                    .on_click(move |_, w, cx| {
+                                        let payload = if is_compare_export {
+                                            Some((
+                                                format!(
+                                                    "{}_vs_{}_metadata.html",
+                                                    cmp_names_html[0], cmp_names_html[1]
+                                                ),
+                                                render_multi_comparison_html(
+                                                    &cmp_names_html,
+                                                    &cmp_rows_html,
+                                                    export_diffs_only,
+                                                ),
+                                            ))
+                                        } else {
+                                            single_html.as_ref().map(|(name, _, meta)| {
+                                                (
+                                                    format!("{name}_metadata.html"),
+                                                    render_metadata_report_html(name, meta),
+                                                )
+                                            })
+                                        };
+                                        if let Some((fname, html)) = payload {
+                                            cb_html(fname, html, w, cx);
+                                        }
+                                    }),
                             )
                         })
                         .child(

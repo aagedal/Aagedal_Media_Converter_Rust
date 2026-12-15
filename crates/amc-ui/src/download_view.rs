@@ -307,6 +307,10 @@ impl DownloadView {
         self.keep_awake_while_waiting = keep_awake_while_waiting;
         if !self.keep_awake_while_waiting {
             self._schedule_guard = None;
+        } else if !self.scheduled.is_empty() && self._schedule_guard.is_none() {
+            self._schedule_guard = Some(PowerAssertionGuard::acquire(
+                "Waiting for scheduled download",
+            ));
         }
         cx.notify();
     }
@@ -1054,7 +1058,8 @@ impl DownloadView {
                 id: job_id,
                 url: url.clone(),
                 quality,
-                options: effective_options.clone(),
+                // Store unpadded user options so Retry pads exactly once from the true section.
+                options: options.clone(),
                 status: DownloadStatus::Running,
                 progress: 0.0,
                 stage: "Starting download…".to_string(),

@@ -290,7 +290,7 @@ impl AnalyticsView {
     ) {
         self.compare_at_source_res = use_source_res;
         self.vmaf_model = vmaf_model;
-        self.ssimulacra2_max_frames = ssimulacra2_max_frames.clamp(1, 120);
+        self.ssimulacra2_max_frames = ssimulacra2_max_frames.clamp(1, 240);
         cx.notify();
     }
 
@@ -549,7 +549,7 @@ impl AnalyticsView {
             ssim: self.include_ssim,
             vmaf: include_vmaf,
             ssimulacra2: include_ssim2,
-            ssimulacra2_max_frames: self.ssimulacra2_max_frames.clamp(1, 120),
+            ssimulacra2_max_frames: self.ssimulacra2_max_frames.clamp(1, 240),
             compare_at_source_res: self.compare_at_source_res,
             vmaf_model: (!self.vmaf_model.trim().is_empty()).then(|| self.vmaf_model.clone()),
         };
@@ -2868,7 +2868,7 @@ impl Render for AnalyticsView {
                                             .when(
                                                 self.selected_item()
                                                     .and_then(|it| it.output_path.as_ref())
-                                                    .is_some_and(|p| p.is_file()),
+                                                    .is_some_and(|p| crate::cached_path_exists(p)),
                                                 |el| {
                                                     el.child(
                                                         Button::new("an-run-bitrate-cmp")

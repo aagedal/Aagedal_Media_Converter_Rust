@@ -120,6 +120,10 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
             pending.extend(paths);
         }
     });
+    app.on_reopen(|cx| {
+        PENDING_REOPEN.store(true, std::sync::atomic::Ordering::Release);
+        cx.activate(true);
+    });
     app.run(move |cx| {
         gpui_kit::init(cx);
         #[cfg(target_os = "macos")]
@@ -216,7 +220,7 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
             cli_opts.initial_files.extend(pending.drain(..));
         }
 
-        let open_main_window = {
+        let open_main_window = std::rc::Rc::new({
             let app_entity_win = app_entity_open.clone();
             move |cx: &mut App, initial_opts: CliLaunchOptions| {
                 let app_entity_slot = app_entity_win.clone();
@@ -244,51 +248,77 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
                             true
                         }
                     });
-                    // Poll for macOS Finder "Open With" / Dock drops and single-instance CLI forwards.
-                    let weak_view = view.downgrade();
-                    cx.spawn(async move |cx| 'poll: loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(350))
-                            .await;
-                        if weak_view.upgrade().is_none() {
-                            break 'poll;
-                        }
-                        let incoming_paths: Vec<PathBuf> = PENDING_OPEN_URLS
-                            .lock()
-                            .map(|mut g| g.drain(..).collect())
-                            .unwrap_or_default();
-                        let incoming_ipc: Vec<CliLaunchOptions> = PENDING_IPC_LAUNCHES
-                            .lock()
-                            .map(|mut g| g.drain(..).collect())
-                            .unwrap_or_default();
-                        if !incoming_paths.is_empty()
-                            && weak_view
-                                .update(cx, |v, cx| v.enqueue_external_paths(incoming_paths, cx))
-                                .is_err()
-                        {
-                            break 'poll;
-                        }
-                        for ipc_opts in incoming_ipc {
-                            if weak_view
-                                .update(cx, |v, cx| v.apply_forwarded_cli_options(ipc_opts, cx))
-                                .is_err()
-                            {
-                                break 'poll;
-                            }
-                        }
-                    })
-                    .detach();
                     view
                 })
                 .expect("Failed to open Aagedal Media Converter window");
             }
-        };
+        });
 
         open_main_window(cx, cli_opts);
 
-        let reopen_entity = app_entity_open.clone();
+        // On non-macOS platforms, exit cleanly once all windows are closed so the
+        // single-instance IPC socket is cleaned up instead of leaving a headless daemon.
+        #[cfg(not(target_os = "macos"))]
+        cx.on_window_closed(move |cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        // App-scoped IPC & Open-URL poller: keeps working even after closing and reopening windows.
+        let ipc_slot = app_entity_open.clone();
+        let ipc_open_win = open_main_window.clone();
+        cx.spawn(async move |cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(350))
+                .await;
+            let reopen_requested = PENDING_REOPEN.swap(false, std::sync::atomic::Ordering::AcqRel);
+            let incoming_paths: Vec<PathBuf> = PENDING_OPEN_URLS
+                .lock()
+                .map(|mut g| g.drain(..).collect())
+                .unwrap_or_default();
+            let incoming_ipc: Vec<CliLaunchOptions> = PENDING_IPC_LAUNCHES
+                .lock()
+                .map(|mut g| g.drain(..).collect())
+                .unwrap_or_default();
+            if !reopen_requested && incoming_paths.is_empty() && incoming_ipc.is_empty() {
+                continue;
+            }
+            cx.update(|cx| {
+                let current_view = ipc_slot.borrow().clone();
+                if let Some(view) = current_view {
+                    if !incoming_paths.is_empty() {
+                        view.update(cx, |v, cx| v.enqueue_external_paths(incoming_paths, cx));
+                    }
+                    for ipc_opts in incoming_ipc {
+                        view.update(cx, |v, cx| v.apply_forwarded_cli_options(ipc_opts, cx));
+                    }
+                } else {
+                    // Window was closed (macOS): reopen with the first incoming batch and apply the rest.
+                    let mut initial = if let Some(first) = incoming_ipc.first() {
+                        first.clone()
+                    } else {
+                        CliLaunchOptions::default()
+                    };
+                    initial.initial_files.extend(incoming_paths);
+                    ipc_open_win(cx, initial);
+                    if incoming_ipc.len() > 1
+                        && let Some(view) = ipc_slot.borrow().clone()
+                    {
+                        for ipc_opts in incoming_ipc.into_iter().skip(1) {
+                            view.update(cx, |v, cx| v.apply_forwarded_cli_options(ipc_opts, cx));
+                        }
+                    }
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
+
+        let quit_entity = app_entity_open.clone();
         cx.on_app_quit(move |_cx| {
-            *reopen_entity.borrow_mut() = None;
+            *quit_entity.borrow_mut() = None;
             cleanup_single_instance_socket();
             async {}
         })
@@ -298,6 +328,7 @@ pub fn launch_app_with_options(launch_opts: CliLaunchOptions) {
     });
 }
 
+static PENDING_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PENDING_OPEN_URLS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 static PENDING_IPC_LAUNCHES: std::sync::Mutex<Vec<CliLaunchOptions>> =
     std::sync::Mutex::new(Vec::new());

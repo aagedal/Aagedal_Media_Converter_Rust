@@ -644,6 +644,8 @@ pub struct MpvPreviewView {
     resume_after_drag: bool,
     gain_dragging: bool,
     load_generation: u64,
+    waveform_generation: u64,
+    audio_asset_generation: u64,
     waveform_display_zoom: f32,
     crop_editing: bool,
     last_adjustments: Option<MediaAdjustments>,
@@ -763,6 +765,8 @@ impl MpvPreviewView {
             resume_after_drag: false,
             gain_dragging: false,
             load_generation: 0,
+            waveform_generation: 0,
+            audio_asset_generation: 0,
             waveform_display_zoom: 1.0,
             crop_editing: false,
             last_adjustments: None,
@@ -904,6 +908,8 @@ impl MpvPreviewView {
         } else {
             self.waveform_display_zoom.clamp(1.0, 16.0)
         };
+        self.waveform_generation = self.waveform_generation.wrapping_add(1);
+        let expected_wave_gen = self.waveform_generation;
         let audio_stream_index = self.selected_audio_track.map(|n| n.saturating_sub(1));
         cx.spawn(async move |this, cx| {
             let wave = cx
@@ -925,7 +931,9 @@ impl MpvPreviewView {
                 .await;
             if let Some(img) = wave {
                 let _ = this.update(cx, |view, cx| {
-                    if view.active_item_id == Some(item_id) {
+                    if view.active_item_id == Some(item_id)
+                        && view.waveform_generation == expected_wave_gen
+                    {
                         view.waveform = Some(img);
                         cx.notify();
                     }
@@ -946,6 +954,8 @@ impl MpvPreviewView {
         ) else {
             return;
         };
+        self.audio_asset_generation = self.audio_asset_generation.wrapping_add(1);
+        let expected_audio_gen = self.audio_asset_generation;
         let audio_stream_index = self.selected_audio_track.map(|n| n.saturating_sub(1));
 
         let ff_meter = ffmpeg.clone();
@@ -966,7 +976,9 @@ impl MpvPreviewView {
                 .await;
             if let Some(meter) = track {
                 let _ = this.update(cx, |view, cx| {
-                    if view.active_item_id == Some(item_id) {
+                    if view.active_item_id == Some(item_id)
+                        && view.audio_asset_generation == expected_audio_gen
+                    {
                         view.audio_meter = Some(meter);
                         cx.notify();
                     }
@@ -993,7 +1005,9 @@ impl MpvPreviewView {
                 .await;
             if let Some(spectrum) = spec {
                 let _ = this.update(cx, |view, cx| {
-                    if view.active_item_id == Some(item_id) {
+                    if view.active_item_id == Some(item_id)
+                        && view.audio_asset_generation == expected_audio_gen
+                    {
                         view.audio_spectrum = Some(spectrum);
                         cx.notify();
                     }
@@ -1017,7 +1031,9 @@ impl MpvPreviewView {
                 .await;
             if let Some(timeline) = lufs {
                 let _ = this.update(cx, |view, cx| {
-                    if view.active_item_id == Some(item_id) {
+                    if view.active_item_id == Some(item_id)
+                        && view.audio_asset_generation == expected_audio_gen
+                    {
                         view.session_lufs = Some(timeline);
                         cx.notify();
                     }

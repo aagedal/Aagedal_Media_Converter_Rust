@@ -841,7 +841,47 @@ fn local_utc_offset_secs() -> i64 {
         }
         0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        #[repr(C)]
+        struct TimeZoneInformation {
+            bias: i32,
+            standard_name: [u16; 32],
+            standard_date: SystemTime,
+            standard_bias: i32,
+            daylight_name: [u16; 32],
+            daylight_date: SystemTime,
+            daylight_bias: i32,
+        }
+        unsafe extern "system" {
+            fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+        }
+        let mut tzi = std::mem::MaybeUninit::<TimeZoneInformation>::zeroed();
+        let mode = unsafe { GetTimeZoneInformation(tzi.as_mut_ptr()) };
+        if mode != u32::MAX {
+            let tzi = unsafe { tzi.assume_init() };
+            // Windows Bias is UTC = local + bias (minutes), so UTC offset = -(bias + extra_bias) * 60.
+            let extra = match mode {
+                1 => tzi.standard_bias,
+                2 => tzi.daylight_bias,
+                _ => 0,
+            };
+            return -(i64::from(tzi.bias) + i64::from(extra)) * 60;
+        }
+        0
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         0
     }
