@@ -263,11 +263,45 @@ fn main() {
                     .and_then(Value::as_str),
                 Some("get_job" | "list_jobs" | "cancel_job" | "get_app_status" | "get_settings")
             );
+        const MAX_CONCURRENT_BLOCKING_REQUESTS: usize = 16;
         if is_blocking_tool {
             active_handlers.retain(|h| !h.is_finished());
+            if active_handlers.len() >= MAX_CONCURRENT_BLOCKING_REQUESTS {
+                if let Some(id) = req.get("id").cloned()
+                    && let Ok(mut out) = stdout.lock()
+                {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32001,
+                            "message": format!("Server busy: too many concurrent blocking tool calls (limit {MAX_CONCURRENT_BLOCKING_REQUESTS}).")
+                        }
+                    });
+                    let _ = writeln!(out, "{resp}");
+                    let _ = out.flush();
+                }
+                continue;
+            }
             let stdout_w = stdout.clone();
             active_handlers.push(std::thread::spawn(move || {
-                if let Some(resp) = handle_request(&req, &settings, &binaries)
+                let req_id = req.get("id").cloned();
+                let resp_opt = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_request(&req, &settings, &binaries)
+                })) {
+                    Ok(r) => r,
+                    Err(_) => req_id.map(|id| {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32603,
+                                "message": "Internal server error: tool worker panicked"
+                            }
+                        })
+                    }),
+                };
+                if let Some(resp) = resp_opt
                     && let Ok(mut out) = stdout_w.lock()
                 {
                     let _ = writeln!(out, "{resp}");
@@ -387,14 +421,19 @@ pub fn handle_request(req: &Value, settings: &AppSettings, binaries: &MediaBinar
                 dispatch_tool(tool_name, &args, settings, binaries)
             };
             match dispatch_result {
-                Ok(payload) => Ok(json!({
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-                    }],
-                    "structuredContent": payload,
-                    "isError": false
-                })),
+                Ok(payload) => {
+                    let mut result_obj = json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+                        }],
+                        "isError": false
+                    });
+                    if payload.is_object() {
+                        result_obj["structuredContent"] = payload;
+                    }
+                    Ok(result_obj)
+                }
                 Err(err) => Ok(json!({
                     "content": [{
                         "type": "text",
@@ -540,7 +579,7 @@ fn tool_definitions() -> Value {
                     "saturation": { "type": "number", "description": "Optional color EQ saturation (0.0..=3.0, default 1.0)." },
                     "gamma": { "type": "number", "description": "Optional color EQ gamma (0.1..=10.0, default 1.0)." },
                     "target_fps": { "type": "string", "description": "Optional output frame rate override (e.g. 23.976, 24, 25, 29.97, 30, 50, 59.94, 60)." },
-                    "container": { "type": "string", "description": "Optional container override: mp4, mov, mkv, or webm." },
+                    "container": { "type": "string", "description": "Optional container override: mp4, mov, mkv, webm (VP9), or mxf (DNxHR)." },
                     "quality": { "type": "string", "description": "Optional quality override: high, good, balanced, or compact." },
                     "hardware_accel": { "type": "string", "description": "Optional hardware acceleration override: software, nvenc, vaapi, videotoolbox." },
                     "prores_profile": { "type": "string", "description": "Optional ProRes profile override: proxy, lt, 422, hq, 4444, 4444xq." },
@@ -550,11 +589,16 @@ fn tool_definitions() -> Value {
                     "dcp_resolution": { "type": "string", "description": "Optional DCP resolution: 2k_flat, 2k_scope, 4k_flat, 4k_scope." },
                     "dcp_fps": { "type": "integer", "description": "Optional DCP frame rate (24..=48)." },
                     "imf_profile": { "type": "string", "description": "Optional IMF profile: app2e_j2k, prores_hq, prores_4444." },
+                    "rating_label": { "type": "string", "description": "Optional DCP rating label (e.g. PG-13)." },
+                    "audio_language": { "type": "string", "description": "Optional DCP/IMF audio language tag (e.g. en, nb)." },
+                    "keep_intermediate_files": { "type": "boolean", "description": "Optional flag to preserve intermediate MXF/J2K files for DCP/IMF." },
                     "waveform_style": { "type": "string", "description": "Optional waveform style (e.g. capsules, bars, wire, halo, orb, ridgeline, led_meter, cline, line)." },
                     "waveform_resolution": { "type": "string", "description": "Optional waveform resolution: 1080p, 720p, 4k, square, vertical." },
                     "image_sequence_format": { "type": "string", "description": "Optional image sequence output format: png, jpg, tiff, exr, dpx, webp." },
                     "image_sequence_jpeg_quality": { "type": "integer", "description": "Optional JPEG quality (1..=31, lower is better) for ImageSequence." },
                     "image_sequence_padding": { "type": "integer", "description": "Optional frame number digit padding (3..=8) for ImageSequence." },
+                    "audio_routing": { "type": "object", "description": "Optional AudioRoutingConfig JSON object for per-track routing, downmix, or mute_all." },
+                    "subtitle_routing": { "type": "object", "description": "Optional SubtitleRoutingConfig JSON object for per-track subtitle routing." },
                     "title": { "type": "string" },
                     "artist": { "type": "string" },
                     "comment": { "type": "string" },
@@ -797,6 +841,8 @@ fn tool_definitions() -> Value {
                     "output_srt": { "type": "string", "description": "Optional output .srt path (defaults beside input)" },
                     "language": { "type": "string", "description": "Tesseract language code (default 'eng')" },
                     "track_index": { "type": "integer", "description": "Optional relative subtitle track index (0:s:N) for embedded tracks" },
+                    "trim_start": { "type": "number", "description": "Optional start time offset in seconds to filter/shift OCR cues" },
+                    "trim_end": { "type": "number", "description": "Optional end time in seconds to filter OCR cues" },
                     "list_tracks_only": { "type": "boolean", "description": "Only list detected PGS/VOBSUB tracks without running OCR" }
                 },
                 "required": ["input"]
@@ -1008,6 +1054,8 @@ fn tool_definitions() -> Value {
                     "timecode": { "type": "string" },
                     "subtitle_path": { "type": "string" },
                     "subtitle_mode": { "type": "string", "description": "mux or burn" },
+                    "audio_routing": { "type": "object", "description": "Optional AudioRoutingConfig JSON object." },
+                    "subtitle_routing": { "type": "object", "description": "Optional SubtitleRoutingConfig JSON object." },
                     "keep_subtitles": { "type": "boolean" },
                     "overwrite": { "type": "boolean" }
                 },
@@ -1060,11 +1108,16 @@ fn tool_definitions() -> Value {
                     "dcp_resolution": { "type": "string" },
                     "dcp_fps": { "type": "integer" },
                     "imf_profile": { "type": "string" },
+                    "rating_label": { "type": "string" },
+                    "audio_language": { "type": "string" },
+                    "keep_intermediate_files": { "type": "boolean" },
                     "waveform_style": { "type": "string" },
                     "waveform_resolution": { "type": "string" },
                     "image_sequence_format": { "type": "string" },
                     "image_sequence_jpeg_quality": { "type": "integer" },
                     "image_sequence_padding": { "type": "integer" },
+                    "audio_routing": { "type": "object" },
+                    "subtitle_routing": { "type": "object" },
                     "title": { "type": "string" },
                     "artist": { "type": "string" },
                     "comment": { "type": "string" },
@@ -1122,15 +1175,33 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "embed_subtitles",
-            "description": "Atomically embeds an external .srt subtitle track into an MP4, MOV, MKV, or WebM video without re-encoding video or audio.",
+            "description": "Atomically embeds one or more external .srt subtitle tracks into an MP4, MOV, MKV, or WebM video without re-encoding video or audio.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "video_path": { "type": "string", "description": "Path to the target video file (.mp4, .m4v, .mov, .mkv, .webm)." },
-                    "srt_path": { "type": "string", "description": "Path to the external .srt subtitle file." },
-                    "language": { "type": "string", "description": "Optional ISO 639-2 language code (e.g. 'eng', 'nor')." }
+                    "srt_path": { "type": "string", "description": "Path to a single external .srt subtitle file (optional if `tracks` is provided)." },
+                    "language": { "type": "string", "description": "Optional ISO 639-2 language code (e.g. 'eng', 'nor')." },
+                    "title": { "type": "string", "description": "Optional subtitle track title." },
+                    "is_default": { "type": "boolean", "description": "Mark the single embedded subtitle track as default." },
+                    "is_forced": { "type": "boolean", "description": "Mark the single embedded subtitle track as forced." },
+                    "tracks": {
+                        "type": "array",
+                        "description": "Optional array of subtitle track objects ({ srt_path, language?, title?, is_default?, is_forced? }) for multi-track embedding.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "srt_path": { "type": "string" },
+                                "language": { "type": "string" },
+                                "title": { "type": "string" },
+                                "is_default": { "type": "boolean" },
+                                "is_forced": { "type": "boolean" }
+                            },
+                            "required": ["srt_path"]
+                        }
+                    }
                 },
-                "required": ["video_path", "srt_path"]
+                "required": ["video_path"]
             }
         },
         {
@@ -1592,16 +1663,25 @@ fn resolve_mcp_output_dir(
 fn apply_preset_option_overrides(args: &Value, options: &mut PresetOptions) -> Result<(), String> {
     if let Some(raw) = args.get("container").and_then(Value::as_str) {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "mp4" => options.container = CodecContainer::Mp4,
-            "mov" => options.container = CodecContainer::Mov,
+            "mp4" => {
+                options.container = CodecContainer::Mp4;
+                options.stream_copy_container = amc_core::StreamCopyContainer::Mp4;
+            }
+            "mov" => {
+                options.container = CodecContainer::Mov;
+                options.stream_copy_container = amc_core::StreamCopyContainer::Mov;
+                options.dnxhr_container = amc_core::DnxHrContainer::Mov;
+            }
             "mkv" => {
                 options.container = CodecContainer::Mkv;
+                options.stream_copy_container = amc_core::StreamCopyContainer::Mkv;
                 options.vp9_container = Vp9Container::Mkv;
             }
             "webm" => options.vp9_container = Vp9Container::WebM,
+            "mxf" => options.dnxhr_container = amc_core::DnxHrContainer::Mxf,
             other => {
                 return Err(format!(
-                    "Unknown container `{other}` (expected mp4, mov, mkv, or webm)"
+                    "Unknown container `{other}` (expected mp4, mov, mkv, webm, or mxf)"
                 ));
             }
         }
@@ -1881,18 +1961,53 @@ fn mcp_record_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn validate_container_for_preset(args: &Value, preset: ExportPreset) -> Result<(), String> {
+    let Some(raw) = args.get("container").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let c = raw.trim().to_ascii_lowercase();
+    match (preset, c.as_str()) {
+        (ExportPreset::Vp9, "webm" | "mkv") => Ok(()),
+        (ExportPreset::Vp9, other) => Err(format!(
+            "Container `{other}` is not supported for VP9 (expected webm or mkv)"
+        )),
+        (ExportPreset::DnxHr, "mov" | "mxf") => Ok(()),
+        (ExportPreset::DnxHr, other) => Err(format!(
+            "Container `{other}` is not supported for DNxHR (expected mov or mxf)"
+        )),
+        (_, "webm") => Err(format!(
+            "Container `webm` is only supported with the VP9 preset (not `{preset:?}`)"
+        )),
+        (_, "mxf") if !matches!(
+            preset,
+            ExportPreset::DnxHr | ExportPreset::TvAvcIntra | ExportPreset::XdcamHd422
+        ) =>
+        {
+            Err(format!(
+                "Container `mxf` is not supported for preset `{preset:?}`"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn record_mcp_completed_output(
     input_path: &Path,
     output_path: &Path,
     preset_name: &str,
     media_duration_secs: Option<f64>,
     encode_duration_secs: f64,
+    record_history: bool,
+    history_retention_days: u32,
 ) {
     let _guard = mcp_record_lock().lock().ok();
     if output_path.is_file() {
         CompletedOutputLedger::update_default(|ledger| {
             ledger.mark_completed(output_path);
         });
+    }
+    if !record_history {
+        return;
     }
     let input_size_bytes = if input_path.is_dir() {
         amc_media::measure_dir_bytes(input_path)
@@ -1928,6 +2043,9 @@ fn record_mcp_completed_output(
         source_facts: None,
         recipe: None,
     });
+    if history_retention_days > 0 {
+        history.prune_by_retention_days(history_retention_days, now_utc_secs());
+    }
     let _ = history.save();
 }
 
@@ -2076,11 +2194,13 @@ fn dispatch_tool(
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("Missing required argument `path`")?;
+            let p = Path::new(path);
             let meta = if let Some(ffprobe) = binaries.ffprobe.as_deref() {
-                probe_file_with_bmx(ffprobe, binaries.mxf2raw.as_deref(), Path::new(path))
+                probe_file_with_bmx(ffprobe, binaries.mxf2raw.as_deref(), p)
+                    .or_else(|_| probe_file_native(p))
                     .map_err(|e| e.to_string())?
             } else {
-                probe_file_native(Path::new(path)).map_err(|e| e.to_string())?
+                probe_file_native(p).map_err(|e| e.to_string())?
             };
             serde_json::to_value(meta).map_err(|e| e.to_string())
         }
@@ -2122,6 +2242,9 @@ fn dispatch_tool(
                     .collect();
             }
             if let Some(rating) = args.get("rating").and_then(Value::as_i64) {
+                if !(0..=5).contains(&rating) {
+                    return Err(format!("`rating` must be between 0 and 5 (got {rating})"));
+                }
                 xmp.rating = Some(rating as i32);
             }
             if let Some(dst) = args.get("digital_source_type").and_then(Value::as_str) {
@@ -2158,6 +2281,7 @@ fn dispatch_tool(
                     "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
                 ));
             }
+            validate_container_for_preset(args, preset)?;
             let started_at = std::time::Instant::now();
 
             let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings)?;
@@ -2293,14 +2417,35 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    if settings.post_conversion.generate_metadata_sidecar {
+                        let sc_path = sidecar_path_for(
+                            &output_path,
+                            settings.post_conversion.sidecar_format,
+                        );
+                        let content = render_metadata_sidecar(
+                            &input_path,
+                            &output_path,
+                            &preset.resolved_display_name(&options),
+                            meta.as_ref(),
+                            meta_edits_opt.as_ref().and_then(|e| e.comment.as_deref()),
+                            settings.post_conversion.sidecar_format,
+                        );
+                        let _ = std::fs::write(sc_path, content);
+                    }
                     record_mcp_completed_output(
                         &input_path,
                         &output_path,
                         &preset.resolved_display_name(&options),
                         duration,
                         started_at.elapsed().as_secs_f64(),
+                        settings.post_conversion.record_encode_history,
+                        settings.history_retention_days,
                     );
-                    return Ok(json!({ "status": "done", "output_path": output_path.display().to_string() }));
+                    return Ok(json!({
+                        "status": "done",
+                        "output_path": output_path.display().to_string(),
+                        "preset": format!("{preset:?}"),
+                    }));
                 }
                 ExportPreset::WaveformVideo if options.waveform_style.is_native() => {
                     let (w, h) = options.waveform_resolution.dimensions();
@@ -2311,13 +2456,18 @@ fn dispatch_tool(
                         width: w,
                         height: h,
                         fps: options.waveform_fps.clamp(15, 60),
+                        band_count: options.waveform_bands.clamp(16, 128),
+                        normalize: options.waveform_normalize,
                         foreground: Rgb::new(fr, fg, fb),
                         foreground_gradient_end: options
                             .effective_waveform_fg_gradient_rgb()
                             .map(|(r, g, b)| Rgb::new(r, g, b)),
                         background: Rgb::new(br, bg, bb),
+                        background_gradient_end: options
+                            .effective_waveform_bg_gradient_rgb()
+                            .map(|(r, g, b)| Rgb::new(r, g, b)),
                         transparent_background: options.waveform_transparent,
-                        ..Default::default()
+                        opacity: options.waveform_opacity.clamp(0.1, 1.0),
                     };
                     render_native_waveform_video(
                         ffmpeg,
@@ -2329,30 +2479,62 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    if settings.post_conversion.generate_metadata_sidecar {
+                        let sc_path = sidecar_path_for(
+                            &output_path,
+                            settings.post_conversion.sidecar_format,
+                        );
+                        let content = render_metadata_sidecar(
+                            &input_path,
+                            &output_path,
+                            &preset.resolved_display_name(&options),
+                            meta.as_ref(),
+                            meta_edits_opt.as_ref().and_then(|e| e.comment.as_deref()),
+                            settings.post_conversion.sidecar_format,
+                        );
+                        let _ = std::fs::write(sc_path, content);
+                    }
                     record_mcp_completed_output(
                         &input_path,
                         &output_path,
                         &preset.resolved_display_name(&options),
                         duration,
                         started_at.elapsed().as_secs_f64(),
+                        settings.post_conversion.record_encode_history,
+                        settings.history_retention_days,
                     );
-                    return Ok(json!({ "status": "done", "output_path": output_path.display().to_string() }));
+                    return Ok(json!({
+                        "status": "done",
+                        "output_path": output_path.display().to_string(),
+                        "preset": format!("{preset:?}"),
+                    }));
                 }
                 ExportPreset::Dcp => {
                     let pkg_dir = output_path.with_extension("");
+                    let resolved = settings
+                        .package_metadata
+                        .resolve_dcp_metadata(None, &input_path);
                     let title = args
                         .get("title")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            pkg_dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Aagedal_DCP")
-                                .to_string()
-                        });
+                        .unwrap_or(resolved.content_title);
+                    let rating_label = args
+                        .get("rating_label")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or(resolved.rating_label);
+                    let audio_language = args
+                        .get("audio_language")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or(resolved.audio_language);
+                    let keep_intermediate_files = args
+                        .get("keep_intermediate_files")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(options.dcp_keep_intermediate_files);
                     let out = run_dcp_package(
                         ffmpeg,
                         &input_path,
@@ -2362,23 +2544,12 @@ fn dispatch_tool(
                             fps: options.dcp_fps,
                             max_bitrate_mbps: options.dcp_max_bitrate_mbps,
                             content_title: title,
-                            content_kind: settings.package_metadata.dcp_content_kind.clone(),
+                            content_kind: resolved.content_kind.as_str().to_string(),
                             issuer: settings.package_metadata.issuer.clone(),
-                            annotation: settings.package_metadata.annotation.clone(),
-                            rating_label: args
-                                .get("rating_label")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            audio_language: args
-                                .get("audio_language")
-                                .and_then(Value::as_str)
-                                .unwrap_or("en")
-                                .to_string(),
-                            keep_intermediate_files: args
-                                .get("keep_intermediate_files")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            annotation: resolved.annotation,
+                            rating_label,
+                            audio_language,
+                            keep_intermediate_files,
                         },
                         &trim,
                         has_audio,
@@ -2387,30 +2558,57 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    if settings.post_conversion.generate_metadata_sidecar {
+                        let sc_path =
+                            sidecar_path_for(&out, settings.post_conversion.sidecar_format);
+                        let content = render_metadata_sidecar(
+                            &input_path,
+                            &out,
+                            &preset.resolved_display_name(&options),
+                            meta.as_ref(),
+                            meta_edits_opt.as_ref().and_then(|e| e.comment.as_deref()),
+                            settings.post_conversion.sidecar_format,
+                        );
+                        let _ = std::fs::write(sc_path, content);
+                    }
                     record_mcp_completed_output(
                         &input_path,
                         &out,
                         &preset.resolved_display_name(&options),
                         duration,
                         started_at.elapsed().as_secs_f64(),
+                        settings.post_conversion.record_encode_history,
+                        settings.history_retention_days,
                     );
-                    return Ok(json!({ "status": "done", "package_dir": out.display().to_string() }));
+                    let out_str = out.display().to_string();
+                    return Ok(json!({
+                        "status": "done",
+                        "output_path": out_str,
+                        "package_dir": out_str,
+                        "preset": format!("{preset:?}"),
+                    }));
                 }
                 ExportPreset::Imf => {
                     let pkg_dir = output_path.with_extension("");
+                    let resolved = settings
+                        .package_metadata
+                        .resolve_imf_metadata(None, &input_path);
                     let title = args
                         .get("title")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            pkg_dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Aagedal_IMF")
-                                .to_string()
-                        });
+                        .unwrap_or(resolved.content_title);
+                    let audio_language = args
+                        .get("audio_language")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or(resolved.audio_language);
+                    let keep_intermediate_files = args
+                        .get("keep_intermediate_files")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(options.imf_keep_intermediate_files);
                     let out = run_imf_package(
                         ffmpeg,
                         &input_path,
@@ -2418,18 +2616,11 @@ fn dispatch_tool(
                         &ImfConfig {
                             profile: options.imf_profile,
                             content_title: title,
-                            content_kind: settings.package_metadata.imf_content_kind.clone(),
+                            content_kind: resolved.content_kind.as_str().to_string(),
                             issuer: settings.package_metadata.issuer.clone(),
-                            annotation: settings.package_metadata.annotation.clone(),
-                            audio_language: args
-                                .get("audio_language")
-                                .and_then(Value::as_str)
-                                .unwrap_or("en")
-                                .to_string(),
-                            keep_intermediate_files: args
-                                .get("keep_intermediate_files")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            annotation: resolved.annotation,
+                            audio_language,
+                            keep_intermediate_files,
                         },
                         &trim,
                         has_audio,
@@ -2438,14 +2629,35 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    if settings.post_conversion.generate_metadata_sidecar {
+                        let sc_path =
+                            sidecar_path_for(&out, settings.post_conversion.sidecar_format);
+                        let content = render_metadata_sidecar(
+                            &input_path,
+                            &out,
+                            &preset.resolved_display_name(&options),
+                            meta.as_ref(),
+                            meta_edits_opt.as_ref().and_then(|e| e.comment.as_deref()),
+                            settings.post_conversion.sidecar_format,
+                        );
+                        let _ = std::fs::write(sc_path, content);
+                    }
                     record_mcp_completed_output(
                         &input_path,
                         &out,
                         &preset.resolved_display_name(&options),
                         duration,
                         started_at.elapsed().as_secs_f64(),
+                        settings.post_conversion.record_encode_history,
+                        settings.history_retention_days,
                     );
-                    return Ok(json!({ "status": "done", "package_dir": out.display().to_string() }));
+                    let out_str = out.display().to_string();
+                    return Ok(json!({
+                        "status": "done",
+                        "output_path": out_str,
+                        "package_dir": out_str,
+                        "preset": format!("{preset:?}"),
+                    }));
                 }
                 ExportPreset::ImageSequence => {
                     let seq_dir = output_path.with_extension("");
@@ -2464,26 +2676,51 @@ fn dispatch_tool(
                         |_| {},
                     )
                     .map_err(|e| e.to_string())?;
+                    if settings.post_conversion.generate_metadata_sidecar {
+                        let sc_path =
+                            sidecar_path_for(&out, settings.post_conversion.sidecar_format);
+                        let content = render_metadata_sidecar(
+                            &input_path,
+                            &out,
+                            &preset.resolved_display_name(&options),
+                            meta.as_ref(),
+                            meta_edits_opt.as_ref().and_then(|e| e.comment.as_deref()),
+                            settings.post_conversion.sidecar_format,
+                        );
+                        let _ = std::fs::write(sc_path, content);
+                    }
                     record_mcp_completed_output(
                         &input_path,
                         &out,
                         &preset.resolved_display_name(&options),
                         duration,
                         started_at.elapsed().as_secs_f64(),
+                        settings.post_conversion.record_encode_history,
+                        settings.history_retention_days,
                     );
-                    return Ok(json!({ "status": "done", "sequence_dir": out.display().to_string() }));
+                    let out_str = out.display().to_string();
+                    return Ok(json!({
+                        "status": "done",
+                        "output_path": out_str,
+                        "sequence_dir": out_str,
+                        "preset": format!("{preset:?}"),
+                    }));
                 }
                 _ => {}
             }
 
             let mut warnings: Vec<String> = Vec::new();
+            let mute_all = audio_routing.as_ref().is_some_and(|r| r.mute_all);
             let measured = if loudness.is_enabled()
                 && loudness.two_pass
-                && amc_media::preset_supports_two_pass_loudness(preset, false)
+                && amc_media::preset_supports_two_pass_loudness(preset, mute_all)
             {
                 match analyze_loudness(ffmpeg, &input_path, &loudness, Some(&trim), cancel.clone())
                 {
                     Ok(m) => Some(m),
+                    Err(amc_media::AnalyticsError::Cancelled) => {
+                        return Err("Conversion cancelled".into());
+                    }
                     Err(err) => {
                         warnings.push(format!(
                             "Pass-1 loudness analysis failed ({err}); fell back to single-pass loudnorm."
@@ -2606,6 +2843,9 @@ fn dispatch_tool(
                             warnings.push(w);
                         }
                     }
+                    Err(amc_media::BmxError::Cancelled) => {
+                        return Err("Conversion cancelled".into());
+                    }
                     Err(err) if bmx_strict => return Err(err.to_string()),
                     Err(err) => warnings.push(format!(
                         "Broadcast MXF post-processing failed ({err}); kept FFmpeg MXF output."
@@ -2633,6 +2873,8 @@ fn dispatch_tool(
                 &preset.resolved_display_name(&options),
                 duration,
                 started_at.elapsed().as_secs_f64(),
+                settings.post_conversion.record_encode_history,
+                settings.history_retention_days,
             );
             let mut resp = json!({
                 "status": "done",
@@ -2831,7 +3073,11 @@ fn dispatch_tool(
                     ));
                 }
             };
-            let fps = args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32;
+            let fps = args
+                .get("fps")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 240) as u32;
             let preset = args
                 .get("preset")
                 .and_then(Value::as_str)
@@ -2881,6 +3127,8 @@ fn dispatch_tool(
                 &preset.resolved_display_name(&settings.preset_options),
                 Some(total_dur),
                 started_at.elapsed().as_secs_f64(),
+                settings.post_conversion.record_encode_history,
+                settings.history_retention_days,
             );
             Ok(json!({
                 "status": "done",
@@ -3027,8 +3275,8 @@ fn dispatch_tool(
                     .and_then(Value::as_f64)
                     .map(|v| (v as f32).clamp(0.05, 0.95))
                     .unwrap_or(settings.whisper_vad_threshold),
-                vad_min_speech_ms: 100,
-                vad_min_silence_ms: 500,
+                vad_min_speech_ms: settings.whisper_vad_min_speech_ms,
+                vad_min_silence_ms: settings.whisper_vad_min_silence_ms,
                 audio_stream_index: args
                     .get("audio_stream_index")
                     .and_then(Value::as_u64)
@@ -3042,6 +3290,10 @@ fn dispatch_tool(
                     .and_then(Value::as_str)
                     .map(PathBuf::from)
                     .or_else(|| settings.wav2vec2_model_dir.clone()),
+                speaker_style: settings.whisper_speaker_style,
+                max_line_length: settings.whisper_max_line_length,
+                vocabulary: settings.whisper_vocabulary.clone(),
+                faster_transcription: settings.whisper_faster_transcription,
                 ..Default::default()
             };
             let res = run_transcription(
@@ -3335,7 +3587,7 @@ fn dispatch_tool(
                     .ok_or("ffprobe binary not found")?;
                 let tracks = list_bitmap_subtitle_tracks(ffprobe, &input)
                     .map_err(|e| e.to_string())?;
-                return serde_json::to_value(tracks).map_err(|e| e.to_string());
+                return Ok(json!({ "tracks": tracks }));
             }
             let tesseract = binaries
                 .tesseract
@@ -3895,6 +4147,7 @@ fn dispatch_tool(
                     "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
                 ));
             }
+            validate_container_for_preset(args, preset)?;
             let out_dir = resolve_mcp_output_dir(args, &input_path, preset, settings)?;
             let overwrite = args
                 .get("overwrite")
@@ -4130,6 +4383,7 @@ fn dispatch_tool(
                     "Preset `{preset:?}` is excluded from the MCP agent contract (custom/FFV1 presets are GUI-only)."
                 ));
             }
+            validate_container_for_preset(args, preset)?;
             if let Err(reason) = check_conversion_preflight(preset, &options, binaries) {
                 return Err(format!("Preflight check failed: {reason}"));
             }
@@ -4208,17 +4462,14 @@ fn dispatch_tool(
             let rating_label_arg = args
                 .get("rating_label")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+                .map(str::to_string);
             let audio_language_arg = args
                 .get("audio_language")
                 .and_then(Value::as_str)
-                .unwrap_or("en")
-                .to_string();
+                .map(str::to_string);
             let keep_intermediates_arg = args
                 .get("keep_intermediate_files")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .and_then(Value::as_bool);
             let preset_display = preset.resolved_display_name(&options);
 
             let job_id = Uuid::new_v4();
@@ -4276,6 +4527,8 @@ fn dispatch_tool(
             let mca_defaults = settings.avc_intra_mca_defaults.clone();
             let gen_sidecar = settings.post_conversion.generate_metadata_sidecar;
             let sidecar_fmt = settings.post_conversion.sidecar_format;
+            let record_history = settings.post_conversion.record_encode_history;
+            let history_retention_days = settings.history_retention_days;
             std::thread::spawn(move || {
                 let job_started = std::time::Instant::now();
                 if job_cancel.load(Ordering::Acquire) {
@@ -4362,13 +4615,18 @@ fn dispatch_tool(
                             width: w,
                             height: h,
                             fps: options.waveform_fps.clamp(15, 60),
+                            band_count: options.waveform_bands.clamp(16, 128),
+                            normalize: options.waveform_normalize,
                             foreground: Rgb::new(fr, fg, fb),
                             foreground_gradient_end: options
                                 .effective_waveform_fg_gradient_rgb()
                                 .map(|(r, g, b)| Rgb::new(r, g, b)),
                             background: Rgb::new(br, bg, bb),
+                            background_gradient_end: options
+                                .effective_waveform_bg_gradient_rgb()
+                                .map(|(r, g, b)| Rgb::new(r, g, b)),
                             transparent_background: options.waveform_transparent,
-                            ..Default::default()
+                            opacity: options.waveform_opacity.clamp(0.1, 1.0),
                         };
                         match render_native_waveform_video(
                             &ffmpeg,
@@ -4386,13 +4644,8 @@ fn dispatch_tool(
                     }
                     ExportPreset::Dcp => {
                         let pkg_dir = output_path.with_extension("");
-                        let title = title_arg.unwrap_or_else(|| {
-                            pkg_dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Aagedal_DCP")
-                                .to_string()
-                        });
+                        let resolved = pkg_meta.resolve_dcp_metadata(None, &input_path);
+                        let title = title_arg.unwrap_or(resolved.content_title);
                         match run_dcp_package(
                             &ffmpeg,
                             &input_path,
@@ -4402,12 +4655,17 @@ fn dispatch_tool(
                                 fps: options.dcp_fps,
                                 max_bitrate_mbps: options.dcp_max_bitrate_mbps,
                                 content_title: title,
-                                content_kind: pkg_meta.dcp_content_kind.clone(),
+                                content_kind: resolved.content_kind.as_str().to_string(),
                                 issuer: pkg_meta.issuer.clone(),
-                                annotation: pkg_meta.annotation.clone(),
-                                rating_label: rating_label_arg.clone(),
-                                audio_language: audio_language_arg.clone(),
-                                keep_intermediate_files: keep_intermediates_arg,
+                                annotation: resolved.annotation,
+                                rating_label: rating_label_arg
+                                    .clone()
+                                    .unwrap_or(resolved.rating_label),
+                                audio_language: audio_language_arg
+                                    .clone()
+                                    .unwrap_or(resolved.audio_language),
+                                keep_intermediate_files: keep_intermediates_arg
+                                    .unwrap_or(options.dcp_keep_intermediate_files),
                             },
                             &trim,
                             has_audio,
@@ -4422,13 +4680,8 @@ fn dispatch_tool(
                     }
                     ExportPreset::Imf => {
                         let pkg_dir = output_path.with_extension("");
-                        let title = title_arg.unwrap_or_else(|| {
-                            pkg_dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Aagedal_IMF")
-                                .to_string()
-                        });
+                        let resolved = pkg_meta.resolve_imf_metadata(None, &input_path);
+                        let title = title_arg.unwrap_or(resolved.content_title);
                         match run_imf_package(
                             &ffmpeg,
                             &input_path,
@@ -4436,11 +4689,14 @@ fn dispatch_tool(
                             &ImfConfig {
                                 profile: options.imf_profile,
                                 content_title: title,
-                                content_kind: pkg_meta.imf_content_kind.clone(),
+                                content_kind: resolved.content_kind.as_str().to_string(),
                                 issuer: pkg_meta.issuer.clone(),
-                                annotation: pkg_meta.annotation.clone(),
-                                audio_language: audio_language_arg.clone(),
-                                keep_intermediate_files: keep_intermediates_arg,
+                                annotation: resolved.annotation,
+                                audio_language: audio_language_arg
+                                    .clone()
+                                    .unwrap_or(resolved.audio_language),
+                                keep_intermediate_files: keep_intermediates_arg
+                                    .unwrap_or(options.imf_keep_intermediate_files),
                             },
                             &trim,
                             has_audio,
@@ -4475,9 +4731,10 @@ fn dispatch_tool(
                         }
                     }
                     _ => {
+                        let mute_all = audio_routing.as_ref().is_some_and(|r| r.mute_all);
                         let measured = if loudness.is_enabled()
                             && loudness.two_pass
-                            && amc_media::preset_supports_two_pass_loudness(preset, false)
+                            && amc_media::preset_supports_two_pass_loudness(preset, mute_all)
                         {
                             match analyze_loudness(
                                 &ffmpeg,
@@ -4706,6 +4963,8 @@ fn dispatch_tool(
                         &preset_display,
                         duration,
                         job_started.elapsed().as_secs_f64(),
+                        record_history,
+                        history_retention_days,
                     );
                 }
             });
@@ -4999,6 +5258,8 @@ fn dispatch_tool(
                 &preset.resolved_display_name(&settings.preset_options),
                 Some(total_dur),
                 started_at.elapsed().as_secs_f64(),
+                settings.post_conversion.record_encode_history,
+                settings.history_retention_days,
             );
             Ok(json!({
                 "status": "done",
@@ -5088,6 +5349,7 @@ fn dispatch_tool(
             let probe_one = |p: &Path| -> Result<amc_core::MediaMetadata, String> {
                 if let Some(ffprobe) = binaries.ffprobe.as_deref() {
                     probe_file_with_bmx(ffprobe, binaries.mxf2raw.as_deref(), p)
+                        .or_else(|_| probe_file_native(p))
                         .map_err(|e| e.to_string())
                 } else {
                     probe_file_native(p).map_err(|e| e.to_string())
@@ -6400,5 +6662,34 @@ mod tests {
                 "dangling symlink pointing outside approved folders must be denied"
             );
         }
+    }
+
+    #[test]
+    fn mcp_container_overrides_and_schemas_match_handlers() {
+        let mut opts = PresetOptions::default();
+        apply_preset_option_overrides(&json!({ "container": "mp4" }), &mut opts).unwrap();
+        assert_eq!(opts.stream_copy_container, amc_core::StreamCopyContainer::Mp4);
+
+        apply_preset_option_overrides(&json!({ "container": "mxf" }), &mut opts).unwrap();
+        assert_eq!(opts.dnxhr_container, amc_core::DnxHrContainer::Mxf);
+        assert!(validate_container_for_preset(&json!({ "container": "mxf" }), ExportPreset::DnxHr).is_ok());
+        assert!(validate_container_for_preset(&json!({ "container": "webm" }), ExportPreset::H264).is_err());
+        assert!(validate_container_for_preset(&json!({ "container": "webm" }), ExportPreset::Vp9).is_ok());
+
+        let defs = tool_definitions();
+        let embed_def = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("embed_subtitles"))
+            .unwrap();
+        let req_fields: Vec<&str> = embed_def["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(req_fields, vec!["video_path"]);
+        assert!(embed_def["inputSchema"]["properties"]["tracks"].is_object());
     }
 }

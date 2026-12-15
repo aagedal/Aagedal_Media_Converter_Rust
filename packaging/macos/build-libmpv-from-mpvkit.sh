@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE_DIR="${AMC_MPVKIT_CACHE_DIR:-${SCRIPT_DIR}/mpvkit-cache}"
 EXTRACT_DIR="${CACHE_DIR}/extracted"
-OUT_DIR="${SCRIPT_DIR}/dist/lib"
+OUT_DIR="${AMC_LIBMPV_OUT_DIR:-${SCRIPT_DIR}/dist/lib}"
 OUT_DYLIB="${OUT_DIR}/libmpv.2.dylib"
 
 mkdir -p "${CACHE_DIR}/zips" "${EXTRACT_DIR}" "${OUT_DIR}"
@@ -177,7 +177,9 @@ otool -L "${OUT_DYLIB}" | head -n 30
 if [ "${1:-}" = "--install-user" ]; then
   USER_LIB_DIR="${HOME}/Library/Application Support/com.aagedal.AagedalMediaConverter/lib"
   mkdir -p "${USER_LIB_DIR}"
-  cp "${OUT_DYLIB}" "${USER_LIB_DIR}/libmpv.2.dylib"
+  if [ "${OUT_DYLIB}" != "${USER_LIB_DIR}/libmpv.2.dylib" ]; then
+    cp "${OUT_DYLIB}" "${USER_LIB_DIR}/libmpv.2.dylib"
+  fi
   ln -sf libmpv.2.dylib "${USER_LIB_DIR}/libmpv.dylib"
   echo "Installed user-level libmpv.2.dylib to: ${USER_LIB_DIR}/libmpv.2.dylib"
 fi
