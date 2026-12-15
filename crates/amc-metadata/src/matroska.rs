@@ -236,6 +236,14 @@ pub fn read_matroska_metadata(path: &Path) -> Result<MatroskaMetadata> {
         }
     }
 
+    if let Some(dur) = meta.duration_secs {
+        for vt in &mut meta.video_tracks {
+            if vt.duration_secs.is_none() {
+                vt.duration_secs = Some(dur);
+            }
+        }
+    }
+
     Ok(meta)
 }
 

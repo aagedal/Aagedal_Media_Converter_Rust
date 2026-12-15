@@ -648,7 +648,11 @@ fn parse_vobsub_idx_entries(idx_text: &str) -> Vec<VobSubEntry> {
     let mut current: Vec<VobSubEntry> = Vec::new();
     for line in idx_text.lines() {
         let trimmed = line.trim();
-        if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("id:") {
+        if trimmed
+            .as_bytes()
+            .get(..3)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"id:"))
+        {
             if !current.is_empty() {
                 tracks.push(std::mem::take(&mut current));
             }
@@ -771,6 +775,8 @@ fn decode_dvd_spu(
 
     let mut color_idx = [0usize; 4];
     let mut alpha = [0u8, 255, 255, 255];
+    let mut best_alpha: Option<[u8; 4]> = None;
+    let mut best_alpha_sum: u32 = 0;
     let mut x1 = 0u32;
     let mut x2 = 0u32;
     let mut y1 = 0u32;
@@ -805,10 +811,17 @@ fn decode_dvd_spu(
                 }
                 0x04 => {
                     if p + 2 <= spu.len() {
-                        alpha[3] = ((spu[p] >> 4) & 0x0F) * 17;
-                        alpha[2] = (spu[p] & 0x0F) * 17;
-                        alpha[1] = ((spu[p + 1] >> 4) & 0x0F) * 17;
-                        alpha[0] = (spu[p + 1] & 0x0F) * 17;
+                        let candidate = [
+                            (spu[p + 1] & 0x0F) * 17,
+                            ((spu[p + 1] >> 4) & 0x0F) * 17,
+                            (spu[p] & 0x0F) * 17,
+                            ((spu[p] >> 4) & 0x0F) * 17,
+                        ];
+                        let sum: u32 = candidate.iter().map(|&a| u32::from(a)).sum();
+                        if best_alpha.is_none() || sum > best_alpha_sum {
+                            best_alpha = Some(candidate);
+                            best_alpha_sum = sum;
+                        }
                     }
                     p += 2;
                 }
@@ -847,6 +860,10 @@ fn decode_dvd_spu(
             break;
         }
         seq = next_seq;
+    }
+
+    if let Some(peak) = best_alpha {
+        alpha = peak;
     }
 
     if x2 < x1 || y2 < y1 {
@@ -1136,5 +1153,45 @@ timestamp: 00:00:02:500, filepos: 000000000
         // Bottom object row 9 has opaque white pixels at x=5
         let bottom_px = (9 * 6 + 5) * 4;
         assert_eq!(frames[0].rgba[bottom_px + 3], 255);
+    }
+
+    #[test]
+    fn vobsub_handles_utf8_comments_and_fadeout_dcsq() {
+        // Non-ASCII comment whose byte offset 3 falls inside a multi-byte UTF-8 char must not panic
+        let idx = "#日本語コメント\nid: ja, index: 0\ntimestamp: 00:00:01:000, filepos: 000000000\n";
+        let entries = parse_vobsub_idx_entries(idx);
+        assert_eq!(entries.len(), 1);
+
+        // SPU with 2 DCSQs: seq1 sets visible alpha (0xFFF0), seq2 fades alpha to 0x0000 + stop
+        let mut spu = vec![0x00, 0x00]; // total size patched below
+        let rle: &[u8] = &[0x11, 0x00, 0x00, 0x11, 0x00, 0x00]; // 4x2 solid color 1
+        let ctrl_start = 4 + rle.len();
+        spu.extend_from_slice(&(ctrl_start as u16).to_be_bytes());
+        spu.extend_from_slice(rle);
+
+        let mut seq1 = vec![0x00, 0x00, 0x00, 0x00]; // delay=0, next patched below
+        seq1.extend_from_slice(&[0x03, 0x32, 0x10]); // SET_COLOR
+        seq1.extend_from_slice(&[0x04, 0xFF, 0xF0]); // SET_CONTR (visible)
+        seq1.extend_from_slice(&[0x05, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01]); // 4x2 box
+        seq1.extend_from_slice(&[0x06, 0x00, 0x04, 0x00, 0x07]); // field offsets
+        seq1.extend_from_slice(&[0x01, 0xFF]); // STA_DSP, END
+        let seq2_off = ctrl_start + seq1.len();
+        seq1[2..4].copy_from_slice(&(seq2_off as u16).to_be_bytes());
+
+        let mut seq2 = vec![0x00, 0x5A]; // delay=90 ticks (~1.0s)
+        seq2.extend_from_slice(&(seq2_off as u16).to_be_bytes()); // self-loop end
+        seq2.extend_from_slice(&[0x04, 0x00, 0x00, 0x02, 0xFF]); // fade to 0 + STP_DSP
+
+        spu.extend_from_slice(&seq1);
+        spu.extend_from_slice(&seq2);
+        let total_len = spu.len() as u16;
+        spu[0..2].copy_from_slice(&total_len.to_be_bytes());
+
+        let mut palette = [[0u8; 3]; 16];
+        palette[1] = [255, 255, 255];
+        let (w, h, rgba, stop) = decode_dvd_spu(&spu, &palette).expect("fade-out cue must decode");
+        assert_eq!((w, h), (4, 2));
+        assert!(stop.is_some());
+        assert_eq!(rgba[0..4], [255, 255, 255, 255]);
     }
 }

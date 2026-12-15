@@ -133,8 +133,13 @@ pub fn parse_exif(raw: &[u8]) -> Result<ExifData> {
                         exif.exposure_time = if num == 1 && den > 1 {
                             Some(format!("1/{den}s"))
                         } else if num > 0 && num < den {
-                            let inv = (den as f64 / num as f64).round() as u64;
-                            Some(format!("1/{inv}s"))
+                            let ratio = den as f64 / num as f64;
+                            let inv = ratio.round() as u64;
+                            if inv >= 2 && (ratio - inv as f64).abs() < 0.05 {
+                                Some(format!("1/{inv}s"))
+                            } else {
+                                Some(format!("{:.2}s", num as f64 / den as f64))
+                            }
                         } else {
                             Some(format!("{:.2}s", num as f64 / den as f64))
                         };

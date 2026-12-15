@@ -621,7 +621,7 @@ fn obu_buffer_starts_with_keyframe(buf: &[u8]) -> bool {
             }
         }
         match pos.checked_add(payload_len) {
-            Some(next) if next > pos && next <= buf.len() => pos = next,
+            Some(next) if next <= buf.len() => pos = next,
             _ => break,
         }
     }
@@ -1816,5 +1816,16 @@ mod tests {
         assert_eq!(plan.segments.len(), 3);
         let summed: usize = plan.segments.iter().map(|s| s.frame_count).sum();
         assert_eq!(summed, plan.total_frames);
+    }
+
+    #[test]
+    fn obu_keyframe_detector_advances_past_zero_byte_temporal_delimiter() {
+        // 0x12, 0x00 = OBU_TEMPORAL_DELIMITER (type=2, has_size=1, payload_len=0)
+        // followed by 0x0A, 0x01, 0x00 = OBU_SEQUENCE_HEADER (type=1, has_size=1, len=1)
+        assert!(obu_buffer_starts_with_keyframe(&[0x12, 0x00, 0x0A, 0x01, 0x00]));
+        // Temporal delimiter followed by OBU_FRAME_HEADER (type=3, has_size=1, len=1) with KEY_FRAME (top 3 bits 000)
+        assert!(obu_buffer_starts_with_keyframe(&[0x12, 0x00, 0x1A, 0x01, 0x00]));
+        // Temporal delimiter followed by INTER_FRAME (frame_type=1 -> top 3 bits 001 = 0x20)
+        assert!(!obu_buffer_starts_with_keyframe(&[0x12, 0x00, 0x1A, 0x01, 0x20]));
     }
 }

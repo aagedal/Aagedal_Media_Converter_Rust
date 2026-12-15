@@ -75,18 +75,36 @@ pub fn parse_sony_nrt_xml(xml: &str) -> Option<CameraMetadata> {
     }
 
     // <LtcChangeTable><LtcChange frameCount="0" value="01234500" ... /></LtcChangeTable>
-    if let Some(ltc_attrs) = find_element_attrs(xml, "LtcChange") {
-        let mut frame_zero = false;
-        let mut raw_tc = None;
-        for (k, v) in ltc_attrs {
-            if k == "frameCount" && v == "0" {
-                frame_zero = true;
-            } else if k == "value" {
-                raw_tc = Some(v);
+    {
+        let mut rest = xml;
+        while let Some(pos) = rest.find("<LtcChange") {
+            let after = &rest[pos + "<LtcChange".len()..];
+            let next_byte = after.as_bytes().first().copied();
+            if !matches!(next_byte, Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')) {
+                rest = after;
+                continue;
             }
-        }
-        if frame_zero && let Some(tc_val) = raw_tc {
-            cam.start_timecode = decode_sony_ltc_timecode(&tc_val);
+            let Some(gt) = after.find('>') else { break };
+            let ltc_attrs = parse_xml_attributes(&after[..gt]);
+            let mut is_start = false;
+            let mut raw_tc = None;
+            for (k, v) in ltc_attrs {
+                if (k == "frameCount" && v == "0")
+                    || (k == "status" && v.eq_ignore_ascii_case("start"))
+                {
+                    is_start = true;
+                } else if k == "value" {
+                    raw_tc = Some(v);
+                }
+            }
+            if is_start
+                && let Some(tc_val) = raw_tc
+                && let Some(decoded) = decode_sony_ltc_timecode(&tc_val)
+            {
+                cam.start_timecode = Some(decoded);
+                break;
+            }
+            rest = &after[gt + 1..];
         }
     }
 

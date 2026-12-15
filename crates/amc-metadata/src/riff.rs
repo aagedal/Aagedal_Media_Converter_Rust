@@ -128,7 +128,14 @@ pub fn read_wav_metadata(path: &Path) -> Result<WavMetadata> {
                             (format_tag, bits_per_sample, None)
                         };
 
-                    let codec = wav_format_tag_name(effective_tag, valid_bits);
+                    let codec = wav_format_tag_name(
+                        effective_tag,
+                        if bits_per_sample > 0 {
+                            bits_per_sample
+                        } else {
+                            valid_bits
+                        },
+                    );
                     meta.audio_tracks.push(NativeAudioTrack {
                         codec,
                         channels: (channels > 0).then_some(channels),
@@ -432,7 +439,7 @@ fn parse_avi_strl(data: &[u8], meta: &mut AviMetadata) {
                     bit_depth = Some(bpp);
                 }
                 let comp = &sf[16..20];
-                if comp.iter().all(|b| b.is_ascii_graphic()) {
+                if comp.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
                     let comp_str = String::from_utf8_lossy(comp).trim().to_string();
                     if !comp_str.is_empty() {
                         codec = comp_str;

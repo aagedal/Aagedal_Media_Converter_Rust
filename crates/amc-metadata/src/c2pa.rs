@@ -525,6 +525,7 @@ pub fn read_c2pa_from_path(path: &Path) -> Option<C2paData> {
                     let jumbf_slice = find_jumb_start(&payload).unwrap_or(&payload);
                     if let Ok(parsed) =
                         parse_c2pa_manifest_store(jumbf_slice, "Embedded ISO-BMFF")
+                        && !parsed.manifests.is_empty()
                     {
                         return Some(parsed);
                     }
@@ -533,23 +534,28 @@ pub fn read_c2pa_from_path(path: &Path) -> Option<C2paData> {
         }
     }
 
-    // 3. JPEG: reassemble APP11 (0xFFEB) "JP" JUMBF segments
+    // 3. JPEG: reassemble APP11 (0xFFEB) "JP" JUMBF segments (check all En streams)
     if head.len() >= 3
         && head[0] == 0xFF
         && head[1] == 0xD8
         && head[2] == 0xFF
         && file_len <= 128 * 1024 * 1024
         && let Ok(bytes) = std::fs::read(path)
-        && let Some(jumbf) = extract_jumbf_from_jpeg(&bytes)
-        && let Ok(parsed) = parse_c2pa_manifest_store(&jumbf, "JPEG APP11")
     {
-        return Some(parsed);
+        for jumbf in extract_all_jumbf_from_jpeg(&bytes) {
+            if let Ok(parsed) = parse_c2pa_manifest_store(&jumbf, "JPEG APP11")
+                && !parsed.manifests.is_empty()
+            {
+                return Some(parsed);
+            }
+        }
     }
 
     // 4. PNG: extract `caBX` chunk
     if head.starts_with(b"\x89PNG\r\n\x1a\n")
         && let Some(jumbf) = extract_png_chunk(&mut file, file_len, b"caBX")
         && let Ok(parsed) = parse_c2pa_manifest_store(&jumbf, "PNG caBX")
+        && !parsed.manifests.is_empty()
     {
         return Some(parsed);
     }
@@ -559,6 +565,7 @@ pub fn read_c2pa_from_path(path: &Path) -> Option<C2paData> {
         && &head[0..4] == b"RIFF"
         && let Some(jumbf) = extract_riff_chunk(&mut file, file_len, &[b"C2PA", b"JUMB"])
         && let Ok(parsed) = parse_c2pa_manifest_store(&jumbf, "RIFF C2PA")
+        && !parsed.manifests.is_empty()
     {
         return Some(parsed);
     }
@@ -592,10 +599,15 @@ fn find_jumb_start(data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// Reassembles JPEG APP11 (`0xFFEB`) JUMBF segments keyed by Box Instance Number (`En`).
+/// Reassembles the first JPEG APP11 (`0xFFEB`) JUMBF stream containing a `"jumb"` box.
 pub fn extract_jumbf_from_jpeg(data: &[u8]) -> Option<Vec<u8>> {
+    extract_all_jumbf_from_jpeg(data).into_iter().next()
+}
+
+/// Reassembles all JPEG APP11 (`0xFFEB`) JUMBF streams keyed by Box Instance Number (`En`).
+pub fn extract_all_jumbf_from_jpeg(data: &[u8]) -> Vec<Vec<u8>> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-        return None;
+        return Vec::new();
     }
     let mut pos = 2usize;
     let mut streams: BTreeMap<u16, Vec<(u32, Vec<u8>)>> = BTreeMap::new();
@@ -625,30 +637,36 @@ pub fn extract_jumbf_from_jpeg(data: &[u8]) -> Option<Vec<u8>> {
         let payload = &data[pos + 2..pos + seg_len];
         pos += seg_len;
 
-        // APP11 = 0xEB; JUMBF header: "JP" (2) + En (2) + Z (4) + LBox (4) + TBox (4)
+        // APP11 = 0xEB; JUMBF header: "JP" (2) + En (2) + Z (4) + LBox (4) + TBox (4) [+ XLBox (8) if LBox == 1]
         if marker == 0xEB && payload.len() >= 16 && &payload[0..2] == b"JP" {
             let en = u16::from_be_bytes([payload[2], payload[3]]);
             let z = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
             let chunk = if z == 1 {
                 payload[8..].to_vec()
-            } else if payload.len() >= 16 {
+            } else if payload[8..12] == [0, 0, 0, 1] {
+                // ISO/IEC 19566-5: LBox == 1 repeats LBox (4) + TBox (4) + XLBox (8) = 16 bytes
+                if payload.len() >= 24 {
+                    payload[24..].to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
                 // Continuation packets repeat LBox+TBox (8 bytes) before continuing payload
                 payload[16..].to_vec()
-            } else {
-                Vec::new()
             };
             streams.entry(en).or_default().push((z, chunk));
         }
     }
 
+    let mut out = Vec::new();
     for (_, mut parts) in streams {
         parts.sort_by_key(|(z, _)| *z);
         let assembled: Vec<u8> = parts.into_iter().flat_map(|(_, b)| b).collect();
         if find_jumb_start(&assembled).is_some() {
-            return Some(assembled);
+            out.push(assembled);
         }
     }
-    None
+    out
 }
 
 pub(crate) fn extract_png_chunk(
