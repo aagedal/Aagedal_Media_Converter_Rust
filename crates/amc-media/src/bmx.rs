@@ -327,10 +327,7 @@ where
     // Join watchdog before reaping child so PID cannot be reused and signalled.
     finished.store(true, Ordering::Release);
     let _ = watchdog.join();
-    if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {

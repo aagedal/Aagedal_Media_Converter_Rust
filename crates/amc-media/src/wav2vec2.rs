@@ -733,10 +733,7 @@ pub fn extract_f32_mono_16k_track(
 
     finished.store(true, Ordering::Release);
     let _ = watchdog.join();
-    if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
     if let Some(e) = read_err
         && !cancel.load(Ordering::Relaxed)

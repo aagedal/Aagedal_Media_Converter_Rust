@@ -104,6 +104,36 @@ pub fn build_mxf_mca_labels_for_output_with_defaults(
                 explicit_soundfield: None,
                 audio_element: None,
             });
+        } else if let Some(op) = &routing.channel_operation {
+            match op {
+                amc_core::AudioChannelOperation::MergeToStereo(_)
+                | amc_core::AudioChannelOperation::SwapChannels(_) => {
+                    streams.push(McaInputStream {
+                        channels: 2,
+                        channel_layout: Some("stereo".into()),
+                        explicit_soundfield: None,
+                        audio_element: None,
+                    });
+                }
+                amc_core::AudioChannelOperation::SplitToMono { .. } => {
+                    for _ in 0..2 {
+                        streams.push(McaInputStream {
+                            channels: 1,
+                            channel_layout: Some("mono".into()),
+                            explicit_soundfield: None,
+                            audio_element: None,
+                        });
+                    }
+                }
+                amc_core::AudioChannelOperation::ExtractChannel { .. } => {
+                    streams.push(McaInputStream {
+                        channels: 1,
+                        channel_layout: Some("mono".into()),
+                        explicit_soundfield: None,
+                        audio_element: None,
+                    });
+                }
+            }
         } else {
             for route in routing.enabled_tracks() {
                 if let Some(src) = meta.audio_streams.get(route.source_audio_index) {
@@ -247,9 +277,11 @@ where
     // 1. XDCAM HD422 MPEG-2 open-GOP temporal reference renumbering + MXF IndexTable offsets
     if preset == ExportPreset::XdcamHd422 {
         let _ = renumber_mxf_mpeg2_first_gop(output_path);
-        if !cancel.load(std::sync::atomic::Ordering::Relaxed)
-            && let Some(ffmpeg) = ffmpeg_path
-            && let Ok(out) = Command::new(ffmpeg)
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::bmx::BmxError::Cancelled);
+        }
+        if let Some(ffmpeg) = ffmpeg_path
+            && let Ok(mut child) = Command::new(ffmpeg)
                 .args([
                     "-hide_banner",
                     "-loglevel",
@@ -260,11 +292,27 @@ where
                 .arg(output_path)
                 .args(["-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"])
                 .stdin(Stdio::null())
-                .output()
-            && out.status.success()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some((_, packets)) = parse_framecrc_packets(&text) {
+            let stdout = child.stdout.take();
+            let stdout_handle = std::thread::spawn(move || {
+                let mut buf = String::new();
+                if let Some(mut out) = stdout {
+                    use std::io::Read as _;
+                    let _ = out.read_to_string(&mut buf);
+                }
+                buf
+            });
+            let wait_res = crate::converter::wait_child_cancellable(&mut child, &cancel);
+            let text = stdout_handle.join().unwrap_or_default();
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::bmx::BmxError::Cancelled);
+            }
+            if wait_res.is_ok_and(|s| s.success())
+                && let Some((_, packets)) = parse_framecrc_packets(&text)
+            {
                 let pts: Vec<i64> = packets.iter().map(|p| p.pts).collect();
                 if let Some(offsets) = compute_mxf_temporal_offsets(&pts) {
                     let _ = write_mxf_index_temporal_offsets(output_path, &offsets);

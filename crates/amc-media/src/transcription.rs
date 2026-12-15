@@ -338,9 +338,16 @@ where
             let frac = (bytes as f64 / expected as f64).clamp(0.0, 0.99);
             on_progress(frac, bytes, expected);
         }
-        match child.try_wait()? {
-            Some(st) => break st,
-            None => thread::sleep(std::time::Duration::from_millis(120)),
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => thread::sleep(std::time::Duration::from_millis(120)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                let _ = std::fs::remove_file(&temp);
+                return Err(err.into());
+            }
         }
     };
 
@@ -555,10 +562,7 @@ where
         // Stop watchdog before reaping `child` so PID cannot be recycled and signalled.
         finished.store(true, Ordering::Release);
         let _ = watchdog.join();
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
+        let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
         let _ = stdout_handle.join();
 
         if cancel.load(Ordering::Relaxed) {
@@ -686,10 +690,7 @@ where
 
         finished.store(true, Ordering::Release);
         let _ = watchdog.join();
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
+        let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
 
         if cancel.load(Ordering::Relaxed) {
             return Err(TranscriptionError::Cancelled);

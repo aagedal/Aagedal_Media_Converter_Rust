@@ -384,7 +384,11 @@ where
 
         let mut updated = clip.clone();
         updated.path = out_seg;
-        // Trim was already baked into the conformed segment.
+        // Trim was already baked into the conformed segment, so update source_duration first.
+        let conformed_dur = clip.effective_duration();
+        if conformed_dur.is_finite() && conformed_dur > 0.0 {
+            updated.source_duration = Some(conformed_dur);
+        }
         updated.trim = TrimPlan::default();
         updated.video_codec = Some(target.video_codec.clone());
         updated.dimensions = Some((target.width, target.height));
@@ -772,10 +776,7 @@ where
 
     finished.store(true, Ordering::Release);
     let _ = watchdog.join();
-    if cancel.load(Ordering::Relaxed) {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
     let _ = stderr_handle.join();
     if cancel.load(Ordering::Relaxed) {
         return Err(MergeError::Conversion(ConversionError::Cancelled));

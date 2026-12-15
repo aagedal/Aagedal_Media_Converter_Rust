@@ -348,6 +348,8 @@ fn raw2bmx_frame_rate_flag(fps: f64) -> Option<&'static str> {
         Some("2997")
     } else if (fps - 30.0).abs() < 0.05 {
         Some("30")
+    } else if (fps - 48.0).abs() < 0.05 {
+        Some("48")
     } else if (fps - 50.0).abs() < 0.05 {
         Some("50")
     } else if (fps - 60000.0 / 1001.0).abs() < 0.05 {

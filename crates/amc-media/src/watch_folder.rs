@@ -195,11 +195,7 @@ impl WatchFolderScanner {
             entries: self.ledger.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
-            let tmp = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4().simple()));
-            if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-                let _ = fs::write(path, json);
-            }
+            let _ = amc_core::atomic_write_string(path, &json);
         }
     }
 
@@ -502,7 +498,7 @@ impl WatchFolderScanner {
                 && let Some(fp) = file_fingerprint(key)
                 && fp.size == entry.size
                 && fp.modified_secs == entry.modified_secs
-                && fp.modified_nanos == entry.modified_nanos
+                && (entry.modified_nanos.is_none() || fp.modified_nanos == entry.modified_nanos)
                 && fp.modified_secs.is_some_and(|mtime| mtime <= cutoff)
             {
                 to_delete.push(key.clone());

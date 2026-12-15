@@ -752,6 +752,23 @@ where
     )
 }
 
+static ACTIVE_DOWNLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveDownloadGuard;
+
+impl ActiveDownloadGuard {
+    fn enter() -> Self {
+        ACTIVE_DOWNLOADS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        ACTIVE_DOWNLOADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_download_with_options_inner<F>(
     ytdlp_path: &Path,
@@ -768,6 +785,7 @@ fn run_download_with_options_inner<F>(
 where
     F: FnMut(YtDlpProgress),
 {
+    let _active_guard = ActiveDownloadGuard::enter();
     let clean_url = url.trim();
     let lower = clean_url.to_ascii_lowercase();
     if clean_url.is_empty() || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
@@ -861,11 +879,7 @@ where
     // Stop and join watchdog BEFORE reaping child to prevent PID-reuse signals.
     finished_flag.store(true, Ordering::Release);
     let _ = watchdog.join();
-    let status = if cancel.load(Ordering::Relaxed) {
-        crate::converter::wait_child_cancellable(&mut child, &cancel)?
-    } else {
-        child.wait()?
-    };
+    let status = crate::converter::wait_child_cancellable(&mut child, &cancel)?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
     if cancel.load(Ordering::Relaxed) {
@@ -961,15 +975,17 @@ pub fn cleanup_failed_ytdlp_leftovers(
         }
         let candidate = folder.join(name);
         let is_safe_to_remove = if stems.is_empty() {
-            // When yt-dlp did not report output stems, avoid deleting `.part` files actively
-            // being written by a concurrent download (modified within the last 3 seconds).
+            // Only apply the 3-second mtime guard when another download is actively running
+            // concurrently; otherwise newly created `.part`/fragment files belong strictly to
+            // the just-exited failed/cancelled attempt and should be cleaned up immediately.
+            let concurrent_active = ACTIVE_DOWNLOADS.load(Ordering::Acquire) > 0;
             fs::symlink_metadata(&candidate)
                 .map(|m| {
-                    let recent = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age < std::time::Duration::from_secs(3));
+                    let recent = concurrent_active
+                        && m.modified()
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age < std::time::Duration::from_secs(3));
                     m.is_file() && !m.file_type().is_symlink() && !recent
                 })
                 .unwrap_or(false)
